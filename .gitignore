@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target/
+
+# Coq / Rocq build artifacts
+*.vo
+*.vos
+*.vok
+*.glob
+*.aux
+.lia.cache
+.nia.cache
+.coq-native/
+
+# OCaml build artifacts
+*.cmi
+*.cmo
+*.cmx
+*.o
+*.a
+*.cmxa
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# OS / editor files
+.DS_Store
+*.swp
+*~
