@@ -62,6 +62,7 @@ pub struct FlProbeScratch {
     imp_slab: Vec<Lit>,
     imp_off: Vec<u32>,
     imp_len: Vec<u32>,
+    imp_new_bins: Vec<u32>,
     c3_units: Vec<Lit>,
     c3_inter: Vec<Lit>,
     lit_occ: Vec<Vec<usize>>,
@@ -79,6 +80,22 @@ pub struct FlProbeScratch {
     dl_inner_cands: Vec<usize>,
     dl_cand_seen: Vec<u32>,
     dl_cand_ep: u32,
+    // TL cross-polarity level-2 backbone scratch (`I_2(x, +y) \cap I_2(x, -y)`).
+    tl_pos_mark: Vec<u32>,
+    tl_pos_ep: u32,
+    tl_bb: Vec<Lit>,
+    // Reusable O(n + m) flat CSR + iterative Tarjan SCC scratch for residual BIG(F /\ x) & transient bin SCC.
+    scc_dyn_head: Vec<u32>,
+    scc_dyn_to: Vec<Lit>,
+    scc_dyn_next: Vec<u32>,
+    scc_dyn_touched: Vec<Lit>,
+    scc_index: Vec<u32>,
+    scc_low: Vec<u32>,
+    scc_comp: Vec<u32>,
+    scc_on_stack: Vec<u8>,
+    scc_stack: Vec<Lit>,
+    scc_dfs: Vec<(Lit, bool, u32)>,
+    scc_comp_rep: Vec<Lit>,
     cache_state: FlCacheState,
 }
 
@@ -103,6 +120,7 @@ impl FlProbeScratch {
             imp_slab: Vec::with_capacity(512),
             imp_off: vec![u32::MAX; num_lits],
             imp_len: vec![0u32; num_lits],
+            imp_new_bins: vec![0u32; num_lits],
             c3_units: Vec::with_capacity(16),
             c3_inter: Vec::with_capacity(16),
             lit_occ: (0..num_lits).map(|_| Vec::new()).collect(),
@@ -119,6 +137,20 @@ impl FlProbeScratch {
             dl_inner_cands: Vec::with_capacity(MAX_DL_INNER),
             dl_cand_seen: vec![0u32; max_vars + 1],
             dl_cand_ep: 0,
+            tl_pos_mark: vec![0u32; num_lits],
+            tl_pos_ep: 0,
+            tl_bb: Vec::with_capacity(16),
+            scc_dyn_head: vec![u32::MAX; num_lits],
+            scc_dyn_to: Vec::with_capacity(256),
+            scc_dyn_next: Vec::with_capacity(256),
+            scc_dyn_touched: Vec::with_capacity(128),
+            scc_index: vec![0u32; num_lits],
+            scc_low: vec![0u32; num_lits],
+            scc_comp: vec![u32::MAX; num_lits],
+            scc_on_stack: vec![0u8; num_lits],
+            scc_stack: Vec::with_capacity(128),
+            scc_dfs: Vec::with_capacity(128),
+            scc_comp_rep: Vec::with_capacity(128),
             cache_state: FlCacheState::Empty,
         }
     }
@@ -138,10 +170,17 @@ impl FlProbeScratch {
             self.bin_deg.resize(n + 1, 0);
             self.imp_off.resize(num_lits, u32::MAX);
             self.imp_len.resize(num_lits, 0);
+            self.imp_new_bins.resize(num_lits, 0);
             self.lit_occ.resize_with(num_lits, Vec::new);
             self.dl_inner_mark.resize(num_lits, 0);
             self.dl_frontier_deg.resize(n + 1, 0);
             self.dl_cand_seen.resize(n + 1, 0);
+            self.tl_pos_mark.resize(num_lits, 0);
+            self.scc_dyn_head.resize(num_lits, u32::MAX);
+            self.scc_index.resize(num_lits, 0);
+            self.scc_low.resize(num_lits, 0);
+            self.scc_comp.resize(num_lits, u32::MAX);
+            self.scc_on_stack.resize(num_lits, 0);
         }
     }
 
@@ -176,11 +215,43 @@ impl FlProbeScratch {
     }
 
     #[inline]
+    fn next_tl_epoch(&mut self, num_lits: usize) -> u32 {
+        if self.tl_pos_ep == u32::MAX {
+            self.tl_pos_mark[..num_lits].fill(0);
+            self.tl_pos_ep = 0;
+        }
+        self.tl_pos_ep += 1;
+        self.tl_pos_ep
+    }
+
+    #[inline]
     fn clear_frontier(&mut self) {
         for &v in &self.dl_frontier_vars {
             self.dl_frontier_deg[v] = 0;
         }
         self.dl_frontier_vars.clear();
+    }
+
+    #[inline]
+    fn clear_scc_dyn(&mut self) {
+        for &l in &self.scc_dyn_touched {
+            self.scc_dyn_head[l as usize] = u32::MAX;
+        }
+        self.scc_dyn_touched.clear();
+        self.scc_dyn_to.clear();
+        self.scc_dyn_next.clear();
+    }
+
+    #[inline]
+    fn add_scc_dyn_edge(&mut self, from: Lit, to: Lit) {
+        let fi = from as usize;
+        if self.scc_dyn_head[fi] == u32::MAX {
+            self.scc_dyn_touched.push(from);
+        }
+        let idx = self.scc_dyn_to.len() as u32;
+        self.scc_dyn_to.push(to);
+        self.scc_dyn_next.push(self.scc_dyn_head[fi]);
+        self.scc_dyn_head[fi] = idx;
     }
 
     #[inline]
@@ -228,7 +299,19 @@ impl FlProbeScratch {
 
     #[inline]
     fn propagate(&mut self, f: &Formula, qhead_start: usize, props: &mut usize) -> bool {
-        self.propagate_inner::<false>(f, qhead_start, props)
+        let mut dummy = 0u32;
+        self.propagate_inner::<false>(f, qhead_start, props, &mut dummy)
+    }
+
+    #[inline]
+    fn propagate_count_bins(
+        &mut self,
+        f: &Formula,
+        qhead_start: usize,
+        props: &mut usize,
+        new_bins: &mut u32,
+    ) -> bool {
+        self.propagate_inner::<false>(f, qhead_start, props, new_bins)
     }
 
     fn propagate_inner<const TRACK_FRONTIER: bool>(
@@ -236,6 +319,7 @@ impl FlProbeScratch {
         f: &Formula,
         qhead_start: usize,
         props: &mut usize,
+        new_bins: &mut u32,
     ) -> bool {
         let mut qhead = qhead_start;
         while qhead < self.trail.len() {
@@ -294,17 +378,20 @@ impl FlProbeScratch {
                     }
                     self.watches[fi].swap_remove(i);
                     self.watches[replacement as usize].push((cid, other_w));
-                    if TRACK_FRONTIER && cl.len() == 3 {
-                        let v1 = lit_var(other_w);
-                        let v2 = lit_var(replacement);
-                        if self.dl_frontier_deg[v1] == 0 {
-                            self.dl_frontier_vars.push(v1);
+                    if cl.len() == 3 {
+                        *new_bins = new_bins.saturating_add(1);
+                        if TRACK_FRONTIER {
+                            let v1 = lit_var(other_w);
+                            let v2 = lit_var(replacement);
+                            if self.dl_frontier_deg[v1] == 0 {
+                                self.dl_frontier_vars.push(v1);
+                            }
+                            self.dl_frontier_deg[v1] = self.dl_frontier_deg[v1].saturating_add(1);
+                            if self.dl_frontier_deg[v2] == 0 {
+                                self.dl_frontier_vars.push(v2);
+                            }
+                            self.dl_frontier_deg[v2] = self.dl_frontier_deg[v2].saturating_add(1);
                         }
-                        self.dl_frontier_deg[v1] = self.dl_frontier_deg[v1].saturating_add(1);
-                        if self.dl_frontier_deg[v2] == 0 {
-                            self.dl_frontier_vars.push(v2);
-                        }
-                        self.dl_frontier_deg[v2] = self.dl_frontier_deg[v2].saturating_add(1);
                     }
                 } else {
                     i += 1;
@@ -315,6 +402,253 @@ impl FlProbeScratch {
             }
         }
         true
+    }
+
+    /// Runs iterative Tarjan 2-SAT SCC on the currently active static `bin_adj` plus dynamic
+    /// edges (`scc_dyn_*`) over unassigned literals. Returns `false` iff a 2-SAT contradiction
+    /// (`comp[+v] == comp[-v]`) is found.
+    fn run_tarjan_scc(&mut self, n: usize, use_dyn: bool) -> bool {
+        let num_lits = (n + 1) * 2;
+        self.scc_index[2..num_lits].fill(0);
+        self.scc_on_stack[2..num_lits].fill(0);
+        self.scc_comp[2..num_lits].fill(u32::MAX);
+        self.scc_stack.clear();
+        self.scc_dfs.clear();
+
+        let mut timer = 0u32;
+        let mut comp_cnt = 0u32;
+
+        for start_l in 2..num_lits {
+            let start = start_l as Lit;
+            if self.eval(start) != 0 || self.scc_index[start_l] != 0 {
+                continue;
+            }
+            if self.bin_adj[start_l].is_empty()
+                && (!use_dyn || self.scc_dyn_head[start_l] == u32::MAX)
+            {
+                continue;
+            }
+
+            timer += 1;
+            self.scc_index[start_l] = timer;
+            self.scc_low[start_l] = timer;
+            self.scc_on_stack[start_l] = 1;
+            self.scc_stack.push(start);
+            self.scc_dfs.push((start, false, 0));
+
+            while let Some((u, in_dyn, cursor)) = self.scc_dfs.pop() {
+                let ui = u as usize;
+                let next_w = if !in_dyn {
+                    let slen = self.bin_adj[ui].len() as u32;
+                    if cursor < slen {
+                        self.scc_dfs.push((u, false, cursor + 1));
+                        Some(self.bin_adj[ui][cursor as usize])
+                    } else if use_dyn && self.scc_dyn_head[ui] != u32::MAX {
+                        let head = self.scc_dyn_head[ui];
+                        self.scc_dfs.push((u, true, self.scc_dyn_next[head as usize]));
+                        Some(self.scc_dyn_to[head as usize])
+                    } else {
+                        None
+                    }
+                } else if cursor != u32::MAX {
+                    self.scc_dfs.push((u, true, self.scc_dyn_next[cursor as usize]));
+                    Some(self.scc_dyn_to[cursor as usize])
+                } else {
+                    None
+                };
+
+                if let Some(w) = next_w {
+                    if self.eval(w) != 0 {
+                        continue;
+                    }
+                    let wi = w as usize;
+                    if self.scc_index[wi] == 0 {
+                        timer += 1;
+                        self.scc_index[wi] = timer;
+                        self.scc_low[wi] = timer;
+                        self.scc_on_stack[wi] = 1;
+                        self.scc_stack.push(w);
+                        self.scc_dfs.push((w, false, 0));
+                    } else if self.scc_on_stack[wi] != 0 && self.scc_index[wi] < self.scc_low[ui] {
+                        self.scc_low[ui] = self.scc_index[wi];
+                    }
+                } else {
+                    if let Some(&(parent, _, _)) = self.scc_dfs.last() {
+                        let pi = parent as usize;
+                        if self.scc_low[ui] < self.scc_low[pi] {
+                            self.scc_low[pi] = self.scc_low[ui];
+                        }
+                    }
+                    if self.scc_low[ui] == self.scc_index[ui] {
+                        loop {
+                            let w = self.scc_stack.pop().unwrap();
+                            let wi = w as usize;
+                            self.scc_on_stack[wi] = 0;
+                            self.scc_comp[wi] = comp_cnt;
+                            if w == u {
+                                break;
+                            }
+                        }
+                        comp_cnt += 1;
+                    }
+                }
+            }
+        }
+
+        for v in 1..=n {
+            if self.vals[v] != 0 {
+                continue;
+            }
+            let cp = self.scc_comp[lit_pos(v) as usize];
+            if cp != u32::MAX && cp == self.scc_comp[lit_neg(lit_pos(v)) as usize] {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Runs Tarjan 2-SAT SCC on the level-0 enriched `bin_adj` (original binaries + transient
+    /// HBR + transient 3-clause two-of-three binaries) to harvest zero-bloat equivalences or UNSAT.
+    fn run_transient_bin_scc(
+        &mut self,
+        n: usize,
+        bb: &GlobalBlackboard,
+        res: &mut FlProbeResult,
+    ) -> Result<(), ()> {
+        if !self.run_tarjan_scc(n, false) {
+            return Err(());
+        }
+        let num_lits = (n + 1) * 2;
+        self.scc_comp_rep.clear();
+        for l_usize in 2..num_lits {
+            let l = l_usize as Lit;
+            if self.eval(l) != 0 {
+                continue;
+            }
+            let c = self.scc_comp[l_usize];
+            if c == u32::MAX {
+                continue;
+            }
+            let ci = c as usize;
+            if self.scc_comp_rep.len() <= ci {
+                self.scc_comp_rep.resize(ci + 1, 0);
+            }
+            let rep = self.scc_comp_rep[ci];
+            if rep == 0 {
+                self.scc_comp_rep[ci] = l;
+            } else if lit_var(rep) != lit_var(l) {
+                match bb.publish_equiv(rep, l) {
+                    PublishRes::GlobalUnsat => return Err(()),
+                    PublishRes::Published => res.equivs += 1,
+                    PublishRes::AlreadyKnown => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Exact residual 2-SAT percolation check (`BIG(F[trail])`) under the current partial assignment:
+    /// collects ALL clauses of length >= 3 shortened to exactly 2 unassigned literals (including
+    /// unwatched literals!) into `scc_dyn_*`, optionally updates `dl_frontier_deg` with exact
+    /// residual 2-clause degrees, and runs iterative Tarjan 2-SAT SCC.
+    ///
+    /// Returns `false` iff the residual 2-SAT projection is UNSAT (refuting the active assumption).
+    fn run_residual_2sat_scc(&mut self, f: &Formula, update_frontier: bool) -> bool {
+        let n = f.num_vars;
+        let m = f.num_clauses();
+        self.clear_scc_dyn();
+        if update_frontier {
+            self.clear_frontier();
+        }
+
+        let mut new_bin_edges = 0usize;
+        for cid in 0..m {
+            let cl = f.clause(cid);
+            if cl.len() < 3 {
+                continue;
+            }
+            let mut u0 = 0u32;
+            let mut u1 = 0u32;
+            let mut unass = 0usize;
+            let mut sat = false;
+            for &l in cl {
+                let ev = self.eval(l);
+                if ev > 0 {
+                    sat = true;
+                    break;
+                } else if ev == 0 {
+                    if unass == 0 {
+                        u0 = l;
+                    } else if unass == 1 {
+                        u1 = l;
+                    }
+                    unass += 1;
+                    if unass >= 3 {
+                        break;
+                    }
+                }
+            }
+            if sat {
+                continue;
+            }
+            if unass == 0 {
+                return false;
+            }
+            if unass == 2 {
+                self.add_scc_dyn_edge(lit_neg(u0), u1);
+                self.add_scc_dyn_edge(lit_neg(u1), u0);
+                new_bin_edges += 1;
+                if update_frontier {
+                    let v0 = lit_var(u0);
+                    let v1 = lit_var(u1);
+                    if self.dl_frontier_deg[v0] == 0 {
+                        self.dl_frontier_vars.push(v0);
+                    }
+                    self.dl_frontier_deg[v0] = self.dl_frontier_deg[v0].saturating_add(1);
+                    if self.dl_frontier_deg[v1] == 0 {
+                        self.dl_frontier_vars.push(v1);
+                    }
+                    self.dl_frontier_deg[v1] = self.dl_frontier_deg[v1].saturating_add(1);
+                }
+            }
+        }
+
+        if new_bin_edges == 0 {
+            return true;
+        }
+        self.run_tarjan_scc(n, true)
+    }
+
+    /// Rebuilds `dl_inner_cands` ranked by `4 * dl_frontier_deg + bin_deg`, falling back to `cands`.
+    fn rebuild_inner_cands(&mut self, n: usize) {
+        self.dl_frontier_vars.sort_unstable_by(|&a, &b| {
+            let sa = self.dl_frontier_deg[a] * 4 + self.bin_deg[a];
+            let sb = self.dl_frontier_deg[b] * 4 + self.bin_deg[b];
+            sb.cmp(&sa).then_with(|| a.cmp(&b))
+        });
+        let cand_ep = self.next_cand_epoch(n);
+        self.dl_inner_cands.clear();
+        for fi in 0..self.dl_frontier_vars.len() {
+            if self.dl_inner_cands.len() >= MAX_DL_INNER {
+                break;
+            }
+            let v = self.dl_frontier_vars[fi];
+            if self.vals[v] == 0 && self.dl_cand_seen[v] != cand_ep {
+                self.dl_cand_seen[v] = cand_ep;
+                self.dl_inner_cands.push(v);
+            }
+        }
+        let num_cands = self.cands.len();
+        for ci in 0..num_cands {
+            if self.dl_inner_cands.len() >= MAX_DL_INNER {
+                break;
+            }
+            let v = self.cands[ci];
+            if self.vals[v] == 0 && self.dl_cand_seen[v] != cand_ep {
+                self.dl_cand_seen[v] = cand_ep;
+                self.dl_inner_cands.push(v);
+            }
+        }
     }
 }
 
@@ -533,6 +867,7 @@ pub fn fl_probe_depth1(
     scratch.imp_slab.clear();
     scratch.imp_off[..num_lits].fill(u32::MAX);
     scratch.imp_len[..num_lits].fill(0);
+    scratch.imp_new_bins[..num_lits].fill(0);
 
     for cid in 0..m {
         let cl = f.clause(cid);
@@ -568,7 +903,9 @@ pub fn fl_probe_depth1(
         let ln = lit_neg(lp);
 
         // --- Probe +v ---
-        let pos_ok = scratch.assign(lp, false) && scratch.propagate(f, level0_end, &mut props);
+        let mut pos_new_bins = 0u32;
+        let pos_ok = scratch.assign(lp, false)
+            && scratch.propagate_count_bins(f, level0_end, &mut props, &mut pos_new_bins);
         if !pos_ok {
             scratch.backtrack_to(level0_end);
             res.failed_lits += 1;
@@ -581,6 +918,7 @@ pub fn fl_probe_depth1(
         }
 
         scratch.store_implied(lp, level0_end);
+        scratch.imp_new_bins[lp as usize] = pos_new_bins;
         let ep = scratch.next_epoch(num_lits);
         scratch.pos_hbr.clear();
         for idx in (level0_end + 1)..scratch.trail.len() {
@@ -597,7 +935,9 @@ pub fn fl_probe_depth1(
         scratch.backtrack_to(level0_end);
 
         // --- Probe -v ---
-        let neg_ok = scratch.assign(ln, false) && scratch.propagate(f, level0_end, &mut props);
+        let mut neg_new_bins = 0u32;
+        let neg_ok = scratch.assign(ln, false)
+            && scratch.propagate_count_bins(f, level0_end, &mut props, &mut neg_new_bins);
         if !neg_ok {
             scratch.backtrack_to(level0_end);
             res.failed_lits += 1;
@@ -610,6 +950,7 @@ pub fn fl_probe_depth1(
         }
 
         scratch.store_implied(ln, level0_end);
+        scratch.imp_new_bins[ln as usize] = neg_new_bins;
         scratch.found_units.clear();
         scratch.neg_hbr.clear();
         for idx in (level0_end + 1)..scratch.trail.len() {
@@ -733,6 +1074,15 @@ pub fn fl_probe_depth1(
         }
     }
 
+    // Harvest any UNSAT or zero-bloat equivalences formed by transient HBR + C3 binary edges.
+    if res.hbr_bins + res.c3_bins > 0
+        && scratch.run_transient_bin_scc(n, bb, &mut res).is_err()
+    {
+        res.unsat = true;
+        scratch.backtrack_to(0);
+        return res;
+    }
+
     scratch.backtrack_to(0);
     if res.failed_lits == 0
         && res.backbone_units == 0
@@ -769,7 +1119,6 @@ pub fn fl_probe_double_lookahead(
 
     let n = f.num_vars;
     let num_lits = (n + 1) * 2;
-    let num_cands = scratch.cands.len();
     let mut level0_end = 0usize;
     let mut props = 0usize;
 
@@ -781,7 +1130,10 @@ pub fn fl_probe_double_lookahead(
                 && scratch.imp_len[x_idx] >= 3
                 && scratch.eval(x) == 0
             {
-                scratch.dl_outer.push((x, scratch.imp_len[x_idx]));
+                let score = scratch.imp_len[x_idx]
+                    .saturating_mul(16)
+                    .saturating_add(scratch.imp_new_bins[x_idx]);
+                scratch.dl_outer.push((x, score));
             }
         }
         scratch
@@ -806,8 +1158,11 @@ pub fn fl_probe_double_lookahead(
 
             // Assign outer literal `x` at level 1 and propagate while tracking newly shortened 3->2 frontier vars.
             scratch.clear_frontier();
+            let mut l1_new_bins = 0u32;
             let l1_ok = scratch.assign(x, false)
-                && scratch.propagate_inner::<true>(f, level0_end, &mut dl_props);
+                && scratch.propagate_inner::<true>(f, level0_end, &mut dl_props, &mut l1_new_bins)
+                && (scratch.trail.len().saturating_sub(level0_end) < 16
+                    || scratch.run_residual_2sat_scc(f, true));
             if !l1_ok {
                 scratch.backtrack_to(level0_end);
                 res.dl_units += 1;
@@ -862,37 +1217,10 @@ pub fn fl_probe_double_lookahead(
                 }
             }
 
-            // Build inner candidates: perturbed-frontier variables (from 3->2 clauses under `x`)
-            // ranked by `4 * frontier_deg + bin_deg`, followed by remaining level-0 `cands`.
-            scratch.dl_frontier_vars.sort_unstable_by(|&a, &b| {
-                let sa = scratch.dl_frontier_deg[a] * 4 + scratch.bin_deg[a];
-                let sb = scratch.dl_frontier_deg[b] * 4 + scratch.bin_deg[b];
-                sb.cmp(&sa).then_with(|| a.cmp(&b))
-            });
-            let cand_ep = scratch.next_cand_epoch(n);
-            scratch.dl_inner_cands.clear();
-            for fi in 0..scratch.dl_frontier_vars.len() {
-                if scratch.dl_inner_cands.len() >= MAX_DL_INNER {
-                    break;
-                }
-                let v = scratch.dl_frontier_vars[fi];
-                if scratch.vals[v] == 0 && scratch.dl_cand_seen[v] != cand_ep {
-                    scratch.dl_cand_seen[v] = cand_ep;
-                    scratch.dl_inner_cands.push(v);
-                }
-            }
-            for ci in 0..num_cands {
-                if scratch.dl_inner_cands.len() >= MAX_DL_INNER {
-                    break;
-                }
-                let v = scratch.cands[ci];
-                if scratch.vals[v] == 0 && scratch.dl_cand_seen[v] != cand_ep {
-                    scratch.dl_cand_seen[v] = cand_ep;
-                    scratch.dl_inner_cands.push(v);
-                }
-            }
+            // Build inner candidates from perturbed 3->2 frontier + binary hubs.
+            scratch.rebuild_inner_cands(n);
 
-            let inner_len = scratch.dl_inner_cands.len();
+            let mut inner_len = scratch.dl_inner_cands.len();
             let mut inner_tested = 0usize;
             let mut x_refuted = false;
 
@@ -1034,6 +1362,17 @@ pub fn fl_probe_double_lookahead(
                 }
             }
 
+            // Post-DL residual 2-SAT percolation check & exact frontier refresh before TL:
+            // catches any 2-SAT contradiction created by level-1 retentions across arbitrary depth.
+            if !x_refuted && level1_end > initial_l1_end {
+                if !scratch.run_residual_2sat_scc(f, true) {
+                    x_refuted = true;
+                } else {
+                    scratch.rebuild_inner_cands(n);
+                    inner_len = scratch.dl_inner_cands.len();
+                }
+            }
+
             // Criticality-gated Selective Triple Lookahead (Depth-3 inside `F /\ x`, BlackboardSpec.v Sec 18).
             // Escalates only when depth-2 already retained >= `TL_MIN_RETAINED` level-1 units under `x`.
             if !x_refuted
@@ -1054,8 +1393,9 @@ pub fn fl_probe_double_lookahead(
                     mid_tested += 1;
                     let yp = lit_pos(y);
                     let yn = lit_neg(yp);
+                    let mut ep_tl_pos = 0u32;
 
-                    for &my in &[yp, yn] {
+                    for (pol_idx, &my) in [yp, yn].iter().enumerate() {
                         if tl_props >= MAX_TL_PROPS || scratch.vals[y] != 0 {
                             break;
                         }
@@ -1153,6 +1493,25 @@ pub fn fl_probe_double_lookahead(
                                     scratch.backtrack_to(level2_end);
                                 }
                             }
+
+                            if !my_refuted && level2_end > level1_end + 1 {
+                                if pol_idx == 0 {
+                                    let ep = scratch.next_tl_epoch(num_lits);
+                                    for idx in (level1_end + 1)..level2_end {
+                                        let l = scratch.trail[idx];
+                                        scratch.tl_pos_mark[l as usize] = ep;
+                                    }
+                                    ep_tl_pos = ep;
+                                } else if ep_tl_pos != 0 {
+                                    scratch.tl_bb.clear();
+                                    for idx in (level1_end + 1)..level2_end {
+                                        let l = scratch.trail[idx];
+                                        if scratch.tl_pos_mark[l as usize] == ep_tl_pos {
+                                            scratch.tl_bb.push(l);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         scratch.backtrack_to(level1_end);
 
@@ -1181,7 +1540,51 @@ pub fn fl_probe_double_lookahead(
                                     }
                                 }
                             }
+                            if !scratch.run_residual_2sat_scc(f, false) {
+                                x_refuted = true;
+                            }
                             break;
+                        } else if pol_idx == 1 && ep_tl_pos != 0 && !scratch.tl_bb.is_empty() {
+                            // Level-2 cross-polarity backbone retention under `x`:
+                            // `u \in I_2(x, +y) \cap I_2(x, -y)` => `F /\ x |= u`.
+                            let ntl = scratch.tl_bb.len();
+                            for bi in 0..ntl {
+                                let u = scratch.tl_bb[bi];
+                                let ev = scratch.eval(u);
+                                if ev > 0 {
+                                    continue;
+                                }
+                                if ev < 0 {
+                                    x_refuted = true;
+                                    break;
+                                }
+                                let pre_retain = level1_end;
+                                if !scratch.assign(u, false)
+                                    || !scratch.propagate(f, level1_end, &mut tl_props)
+                                {
+                                    x_refuted = true;
+                                    break;
+                                }
+                                level1_end = scratch.trail.len();
+                                scratch.dl_retained.push(u);
+                                if ep_nx != 0 {
+                                    for idx in pre_retain..level1_end {
+                                        let l = scratch.trail[idx];
+                                        if lit_var(l) == vx {
+                                            continue;
+                                        }
+                                        if scratch.pos_mark[l as usize] == ep_nx {
+                                            scratch.dl_bb_units.push(l);
+                                        } else if scratch.pos_mark[lit_neg(l) as usize] == ep_nx {
+                                            scratch.dl_bb_equivs.push((x, l));
+                                        }
+                                    }
+                                }
+                            }
+                            scratch.tl_bb.clear();
+                            if !x_refuted && !scratch.run_residual_2sat_scc(f, false) {
+                                x_refuted = true;
+                            }
                         }
                     }
                 }

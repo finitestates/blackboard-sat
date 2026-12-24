@@ -20,24 +20,20 @@ const MASK128: [u128; 7] = [
     0xFFFF_FFFF_FFFF_FFFF_0000_0000_0000_0000,
 ];
 
-/// Compile-time 64-bit truth-table masks for 6 inner variables (2^6 = 64 states per u64).
-const MASK64: [u64; 6] = [
-    0xAAAA_AAAA_AAAA_AAAA,
-    0xCCCC_CCCC_CCCC_CCCC,
-    0xF0F0_F0F0_F0F0_F0F0,
-    0xFF00_FF00_FF00_FF00,
-    0xFFFF_0000_FFFF_0000,
-    0xFFFF_FFFF_0000_0000,
-];
+/// Maximum active variables supported by `bit_leaf_solve` (3-tier SWAR: 8 top + 7 mid + 7 inner).
+pub const MAX_LEAF_LIMIT: usize = 22;
 
 /// Selectable zero-lookahead split decision rule behind the `reduce`/`split` firewall.
 /// Every rule has read-only access only to `(&Formula, &mut SplitScratch)` and emits a
 /// disjoint cube partition (`SplitPlan`) covering all models of `Formula`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SplitRule {
-    /// v24 default: Asymmetric 2-clause Monien-Speckenmeyer perturbation product
-    /// `(d(~a)+1)*(d(a)+d(~b)+1)` for `min_len == 2`, balanced product for `min_len >= 3`.
+    /// v27 default: Full-BIG transitive closure with static O(L) 2-hop percolation weighting
+    /// `w(+v) * w(-v)` when `min_len == 2`, and 6-permutation asymmetric 3-clause MS when `min_len == 3`.
     #[default]
+    BigMs,
+    /// v24 baseline: Asymmetric 2-clause Monien-Speckenmeyer perturbation product
+    /// `(d(~a)+1)*(d(a)+d(~b)+1)` for `min_len == 2`, balanced product for `min_len >= 3`.
     AsymmMs,
     /// v22 baseline: Symmetric weighted-degree Monien-Speckenmeyer (`sum (d(l)+1)*(d(~l)+1)`).
     SymMs,
@@ -46,11 +42,12 @@ pub enum SplitRule {
 }
 
 impl SplitRule {
-    pub const VALID_NAMES: &'static str = "asymm-ms, sym-ms, vanilla-ms";
+    pub const VALID_NAMES: &'static str = "big-ms, asymm-ms, sym-ms, vanilla-ms";
 
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "default" | "asymm-ms" | "asymm_ms" | "asymm" => Ok(Self::AsymmMs),
+            "default" | "big-ms" | "big_ms" | "big" => Ok(Self::BigMs),
+            "asymm-ms" | "asymm_ms" | "asymm" => Ok(Self::AsymmMs),
             "sym-ms" | "sym_ms" | "sym" => Ok(Self::SymMs),
             "vanilla-ms" | "vanilla_ms" | "vanilla" | "ms" => Ok(Self::VanillaMs),
             other => Err(format!(
@@ -63,6 +60,7 @@ impl SplitRule {
     pub fn name(self) -> &'static str {
         match self {
             Self::AsymmMs => "asymm-ms",
+            Self::BigMs => "big-ms",
             Self::SymMs => "sym-ms",
             Self::VanillaMs => "vanilla-ms",
         }
@@ -71,6 +69,7 @@ impl SplitRule {
     fn pick(self, formula: &Formula, scratch: &mut SplitScratch) -> Option<SplitPlan> {
         match self {
             Self::AsymmMs => pick_split_ms_weighted(formula, scratch, true),
+            Self::BigMs => pick_split_big_ms(formula, scratch),
             Self::SymMs => pick_split_ms_weighted(formula, scratch, false),
             Self::VanillaMs => pick_split_vanilla_ms(formula),
         }
@@ -79,7 +78,7 @@ impl SplitRule {
 
 #[derive(Clone, Copy, Debug)]
 pub struct RfsConfig {
-    /// Active-variable threshold for the bit-parallel truth-table leaf solver (0 disables, max 16).
+    /// Active-variable threshold for the bit-parallel truth-table leaf solver (0 disables, max 22).
     pub leaf_limit: usize,
     /// Max width of slack-funded ('chalked') BVE resolvents (0 disables slack spending).
     pub max_chalk_width: usize,
@@ -147,12 +146,23 @@ impl RfsStats {
 /// holds NO `GlobalBlackboard`, NO `ReduceScratch`, and NO probe telemetry).
 struct SplitScratch {
     lit_deg: Vec<u32>,
+    long_deg: Vec<u32>,
+    big_adj: Vec<Vec<Lit>>,
+    vis: Vec<u32>,
+    vis_ep: u32,
+    bfs_q: Vec<Lit>,
 }
 
 impl SplitScratch {
     fn new(max_vars: usize) -> Self {
+        let num_lits = (max_vars + 1) * 2;
         Self {
-            lit_deg: vec![0u32; (max_vars + 1) * 2],
+            lit_deg: vec![0u32; num_lits],
+            long_deg: vec![0u32; num_lits],
+            big_adj: (0..num_lits).map(|_| Vec::new()).collect(),
+            vis: vec![0u32; num_lits],
+            vis_ep: 0,
+            bfs_q: Vec::with_capacity(64),
         }
     }
 
@@ -160,7 +170,20 @@ impl SplitScratch {
         let num_lits = (n + 1) * 2;
         if self.lit_deg.len() < num_lits {
             self.lit_deg.resize(num_lits, 0);
+            self.long_deg.resize(num_lits, 0);
+            self.big_adj.resize_with(num_lits, Vec::new);
+            self.vis.resize(num_lits, 0);
         }
+    }
+
+    #[inline]
+    fn next_ep(&mut self, num_lits: usize) -> u32 {
+        if self.vis_ep == u32::MAX {
+            self.vis[..num_lits].fill(0);
+            self.vis_ep = 0;
+        }
+        self.vis_ep += 1;
+        self.vis_ep
     }
 }
 
@@ -297,11 +320,105 @@ impl NodeScratch {
     }
 }
 
-/// Bit-parallel SWAR truth-table solver for small cores (`active_vars <= 16`).
+/// Greedily orders `k` active variables (`8 <= k <= 22`) so that the outermost variables
+/// maximize induced clauses completed at the `top` and `top U mid` tiers, maximizing
+/// branchless pre-sieving before touching the 7-variable `inner` `u128` register.
 ///
-/// - For `k <= 7` active variables: evaluates all `2^k <= 128` assignments simultaneously in a single `u128`.
-/// - For `8 <= k <= 16` active variables: folds inner-only clauses over the 6 highest-degree variables
-///   into `base_sat: u64` once, then sweeps `2^{k-6}` outer assignments with pure-outer clauses first.
+/// Output layout in `local_to_var[0..k]`:
+/// - `0..7`: `inner` variables (`u128`)
+/// - `7..min(k, 14)`: `mid` variables (`u128`)
+/// - `14..k`: `top` variables (`[u128; 2]` for `k <= 22`)
+fn partition_leaf_vars_greedy(
+    formula: &Formula,
+    active: &[(u32, usize)],
+    var_to_act: &[u8],
+    local_to_var: &mut [usize; MAX_LEAF_LIMIT],
+) {
+    let k = active.len();
+    let m = formula.num_clauses();
+    let mut cl_masks: Vec<(u32, u32)> = Vec::with_capacity(m);
+    for cid in 0..m {
+        let cl = formula.clause(cid);
+        if cl.is_empty() {
+            continue;
+        }
+        let mut mask = 0u32;
+        for &l in cl {
+            let ai = var_to_act[lit_var(l)] as usize;
+            if ai < k {
+                mask |= 1u32 << ai;
+            }
+        }
+        let w = match cl.len() {
+            2 => 6u32,
+            3 => 3u32,
+            _ => 1u32,
+        };
+        cl_masks.push((mask, w));
+    }
+
+    let outer_total = k - 7;
+    let mut picked_mask = 0u32;
+    let mut outer_order = [0usize; MAX_LEAF_LIMIT];
+
+    for step in 0..outer_total {
+        let mut best_i = 0usize;
+        let mut best_score = (0u32, 0u32, 0u32);
+        let mut found_any = false;
+        for i in 0..k {
+            let bit = 1u32 << i;
+            if (picked_mask & bit) != 0 {
+                continue;
+            }
+            let cand_mask = picked_mask | bit;
+            let mut completed = 0u32;
+            let mut touched = 0u32;
+            for &(cm, w) in &cl_masks {
+                if (cm & bit) != 0 {
+                    if (cm & !cand_mask) == 0 {
+                        completed += w;
+                    } else if (cm & picked_mask) != 0 {
+                        touched += w;
+                    }
+                }
+            }
+            let sc = (completed, touched, active[i].0);
+            if !found_any || sc > best_score {
+                found_any = true;
+                best_score = sc;
+                best_i = i;
+            }
+        }
+        picked_mask |= 1u32 << best_i;
+        outer_order[step] = best_i;
+    }
+
+    // Place outermost `top_k` vars in `14..k`, next `mid_k` vars in `7..7+mid_k`,
+    // and the remaining 7 unpicked vars in `0..7` (inner).
+    let top_k = k.saturating_sub(14);
+    let mid_k = outer_total - top_k;
+    for j in 0..top_k {
+        local_to_var[14 + j] = active[outer_order[j]].1;
+    }
+    for j in 0..mid_k {
+        local_to_var[7 + j] = active[outer_order[top_k + j]].1;
+    }
+    let mut in_idx = 0usize;
+    for i in 0..k {
+        if (picked_mask & (1u32 << i)) == 0 {
+            local_to_var[in_idx] = active[i].1;
+            in_idx += 1;
+        }
+    }
+    debug_assert_eq!(in_idx, 7);
+}
+
+/// Bit-parallel 3-tier pre-sieved SWAR truth-table solver for small cores (`active_vars <= 22`).
+///
+/// - `k <= 7`: single `u128` register covers all `2^k <= 128` states simultaneously.
+/// - `8 <= k <= 14`: 2-tier SWAR (`mid` in `u128` pre-sieved by pure-mid clauses, `inner` 7 vars in `u128`).
+/// - `15 <= k <= 22`: 3-tier SWAR (`top` <= 8 vars pre-sieved in `[u128; 2]`, `mid` 7 vars in `u128`,
+///   `inner` 7 vars in `u128`), iterating only over surviving set bits (`trailing_zeros`).
 ///
 /// Returns `Some(model)` (length `formula.num_vars + 1`) if SAT, or `None` if UNSAT.
 pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
@@ -317,14 +434,21 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
             deg[v] = deg[v].saturating_add(1);
         }
     }
-    for &l in &formula.lit_slab {
-        let v = lit_var(l);
-        if v <= n {
-            deg[v] = deg[v].saturating_add(1);
+    for cid in 0..formula.num_clauses() {
+        let cl = formula.clause(cid);
+        if cl.is_empty() {
+            return None;
+        }
+        let w = if cl.len() == 2 { 2u32 } else { 1u32 };
+        for &l in cl {
+            let v = lit_var(l);
+            if v <= n {
+                deg[v] = deg[v].saturating_add(w);
+            }
         }
     }
 
-    let mut active: Vec<(u32, usize)> = Vec::with_capacity(16);
+    let mut active: Vec<(u32, usize)> = Vec::with_capacity(MAX_LEAF_LIMIT);
     for v in 1..=n {
         if deg[v] > 0 {
             active.push((deg[v], v));
@@ -335,19 +459,23 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
     if k == 0 {
         return Some(vec![0u8; n + 1]);
     }
-    debug_assert!(k <= 16, "bit_leaf_solve supports at most 16 active variables");
+    debug_assert!(
+        k <= MAX_LEAF_LIMIT,
+        "bit_leaf_solve supports at most {MAX_LEAF_LIMIT} active variables"
+    );
 
     active.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-    let mut local_to_var = [0usize; 16];
+    let mut local_to_var = [0usize; MAX_LEAF_LIMIT];
     let mut var_to_local = vec![u8::MAX; n + 1];
-    for (idx, &(_, v)) in active.iter().enumerate() {
-        local_to_var[idx] = v;
-        var_to_local[v] = idx as u8;
-    }
 
-    // Fast path: k <= 7 -> single u128 register covers all 2^k assignments at once.
+    // Tier A: k <= 7 -> single u128 register covers all 2^k assignments at once.
     if k <= 7 {
+        for (idx, &(_, v)) in active.iter().enumerate() {
+            local_to_var[idx] = v;
+            var_to_local[v] = idx as u8;
+        }
+
         let mut sat: u128 = if k == 7 {
             u128::MAX
         } else {
@@ -383,99 +511,329 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
         return Some(model);
     }
 
-    // Chunked u64 path: 8 <= k <= 16 (6 inner bits in u64, outer_k = k - 6 in 0..(1 << outer_k)).
-    let outer_k = k - 6;
-    let mut base_sat: u64 = u64::MAX;
-
-    #[derive(Clone, Copy)]
-    struct OuterClause {
-        pos_outer: u16,
-        neg_outer: u16,
-        inner_mask: u64,
-        outer_pop: u8,
+    // Greedy induced-clause variable partitioning for Tiers B & C (`8 <= k <= 22`).
+    for (ai, &(_, v)) in active.iter().enumerate() {
+        var_to_local[v] = ai as u8;
+    }
+    partition_leaf_vars_greedy(formula, &active, &var_to_local, &mut local_to_var);
+    for idx in 0..k {
+        var_to_local[local_to_var[idx]] = idx as u8;
     }
 
-    let mut outer_clauses: Vec<OuterClause> =
-        Vec::with_capacity(formula.num_clauses() + formula.unit_lits.len());
-
-    for &u in &formula.unit_lits {
-        let idx = var_to_local[lit_var(u)] as usize;
-        if idx < 6 {
-            let m = if lit_is_neg(u) { !MASK64[idx] } else { MASK64[idx] };
-            base_sat &= m;
-            if base_sat == 0 {
-                return None;
-            }
+    // Tier B: 8 <= k <= 14 -> 2-tier pre-sieved SWAR (`mid_k = k - 7` in u128, `inner` 7 bits in u128).
+    if k <= 14 {
+        let mid_k = k - 7;
+        let mut mid_valid: u128 = if mid_k == 7 {
+            u128::MAX
         } else {
-            let bit = 1u16 << (idx - 6);
-            outer_clauses.push(OuterClause {
-                pos_outer: if lit_is_neg(u) { 0 } else { bit },
-                neg_outer: if lit_is_neg(u) { bit } else { 0 },
-                inner_mask: 0,
-                outer_pop: 1,
-            });
-        }
-    }
+            (1u128 << (1usize << mid_k)) - 1
+        };
+        let mut base_inner: u128 = u128::MAX;
 
-    for cid in 0..formula.num_clauses() {
-        let mut pos_outer = 0u16;
-        let mut neg_outer = 0u16;
-        let mut inner_mask = 0u64;
-        for &l in formula.clause(cid) {
-            let idx = var_to_local[lit_var(l)] as usize;
-            if idx < 6 {
-                inner_mask |= if lit_is_neg(l) { !MASK64[idx] } else { MASK64[idx] };
+        for &u in &formula.unit_lits {
+            let idx = var_to_local[lit_var(u)] as usize;
+            if idx < 7 {
+                base_inner &= if lit_is_neg(u) { !MASK128[idx] } else { MASK128[idx] };
+                if base_inner == 0 {
+                    return None;
+                }
             } else {
-                let bit = 1u16 << (idx - 6);
-                if lit_is_neg(l) {
-                    neg_outer |= bit;
-                } else {
-                    pos_outer |= bit;
+                let mb = idx - 7;
+                mid_valid &= if lit_is_neg(u) { !MASK128[mb] } else { MASK128[mb] };
+                if mid_valid == 0 {
+                    return None;
                 }
             }
         }
-        if pos_outer == 0 && neg_outer == 0 {
-            base_sat &= inner_mask;
-            if base_sat == 0 {
+
+        #[derive(Clone, Copy)]
+        struct MidInnerClause {
+            pos_mid: u8,
+            neg_mid: u8,
+            inner_mask: u128,
+            mid_pop: u8,
+        }
+
+        let mut mixed: Vec<MidInnerClause> = Vec::with_capacity(formula.num_clauses());
+        for cid in 0..formula.num_clauses() {
+            let mut has_mid = false;
+            let mut has_inner = false;
+            let mut pos_mid = 0u8;
+            let mut neg_mid = 0u8;
+            let mut mid_cmask = 0u128;
+            let mut inner_mask = 0u128;
+
+            for &l in formula.clause(cid) {
+                let idx = var_to_local[lit_var(l)] as usize;
+                if idx < 7 {
+                    has_inner = true;
+                    inner_mask |= if lit_is_neg(l) { !MASK128[idx] } else { MASK128[idx] };
+                } else {
+                    has_mid = true;
+                    let mb = idx - 7;
+                    mid_cmask |= if lit_is_neg(l) { !MASK128[mb] } else { MASK128[mb] };
+                    if lit_is_neg(l) {
+                        neg_mid |= 1u8 << mb;
+                    } else {
+                        pos_mid |= 1u8 << mb;
+                    }
+                }
+            }
+
+            if !has_inner {
+                mid_valid &= mid_cmask;
+                if mid_valid == 0 {
+                    return None;
+                }
+            } else if !has_mid {
+                base_inner &= inner_mask;
+                if base_inner == 0 {
+                    return None;
+                }
+            } else if (pos_mid & neg_mid) == 0 && inner_mask != u128::MAX {
+                mixed.push(MidInnerClause {
+                    pos_mid,
+                    neg_mid,
+                    inner_mask,
+                    mid_pop: (pos_mid | neg_mid).count_ones() as u8,
+                });
+            }
+        }
+
+        mixed.sort_unstable_by_key(|c| (c.mid_pop, c.inner_mask.count_ones()));
+
+        let mut mv = mid_valid;
+        while mv != 0 {
+            let m = mv.trailing_zeros() as u8;
+            mv &= mv - 1;
+            let not_m = !m;
+            let mut sat = base_inner;
+            for c in &mixed {
+                if (m & c.pos_mid) != 0 || (not_m & c.neg_mid) != 0 {
+                    continue;
+                }
+                sat &= c.inner_mask;
+                if sat == 0 {
+                    break;
+                }
+            }
+            if sat != 0 {
+                let inner = sat.trailing_zeros();
+                let mut model = vec![0u8; n + 1];
+                for idx in 0..7 {
+                    model[local_to_var[idx]] = ((inner >> idx) & 1) as u8;
+                }
+                for midx in 0..mid_k {
+                    model[local_to_var[7 + midx]] = ((m >> midx) & 1) as u8;
+                }
+                return Some(model);
+            }
+        }
+        return None;
+    }
+
+    // Tier C: 15 <= k <= 22 -> 3-tier pre-sieved SWAR (`top_k <= 8`, `mid` 7 bits, `inner` 7 bits).
+    let top_k = k - 14;
+    let mut top_valid: [u128; 2] = if top_k == 8 {
+        [u128::MAX, u128::MAX]
+    } else if top_k == 7 {
+        [u128::MAX, 0]
+    } else {
+        [(1u128 << (1usize << top_k)) - 1, 0]
+    };
+    let mut base_mid: u128 = u128::MAX;
+    let mut base_inner: u128 = u128::MAX;
+
+    for &u in &formula.unit_lits {
+        let idx = var_to_local[lit_var(u)] as usize;
+        if idx < 7 {
+            base_inner &= if lit_is_neg(u) { !MASK128[idx] } else { MASK128[idx] };
+            if base_inner == 0 {
+                return None;
+            }
+        } else if idx < 14 {
+            let mb = idx - 7;
+            base_mid &= if lit_is_neg(u) { !MASK128[mb] } else { MASK128[mb] };
+            if base_mid == 0 {
                 return None;
             }
         } else {
-            let outer_pop = (pos_outer | neg_outer).count_ones() as u8;
-            outer_clauses.push(OuterClause {
-                pos_outer,
-                neg_outer,
-                inner_mask,
-                outer_pop,
-            });
+            let tb = idx - 14;
+            if tb < 7 {
+                let m = if lit_is_neg(u) { !MASK128[tb] } else { MASK128[tb] };
+                top_valid[0] &= m;
+                top_valid[1] &= m;
+            } else if lit_is_neg(u) {
+                top_valid[1] = 0;
+            } else {
+                top_valid[0] = 0;
+            }
+            if (top_valid[0] | top_valid[1]) == 0 {
+                return None;
+            }
         }
     }
 
-    outer_clauses.sort_unstable_by_key(|c| (if c.inner_mask == 0 { 0u8 } else { 1u8 }, c.outer_pop));
+    #[derive(Clone, Copy)]
+    struct TopMidClause {
+        pos_top: u8,
+        neg_top: u8,
+        mid_mask: u128,
+        top_pop: u8,
+    }
 
-    let num_outer = 1u32 << outer_k;
-    for outer in 0..num_outer {
-        let o = outer as u16;
-        let not_o = !o;
-        let mut sat = base_sat;
-        for c in &outer_clauses {
-            if (o & c.pos_outer) != 0 || (not_o & c.neg_outer) != 0 {
-                continue;
-            }
-            sat &= c.inner_mask;
-            if sat == 0 {
-                break;
+    #[derive(Clone, Copy)]
+    struct MixedClause {
+        pos_tm: u16,
+        neg_tm: u16,
+        inner_mask: u128,
+        tm_pop: u8,
+    }
+
+    let mut top_mid_clauses: Vec<TopMidClause> = Vec::with_capacity(formula.num_clauses() / 2);
+    let mut mixed_clauses: Vec<MixedClause> = Vec::with_capacity(formula.num_clauses());
+
+    for cid in 0..formula.num_clauses() {
+        let mut has_top = false;
+        let mut has_mid = false;
+        let mut has_inner = false;
+        let mut pos_top = 0u8;
+        let mut neg_top = 0u8;
+        let mut pos_mid = 0u8;
+        let mut neg_mid = 0u8;
+        let mut top_cmask0 = 0u128;
+        let mut top_cmask1 = 0u128;
+        let mut mid_mask = 0u128;
+        let mut inner_mask = 0u128;
+
+        for &l in formula.clause(cid) {
+            let idx = var_to_local[lit_var(l)] as usize;
+            if idx < 7 {
+                has_inner = true;
+                inner_mask |= if lit_is_neg(l) { !MASK128[idx] } else { MASK128[idx] };
+            } else if idx < 14 {
+                has_mid = true;
+                let mb = idx - 7;
+                mid_mask |= if lit_is_neg(l) { !MASK128[mb] } else { MASK128[mb] };
+                if lit_is_neg(l) {
+                    neg_mid |= 1u8 << mb;
+                } else {
+                    pos_mid |= 1u8 << mb;
+                }
+            } else {
+                has_top = true;
+                let tb = idx - 14;
+                if lit_is_neg(l) {
+                    neg_top |= 1u8 << tb;
+                } else {
+                    pos_top |= 1u8 << tb;
+                }
+                if tb < 7 {
+                    let m = if lit_is_neg(l) { !MASK128[tb] } else { MASK128[tb] };
+                    top_cmask0 |= m;
+                    top_cmask1 |= m;
+                } else if lit_is_neg(l) {
+                    top_cmask0 = u128::MAX;
+                } else {
+                    top_cmask1 = u128::MAX;
+                }
             }
         }
-        if sat != 0 {
-            let inner = sat.trailing_zeros();
-            let mut model = vec![0u8; n + 1];
-            for idx in 0..6 {
-                model[local_to_var[idx]] = ((inner >> idx) & 1) as u8;
+
+        if !has_inner && !has_mid {
+            top_valid[0] &= top_cmask0;
+            top_valid[1] &= top_cmask1;
+            if (top_valid[0] | top_valid[1]) == 0 {
+                return None;
             }
-            for oidx in 0..outer_k {
-                model[local_to_var[6 + oidx]] = ((outer >> oidx) & 1) as u8;
+        } else if !has_inner && !has_top {
+            base_mid &= mid_mask;
+            if base_mid == 0 {
+                return None;
             }
-            return Some(model);
+        } else if !has_inner {
+            if (pos_top & neg_top) == 0 && mid_mask != u128::MAX {
+                top_mid_clauses.push(TopMidClause {
+                    pos_top,
+                    neg_top,
+                    mid_mask,
+                    top_pop: (pos_top | neg_top).count_ones() as u8,
+                });
+            }
+        } else if !has_top && !has_mid {
+            base_inner &= inner_mask;
+            if base_inner == 0 {
+                return None;
+            }
+        } else {
+            let pos_tm = ((pos_top as u16) << 7) | (pos_mid as u16);
+            let neg_tm = ((neg_top as u16) << 7) | (neg_mid as u16);
+            if (pos_tm & neg_tm) == 0 && inner_mask != u128::MAX {
+                mixed_clauses.push(MixedClause {
+                    pos_tm,
+                    neg_tm,
+                    inner_mask,
+                    tm_pop: (pos_tm | neg_tm).count_ones() as u8,
+                });
+            }
+        }
+    }
+
+    top_mid_clauses.sort_unstable_by_key(|c| (c.top_pop, c.mid_mask.count_ones()));
+    mixed_clauses.sort_unstable_by_key(|c| (c.tm_pop, c.inner_mask.count_ones()));
+
+    let num_chunks = if top_k == 8 { 2 } else { 1 };
+    for chunk in 0..num_chunks {
+        let mut tv = top_valid[chunk];
+        while tv != 0 {
+            let tb = tv.trailing_zeros() as u8;
+            tv &= tv - 1;
+            let t = ((chunk as u8) << 7) | tb;
+            let not_t = !t;
+
+            let mut mid_sat = base_mid;
+            for c in &top_mid_clauses {
+                if (t & c.pos_top) != 0 || (not_t & c.neg_top) != 0 {
+                    continue;
+                }
+                mid_sat &= c.mid_mask;
+                if mid_sat == 0 {
+                    break;
+                }
+            }
+
+            let t_shifted = (t as u16) << 7;
+            while mid_sat != 0 {
+                let m = mid_sat.trailing_zeros() as u8;
+                mid_sat &= mid_sat - 1;
+                let tm = t_shifted | (m as u16);
+                let not_tm = !tm;
+
+                let mut inner_sat = base_inner;
+                for c in &mixed_clauses {
+                    if (tm & c.pos_tm) != 0 || (not_tm & c.neg_tm) != 0 {
+                        continue;
+                    }
+                    inner_sat &= c.inner_mask;
+                    if inner_sat == 0 {
+                        break;
+                    }
+                }
+                if inner_sat != 0 {
+                    let inner = inner_sat.trailing_zeros();
+                    let mut model = vec![0u8; n + 1];
+                    for idx in 0..7 {
+                        model[local_to_var[idx]] = ((inner >> idx) & 1) as u8;
+                    }
+                    for midx in 0..7 {
+                        model[local_to_var[7 + midx]] = ((m >> midx) & 1) as u8;
+                    }
+                    for tidx in 0..top_k {
+                        model[local_to_var[14 + tidx]] = ((t >> tidx) & 1) as u8;
+                    }
+                    return Some(model);
+                }
+            }
         }
     }
 
@@ -787,6 +1145,190 @@ fn pick_split_ms_weighted(
     Some(emit_ms_plan(&lits))
 }
 
+/// Pure, read-only, ZERO-LOOKAHEAD Full-BIG Perturbation + Asymmetric 3-Clause MS splitter (`SplitRule::BigMs`).
+///
+/// Strictly behind the `reduce`/`split` firewall (reads only `Formula`, mutates only `SplitScratch`):
+/// - When `min_len == 2`: expands each literal's exact transitive closure `BIG(l)` over the
+///   binary implication DAG and scores every active variable `v` by the product of 3-clause
+///   shrinkage induced by both polarities: `w(+v) * w(-v)` where
+///   `w(l) = sum_{q in BIG(l)} (long_deg(~q) + 2)`. Strictly generalizes `asymm-ms` whenever
+///   variables participate in multiple binaries on either polarity.
+/// - When `min_len == 3`: evaluates all 6 literal permutations of each 3-clause by the exact
+///   asymmetric 3-branch geometric perturbation product
+///   `(d(~a)+1)^2 * (d(a)+d(~b)+1) * (d(a)+d(b)+d(~c)+1)` and emits the exact MS partition.
+/// - When `min_len >= 4`: delegates to `pick_split_ms_weighted`.
+fn pick_split_big_ms(formula: &Formula, scratch: &mut SplitScratch) -> Option<SplitPlan> {
+    let n = formula.num_vars;
+    let m = formula.num_clauses();
+    if m == 0 {
+        return None;
+    }
+    scratch.ensure_vars(n);
+    let num_lits = (n + 1) * 2;
+    scratch.lit_deg[..num_lits].fill(0);
+    scratch.long_deg[..num_lits].fill(0);
+    for l in 2..num_lits {
+        scratch.big_adj[l].clear();
+    }
+
+    let mut min_len = usize::MAX;
+    for cid in 0..m {
+        let cl = formula.clause(cid);
+        if cl.is_empty() {
+            continue;
+        }
+        if cl.len() < min_len {
+            min_len = cl.len();
+        }
+        if cl.len() == 2 {
+            let (a, b) = (cl[0], cl[1]);
+            scratch.big_adj[lit_neg(a) as usize].push(b);
+            scratch.big_adj[lit_neg(b) as usize].push(a);
+            scratch.lit_deg[a as usize] = scratch.lit_deg[a as usize].saturating_add(16);
+            scratch.lit_deg[b as usize] = scratch.lit_deg[b as usize].saturating_add(16);
+        } else {
+            let w: u32 = if cl.len() == 3 { 4 } else { 1 };
+            for &l in cl {
+                scratch.lit_deg[l as usize] = scratch.lit_deg[l as usize].saturating_add(w);
+                scratch.long_deg[l as usize] = scratch.long_deg[l as usize].saturating_add(w);
+            }
+        }
+    }
+    if min_len == usize::MAX {
+        return None;
+    }
+
+    if min_len == 2 || min_len == 3 {
+        // Static O(L) 2-hop percolation weight (strictly behind the firewall, zero lookahead):
+        // Falsifying `a` in a 3-clause `(a, b, c)` creates the new binary `(b \/ c)`, whose
+        // percolation impact scales with how strongly `~b` and `~c` already couple into F.
+        scratch.long_deg[..num_lits].fill(0);
+        for cid in 0..m {
+            let cl = formula.clause(cid);
+            if cl.len() == 3 {
+                let (a, b, c) = (cl[0], cl[1], cl[2]);
+                let da = scratch.lit_deg[lit_neg(a) as usize];
+                let db = scratch.lit_deg[lit_neg(b) as usize];
+                let dc = scratch.lit_deg[lit_neg(c) as usize];
+                scratch.long_deg[a as usize] = scratch.long_deg[a as usize].saturating_add(db + dc + 4);
+                scratch.long_deg[b as usize] = scratch.long_deg[b as usize].saturating_add(da + dc + 4);
+                scratch.long_deg[c as usize] = scratch.long_deg[c as usize].saturating_add(da + db + 4);
+            } else if cl.len() >= 4 {
+                for &l in cl {
+                    scratch.long_deg[l as usize] = scratch.long_deg[l as usize].saturating_add(1);
+                }
+            }
+        }
+    }
+
+    if min_len == 2 {
+        #[inline]
+        fn big_weight(start: Lit, scratch: &mut SplitScratch, num_lits: usize) -> u64 {
+            if scratch.big_adj[start as usize].is_empty() {
+                return scratch.long_deg[lit_neg(start) as usize] as u64 + 1;
+            }
+            let ep = scratch.next_ep(num_lits);
+            scratch.bfs_q.clear();
+            scratch.vis[start as usize] = ep;
+            scratch.bfs_q.push(start);
+            let mut head = 0usize;
+            let mut total = 0u64;
+            while head < scratch.bfs_q.len() {
+                let u = scratch.bfs_q[head];
+                head += 1;
+                total += scratch.long_deg[lit_neg(u) as usize] as u64 + 1;
+                let alen = scratch.big_adj[u as usize].len();
+                for j in 0..alen {
+                    let w = scratch.big_adj[u as usize][j];
+                    let wi = w as usize;
+                    if scratch.vis[wi] != ep {
+                        scratch.vis[wi] = ep;
+                        scratch.bfs_q.push(w);
+                    }
+                }
+            }
+            total
+        }
+
+        let mut best_var = 0usize;
+        let mut best_prod = 0u128;
+        let mut best_sum = 0u64;
+        let mut best_first_lit: Lit = 0;
+
+        for v in 1..=n {
+            let lp = lit_pos(v);
+            let ln = lit_neg(lp);
+            if scratch.lit_deg[lp as usize] == 0 && scratch.lit_deg[ln as usize] == 0 {
+                continue;
+            }
+            let wp = big_weight(lp, scratch, num_lits);
+            let wn = big_weight(ln, scratch, num_lits);
+            let prod = (wp as u128) * (wn as u128);
+            let sum = wp + wn;
+            if prod > best_prod || (prod == best_prod && sum >= best_sum) {
+                best_prod = prod;
+                best_sum = sum;
+                best_var = v;
+                best_first_lit = if wn < wp { ln } else { lp };
+            }
+        }
+        if best_var == 0 {
+            return None;
+        }
+        return Some(SplitPlan {
+            clause_len: 2,
+            branches: vec![
+                (vec![best_first_lit], 0.5),
+                (vec![lit_neg(best_first_lit)], 0.5),
+            ],
+            pruned_mass: 0.0,
+        });
+    }
+
+    if min_len == 3 {
+        let mut best_perm = [0u32; 3];
+        let mut best_score = 0u128;
+        let mut found = false;
+        for cid in 0..m {
+            let cl = formula.clause(cid);
+            if cl.len() != 3 {
+                continue;
+            }
+            let (l0, l1, l2) = (cl[0], cl[1], cl[2]);
+            let perms: [[Lit; 3]; 6] = [
+                [l0, l1, l2],
+                [l0, l2, l1],
+                [l1, l0, l2],
+                [l1, l2, l0],
+                [l2, l0, l1],
+                [l2, l1, l0],
+            ];
+            for p in perms {
+                let p1 = scratch.long_deg[lit_neg(p[0]) as usize] as u128 + 1;
+                let p2 = scratch.long_deg[p[0] as usize] as u128
+                    + scratch.long_deg[lit_neg(p[1]) as usize] as u128
+                    + 1;
+                let p3 = scratch.long_deg[p[0] as usize] as u128
+                    + scratch.long_deg[p[1] as usize] as u128
+                    + scratch.long_deg[lit_neg(p[2]) as usize] as u128
+                    + 1;
+                let sc = p1 * p1 * p2 * p3;
+                if !found || sc >= best_score {
+                    found = true;
+                    best_score = sc;
+                    best_perm = p;
+                }
+            }
+        }
+        if !found {
+            return None;
+        }
+        return Some(emit_ms_plan(&best_perm));
+    }
+
+    pick_split_ms_weighted(formula, scratch, false)
+}
+
 /// Explicit Reduce-Factor-Split + Bit-Parallel Leaf Engine (strictly zero lookahead, zero backjumping).
 pub fn solve_rfs(
     formula: &Formula,
@@ -840,7 +1382,7 @@ fn solve_rfs_node(
             None => (None, None),
         };
     let work: &Formula = work_owned.as_ref().unwrap_or(input);
-    let leaf_cap = cfg.leaf_limit.min(16);
+    let leaf_cap = cfg.leaf_limit.min(MAX_LEAF_LIMIT);
 
     // Step 2: Fast bit-parallel leaf shortcut before reduction when already tiny.
     if depth > 0 && leaf_cap > 0 && work.active_vars() <= leaf_cap {
@@ -872,6 +1414,7 @@ fn solve_rfs_node(
             lit_ceiling,
             cfg.max_chalk_width,
         )
+        .with_leaf_bailout(leaf_cap)
     };
     if let Some(l) = cfg.ladder {
         rcfg = rcfg.with_ladder(l);

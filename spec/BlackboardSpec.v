@@ -2129,6 +2129,75 @@ Proof.
   exact (triple_lookahead_level2_refutation_sound F x y v Hpos Hneg rho' HF' Hx').
 Qed.
 
+(* ========================================================================= *)
+(* 19. Residual 2-SAT Percolation Refutation, Transient BIG SCC Harvesting,  *)
+(*     TL Level-2 Cross-Polarity Escalation & Exact Binary Variable Split    *)
+(* ========================================================================= *)
+
+(* 19a. Residual 2-SAT Percolation Refutation (`run_residual_2sat_scc`):
+   If `F /\ x` entails every clause in a residual binary projection `B`
+   (original surviving binaries plus length >= 3 clauses reduced to 2 literals
+   under the level-1 trail) and `B` is unsatisfiable (e.g. Tarjan SCC finds
+   `comp[+v] = comp[-v]`), then `F |= neg_lit x` with zero model lifting. *)
+Theorem residual_2sat_percolation_refutation_sound : forall F B x,
+  (forall rho, sat_cnf rho F -> eval_lit rho x = true -> sat_cnf rho B) ->
+  (forall rho, ~ sat_cnf rho B) ->
+  forall rho, sat_cnf rho F -> eval_lit rho (neg_lit x) = true.
+Proof.
+  intros F B x Hent Hunsat rho HF.
+  rewrite eval_neg_lit.
+  destruct (eval_lit rho x) eqn:Ex; [| reflexivity].
+  exfalso. exact (Hunsat rho (Hent rho HF Ex)).
+Qed.
+
+(* 19b. Transient BIG SCC Equivalence & UNSAT Harvesting (`run_transient_bin_scc`):
+   If `F` entails every edge of a binary implication set `B` (original binaries
+   plus transient HBR and 3-clause two-of-three binaries), then any symmetric
+   implication pair `a ->* b` and `b ->* a` entailed by `B` yields an exact
+   level-0 equivalence `a <-> b` (and `v <-> ~v` yields global UNSAT). *)
+Theorem transient_bin_scc_equiv_sound : forall F B a b,
+  (forall rho, sat_cnf rho F -> sat_cnf rho B) ->
+  (forall rho, sat_cnf rho B -> eval_lit rho a = true -> eval_lit rho b = true) ->
+  (forall rho, sat_cnf rho B -> eval_lit rho b = true -> eval_lit rho a = true) ->
+  forall rho, sat_cnf rho F -> eval_lit rho a = eval_lit rho b.
+Proof.
+  intros F B a b Hent Hab Hba rho HF.
+  pose proof (Hent rho HF) as HB.
+  destruct (eval_lit rho a) eqn:Ea, (eval_lit rho b) eqn:Eb; try reflexivity.
+  - pose proof (Hab rho HB Ea) as Hb. rewrite Eb in Hb. discriminate.
+  - pose proof (Hba rho HB Eb) as Ha. rewrite Ea in Ha. discriminate.
+Qed.
+
+(* 19c. Depth-3 Level-2 Cross-Polarity Backbone Escalation (`I_2(x, +y) \cap I_2(x, -y)`):
+   If both `(F /\ x /\ +y)` and `(F /\ x /\ -y)` entail `u` (after any sound
+   level-2 retentions from inner `z` probes), then `F /\ x |= u`, justifying
+   escalating `u` back to level 1 under `x`. *)
+Theorem tl_cross_polarity_level1_escalation_sound : forall F x v u,
+  (forall rho, sat_cnf rho F -> eval_lit rho x = true -> eval_lit rho (v, true) = true -> eval_lit rho u = true) ->
+  (forall rho, sat_cnf rho F -> eval_lit rho x = true -> eval_lit rho (v, false) = true -> eval_lit rho u = true) ->
+  forall rho, sat_cnf rho F -> eval_lit rho x = true -> eval_lit rho u = true.
+Proof.
+  intros F x v u Hpos Hneg rho HF Hx.
+  destruct (rho v) eqn:Ev.
+  - apply (Hpos rho HF Hx). unfold eval_lit; simpl; rewrite Ev; reflexivity.
+  - apply (Hneg rho HF Hx). unfold eval_lit; simpl; rewrite Ev; reflexivity.
+Qed.
+
+(* 19d. Exact Variable Partition (`SplitRule::BigMs` when `min_len == 2`):
+   Splitting `F` into the two disjoint unit cubes `[+v]` and `[-v]` is exact
+   and preserves satisfiability bidirectionally. *)
+Theorem binary_var_split_exact_partition : forall F (v : Var),
+  (exists rho, sat_cnf rho F) <->
+  ((exists rho, sat_cnf rho F /\ eval_lit rho (v, true) = true) \/
+   (exists rho, sat_cnf rho F /\ eval_lit rho (v, false) = true)).
+Proof.
+  intros F v. split.
+  - intros [rho HF]. destruct (rho v) eqn:Ev.
+    + left. exists rho. split; [exact HF | unfold eval_lit; simpl; rewrite Ev; reflexivity].
+    + right. exists rho. split; [exact HF | unfold eval_lit; simpl; rewrite Ev; reflexivity].
+  - intros [[rho [HF _]] | [rho [HF _]]]; exists rho; exact HF.
+Qed.
+
 (* --- Native OCaml Extraction for Differential Fuzzing -------------------- *)
 
 Extraction "spec/blackboard_oracle.ml"

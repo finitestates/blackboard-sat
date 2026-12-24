@@ -37,7 +37,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage: blackboard_sat <file.cnf> [--threads N] [--verify] [--meter] [--stats] [--reduce-only] [--rfs] [--leaf-limit N] [--chalk-width W] [--ladder <csv|default|none>] [--split <asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--out <reduced.cnf>]"
+            "Usage: blackboard_sat <file.cnf> [--threads N] [--verify] [--meter] [--stats] [--reduce-only] [--rfs] [--leaf-limit N] [--chalk-width W] [--ladder <csv|default|none>] [--split <big-ms|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--out <reduced.cnf>]"
         );
         process::exit(2);
     }

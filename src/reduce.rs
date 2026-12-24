@@ -9,7 +9,6 @@ use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, pack_bin, Formula, Lit, 
 use crate::oneway_bin::{oneway_big_failed_literals, oneway_binary_implication_reduce, OnewayBinScratch};
 use crate::prop::amo::WatchedAmo;
 use crate::prop::binary::BinaryGraph;
-use crate::prop::cnf_2wl::Cnf2WL;
 use crate::prop::horn::HornExit;
 use crate::prop::xor::WatchedXor;
 use crate::prop::PropResult;
@@ -256,7 +255,6 @@ enum Tier0Step {
 pub struct ReduceScratch {
     recorded_bb: Vec<bool>,
     eliminated_var: Vec<bool>,
-    bb_units: Vec<Lit>,
     seen_pos: Vec<bool>,
     seen_neg: Vec<bool>,
     is_pure: Vec<i8>,
@@ -267,7 +265,11 @@ pub struct ReduceScratch {
     deleted: Vec<bool>,
     touched_var: Vec<bool>,
     res_buf: Vec<Lit>,
+    seen_bins: HashSet<u64>,
+    compact_buf: Vec<Lit>,
+    bb_bins: Vec<(Lit, Lit)>,
     trail: Trail,
+    horn: HornExit,
     oneway: OnewayBinScratch,
     autarky: AutarkyScratch,
     subsumption: SubsumptionScratch,
@@ -280,7 +282,6 @@ impl ReduceScratch {
         Self {
             recorded_bb: vec![false; max_vars + 1],
             eliminated_var: vec![false; max_vars + 1],
-            bb_units: Vec::with_capacity(64),
             seen_pos: vec![false; max_vars + 1],
             seen_neg: vec![false; max_vars + 1],
             is_pure: vec![0i8; max_vars + 1],
@@ -291,7 +292,11 @@ impl ReduceScratch {
             deleted: Vec::new(),
             touched_var: vec![false; max_vars + 1],
             res_buf: Vec::with_capacity(16),
+            seen_bins: HashSet::with_capacity(64),
+            compact_buf: Vec::with_capacity(16),
+            bb_bins: Vec::with_capacity(64),
             trail: Trail::new(max_vars),
+            horn: HornExit::new_scratch(max_vars),
             oneway: OnewayBinScratch::new(max_vars),
             autarky: AutarkyScratch::new(max_vars),
             subsumption: SubsumptionScratch::new(),
@@ -311,6 +316,7 @@ impl ReduceScratch {
             self.neg_occ.resize_with(n + 1, Vec::new);
             self.touched_var.resize(n + 1, false);
             self.trail = Trail::new(n);
+            self.horn.prepare_for_vars(n);
             self.oneway.ensure_vars(n);
             self.autarky.ensure_vars(n);
             self.vivify.ensure_vars(n);
@@ -551,6 +557,9 @@ pub struct ReduceConfig {
     pub max_chalk_width: usize,
     /// Execution order (and subset) of reduction passes (`PassId::T0` always pinned at index 0).
     pub ladder: LadderSpec,
+    /// Optional early-exit active-variable threshold checked right after Tier 0 settles
+    /// (`0` disables; used by RFS to hand sub-leaf cores directly to `bit_leaf_solve`).
+    pub leaf_bailout: usize,
 }
 
 impl ReduceConfig {
@@ -575,6 +584,7 @@ impl ReduceConfig {
             lit_ceiling: 0,
             max_chalk_width: 0,
             ladder: LadderSpec::default_ladder(),
+            leaf_bailout: 0,
         }
     }
 
@@ -606,12 +616,19 @@ impl ReduceConfig {
             lit_ceiling,
             max_chalk_width,
             ladder: LadderSpec::default_ladder(),
+            leaf_bailout: 0,
         }
     }
 
     #[inline]
     pub fn with_ladder(mut self, ladder: LadderSpec) -> Self {
         self.ladder = ladder;
+        self
+    }
+
+    #[inline]
+    pub fn with_leaf_bailout(mut self, limit: usize) -> Self {
+        self.leaf_bailout = limit;
         self
     }
 }
@@ -1279,9 +1296,23 @@ fn pass_tier4_schaefer_horn(ctx: &mut ReduceCtx<'_>) -> RuleStep {
         return RuleStep::NoChange;
     }
     ctx.stats.t4_horn_runs += 1;
-    let trail = Trail::new(ctx.cur.num_vars);
-    let mut horn = HornExit::from_formula(&ctx.cur);
-    match horn.run_exit(&trail, &ctx.cur.lit_slab, &ctx.cur.clause_offs) {
+    let n = ctx.cur.num_vars;
+    ctx.scratch.horn.prepare_for_vars(n);
+    // Ensure reusable trail is clean at level 0 (all unassigned).
+    if !ctx.scratch.trail.lits.is_empty() {
+        for &l in &ctx.scratch.trail.lits {
+            let v = lit_var(l);
+            ctx.scratch.trail.vals[v] = 0;
+            ctx.scratch.trail.levels[v] = u32::MAX;
+            ctx.scratch.trail.deps[v] = 0;
+        }
+        ctx.scratch.trail.lits.clear();
+    }
+    match ctx
+        .scratch
+        .horn
+        .run_exit(&ctx.scratch.trail, &ctx.cur.lit_slab, &ctx.cur.clause_offs)
+    {
         PropResult::Conflict => {
             ctx.bb.mark_unsat();
             ctx.stats.solved_by = Some("t4_horn_unsat");
@@ -1350,28 +1381,32 @@ pub fn reduce_with_config_scratch(
         ctx.stats.rounds += 1;
         for (idx, &pid) in passes.iter().enumerate() {
             let entry = pid.entry();
-            if (pending[idx] & entry.triggers) == 0 {
-                continue;
-            }
-            pending[idx] = 0;
-            match (entry.run)(&mut ctx) {
-                RuleStep::NoChange => {}
-                RuleStep::Progress(delta) => {
-                    if idx == 0 {
-                        // Tier 0 already iterated to its own fixpoint; notify downstream passes
-                        // and continue down the ladder without re-entering Tier 0.
-                        for p in &mut pending[1..num_passes] {
-                            *p |= delta;
+            if (pending[idx] & entry.triggers) != 0 {
+                pending[idx] = 0;
+                match (entry.run)(&mut ctx) {
+                    RuleStep::NoChange => {}
+                    RuleStep::Progress(delta) => {
+                        if idx == 0 {
+                            // Tier 0 already iterated to its own fixpoint; notify downstream passes
+                            // and continue down the ladder without re-entering Tier 0.
+                            for p in &mut pending[1..num_passes] {
+                                *p |= delta;
+                            }
+                        } else {
+                            for p in &mut pending[..num_passes] {
+                                *p |= delta;
+                            }
+                            continue 'fixpoint;
                         }
-                    } else {
-                        for p in &mut pending[..num_passes] {
-                            *p |= delta;
-                        }
-                        continue 'fixpoint;
                     }
+                    RuleStep::Sat(m) => return (ReduceOutcome::Sat(m), ctx.stats),
+                    RuleStep::Unsat => return (ReduceOutcome::Unsat, ctx.stats),
                 }
-                RuleStep::Sat(m) => return (ReduceOutcome::Sat(m), ctx.stats),
-                RuleStep::Unsat => return (ReduceOutcome::Unsat, ctx.stats),
+            }
+            // Early handoff to SWAR bit-parallel leaf solver once Tier 0 is clean:
+            // never spend heavy DL/TL/Vivify/BVE budgets on sub-leaf cores.
+            if idx == 0 && cfg.leaf_bailout > 0 && ctx.cur.active_vars() <= cfg.leaf_bailout {
+                break 'fixpoint;
             }
         }
         break;
@@ -1857,7 +1892,7 @@ fn blocked_clause_elim(f: &Formula, undo: &mut UndoStack) -> (Formula, usize) {
     )
 }
 
-/// Tier 0 local fixpoint: lightweight UP + 2-SAT SCC + physical unit/ELS compaction.
+/// Tier 0 local fixpoint: lightweight physical unit/ELS compaction + 1-step binary resolution + 2-SAT SCC.
 fn run_tier0_to_fixpoint(
     cur: &mut Formula,
     original_num_vars: usize,
@@ -1867,33 +1902,40 @@ fn run_tier0_to_fixpoint(
     stats: &mut ReduceStats,
 ) -> Tier0Step {
     loop {
-        stats.t0_runs += 1;
-        let ep_before = bb.epoch();
-        let lits_before = cur.lit_slab.len();
+        // 1. Iterate O(L) physical unit/ELS compaction + 1-step binary resolution to fixpoint.
+        //    When `bb.epoch()` stabilizes, every literal remaining in `cur` is guaranteed
+        //    unassigned (`bb.eval_lit(l) == 0`), so no separate 2WL propagation pass is needed.
+        loop {
+            stats.t0_runs += 1;
+            let ep_before = bb.epoch();
+            match unit_and_equiv_reduce(cur, bb, scratch, stats) {
+                Ok(compacted) => *cur = compacted,
+                Err(()) => {
+                    bb.mark_unsat();
+                    stats.solved_by = Some("t0_compact_unsat");
+                    return Tier0Step::Unsat;
+                }
+            }
+            record_new_bb_elims(bb, original_num_vars, &mut scratch.recorded_bb, undo);
 
-        match unit_and_equiv_reduce(cur, bb, &scratch.eliminated_var, stats) {
-            Ok(compacted) => *cur = compacted,
-            Err(()) => {
-                bb.mark_unsat();
-                stats.solved_by = Some("t0_compact_unsat");
-                return Tier0Step::Unsat;
+            if cur.num_clauses() == 0 && cur.unit_lits.is_empty() {
+                let mut model = vec![0u8; original_num_vars + 1];
+                undo.reconstruct(bb, original_num_vars, &mut model);
+                stats.solved_by = Some("t0_compact_sat");
+                return Tier0Step::Sat(model);
+            }
+
+            if bb.epoch() == ep_before {
+                break;
             }
         }
-        record_new_bb_elims(bb, original_num_vars, &mut scratch.recorded_bb, undo);
 
-        if cur.num_clauses() == 0 && cur.unit_lits.is_empty() {
-            let mut model = vec![0u8; original_num_vars + 1];
-            undo.reconstruct(bb, original_num_vars, &mut model);
-            stats.solved_by = Some("t0_compact_sat");
-            return Tier0Step::Sat(model);
+        // 2. Run Tarjan 2-SAT SCC on the compacted, unit-free formula when binary clauses exist.
+        if !has_binary_clauses(cur) {
+            return Tier0Step::Continue;
         }
 
-        let mut ucur = 0usize;
-        scratch.bb_units.clear();
-        bb.read_units_since(&mut ucur, &mut scratch.bb_units);
-        let has_bins = has_binary_clauses(cur);
-        scratch.trail.backtrack_to(0);
-        // Reset level-0 entries on reusable trail if any were enqueued previously.
+        let ep_before = bb.epoch();
         if !scratch.trail.lits.is_empty() {
             for &l in &scratch.trail.lits {
                 let v = lit_var(l);
@@ -1903,75 +1945,19 @@ fn run_tier0_to_fixpoint(
             }
             scratch.trail.lits.clear();
         }
-        for i in 0..scratch.bb_units.len() {
-            let u = scratch.bb_units[i];
-            if scratch.eliminated_var[lit_var(u)] {
-                continue;
-            }
-            if scratch.trail.enqueue(u).is_err() {
+        let mut bin = BinaryGraph::from_formula(cur);
+        match bin.run_scc_exit(&mut scratch.trail, &cur.lit_slab, &cur.clause_offs, bb) {
+            PropResult::Conflict => {
                 bb.mark_unsat();
-                stats.solved_by = Some("t0_unit_unsat");
+                stats.solved_by = Some("t0_2sat_unsat");
                 return Tier0Step::Unsat;
             }
-        }
-
-        let mut bin_opt = if has_bins {
-            Some(BinaryGraph::from_formula(cur))
-        } else {
-            None
-        };
-
-        if scratch.trail.len() > 0 {
-            let mut cnf = Cnf2WL::from_formula(cur);
-            loop {
-                match cnf.propagate(&mut scratch.trail) {
-                    PropResult::Conflict => {
-                        bb.mark_unsat();
-                        stats.solved_by = Some("t0_up_unsat");
-                        return Tier0Step::Unsat;
-                    }
-                    PropResult::SatModel(mut m) => {
-                        undo.reconstruct(bb, original_num_vars, &mut m);
-                        stats.solved_by = Some("t0_up_sat");
-                        return Tier0Step::Sat(m);
-                    }
-                    PropResult::Enqueued | PropResult::NoChange => {}
-                }
-                if let Some(ref mut bin) = bin_opt {
-                    match bin.propagate(&mut scratch.trail) {
-                        PropResult::Conflict => {
-                            bb.mark_unsat();
-                            stats.solved_by = Some("t0_bin_unsat");
-                            return Tier0Step::Unsat;
-                        }
-                        PropResult::Enqueued => continue,
-                        PropResult::NoChange => break,
-                        PropResult::SatModel(mut m) => {
-                            undo.reconstruct(bb, original_num_vars, &mut m);
-                            stats.solved_by = Some("t0_bin_sat");
-                            return Tier0Step::Sat(m);
-                        }
-                    }
-                } else {
-                    break;
-                }
+            PropResult::SatModel(mut m) => {
+                undo.reconstruct(bb, original_num_vars, &mut m);
+                stats.solved_by = Some("t0_2sat_sat");
+                return Tier0Step::Sat(m);
             }
-        }
-
-        if let Some(ref mut bin) = bin_opt {
-            match bin.run_scc_exit(&mut scratch.trail, &cur.lit_slab, &cur.clause_offs, bb) {
-                PropResult::Conflict => {
-                    bb.mark_unsat();
-                    stats.solved_by = Some("t0_2sat_unsat");
-                    return Tier0Step::Unsat;
-                }
-                PropResult::SatModel(mut m) => {
-                    undo.reconstruct(bb, original_num_vars, &mut m);
-                    stats.solved_by = Some("t0_2sat_sat");
-                    return Tier0Step::Sat(m);
-                }
-                PropResult::NoChange | PropResult::Enqueued => {}
-            }
+            PropResult::NoChange | PropResult::Enqueued => {}
         }
 
         for &u in &scratch.trail.lits {
@@ -1981,7 +1967,7 @@ fn run_tier0_to_fixpoint(
             }
         }
 
-        if bb.epoch() == ep_before && cur.lit_slab.len() >= lits_before {
+        if bb.epoch() == ep_before {
             return Tier0Step::Continue;
         }
     }
@@ -2785,15 +2771,17 @@ fn binary_hyper_subsumption(
 fn unit_and_equiv_reduce(
     f: &Formula,
     bb: &GlobalBlackboard,
-    eliminated_var: &[bool],
+    scratch: &mut ReduceScratch,
     stats: &mut ReduceStats,
 ) -> Result<Formula, ()> {
     let mut lit_slab = Vec::with_capacity(f.lit_slab.len());
     let mut clause_offs = Vec::with_capacity(f.num_clauses() + 1);
     clause_offs.push(0);
 
-    let mut seen_bins: HashSet<u64> = HashSet::new();
-    let mut buf: Vec<Lit> = Vec::new();
+    scratch.seen_bins.clear();
+    let seen_bins = &mut scratch.seen_bins;
+    let buf = &mut scratch.compact_buf;
+    let eliminated_var = &scratch.eliminated_var;
 
     for cid in 0..f.num_clauses() {
         buf.clear();
@@ -2849,21 +2837,22 @@ fn unit_and_equiv_reduce(
                     {
                         return Err(());
                     }
-                    lit_slab.extend_from_slice(&buf);
+                    lit_slab.extend_from_slice(buf);
                     clause_offs.push(lit_slab.len() as u32);
                 }
             }
             _ => {
-                lit_slab.extend_from_slice(&buf);
+                lit_slab.extend_from_slice(buf);
                 clause_offs.push(lit_slab.len() as u32);
             }
         }
     }
 
-    let mut bb_bins = Vec::new();
+    scratch.bb_bins.clear();
     let mut cur = 0usize;
-    bb.read_bins_since(&mut cur, &mut bb_bins);
-    for (raw_a, raw_b) in bb_bins {
+    bb.read_bins_since(&mut cur, &mut scratch.bb_bins);
+    for i in 0..scratch.bb_bins.len() {
+        let (raw_a, raw_b) = scratch.bb_bins[i];
         let a = bb.find_equiv_rep(raw_a);
         let b = bb.find_equiv_rep(raw_b);
         if eliminated_var[lit_var(a)] || eliminated_var[lit_var(b)] {

@@ -1670,6 +1670,7 @@ fn test_custom_ladder_spec_and_soundness() {
     assert!(LadderSpec::parse("ple,ple").is_err());
     assert!(LadderSpec::parse("not_a_pass").is_err());
 
+    assert_eq!(SplitRule::parse("big-ms").unwrap(), SplitRule::BigMs);
     assert_eq!(SplitRule::parse("asymm-ms").unwrap(), SplitRule::AsymmMs);
     assert_eq!(SplitRule::parse("sym-ms").unwrap(), SplitRule::SymMs);
     assert_eq!(SplitRule::parse("vanilla-ms").unwrap(), SplitRule::VanillaMs);
@@ -1680,7 +1681,12 @@ fn test_custom_ladder_spec_and_soundness() {
         LadderSpec::parse("fl1,vivify,dl,ple,autarky,bve,horn").unwrap(),
         LadderSpec::parse("ple,autarky,oneway_fl,oneway_bin,ssr,fl,vivify,bve,horn").unwrap(),
     ];
-    let split_rules = [SplitRule::AsymmMs, SplitRule::SymMs, SplitRule::VanillaMs];
+    let split_rules = [
+        SplitRule::BigMs,
+        SplitRule::AsymmMs,
+        SplitRule::SymMs,
+        SplitRule::VanillaMs,
+    ];
 
     let mut seed: u64 = 0x1ADD_E500_CAFE_BABEu64;
     let mut next_u64 = || {
@@ -1824,6 +1830,75 @@ fn test_selective_triple_lookahead_depth3_failed_lit() {
         }
         ReduceOutcome::Unsat => panic!("Formula is SAT!"),
     }
+}
+
+#[test]
+fn test_bit_leaf_3tier_swar_up_to_22_vars() {
+    use blackboard_sat::rfs::{bit_leaf_solve, solve_rfs, RfsConfig, SplitRule};
+
+    let mut seed: u64 = 0x5A5A_1234_9E37_79B9u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    // Exercise Tier B (14) and Tier C (15..=22, including chunk 0 and chunk 1 of top_valid[2])
+    // against pure RFS (`leaf_limit: 0`) across both SAT and UNSAT random 3-SAT instances.
+    let sizes = [14usize, 15, 16, 18, 20, 21, 22];
+    let mut sat_seen = 0usize;
+    let mut unsat_seen = 0usize;
+
+    for &n in &sizes {
+        for rep in 0..8 {
+            let m = ((n as f64) * 4.25).round() as usize + (rep % 3);
+            let mut cls = Vec::with_capacity(m);
+            for _ in 0..m {
+                let mut cl = Vec::with_capacity(3);
+                while cl.len() < 3 {
+                    let v = 1 + (next_u64() as usize % n) as i32;
+                    let l = if (next_u64() & 1) == 0 { v } else { -v };
+                    if !cl.iter().any(|&x: &i32| x.abs() == v) {
+                        cl.push(l);
+                    }
+                }
+                cls.push(cl);
+            }
+            // Also inject a unit literal on rep == 7 to exercise Tier B/C unit folding on all tiers.
+            if rep == 7 {
+                cls.push(vec![n as i32]);
+            }
+            let f = Formula::parse_dimacs(&make_dimacs(n, &cls)).unwrap();
+
+            let (ref_out, _, _) = solve_rfs(
+                &f,
+                RfsConfig {
+                    leaf_limit: 0,
+                    split_rule: SplitRule::BigMs,
+                    ..RfsConfig::default()
+                },
+            );
+            let ref_sat = matches!(ref_out, SolveOutcome::Sat(_));
+            if ref_sat {
+                sat_seen += 1;
+            } else {
+                unsat_seen += 1;
+            }
+
+            match bit_leaf_solve(&f) {
+                Some(model) => {
+                    assert!(ref_sat, "n={n} rep={rep}: bit_leaf_solve claimed SAT on UNSAT");
+                    assert!(f.verify_model(&model), "n={n} rep={rep}: invalid leaf model");
+                }
+                None => {
+                    assert!(!ref_sat, "n={n} rep={rep}: bit_leaf_solve claimed UNSAT on SAT");
+                }
+            }
+        }
+    }
+
+    assert!(sat_seen > 0 && unsat_seen > 0, "Expected both SAT and UNSAT cases");
 }
 
 

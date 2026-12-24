@@ -56,6 +56,37 @@ impl HornExit {
         }
     }
 
+    pub fn new_scratch(max_vars: usize) -> Self {
+        Self {
+            num_vars: max_vars,
+            sat_exits: 0,
+            ren_horn_exits: 0,
+            best_flip: vec![0; max_vars + 1],
+            aspvall_calls: 0,
+            cl_buf: Vec::with_capacity(64),
+            head: Vec::new(),
+            next: Vec::new(),
+            to: Vec::new(),
+            index: Vec::new(),
+            low: Vec::new(),
+            comp: Vec::new(),
+            on_stack: Vec::new(),
+            stack: Vec::new(),
+            dfs: Vec::new(),
+            cand_flip: vec![0; max_vars + 1],
+        }
+    }
+
+    pub fn prepare_for_vars(&mut self, n: usize) {
+        self.num_vars = n;
+        if self.best_flip.len() <= n {
+            self.best_flip.resize(n + 1, 0);
+            self.cand_flip.resize(n + 1, 0);
+        } else {
+            self.best_flip[..=n].fill(0);
+        }
+    }
+
     #[inline]
     pub fn best_flip(&self) -> &[u8] {
         &self.best_flip
