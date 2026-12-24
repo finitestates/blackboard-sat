@@ -1040,6 +1040,11 @@ fn pass_tier3_fl_probe(ctx: &mut ReduceCtx<'_>) -> RuleStep {
         ctx.stats.solved_by = Some("t3_fl_probe_unsat");
         return RuleStep::Unsat;
     }
+    if let Some(mut m) = res.sat_model {
+        ctx.undo.reconstruct(ctx.bb, ctx.orig_vars, &mut m);
+        ctx.stats.solved_by = Some(res.sat_kind.unwrap_or("t3_fl_wave_sat"));
+        return RuleStep::Sat(m);
+    }
     if ctx.bb.epoch() != ep_before {
         return RuleStep::Progress(DELTA_MONOTONE);
     }
@@ -1060,6 +1065,11 @@ fn pass_tier3_fl_depth1(ctx: &mut ReduceCtx<'_>) -> RuleStep {
         ctx.stats.solved_by = Some("t3_fl_probe_unsat");
         return RuleStep::Unsat;
     }
+    if let Some(mut m) = res.sat_model {
+        ctx.undo.reconstruct(ctx.bb, ctx.orig_vars, &mut m);
+        ctx.stats.solved_by = Some(res.sat_kind.unwrap_or("t3_fl_wave_sat"));
+        return RuleStep::Sat(m);
+    }
     if ctx.bb.epoch() != ep_before {
         return RuleStep::Progress(DELTA_MONOTONE);
     }
@@ -1079,6 +1089,11 @@ fn pass_tier3_fl_double_lookahead(ctx: &mut ReduceCtx<'_>) -> RuleStep {
         ctx.bb.mark_unsat();
         ctx.stats.solved_by = Some("t3_fl_probe_unsat");
         return RuleStep::Unsat;
+    }
+    if let Some(mut m) = res.sat_model {
+        ctx.undo.reconstruct(ctx.bb, ctx.orig_vars, &mut m);
+        ctx.stats.solved_by = Some(res.sat_kind.unwrap_or("t3_fl_wave_sat"));
+        return RuleStep::Sat(m);
     }
     if ctx.bb.epoch() != ep_before {
         return RuleStep::Progress(DELTA_MONOTONE);

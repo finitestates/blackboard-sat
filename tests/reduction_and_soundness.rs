@@ -2098,6 +2098,159 @@ fn test_xor_rref_out_of_order_pivots_sound() {
     }
 }
 
+#[test]
+fn test_wave_2sat_and_renamable_horn_sat_captures() {
+    use blackboard_sat::fl_probe::{fl_probe_in_tree, FlProbeScratch};
+    use blackboard_sat::reduce::{reduce_with_config, ReduceConfig};
 
+    // 1. Total-Trail Wave Capture (`t3_fl_trail_sat`):
+    //    `+19` triggers `+1` (via `[1, -19]` after `+18` is derived) which cascades `+2..+17`
+    //    and `20..24`, assigning all 24 variables consistently at depth 1.
+    let mut cls_trail: Vec<Vec<i32>> = Vec::new();
+    for v in 2..=17 {
+        cls_trail.push(vec![-1, v]);
+    }
+    cls_trail.push(vec![1, 18, 19]);
+    cls_trail.push(vec![1, -18, -19]);
+    cls_trail.push(vec![18, 19]);
+    cls_trail.push(vec![-19, 20]);
+    cls_trail.push(vec![-20, -21]);
+    cls_trail.push(vec![21, 22]);
+    cls_trail.push(vec![-22, 23]);
+    cls_trail.push(vec![-23, 24]);
+    cls_trail.push(vec![18, -24]);
 
+    let f_trail = Formula::parse_dimacs(&make_dimacs(24, &cls_trail)).unwrap();
+    let bb_trail = Arc::new(GlobalBlackboard::new(f_trail.num_vars));
+    let mut scratch_trail = FlProbeScratch::new(f_trail.num_vars);
+    let res_trail = fl_probe_in_tree(&f_trail, &bb_trail, &mut scratch_trail);
+    assert!(!res_trail.unsat);
+    assert_eq!(
+        res_trail.sat_kind,
+        Some("t3_fl_trail_sat"),
+        "Expected surviving-wave total-trail capture"
+    );
+    let model_trail = res_trail
+        .sat_model
+        .expect("Expected captured total-trail model");
+    assert!(
+        f_trail.verify_model(&model_trail),
+        "Captured wave total-trail model failed verification"
+    );
 
+    // 2. Pure Residual 2-SAT Wave Capture (`t3_fl_2sat_capture`, BlackboardSpec.v Sec 21d):
+    //    `+1` cascades `+2..+17` (trail_len = 17 >= 16, < 24) and satisfies every 3-clause,
+    //    leaving an asymmetric 2-SAT chain over `{18..24}` (zero depth-1 units/equivs so DL runs,
+    //    and no total trail), captured directly by Tarjan SCC at level 1.
+    let mut cls_2sat: Vec<Vec<i32>> = Vec::new();
+    for v in 2..=17 {
+        cls_2sat.push(vec![-1, v]);
+    }
+    cls_2sat.push(vec![1, 18, 20]);
+    cls_2sat.push(vec![1, -18, -20]);
+    cls_2sat.push(vec![1, 22, -24]);
+    cls_2sat.push(vec![1, -22, 24]);
+    // Asymmetric 2-SAT clauses over `{18..24}` (zero depth-1 failed lits, backbones, or equivs).
+    cls_2sat.push(vec![18, 19]);
+    cls_2sat.push(vec![-19, 20]);
+    cls_2sat.push(vec![20, 21]);
+    cls_2sat.push(vec![-21, 22]);
+    cls_2sat.push(vec![22, 23]);
+    cls_2sat.push(vec![-23, 24]);
+    cls_2sat.push(vec![18, 24]);
+
+    let f_2sat = Formula::parse_dimacs(&make_dimacs(24, &cls_2sat)).unwrap();
+    let bb_2sat = Arc::new(GlobalBlackboard::new(f_2sat.num_vars));
+    let mut scratch_2sat = FlProbeScratch::new(f_2sat.num_vars);
+    let res_2sat = fl_probe_in_tree(&f_2sat, &bb_2sat, &mut scratch_2sat);
+    assert!(!res_2sat.unsat);
+    assert_eq!(
+        res_2sat.sat_kind,
+        Some("t3_fl_2sat_capture"),
+        "Expected surviving-wave pure 2-SAT capture"
+    );
+    let model_2sat = res_2sat
+        .sat_model
+        .expect("Expected captured 2-SAT model");
+    assert!(
+        f_2sat.verify_model(&model_2sat),
+        "Captured wave 2-SAT model failed verification"
+    );
+
+    // 2. Lewis/Aspvall Renamable-Horn Wave Capture (`t3_fl_renhorn_capture`, BlackboardSpec.v Sec 21e):
+    //    At level 0, the 4 clauses `(1, +/-18, +/-19)` make the formula non-Renamable-Horn.
+    //    Under the `+1` wave (`+1 => +2..+17`), all 4 blockers vanish, leaving 6 non-Horn,
+    //    non-dual-Horn 3-clauses over 13 variables `{18..30}` that ARE Renamable-Horn (flip even vars),
+    //    captured in O(n + m) via Lewis/Aspvall 2-SAT inversion without any splits!
+    let mut cls_rh: Vec<Vec<i32>> = Vec::new();
+    for v in 2..=17 {
+        cls_rh.push(vec![-1, v]);
+    }
+    // Non-Renamable-Horn blockers killed by `+1`.
+    cls_rh.push(vec![1, 18, 19]);
+    cls_rh.push(vec![1, 18, -19]);
+    cls_rh.push(vec![1, -18, 19]);
+    cls_rh.push(vec![1, -18, -19]);
+    // Surviving 3-clauses over `{18..30}` (neither Horn nor dual-Horn, but Renamable-Horn under
+    // `rho_rh(even) = true, rho_rh(odd) = false`, so `~rho_rh` satisfies all clauses).
+    cls_rh.push(vec![18, 19, 21]);
+    cls_rh.push(vec![-18, -19, -20]);
+    cls_rh.push(vec![22, 23, 25]);
+    cls_rh.push(vec![-22, -23, -24]);
+    cls_rh.push(vec![26, 27, 29]);
+    cls_rh.push(vec![-26, -27, -28]);
+    // Additional surviving binaries over `{20..30}` consistent with `rho_rh`.
+    cls_rh.push(vec![-20, 21]);
+    cls_rh.push(vec![-24, 25]);
+    cls_rh.push(vec![-28, 29]);
+    cls_rh.push(vec![-30, 29]);
+    cls_rh.push(vec![30, 27]);
+
+    let f_rh = Formula::parse_dimacs(&make_dimacs(30, &cls_rh)).unwrap();
+    let bb_rh = Arc::new(GlobalBlackboard::new(f_rh.num_vars));
+    let mut scratch_rh = FlProbeScratch::new(f_rh.num_vars);
+    let res_rh = fl_probe_in_tree(&f_rh, &bb_rh, &mut scratch_rh);
+    assert!(!res_rh.unsat);
+    assert_eq!(
+        res_rh.sat_kind,
+        Some("t3_fl_renhorn_capture"),
+        "Expected surviving-wave Renamable-Horn capture"
+    );
+    let model_rh = res_rh
+        .sat_model
+        .expect("Expected captured Renamable-Horn model");
+    assert!(
+        f_rh.verify_model(&model_rh),
+        "Captured wave Renamable-Horn model failed verification"
+    );
+
+    // Also verify end-to-end `reduce_with_config` lifts and returns a valid global model at 0 splits.
+    let bb_end = Arc::new(GlobalBlackboard::new(f_rh.num_vars));
+    let mut cfg = ReduceConfig::full();
+    cfg.enable_oneway_bin = false;
+    cfg.enable_ssr = false;
+    cfg.enable_vivify = false;
+    cfg.enable_xor = false;
+    cfg.enable_amo = false;
+    cfg.enable_amk = false;
+    cfg.enable_tier2 = false;
+    cfg.enable_hbr_sub = false;
+    cfg.enable_probe_hbr = false;
+    cfg.enable_autarky = false;
+    cfg.enable_bve = false;
+    cfg.enable_bce = false;
+    cfg.enable_horn = false;
+    let (out, stats) = reduce_with_config(&f_rh, &bb_end, cfg);
+    match out {
+        ReduceOutcome::Sat(m) => {
+            assert!(f_rh.verify_model(&m), "Lifted wave Renamable-Horn model invalid");
+            assert_eq!(
+                stats.solved_by,
+                Some("t3_fl_renhorn_capture"),
+                "Expected end-to-end solve via t3_fl_renhorn_capture, got {}",
+                stats.format_summary()
+            );
+        }
+        _ => panic!("Expected Sat via t3_fl_renhorn_capture, got {}", stats.format_summary()),
+    }
+}

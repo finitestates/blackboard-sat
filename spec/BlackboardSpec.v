@@ -2308,6 +2308,149 @@ Proof.
   constructor; [exact Ex | constructor].
 Qed.
 
+(* ========================================================================= *)
+(* 21. Surviving-Wave SAT Capture: Residual 2-SAT & Lewis/Aspvall            *)
+(*     Renamable-Horn Inversion Theorem (`t3_fl_2sat_capture` &              *)
+(*     `t3_fl_renhorn_capture` in `src/fl_probe.rs`)                         *)
+(* ========================================================================= *)
+
+(* Lewis/Aspvall pairwise 2-SAT renaming encoding for a clause:
+   Every distinct literal pair (a, b) in clause C emits `(~a \/ ~b)`,
+   enforcing that at most one literal of C evaluates to `true` under `rho`. *)
+Fixpoint pair_with_neg (a : Lit) (rest : list Lit) : list (list Lit) :=
+  match rest with
+  | [] => []
+  | b :: tl => [neg_lit a; neg_lit b] :: pair_with_neg a tl
+  end.
+
+Fixpoint ren_horn_clause_2sat (C : list Lit) : list (list Lit) :=
+  match C with
+  | [] => []
+  | a :: tl => pair_with_neg a tl ++ ren_horn_clause_2sat tl
+  end.
+
+Fixpoint ren_horn_cnf_2sat (G : list (list Lit)) : list (list Lit) :=
+  match G with
+  | [] => []
+  | C :: tl => ren_horn_clause_2sat C ++ ren_horn_cnf_2sat tl
+  end.
+
+(* 21a. Polarity-Inversion Evaluation Identity:
+   Inverting an assignment `rho` to `fun v => negb (rho v)` negates every literal. *)
+Lemma eval_lit_flip_env : forall (rho : Env) (l : Lit),
+  eval_lit (fun v => negb (rho v)) l = negb (eval_lit rho l).
+Proof.
+  intros rho [v [|]]; unfold eval_lit; simpl; destruct (rho v); reflexivity.
+Qed.
+
+(* 21b. Clause-Level Lewis/Aspvall Renamable-Horn Inversion Theorem:
+   For any clause `C` of length >= 2 (`a :: b :: rest`), if a 2-SAT assignment
+   `rho` satisfies `ren_horn_clause_2sat C`, then `~rho` directly satisfies `C`
+   (no Horn unit propagation pass is required when `C` has >= 2 literals). *)
+Theorem ren_horn_clause_inversion_sound : forall (rho : Env) (a b : Lit) (rest : list Lit),
+  sat_cnf rho (ren_horn_clause_2sat (a :: b :: rest)) ->
+  sat_clause (fun v => negb (rho v)) (a :: b :: rest).
+Proof.
+  intros rho a b rest Hsat.
+  unfold sat_cnf in Hsat. simpl in Hsat.
+  inversion Hsat as [| ? ? Hab _]; subst.
+  unfold sat_clause in Hab.
+  inversion Hab as [? ? Ha | ? ? Hb]; subst.
+  - apply Exists_cons_hd.
+    rewrite eval_lit_flip_env.
+    rewrite eval_neg_lit in Ha. exact Ha.
+  - inversion Hb as [? ? Hb' | ? ? Hnil]; subst.
+    + apply Exists_cons_tl, Exists_cons_hd.
+      rewrite eval_lit_flip_env.
+      rewrite eval_neg_lit in Hb'. exact Hb'.
+    + inversion Hnil.
+Qed.
+
+(* 21c. CNF-Level Unit-Free Renamable-Horn Inversion Theorem:
+   If every clause of a residual CNF `G` has length >= 2 (guaranteed at a UP
+   fixpoint) and `rho` satisfies the Lewis/Aspvall 2-SAT renaming formula
+   `ren_horn_cnf_2sat G`, then `fun v => negb (rho v)` is a model of `G`. *)
+Theorem ren_horn_cnf_inversion_sound : forall (rho : Env) (G : list (list Lit)),
+  Forall (fun C => 2 <= length C) G ->
+  sat_cnf rho (ren_horn_cnf_2sat G) ->
+  sat_cnf (fun v => negb (rho v)) G.
+Proof.
+  intros rho G Hlen Hsat.
+  induction G as [| C tl IH].
+  - constructor.
+  - inversion Hlen as [| ? ? HC Htl]; subst.
+    unfold sat_cnf in Hsat. simpl in Hsat.
+    apply Forall_app in Hsat as [HsatC HsatTl].
+    constructor.
+    + destruct C as [| a [| b rest]]; simpl in HC; try lia.
+      exact (ren_horn_clause_inversion_sound rho a b rest HsatC).
+    + exact (IH Htl HsatTl).
+Qed.
+
+(* 21d. Surviving-Wave Residual 2-SAT Capture (`t3_fl_2sat_capture`):
+   Under any consistent counterfactual wave (`assigned`, `rho_t`), if every
+   clause `C` of `F` is either already satisfied by an assigned trail literal
+   or has an unassigned residual subclause `R` satisfied by a Tarjan 2-SAT
+   model `rho_2sat` on unassigned variables, then the merged assignment
+   `rho_ext` is a global satisfying model of `F`. *)
+Theorem wave_2sat_capture_sound :
+  forall (F : list (list Lit)) (assigned : Var -> bool) (rho_t rho_2sat : Env),
+    let rho_ext := fun v => if assigned v then rho_t v else rho_2sat v in
+    Forall (fun C =>
+      (exists l, In l C /\ assigned (fst l) = true /\ eval_lit rho_t l = true) \/
+      (exists R, Forall (fun l => In l C /\ assigned (fst l) = false) R /\ sat_clause rho_2sat R)
+    ) F ->
+    sat_cnf rho_ext F.
+Proof.
+  intros F assigned rho_t rho_2sat rho_ext Hcov.
+  unfold sat_cnf.
+  rewrite Forall_forall in *.
+  intros C HInC.
+  destruct (Hcov C HInC) as [[l [HlC [Hass Hval]]] | [R [HR HsatR]]].
+  - unfold sat_clause. apply Exists_exists.
+    exists l. split; [exact HlC |].
+    unfold rho_ext, eval_lit in *.
+    rewrite Hass. exact Hval.
+  - unfold sat_clause in *.
+    apply Exists_exists in HsatR as [l [HlR Hval]].
+    rewrite Forall_forall in HR.
+    destruct (HR l HlR) as [HlC Hunass].
+    apply Exists_exists.
+    exists l. split; [exact HlC |].
+    unfold rho_ext, eval_lit in *.
+    rewrite Hunass. exact Hval.
+Qed.
+
+(* 21e. Surviving-Wave Renamable-Horn Capture (`t3_fl_renhorn_capture`):
+   Under any consistent counterfactual wave (`assigned`, `rho_t`), if every
+   clause `C` of `F` is either already satisfied by an assigned trail literal
+   or has an unassigned residual subclause `R` of length >= 2 whose Lewis/Aspvall
+   2-SAT renaming `ren_horn_clause_2sat R` is satisfied by `rho_rh`, then
+   `rho_ext v := if assigned v then rho_t v else negb (rho_rh v)` is a global
+   satisfying model of `F` (certifying `exists m, sat_cnf m F` in O(n + m)). *)
+Theorem wave_renamable_horn_capture_sound :
+  forall (F : list (list Lit)) (assigned : Var -> bool) (rho_t rho_rh : Env),
+    let rho_ext := fun v => if assigned v then rho_t v else negb (rho_rh v) in
+    Forall (fun C =>
+      (exists l, In l C /\ assigned (fst l) = true /\ eval_lit rho_t l = true) \/
+      (exists R,
+         Forall (fun l => In l C /\ assigned (fst l) = false) R /\
+         2 <= length R /\
+         sat_cnf rho_rh (ren_horn_clause_2sat R))
+    ) F ->
+    sat_cnf rho_ext F.
+Proof.
+  intros F assigned rho_t rho_rh rho_ext Hcov.
+  apply (wave_2sat_capture_sound F assigned rho_t (fun v => negb (rho_rh v))).
+  rewrite Forall_forall in *.
+  intros C HInC.
+  destruct (Hcov C HInC) as [Hfixed | [R [HR [Hlen HsatRH]]]].
+  - left. exact Hfixed.
+  - right. exists R. split; [exact HR |].
+    destruct R as [| a [| b rest]]; simpl in Hlen; try lia.
+    exact (ren_horn_clause_inversion_sound rho_rh a b rest HsatRH).
+Qed.
+
 (* --- Native OCaml Extraction for Differential Fuzzing -------------------- *)
 
 Extraction "spec/blackboard_oracle.ml"
