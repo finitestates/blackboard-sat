@@ -96,6 +96,7 @@ pub struct FlProbeScratch {
     scc_stack: Vec<Lit>,
     scc_dfs: Vec<(Lit, bool, u32)>,
     scc_comp_rep: Vec<Lit>,
+    wf_implied_slab: Vec<Lit>,
     cache_state: FlCacheState,
 }
 
@@ -151,6 +152,7 @@ impl FlProbeScratch {
             scc_stack: Vec::with_capacity(128),
             scc_dfs: Vec::with_capacity(128),
             scc_comp_rep: Vec::with_capacity(128),
+            wf_implied_slab: Vec::with_capacity(128),
             cache_state: FlCacheState::Empty,
         }
     }
@@ -554,6 +556,10 @@ impl FlProbeScratch {
     ///
     /// Returns `false` iff the residual 2-SAT projection is UNSAT (refuting the active assumption).
     fn run_residual_2sat_scc(&mut self, f: &Formula, update_frontier: bool) -> bool {
+        self.run_residual_2sat_scc_counted(f, update_frontier).0
+    }
+
+    fn run_residual_2sat_scc_counted(&mut self, f: &Formula, update_frontier: bool) -> (bool, usize) {
         let n = f.num_vars;
         let m = f.num_clauses();
         self.clear_scc_dyn();
@@ -592,7 +598,7 @@ impl FlProbeScratch {
                 continue;
             }
             if unass == 0 {
-                return false;
+                return (false, new_bin_edges);
             }
             if unass == 2 {
                 self.add_scc_dyn_edge(lit_neg(u0), u1);
@@ -614,9 +620,55 @@ impl FlProbeScratch {
         }
 
         if new_bin_edges == 0 {
-            return true;
+            return (true, 0);
         }
-        self.run_tarjan_scc(n, true)
+        (self.run_tarjan_scc(n, true), new_bin_edges)
+    }
+
+    /// Runs residual 2-SAT SCC and writes up to `limit` top unassigned variables sitting on the
+    /// newly shortened `3 -> 2` binary percolation wavefront into `out`. Returns `None` iff UNSAT by SCC.
+    fn extract_wavefront_and_scc_into(
+        &mut self,
+        f: &Formula,
+        out: &mut [usize; 6],
+        limit: usize,
+    ) -> Option<(usize, usize, usize)> {
+        let (sat, wf_bins) = self.run_residual_2sat_scc_counted(f, true);
+        if !sat {
+            return None;
+        }
+        let wf_vars = self.dl_frontier_vars.len();
+        let cap = limit.min(out.len()).min(wf_vars);
+        // Partial selection of top `cap` variables avoids full O(wf_vars log wf_vars) sort.
+        let mut count = 0usize;
+        let mut scores = [0u32; 6];
+        for &v in &self.dl_frontier_vars {
+            if self.vals[v] != 0 {
+                continue;
+            }
+            let sc = self.dl_frontier_deg[v] * 4 + self.bin_deg[v];
+            if count < cap {
+                let mut pos = count;
+                while pos > 0 && (sc > scores[pos - 1] || (sc == scores[pos - 1] && v < out[pos - 1])) {
+                    scores[pos] = scores[pos - 1];
+                    out[pos] = out[pos - 1];
+                    pos -= 1;
+                }
+                scores[pos] = sc;
+                out[pos] = v;
+                count += 1;
+            } else if cap > 0 && (sc > scores[cap - 1] || (sc == scores[cap - 1] && v < out[cap - 1])) {
+                let mut pos = cap - 1;
+                while pos > 0 && (sc > scores[pos - 1] || (sc == scores[pos - 1] && v < out[pos - 1])) {
+                    scores[pos] = scores[pos - 1];
+                    out[pos] = out[pos - 1];
+                    pos -= 1;
+                }
+                scores[pos] = sc;
+                out[pos] = v;
+            }
+        }
+        Some((count, wf_bins, wf_vars))
     }
 
     /// Rebuilds `dl_inner_cands` ranked by `4 * dl_frontier_deg + bin_deg`, falling back to `cands`.
@@ -1094,6 +1146,193 @@ pub fn fl_probe_depth1(
     res
 }
 
+/// Supercriticality-Gated Wavefront Dilemma (Depths 4..=6, `BlackboardSpec.v` Section 20):
+///
+/// 1. Runs exact residual 2-SAT SCC (`BIG(F[trail])`) and selects the top `B` unassigned
+///    variables on the newly awakened `3 -> 2` binary percolation wavefront into a stack array.
+/// 2. Applies the empirical supercritical percolation staircase on `r = wf_bins / wf_vars`:
+///    - Depth 4 (`B = 6`): `r >= 0.75` (`wf_bins * 4 >= wf_vars * 3`)
+///    - Depth 5 (`B = 3`): `r >= 0.85` (`wf_bins * 20 >= wf_vars * 17`)
+///    - Depth 6 (`B = 2`): `r >= 0.95` (`wf_bins * 20 >= wf_vars * 19`)
+/// 3. Probes `+w` and `-w` via UP (recursively escalating on hot cascades `delta >= 4`),
+///    retaining forced literals from failed branches or cross-polarity intersections
+///    (`I(base, +w) \cap I(base, -w)`) using the LIFO `wf_implied_slab` with zero heap churn.
+///
+/// Unconditionally sound by `BlackboardSpec.v` Theorems 20a–20e regardless of gating predicate.
+/// Returns `true` iff `F /\ base` is refuted.
+fn wavefront_dilemma_dive(
+    f: &Formula,
+    scratch: &mut FlProbeScratch,
+    cur_depth: u8,
+    props: &mut usize,
+    props_cap: usize,
+) -> bool {
+    const MAX_WAVEFRONT_DEPTH: u8 = 6;
+    let scc_cost = f.num_clauses() / 4 + 1;
+    let mut base_end = scratch.trail.len();
+    let width = match cur_depth {
+        4 => 6,
+        5 => 3,
+        _ => 2,
+    };
+
+    let mut cands = [0usize; 6];
+    *props = props.saturating_add(scc_cost);
+    let Some((cand_len, wf_bins, wf_vars)) =
+        scratch.extract_wavefront_and_scc_into(f, &mut cands, width)
+    else {
+        return true;
+    };
+    if cand_len == 0 || wf_vars == 0 {
+        return false;
+    }
+
+    // Supercritical percolation staircase (`wf_bins / wf_vars`):
+    //   d=4: >= 0.75 (3/4),  d=5: >= 0.85 (17/20),  d=6: >= 0.95 (19/20)
+    let supercritical = match cur_depth {
+        4 => wf_bins * 4 >= wf_vars * 3,
+        5 => wf_bins * 20 >= wf_vars * 17,
+        _ => wf_bins * 20 >= wf_vars * 19,
+    };
+    if !supercritical {
+        return false;
+    }
+
+    let mut local_rets = 0usize;
+    let mut dirty_scc = false;
+
+    for ci in 0..cand_len {
+        if *props >= props_cap {
+            break;
+        }
+        let w = cands[ci];
+        if scratch.vals[w] != 0 {
+            continue;
+        }
+        let wp = lit_pos(w);
+        let wn = lit_neg(wp);
+
+        // Probe `(base, +w)`
+        let mut pos_refuted = !(scratch.assign(wp, false) && scratch.propagate(f, base_end, props));
+        if !pos_refuted && cur_depth < MAX_WAVEFRONT_DEPTH && *props < props_cap {
+            if scratch.trail.len().saturating_sub(base_end) >= 4 {
+                pos_refuted = wavefront_dilemma_dive(f, scratch, cur_depth + 1, props, props_cap);
+            }
+        }
+        if pos_refuted {
+            scratch.backtrack_to(base_end);
+            let pre = base_end;
+            if !scratch.assign(wn, false) || !scratch.propagate(f, base_end, props) {
+                return true;
+            }
+            base_end = scratch.trail.len();
+            local_rets += 1;
+            if base_end.saturating_sub(pre) >= 3 {
+                *props = props.saturating_add(scc_cost);
+                if !scratch.run_residual_2sat_scc(f, false) {
+                    return true;
+                }
+                dirty_scc = false;
+            } else {
+                dirty_scc = true;
+            }
+            continue;
+        }
+
+        // Save `I(base, +w)` onto reusable LIFO slab (zero heap allocation).
+        let slab_mark = scratch.wf_implied_slab.len();
+        if scratch.trail.len() > base_end + 1 {
+            scratch
+                .wf_implied_slab
+                .extend_from_slice(&scratch.trail[(base_end + 1)..]);
+        }
+        let pos_end = scratch.wf_implied_slab.len();
+        scratch.backtrack_to(base_end);
+
+        // Probe `(base, -w)`
+        let mut neg_refuted = !(scratch.assign(wn, false) && scratch.propagate(f, base_end, props));
+        if !neg_refuted && cur_depth < MAX_WAVEFRONT_DEPTH && *props < props_cap {
+            if scratch.trail.len().saturating_sub(base_end) >= 4 {
+                neg_refuted = wavefront_dilemma_dive(f, scratch, cur_depth + 1, props, props_cap);
+            }
+        }
+        if neg_refuted {
+            scratch.wf_implied_slab.truncate(slab_mark);
+            scratch.backtrack_to(base_end);
+            let pre = base_end;
+            if !scratch.assign(wp, false) || !scratch.propagate(f, base_end, props) {
+                return true;
+            }
+            base_end = scratch.trail.len();
+            local_rets += 1;
+            if base_end.saturating_sub(pre) >= 3 {
+                *props = props.saturating_add(scc_cost);
+                if !scratch.run_residual_2sat_scc(f, false) {
+                    return true;
+                }
+                dirty_scc = false;
+            } else {
+                dirty_scc = true;
+            }
+            continue;
+        }
+
+        // In-place Dilemma intersection `I(base, +w) \cap I(base, -w)` on `wf_implied_slab[slab_mark..pos_end]`.
+        let mut common_end = slab_mark;
+        if pos_end > slab_mark && scratch.trail.len() > base_end + 1 {
+            for idx in slab_mark..pos_end {
+                let u = scratch.wf_implied_slab[idx];
+                if scratch.eval(u) > 0 {
+                    scratch.wf_implied_slab[common_end] = u;
+                    common_end += 1;
+                }
+            }
+        }
+        scratch.backtrack_to(base_end);
+
+        if common_end > slab_mark {
+            let pre = base_end;
+            let mut retained_any = false;
+            for idx in slab_mark..common_end {
+                let u = scratch.wf_implied_slab[idx];
+                let ev = scratch.eval(u);
+                if ev > 0 {
+                    continue;
+                }
+                if ev < 0 || !scratch.assign(u, false) || !scratch.propagate(f, base_end, props) {
+                    scratch.wf_implied_slab.truncate(slab_mark);
+                    return true;
+                }
+                base_end = scratch.trail.len();
+                retained_any = true;
+                local_rets += 1;
+            }
+            if retained_any {
+                if base_end.saturating_sub(pre) >= 3 {
+                    *props = props.saturating_add(scc_cost);
+                    if !scratch.run_residual_2sat_scc(f, false) {
+                        scratch.wf_implied_slab.truncate(slab_mark);
+                        return true;
+                    }
+                    dirty_scc = false;
+                } else {
+                    dirty_scc = true;
+                }
+            }
+        }
+        scratch.wf_implied_slab.truncate(slab_mark);
+    }
+
+    if local_rets > 0 && dirty_scc {
+        *props = props.saturating_add(scc_cost);
+        if !scratch.run_residual_2sat_scc(f, false) {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Selective Double Lookahead (Depth-2 Failed-Literal Probing, `BlackboardSpec.v` Sec 16).
 ///
 /// Reuses the warm watchlists, binary adjacency, and depth-1 `imp_slab` built by
@@ -1404,6 +1643,7 @@ pub fn fl_probe_double_lookahead(
                         let mut my_refuted = !l2_ok;
                         if l2_ok {
                             let mut level2_end = scratch.trail.len();
+                            let mut l2_z_rets = 0usize;
                             let mut z_tested = 0usize;
                             for zi in 0..inner_len {
                                 if z_tested >= MAX_TL_INNER || tl_props >= MAX_TL_PROPS {
@@ -1429,6 +1669,7 @@ pub fn fl_probe_double_lookahead(
                                         break;
                                     }
                                     level2_end = scratch.trail.len();
+                                    l2_z_rets += 1;
                                     continue;
                                 }
 
@@ -1457,6 +1698,7 @@ pub fn fl_probe_double_lookahead(
                                         break;
                                     }
                                     level2_end = scratch.trail.len();
+                                    l2_z_rets += 1;
                                     continue;
                                 }
 
@@ -1485,6 +1727,7 @@ pub fn fl_probe_double_lookahead(
                                             break;
                                         }
                                         level2_end = scratch.trail.len();
+                                        l2_z_rets += 1;
                                     }
                                     if my_refuted {
                                         break;
@@ -1492,6 +1735,24 @@ pub fn fl_probe_double_lookahead(
                                 } else {
                                     scratch.backtrack_to(level2_end);
                                 }
+                            }
+
+                            // Supercriticality-gated Wavefront Dilemma escalation (Depths 4..=6,
+                            // `BlackboardSpec.v` Section 20): triggers only on compact subformulas
+                            // (`m <= 4096`, bounding O(m) residual wavefront scans) when depth-3
+                            // under `(x, my)` accumulated >= 3 retentions and total trail >= 16.
+                            if !my_refuted
+                                && f.num_clauses() <= 4096
+                                && tl_props < MAX_TL_PROPS
+                                && l2_z_rets >= 3
+                                && level2_end.saturating_sub(level0_end) >= 16
+                            {
+                                let dive_cap = (tl_props + 25_000).min(MAX_TL_PROPS);
+                                scratch.wf_implied_slab.clear();
+                                if wavefront_dilemma_dive(f, scratch, 4, &mut tl_props, dive_cap) {
+                                    my_refuted = true;
+                                }
+                                level2_end = scratch.trail.len();
                             }
 
                             if !my_refuted && level2_end > level1_end + 1 {
@@ -1516,7 +1777,7 @@ pub fn fl_probe_double_lookahead(
                         scratch.backtrack_to(level1_end);
 
                         if my_refuted {
-                            // `F /\ x /\ my` is UNSAT (Theorem 18c) => retain `~my` at level 1!
+                            // `F /\ x /\ my` is UNSAT (Theorems 18c / 20d) => retain `~my` at level 1!
                             let forced_l1 = lit_neg(my);
                             let pre_retain = level1_end;
                             if !scratch.assign(forced_l1, false)

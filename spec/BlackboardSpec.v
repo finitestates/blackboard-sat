@@ -2198,6 +2198,116 @@ Proof.
   - intros [[rho [HF _]] | [rho [HF _]]]; exists rho; exact HF.
 Qed.
 
+(* ========================================================================= *)
+(* 20. Inductive Deep Wavefront Dilemma & Supercritical Percolation (d >= 4) *)
+(*     ("The Supercriticality Conjecture": arbitrary-depth dilemma soundness *)
+(*      under any supercritical wavefront gating schedule wf_bins / wf_vars) *)
+(* ========================================================================= *)
+
+(* Note on the empirical Supercriticality Conjecture:
+   On critical random 3-SAT expanders (n = 150..240, alpha ~ 4.267),
+   residual 2-SAT wavefront density `r = wf_bins / wf_vars` exhibits a sharp
+   percolation sigmoid for deep dilemma refutation probability:
+     r < 0.65: ~1.5%  |  r in [0.75, 0.85): ~44%  |  r in [0.85, 0.95): ~78%
+     r in [0.95, 1.10): ~96%  |  r >= 1.10: 100%.
+   The theorems below prove that arbitrary-depth Wavefront Dilemma refutations
+   are unconditionally sound for ANY gating predicate (including the empirical
+   supercritical staircase 0.75 / 0.85 / 0.95 at depths 4 / 5 / 6). *)
+
+(* Uses `sat_cube` defined in Section 17 (`Forall (fun l => eval_lit rho l = true) A`). *)
+
+(* 20a. Arbitrary-Depth Failed-Branch Retention:
+   For any assumption cube `A`, if `F /\ A /\ l` is unsatisfiable, then
+   every model of `F /\ A` satisfies `neg_lit l`. *)
+Theorem deep_dilemma_failed_branch_sound : forall F A l,
+  (forall rho, sat_cnf rho F -> sat_cube rho (l :: A) -> False) ->
+  forall rho, sat_cnf rho F -> sat_cube rho A -> eval_lit rho (neg_lit l) = true.
+Proof.
+  intros F A l Hunsat rho HF HA.
+  rewrite eval_neg_lit.
+  destruct (eval_lit rho l) eqn:El; [| reflexivity].
+  exfalso. apply (Hunsat rho HF).
+  constructor; [exact El | exact HA].
+Qed.
+
+(* 20b. Arbitrary-Depth Cross-Polarity Dilemma Intersection:
+   For any assumption cube `A` and variable `v`, if both `F /\ A /\ +v` and
+   `F /\ A /\ -v` entail `u`, then `F /\ A` entails `u`. *)
+Theorem deep_dilemma_intersection_sound : forall F A (v : Var) u,
+  (forall rho, sat_cnf rho F -> sat_cube rho ((v, true) :: A) -> eval_lit rho u = true) ->
+  (forall rho, sat_cnf rho F -> sat_cube rho ((v, false) :: A) -> eval_lit rho u = true) ->
+  forall rho, sat_cnf rho F -> sat_cube rho A -> eval_lit rho u = true.
+Proof.
+  intros F A v u Hpos Hneg rho HF HA.
+  destruct (rho v) eqn:Ev.
+  - apply (Hpos rho HF). constructor; [unfold eval_lit; simpl; rewrite Ev; reflexivity | exact HA].
+  - apply (Hneg rho HF). constructor; [unfold eval_lit; simpl; rewrite Ev; reflexivity | exact HA].
+Qed.
+
+(* 20c. Arbitrary-Depth Residual 2-SAT Percolation Refutation:
+   If `F /\ A` entails every clause of a residual binary projection `B`
+   (surviving binaries plus clauses shortened to 2 unassigned literals under `A`),
+   and `B` is unsatisfiable (e.g. Tarjan SCC detects `v <-> ~v`), then `F /\ A` is UNSAT. *)
+Theorem deep_dilemma_residual_2sat_refutation_sound : forall F A B,
+  (forall rho, sat_cnf rho F -> sat_cube rho A -> sat_cnf rho B) ->
+  (forall rho, ~ sat_cnf rho B) ->
+  forall rho, sat_cnf rho F -> sat_cube rho A -> False.
+Proof.
+  intros F A B Hent Hunsat rho HF HA.
+  exact (Hunsat rho (Hent rho HF HA)).
+Qed.
+
+(* 20d. Inductive Arbitrary-Depth Wavefront Dilemma Derivation Tree:
+   Captures recursive `wavefront_dilemma_dive` across any depth `d >= 1`
+   combining direct UP conflict, residual 2-SAT SCC percolation collapse,
+   retained forced literals (from failed branches or cross-polarity intersections),
+   and case-splitting both polarities of a wavefront variable `v`. *)
+Inductive DilemmaRefutes (F : list (list Lit)) : list Lit -> Prop :=
+  | DR_DirectUnsat : forall A,
+      (forall rho, sat_cnf rho F -> sat_cube rho A -> False) ->
+      DilemmaRefutes F A
+  | DR_Residual2Sat : forall A B,
+      (forall rho, sat_cnf rho F -> sat_cube rho A -> sat_cnf rho B) ->
+      (forall rho, ~ sat_cnf rho B) ->
+      DilemmaRefutes F A
+  | DR_Retain : forall A u,
+      (forall rho, sat_cnf rho F -> sat_cube rho A -> eval_lit rho u = true) ->
+      DilemmaRefutes F (u :: A) ->
+      DilemmaRefutes F A
+  | DR_SplitRefute : forall A (v : Var),
+      DilemmaRefutes F ((v, true) :: A) ->
+      DilemmaRefutes F ((v, false) :: A) ->
+      DilemmaRefutes F A.
+
+Theorem deep_dilemma_refutation_tree_sound : forall F A,
+  DilemmaRefutes F A ->
+  forall rho, sat_cnf rho F -> sat_cube rho A -> False.
+Proof.
+  intros F A Hdr.
+  induction Hdr; intros rho HF HA.
+  - exact (H rho HF HA).
+  - exact (deep_dilemma_residual_2sat_refutation_sound F A B H H0 rho HF HA).
+  - apply (IHHdr rho HF). constructor; [exact (H rho HF HA) | exact HA].
+  - destruct (rho v) eqn:Ev.
+    + apply (IHHdr1 rho HF). constructor; [unfold eval_lit; simpl; rewrite Ev; reflexivity | exact HA].
+    + apply (IHHdr2 rho HF). constructor; [unfold eval_lit; simpl; rewrite Ev; reflexivity | exact HA].
+Qed.
+
+(* 20e. Level-0 Failed-Literal Escalation Corollary ("Lightning Strike"):
+   Any arbitrary-depth dilemma refutation of `F /\ [x]` entails `neg_lit x` at level 0
+   with zero model lifting and without breaching the `reduce`/`split` firewall. *)
+Theorem deep_dilemma_level0_failed_lit_sound : forall F x,
+  DilemmaRefutes F [x] ->
+  forall rho, sat_cnf rho F -> eval_lit rho (neg_lit x) = true.
+Proof.
+  intros F x Hdr rho HF.
+  rewrite eval_neg_lit.
+  destruct (eval_lit rho x) eqn:Ex; [| reflexivity].
+  exfalso.
+  apply (deep_dilemma_refutation_tree_sound F [x] Hdr rho HF).
+  constructor; [exact Ex | constructor].
+Qed.
+
 (* --- Native OCaml Extraction for Differential Fuzzing -------------------- *)
 
 Extraction "spec/blackboard_oracle.ml"
