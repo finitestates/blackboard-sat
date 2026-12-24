@@ -412,8 +412,7 @@ fn test_rfs_and_bit_leaf_differential_fuzz() {
         for leaf_limit in [0usize, 7, 10] {
             let cfg = RfsConfig {
                 leaf_limit,
-                max_chalk_width: 4,
-                ..RfsConfig::default()
+                    ..RfsConfig::default()
             };
             let (out, _rfs_stats, _rstats) = solve_rfs(&f, cfg);
             match out {
@@ -570,7 +569,6 @@ fn test_gate_aware_bve_differential_fuzz() {
         let expected_sat = brute_force_sat(&f);
         let cfg = RfsConfig {
             leaf_limit: 0,
-            max_chalk_width: 4,
             ..RfsConfig::default()
         };
         let (out, _rfs_stats, rstats) = solve_rfs(&f, cfg);
@@ -715,7 +713,6 @@ fn test_amk_totalizer_bin_peel_and_xor_parity_gap() {
         &f_sat,
         blackboard_sat::rfs::RfsConfig {
             leaf_limit: 0,
-            max_chalk_width: 4,
             ..blackboard_sat::rfs::RfsConfig::default()
         },
     );
@@ -1719,8 +1716,7 @@ fn test_custom_ladder_spec_and_soundness() {
             let split_rule = split_rules[(case + li) % split_rules.len()];
             let cfg = RfsConfig {
                 leaf_limit: 0,
-                max_chalk_width: 4,
-                trace_depth: None,
+                    trace_depth: None,
                 ladder: Some(ladder),
                 split_rule,
             };
@@ -1900,5 +1896,178 @@ fn test_bit_leaf_3tier_swar_up_to_22_vars() {
 
     assert!(sat_seen > 0 && unsat_seen > 0, "Expected both SAT and UNSAT cases");
 }
+
+#[test]
+fn test_articulation_scratch_cut_balance() {
+    use blackboard_sat::lit::ArticulationScratch;
+
+    // 1. Two 5-var blocks {1,2,3,4,5} and {1,6,7,8,9} sharing DFS-root cut-vertex 1.
+    let cls_root = vec![
+        vec![1, 2, 3],
+        vec![2, 3, 4],
+        vec![3, 4, 5],
+        vec![4, 5, 1],
+        vec![1, 6, 7],
+        vec![6, 7, 8],
+        vec![7, 8, 9],
+        vec![8, 9, 1],
+    ];
+    let f_root = Formula::parse_dimacs(&make_dimacs(9, &cls_root)).unwrap();
+    let mut art = ArticulationScratch::new(16);
+    let ms = art.compute_cut_balance(&f_root);
+    assert_eq!(ms[1], 4, "DFS root cut-vertex 1 must have min_side=4, got {:?}", ms);
+    for v in 2..=9 {
+        assert_eq!(ms[v], 0, "Non-cut var {v} must have min_side=0, got {:?}", ms);
+    }
+
+    // 2. Same topology with internal (non-root) cut-vertex 5: {1,2,3,4,5} and {5,6,7,8,9}.
+    let cls_int = vec![
+        vec![1, 2, 3],
+        vec![2, 3, 4],
+        vec![3, 4, 5],
+        vec![4, 5, 1],
+        vec![5, 6, 7],
+        vec![6, 7, 8],
+        vec![7, 8, 9],
+        vec![8, 9, 5],
+    ];
+    let f_int = Formula::parse_dimacs(&make_dimacs(9, &cls_int)).unwrap();
+    let ms_int = art.compute_cut_balance(&f_int);
+    assert_eq!(ms_int[5], 4, "Internal cut-vertex 5 must have min_side=4, got {:?}", ms_int);
+    for v in 1..=9 {
+        if v != 5 {
+            assert_eq!(ms_int[v], 0, "Non-cut var {v} must have min_side=0, got {:?}", ms_int);
+        }
+    }
+
+    // 3. Add a cross-edge between {2} and {7} -> 2-connected, zero cut-vertices!
+    let mut cls_2conn = cls_int.clone();
+    cls_2conn.push(vec![2, 7]);
+    let f_2conn = Formula::parse_dimacs(&make_dimacs(9, &cls_2conn)).unwrap();
+    let ms_2conn = art.compute_cut_balance(&f_2conn);
+    for v in 1..=9 {
+        assert_eq!(ms_2conn[v], 0, "2-connected graph must have no cut-vertices, got {:?}", ms_2conn);
+    }
+
+    // 4. Three 4-var petals sharing cut-vertex 5: comp_total = 10, each petal has 3 other vars,
+    //    so max remaining component is 3 and min_side[5] = (10 - 1) - 3 = 6!
+    let cls_3petal = vec![
+        vec![5, 1, 2],
+        vec![1, 2, 3],
+        vec![2, 3, 5],
+        vec![5, 4, 6],
+        vec![4, 6, 7],
+        vec![6, 7, 5],
+        vec![5, 8, 9],
+        vec![8, 9, 10],
+        vec![9, 10, 5],
+    ];
+    let f_3petal = Formula::parse_dimacs(&make_dimacs(10, &cls_3petal)).unwrap();
+    let ms_3petal = art.compute_cut_balance(&f_3petal);
+    assert_eq!(ms_3petal[5], 6, "3-petal cut-vertex 5 must have min_side=6, got {:?}", ms_3petal);
+}
+
+#[test]
+fn test_coupled_bridge_bve_protection_and_cut_split() {
+    use blackboard_sat::rfs::{solve_rfs, RfsConfig, SplitRule};
+
+    // Build two independent 35-variable random 3-SAT blocks (A: vars 1..=35, B: vars 36..=70)
+    // glued ONLY by a single bridge variable `v_cut = 71` with 2 pos clauses in A and 2 neg clauses in B.
+    // Without BVE cut-vertex protection, BVE resolves v_cut away into 4 four-clauses stitching A & B.
+    // With BVE protection + articulation-vertex split, BigMs splits on v_cut at depth 0 and immediately
+    // triggers Step 4 AND-factoring (`comp_splits >= 1`)!
+    let mut seed: u64 = 0xC0B1_D6E1_1234_5678u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let n_half = 35usize;
+    let m_half = 148usize; // ~4.23 ratio (survives root reduction, non-trivial core)
+    let v_cut = (2 * n_half + 1) as i32;
+    let mut cls: Vec<Vec<i32>> = Vec::with_capacity(2 * m_half + 4);
+
+    // Block A (1..=35): planted SAT so it doesn't trivially refute at root.
+    let mut planted = vec![false; n_half + 1];
+    for v in 1..=n_half {
+        planted[v] = (next_u64() & 1) == 1;
+    }
+    for _ in 0..m_half {
+        let mut cl = Vec::with_capacity(3);
+        while cl.len() < 3 {
+            let v = 1 + (next_u64() as usize % n_half);
+            if !cl.iter().any(|&x: &i32| x.unsigned_abs() as usize == v) {
+                let sign = (next_u64() & 1) == 1;
+                cl.push(if sign { v as i32 } else { -(v as i32) });
+            }
+        }
+        // Ensure satisfied by planted assignment
+        let sat = cl.iter().any(|&l| (l > 0) == planted[l.unsigned_abs() as usize]);
+        if !sat {
+            cl[0] = -cl[0];
+        }
+        cls.push(cl);
+    }
+
+    // Block B (36..=70): planted SAT as well (testing full model reconstruction across cut + factor!)
+    let mut planted_b = vec![false; n_half + 1];
+    for v in 1..=n_half {
+        planted_b[v] = (next_u64() & 1) == 1;
+    }
+    for _ in 0..m_half {
+        let mut cl = Vec::with_capacity(3);
+        while cl.len() < 3 {
+            let v = 1 + (next_u64() as usize % n_half);
+            let gv = (n_half + v) as i32;
+            if !cl.iter().any(|&x: &i32| x.abs() == gv) {
+                let sign = (next_u64() & 1) == 1;
+                cl.push(if sign { gv } else { -gv });
+            }
+        }
+        let sat = cl
+            .iter()
+            .any(|&l| (l > 0) == planted_b[(l.unsigned_abs() as usize) - n_half]);
+        if !sat {
+            cl[0] = -cl[0];
+        }
+        cls.push(cl);
+    }
+
+    // Bridge clauses on `v_cut`: 2 pos into A, 2 neg into B (balanced, non-blocked, non-binary-sub!).
+    // All 4 satisfied if `v_cut` matches or via planted literals; keep `v_cut` non-forced either way.
+    cls.push(vec![v_cut, 1, 2]);
+    cls.push(vec![v_cut, -3, 4]);
+    cls.push(vec![-v_cut, (n_half + 1) as i32, (n_half + 2) as i32]);
+    cls.push(vec![-v_cut, -((n_half + 3) as i32), (n_half + 4) as i32]);
+
+    let f = Formula::parse_dimacs(&make_dimacs(v_cut as usize, &cls)).unwrap();
+    let (out, stats, _) = solve_rfs(
+        &f,
+        RfsConfig {
+            leaf_limit: 14,
+            split_rule: SplitRule::BigMs,
+            ..RfsConfig::default()
+        },
+    );
+    match out {
+        SolveOutcome::Sat(model) => {
+            assert!(f.verify_model(&model), "Model failed verification on coupled bridge!");
+        }
+        _ => panic!("Planted coupled-bridge formula must be SAT!"),
+    }
+    assert!(
+        stats.cut_splits >= 1,
+        "Expected BigMs to fire cut-vertex split on bridge variable, stats={}",
+        stats.format_summary()
+    );
+    assert!(
+        stats.comp_splits >= 1,
+        "Expected Step 4 AND-factoring after cut-vertex split, stats={}",
+        stats.format_summary()
+    );
+}
+
 
 

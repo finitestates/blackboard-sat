@@ -5,7 +5,7 @@ use crate::amk::extract_amk_counters;
 use crate::autarky::{polarity_autarky_elim, AutarkyScratch};
 use crate::blackboard::{GlobalBlackboard, PublishRes};
 use crate::gates::{detect_gate, gate_structural_hash};
-use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, pack_bin, Formula, Lit, XorCut};
+use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, pack_bin, ArticulationScratch, Formula, Lit, XorCut};
 use crate::oneway_bin::{oneway_big_failed_literals, oneway_binary_implication_reduce, OnewayBinScratch};
 use crate::prop::amo::WatchedAmo;
 use crate::prop::binary::BinaryGraph;
@@ -158,7 +158,6 @@ pub struct ReduceStats {
     pub t3_gate_equivs: usize,
     pub t3_bve_vars: usize,
     pub t3_gate_bve_vars: usize,
-    pub t3_bve_slack_spent: usize,
     pub t3_bce_clauses: usize,
 
     // Tier 3b: Local Resolution & Probing (SSR / Binary Hyper-Subsumption / Probe HBR)
@@ -275,6 +274,7 @@ pub struct ReduceScratch {
     subsumption: SubsumptionScratch,
     vivify: VivifyScratch,
     fl_probe: FlProbeScratch,
+    art: ArticulationScratch,
 }
 
 impl ReduceScratch {
@@ -302,6 +302,7 @@ impl ReduceScratch {
             subsumption: SubsumptionScratch::new(),
             vivify: VivifyScratch::new(max_vars),
             fl_probe: FlProbeScratch::new(max_vars),
+            art: ArticulationScratch::new(max_vars),
         }
     }
 
@@ -550,11 +551,6 @@ pub struct ReduceConfig {
     pub enable_bce: bool,
     pub enable_horn: bool,
     pub max_rounds: usize,
-    /// Conservation-of-mass literal ceiling (`L_0`). If `> cur.input_lits()` and `max_chalk_width > 0`,
-    /// BVE may spend chiseled slack (`lit_ceiling - cur.input_lits()`) on resolvents of width `<= max_chalk_width`.
-    pub lit_ceiling: usize,
-    /// Maximum width of slack-funded ("chalked") intermediate resolvents (0 disables slack spending).
-    pub max_chalk_width: usize,
     /// Execution order (and subset) of reduction passes (`PassId::T0` always pinned at index 0).
     pub ladder: LadderSpec,
     /// Optional early-exit active-variable threshold checked right after Tier 0 settles
@@ -581,8 +577,6 @@ impl ReduceConfig {
             enable_bce: true,
             enable_horn: true,
             max_rounds: 128,
-            lit_ceiling: 0,
-            max_chalk_width: 0,
             ladder: LadderSpec::default_ladder(),
             leaf_bailout: 0,
         }
@@ -593,8 +587,6 @@ impl ReduceConfig {
         has_amo: bool,
         enable_horn: bool,
         enable_bve: bool,
-        lit_ceiling: usize,
-        max_chalk_width: usize,
     ) -> Self {
         Self {
             enable_oneway_bin: true,
@@ -613,8 +605,6 @@ impl ReduceConfig {
             enable_bce: false,
             enable_horn,
             max_rounds: 16,
-            lit_ceiling,
-            max_chalk_width,
             ladder: LadderSpec::default_ladder(),
             leaf_bailout: 0,
         }
@@ -1213,24 +1203,10 @@ fn pass_tier3_bve(ctx: &mut ReduceCtx<'_>) -> RuleStep {
     if !ctx.cfg.enable_bve {
         return RuleStep::NoChange;
     }
-    let mut slack_lits = if ctx.cfg.max_chalk_width > 0 {
-        ctx.cfg.lit_ceiling.saturating_sub(ctx.cur.input_lits())
-    } else {
-        0
-    };
-    let slack_before = slack_lits;
-    match mass_bounded_var_elim(
-        &ctx.cur,
-        ctx.bb,
-        &mut ctx.undo,
-        ctx.scratch,
-        &mut slack_lits,
-        ctx.cfg.max_chalk_width,
-    ) {
+    match mass_bounded_var_elim(&ctx.cur, ctx.bb, &mut ctx.undo, ctx.scratch) {
         Ok(Some((next_f, bve_cnt, gate_bve_cnt))) => {
             ctx.stats.t3_bve_vars += bve_cnt;
             ctx.stats.t3_gate_bve_vars += gate_bve_cnt;
-            ctx.stats.t3_bve_slack_spent += slack_before.saturating_sub(slack_lits);
             ctx.cur = next_f;
             ctx.scratch.fl_probe.clear_cache();
             if ctx.cur.num_clauses() == 0 && ctx.cur.unit_lits.is_empty() {
@@ -1531,16 +1507,19 @@ fn pure_literal_elim(
 }
 
 /// Strictly Mass-Non-Increasing Bounded Variable Elimination (BVE / exact Davis-Putnam):
-/// Eliminates a variable `v` (with `1 <= pos_deg <= 6 && 1 <= neg_deg <= 6`) ONLY when the
-/// non-tautological resolvents satisfy BOTH `new_lits <= old_lits` AND `new_clauses <= old_clauses`.
-/// Zero literal-mass blowup, strictly O(L) memory, with exact witness lifting on `UndoStack`.
+/// Strictly mass-non-increasing functional variable elimination (BVE):
+/// Eliminates `v` ONLY when it has an exact functional/substitution witness:
+/// 1. Binary-side substitution (`is_bin_sub`): one polarity occurs in a single binary clause
+///    `(v \/ a)` or `(~v \/ a)` (zero clause-width widening, preserves 1-separators).
+/// 2. Functional gate definition (`detect_gate`: `AND/OR/XOR2/ITE`) with restricted resolution
+///    `(def_pos x ext_neg) U (ext_pos x def_neg)`, protected lazily against eliminating cut-vertices.
+/// Always enforces strict `new_lits <= old_lits && new_clauses <= old_clauses` (zero blowup,
+/// strictly O(L) memory, exact witness lifting on `UndoStack`).
 fn mass_bounded_var_elim(
     f: &Formula,
     bb: &GlobalBlackboard,
     undo: &mut UndoStack,
     scratch: &mut ReduceScratch,
-    slack_budget: &mut usize,
-    max_chalk_width: usize,
 ) -> Result<Option<(Formula, usize, usize)>, ()> {
     let n = f.num_vars;
     let m = f.num_clauses();
@@ -1569,6 +1548,8 @@ fn mass_bounded_var_elim(
     }
     scratch.deleted[..m].fill(false);
     scratch.touched_var[..=n].fill(false);
+    let check_cuts = n >= 8;
+    let mut cuts_computed = false;
     let mut new_clauses: Vec<Vec<Lit>> = Vec::new();
     let mut elim_cnt = 0usize;
     let mut gate_elim_cnt = 0usize;
@@ -1592,24 +1573,35 @@ fn mass_bounded_var_elim(
         if scratch.pos_live.is_empty() || scratch.neg_live.is_empty() {
             continue;
         }
-        // Unbounded-degree binary-side BVE: when one polarity occurs in a single binary clause
-        // `(v \/ a)` or `(~v \/ a)`, eliminating `v` substitutes `a` into every opposite clause,
-        // strictly decreasing both clause count and literal count for ANY opposite degree!
+        // 1. Unbounded-degree binary-side substitution: when one polarity occurs in a single binary
+        //    clause `(v \/ a)` or `(~v \/ a)`, eliminating `v` substitutes `a` into every opposite
+        //    clause, strictly decreasing both clause count and literal count without widening!
         let is_bin_sub = (scratch.pos_live.len() == 1 && f.clause(scratch.pos_live[0]).len() == 2)
             || (scratch.neg_live.len() == 1 && f.clause(scratch.neg_live[0]).len() == 2);
         if !is_bin_sub && (scratch.pos_live.len() > 16 || scratch.neg_live.len() > 16) {
             continue;
         }
 
-        // Check for a functional gate definition (AND/OR/XOR2/ITE).
-        // When present, restricted resolution skips BOTH (def_pos x def_neg) AND (ext_pos x ext_neg)!
+        // 2. Functional gate definition (`AND/OR/XOR2/ITE`). Blind non-gate cross-product BVE is
+        //    intentionally excluded because 3+3 -> 4+ clause widening degrades UP/BIG percolation.
         let gate = if is_bin_sub {
             None
         } else {
             detect_gate(v, f, &scratch.pos_live, &scratch.neg_live)
         };
-        if !is_bin_sub && gate.is_none() && (scratch.pos_live.len() > 6 || scratch.neg_live.len() > 6) {
+        if !is_bin_sub && gate.is_none() {
             continue;
+        }
+        // Lazily protect nontrivial articulation cut-vertices from gate elimination (binary
+        // substitution already preserves 1-separators by contracting the bridge edge onto `a`).
+        if check_cuts && !is_bin_sub {
+            if !cuts_computed {
+                scratch.art.compute_cut_balance(f);
+                cuts_computed = true;
+            }
+            if scratch.art.min_side(v) >= 3 {
+                continue;
+            }
         }
 
         let old_clauses = scratch.pos_live.len() + scratch.neg_live.len();
@@ -1646,12 +1638,7 @@ fn mass_bounded_var_elim(
                 return Err(()); // Exact UNSAT via resolution!
             }
             new_lits += res_buf.len();
-            let strict_ok = new_lits <= old_lits && resolvents.len() + 1 <= old_clauses;
-            let chalk_ok = max_chalk_width > 0
-                && res_buf.len() <= max_chalk_width
-                && new_lits <= old_lits + *slack_budget
-                && resolvents.len() + 1 <= old_clauses + 2;
-            if !strict_ok && !chalk_ok {
+            if new_lits > old_lits || resolvents.len() + 1 > old_clauses {
                 return Ok(false);
             }
             resolvents.push(res_buf.clone());
@@ -1685,7 +1672,7 @@ fn mass_bounded_var_elim(
                 }
             }
         } else {
-            // Standard full BVE resolution: pos_live x neg_live.
+            // Binary-side substitution: pos_live x neg_live (one side is a single binary clause).
             'outer: for pi in 0..scratch.pos_live.len() {
                 let pc = scratch.pos_live[pi];
                 for ni in 0..scratch.neg_live.len() {
@@ -1700,16 +1687,6 @@ fn mass_bounded_var_elim(
 
         if exceeded {
             continue;
-        }
-        // Conservation-of-mass accounting: credit freed literals or debit spent slack.
-        if new_lits > old_lits {
-            let extra = new_lits - old_lits;
-            if extra > *slack_budget {
-                continue;
-            }
-            *slack_budget -= extra;
-        } else {
-            *slack_budget = slack_budget.saturating_add(old_lits - new_lits);
         }
 
         // Commit elimination of `v`: mark all neighboring vars touched so batch stays independent.

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::blackboard::GlobalBlackboard;
-use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, Formula, Lit};
+use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, ArticulationScratch, Formula, Lit};
 use crate::parallel::split_connected_components;
 use crate::reduce::{
     reduce_with_config_scratch, LadderSpec, ReduceConfig, ReduceOutcome, ReduceScratch,
@@ -80,8 +80,6 @@ impl SplitRule {
 pub struct RfsConfig {
     /// Active-variable threshold for the bit-parallel truth-table leaf solver (0 disables, max 22).
     pub leaf_limit: usize,
-    /// Max width of slack-funded ('chalked') BVE resolvents (0 disables slack spending).
-    pub max_chalk_width: usize,
     /// Optional trace depth limit (`Some(d)` prints 1-line node traces for `depth <= d`).
     pub trace_depth: Option<usize>,
     /// Optional custom reduction ladder ordering (`None` uses `LadderSpec::default_ladder()`).
@@ -94,7 +92,6 @@ impl Default for RfsConfig {
     fn default() -> Self {
         Self {
             leaf_limit: 12,
-            max_chalk_width: 0,
             trace_depth: None,
             ladder: None,
             split_rule: SplitRule::default(),
@@ -114,7 +111,7 @@ pub struct RfsStats {
     pub nodes: u64,
     pub splits: u64,
     pub clause_splits: u64,
-    pub chalk_slack_spent: u64,
+    pub cut_splits: u64,
     pub comp_splits: u64,
     pub leaf_calls: u64,
     pub leaf_sat: u64,
@@ -127,11 +124,11 @@ pub struct RfsStats {
 impl RfsStats {
     pub fn format_summary(&self) -> String {
         format!(
-            "nodes={} splits={} (ms_cl:{}) chalk={} comp_splits={} leaf=(calls:{},sat:{},unsat:{}) max_depth={} space_closed={:.6}",
+            "nodes={} splits={} (ms_cl:{},cut:{}) comp_splits={} leaf=(calls:{},sat:{},unsat:{}) max_depth={} space_closed={:.6}",
             self.nodes,
             self.splits,
             self.clause_splits,
-            self.chalk_slack_spent,
+            self.cut_splits,
             self.comp_splits,
             self.leaf_calls,
             self.leaf_sat,
@@ -151,6 +148,7 @@ struct SplitScratch {
     vis: Vec<u32>,
     vis_ep: u32,
     bfs_q: Vec<Lit>,
+    art: ArticulationScratch,
 }
 
 impl SplitScratch {
@@ -163,6 +161,7 @@ impl SplitScratch {
             vis: vec![0u32; num_lits],
             vis_ep: 0,
             bfs_q: Vec::with_capacity(64),
+            art: ArticulationScratch::new(max_vars),
         }
     }
 
@@ -994,12 +993,14 @@ fn lift_model(
 }
 
 struct SplitPlan {
-    /// Length `k` of the shortest active clause split by Monien-Speckenmeyer.
+    /// Length `k` of the shortest active clause split by Monien-Speckenmeyer (or 1 for cut-vertex split).
     clause_len: usize,
     /// Disjoint branch cubes + their exact probability mass fraction (sum <= 1.0).
     branches: Vec<(Vec<Lit>, f64)>,
     /// Immediately refuted probability mass (`2^{-k}` all-false branch of a k-clause split).
     pruned_mass: f64,
+    /// True if emitted by articulation-vertex (cut-vertex) separator priority.
+    is_cut_split: bool,
 }
 
 /// Emits the exact Monien-Speckenmeyer disjoint cube partition (`BlackboardSpec.v` Sec 17a-17b):
@@ -1022,6 +1023,7 @@ fn emit_ms_plan(lits: &[Lit]) -> SplitPlan {
         clause_len: k,
         branches,
         pruned_mass,
+        is_cut_split: false,
     }
 }
 
@@ -1198,6 +1200,44 @@ fn pick_split_big_ms(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
         return None;
     }
 
+    // Articulation-vertex (1-separator) priority strictly behind the firewall:
+    // If removing a single variable `v` fractures the primal incidence graph into >= 2
+    // variable-bearing pieces with at least 4 variables outside the largest piece,
+    // splitting on `[v] / [~v]` guarantees Step 4 AND-factoring fires on BOTH children!
+    if n >= 9 {
+        scratch.art.compute_cut_balance(formula);
+        let mut best_cut_v = 0usize;
+        let mut best_cut_key = (0u32, 0u32);
+        for v in 1..=n {
+            let ms = scratch.art.min_side(v);
+            if ms >= 4 {
+                let lp = lit_pos(v);
+                let deg = scratch.lit_deg[lp as usize]
+                    .saturating_add(scratch.lit_deg[lit_neg(lp) as usize]);
+                let key = (ms, deg);
+                if key > best_cut_key {
+                    best_cut_key = key;
+                    best_cut_v = v;
+                }
+            }
+        }
+        if best_cut_v != 0 {
+            let lp = lit_pos(best_cut_v);
+            let ln = lit_neg(lp);
+            let first = if scratch.lit_deg[lp as usize] >= scratch.lit_deg[ln as usize] {
+                lp
+            } else {
+                ln
+            };
+            return Some(SplitPlan {
+                clause_len: 1,
+                branches: vec![(vec![first], 0.5), (vec![lit_neg(first)], 0.5)],
+                pruned_mass: 0.0,
+                is_cut_split: true,
+            });
+        }
+    }
+
     if min_len == 2 || min_len == 3 {
         // Static O(L) 2-hop percolation weight (strictly behind the firewall, zero lookahead):
         // Falsifying `a` in a 3-clause `(a, b, c)` creates the new binary `(b \/ c)`, whose
@@ -1282,6 +1322,7 @@ fn pick_split_big_ms(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
                 (vec![lit_neg(best_first_lit)], 0.5),
             ],
             pruned_mass: 0.0,
+            is_cut_split: false,
         });
     }
 
@@ -1340,13 +1381,11 @@ pub fn solve_rfs(
         has_xor: true,
         has_amo: true,
     };
-    let root_lits = formula.input_lits();
     let (outcome, root_rstats) = solve_rfs_node(
         formula,
         0,
         1.0,
         root_flags,
-        root_lits,
         cfg,
         &mut scratch,
         &mut stats,
@@ -1365,7 +1404,6 @@ fn solve_rfs_node(
     depth: usize,
     weight: f64,
     flags: SubtreeFlags,
-    lit_ceiling: usize,
     cfg: RfsConfig,
     scratch: &mut NodeScratch,
     stats: &mut RfsStats,
@@ -1406,15 +1444,7 @@ fn solve_rfs_node(
     let mut rcfg = if depth == 0 {
         ReduceConfig::full()
     } else {
-        ReduceConfig::in_tree(
-            flags.has_xor,
-            flags.has_amo,
-            true,
-            true,
-            lit_ceiling,
-            cfg.max_chalk_width,
-        )
-        .with_leaf_bailout(leaf_cap)
+        ReduceConfig::in_tree(flags.has_xor, flags.has_amo, true, true).with_leaf_bailout(leaf_cap)
     };
     if let Some(l) = cfg.ladder {
         rcfg = rcfg.with_ladder(l);
@@ -1427,7 +1457,6 @@ fn solve_rfs_node(
         &mut scratch.reduce.rscratch,
     ) {
         (ReduceOutcome::Unsat, rs) => {
-            stats.chalk_slack_spent += rs.t3_bve_slack_spent as u64;
             stats.space_closed += weight;
             if cfg.trace_depth.is_some_and(|td| depth <= td) {
                 eprintln!(
@@ -1438,7 +1467,6 @@ fn solve_rfs_node(
             return (SolveOutcome::Unsat, if depth == 0 { Some(rs) } else { None });
         }
         (ReduceOutcome::Sat(m), rs) => {
-            stats.chalk_slack_spent += rs.t3_bve_slack_spent as u64;
             if cfg.trace_depth.is_some_and(|td| depth <= td) {
                 eprintln!(
                     "[rfs d={depth}] reduce -> SAT ({})",
@@ -1448,10 +1476,7 @@ fn solve_rfs_node(
             let lifted = lift_model(m, None, remap.as_deref(), input.num_vars);
             return (SolveOutcome::Sat(lifted), if depth == 0 { Some(rs) } else { None });
         }
-        (ReduceOutcome::Reduced(rf, u), rs) => {
-            stats.chalk_slack_spent += rs.t3_bve_slack_spent as u64;
-            (rf, u, rs)
-        }
+        (ReduceOutcome::Reduced(rf, u), rs) => (rf, u, rs),
     };
 
     let next_flags = SubtreeFlags {
@@ -1494,13 +1519,11 @@ fn solve_rfs_node(
             }
             let mut combined = vec![0u8; work.num_vars + 1];
             for (sub_f, local_to_global) in components {
-                let sub_lits = sub_f.input_lits();
                 let (sub_out, _) = solve_rfs_node(
                     &sub_f,
                     depth,
                     weight,
                     next_flags,
-                    sub_lits,
                     cfg,
                     scratch,
                     stats,
@@ -1531,17 +1554,30 @@ fn solve_rfs_node(
     };
 
     stats.splits += 1;
-    stats.clause_splits += 1;
+    if plan.is_cut_split {
+        stats.cut_splits += 1;
+    } else {
+        stats.clause_splits += 1;
+    }
     stats.space_closed += weight * plan.pruned_mass;
 
     if cfg.trace_depth.is_some_and(|td| depth <= td) {
-        eprintln!(
-            "[rfs d={depth}] core={}v/{}c -> split {} Clause({})",
-            cur.active_vars(),
-            cur.num_clauses(),
-            cfg.split_rule.name(),
-            plan.clause_len
-        );
+        if plan.is_cut_split {
+            eprintln!(
+                "[rfs d={depth}] core={}v/{}c -> split {} CutVertex",
+                cur.active_vars(),
+                cur.num_clauses(),
+                cfg.split_rule.name()
+            );
+        } else {
+            eprintln!(
+                "[rfs d={depth}] core={}v/{}c -> split {} Clause({})",
+                cur.active_vars(),
+                cur.num_clauses(),
+                cfg.split_rule.name(),
+                plan.clause_len
+            );
+        }
     }
 
     for (cube, frac) in plan.branches {
@@ -1552,7 +1588,6 @@ fn solve_rfs_node(
                 depth + 1,
                 child_weight,
                 next_flags,
-                lit_ceiling,
                 cfg,
                 scratch,
                 stats,

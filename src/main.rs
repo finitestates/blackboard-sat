@@ -37,7 +37,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage: blackboard_sat <file.cnf> [--threads N] [--verify] [--meter] [--stats] [--reduce-only] [--rfs] [--leaf-limit N] [--chalk-width W] [--ladder <csv|default|none>] [--split <big-ms|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--out <reduced.cnf>]"
+            "Usage: blackboard_sat <file.cnf> [--threads N] [--verify] [--meter] [--stats] [--reduce-only] [--rfs] [--leaf-limit N] [--ladder <csv|default|none>] [--split <big-ms|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--out <reduced.cnf>]"
         );
         process::exit(2);
     }
@@ -51,7 +51,6 @@ fn main() {
     let mut reduce_only = false;
     let mut use_rfs = false;
     let mut leaf_limit: usize = 12;
-    let mut max_chalk_width: usize = 0;
     let mut trace_depth: Option<usize> = None;
     let mut ladder: Option<LadderSpec> = None;
     let mut split_rule = SplitRule::default();
@@ -80,12 +79,6 @@ fn main() {
                 i += 1;
                 if i < args.len() {
                     leaf_limit = args[i].parse().unwrap_or(12);
-                }
-            }
-            "--chalk-width" => {
-                i += 1;
-                if i < args.len() {
-                    max_chalk_width = args[i].parse().unwrap_or(0);
                 }
             }
             "--trace-depth" => {
@@ -197,7 +190,6 @@ fn main() {
     if use_rfs {
         let cfg = RfsConfig {
             leaf_limit,
-            max_chalk_width,
             trace_depth,
             ladder,
             split_rule,
