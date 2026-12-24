@@ -334,15 +334,17 @@ pub fn vivify_clauses(
         };
 
         let mut outcome = if orig_len == 3 && bin_touch == 1 {
-            // Put the single binary-touching literal first so its negation fires the BIG immediately.
-            if scratch.has_bin[lit_var(cl[1])] {
+            // Put the single binary-touching literal LAST (`[a, b, l_bin]`): `oneway_bin` already
+            // handles direct `~l_bin ->* {a,b,~a,~b}` implications, whereas assuming `~a, ~b` first
+            // lets binary-mediated conflicts `(~a /\ ~b) => ~l_bin` drop `l_bin` into new binary `(a \/ b)`.
+            if scratch.has_bin[lit_var(cl[0])] {
                 rev_buf[0] = cl[1];
-                rev_buf[1] = cl[0];
-                rev_buf[2] = cl[2];
+                rev_buf[1] = cl[2];
+                rev_buf[2] = cl[0];
                 try_vivify_order(f, cid, &rev_buf[..3], scratch, &mut props)
-            } else if scratch.has_bin[lit_var(cl[2])] {
-                rev_buf[0] = cl[2];
-                rev_buf[1] = cl[0];
+            } else if scratch.has_bin[lit_var(cl[1])] {
+                rev_buf[0] = cl[0];
+                rev_buf[1] = cl[2];
                 rev_buf[2] = cl[1];
                 try_vivify_order(f, cid, &rev_buf[..3], scratch, &mut props)
             } else {

@@ -264,3 +264,187 @@ impl Formula {
         true
     }
 }
+
+/// Reusable O(n + m + L) iterative Tarjan articulation-point detector over the bipartite
+/// variable-clause incidence graph of `Formula`.
+///
+/// Strictly read-only on `Formula` (zero lookahead, zero mutable solver coupling), so it can
+/// be owned independently inside both `SplitScratch` and `ReduceScratch` without breaching
+/// the `reduce`/`split` firewall.
+pub struct ArticulationScratch {
+    head: Vec<u32>,
+    to: Vec<u32>,
+    next: Vec<u32>,
+    var_deg: Vec<u32>,
+    disc: Vec<u32>,
+    low: Vec<u32>,
+    sub_vars: Vec<u32>,
+    detached_sum: Vec<u32>,
+    detached_max: Vec<u32>,
+    min_side: Vec<u32>,
+    comp_vars: Vec<u32>,
+    dfs: Vec<(u32, u32, u32)>,
+}
+
+impl ArticulationScratch {
+    pub fn new(max_vars: usize) -> Self {
+        Self {
+            head: Vec::with_capacity(max_vars * 4 + 16),
+            to: Vec::with_capacity(max_vars * 12 + 32),
+            next: Vec::with_capacity(max_vars * 12 + 32),
+            var_deg: vec![0u32; max_vars + 1],
+            disc: Vec::with_capacity(max_vars * 4 + 16),
+            low: Vec::with_capacity(max_vars * 4 + 16),
+            sub_vars: Vec::with_capacity(max_vars * 4 + 16),
+            detached_sum: vec![0u32; max_vars + 1],
+            detached_max: vec![0u32; max_vars + 1],
+            min_side: vec![0u32; max_vars + 1],
+            comp_vars: Vec::with_capacity(max_vars + 1),
+            dfs: Vec::with_capacity(max_vars * 2 + 16),
+        }
+    }
+
+    #[inline]
+    fn add_edge(&mut self, u: u32, v: u32) {
+        let ui = u as usize;
+        let idx = self.to.len() as u32;
+        self.to.push(v);
+        self.next.push(self.head[ui]);
+        self.head[ui] = idx;
+    }
+
+    /// Computes `min_side[v]` for every variable `1..=f.num_vars` in O(n + m + L) time:
+    /// `min_side[v] = (comp_vars - 1) - max_remaining_component_vars(G \ {v})`.
+    /// `min_side[v] > 0` iff removing `v` disconnects its primal component into >= 2
+    /// variable-containing subformulas, with at least `min_side[v]` variables outside the largest piece.
+    pub fn compute_cut_balance(&mut self, f: &Formula) -> &[u32] {
+        let n = f.num_vars;
+        let m = f.num_clauses();
+        let total_nodes = n + m + 1;
+
+        if self.var_deg.len() <= n {
+            self.var_deg.resize(n + 1, 0);
+            self.detached_sum.resize(n + 1, 0);
+            self.detached_max.resize(n + 1, 0);
+            self.min_side.resize(n + 1, 0);
+        }
+        self.var_deg[..=n].fill(0);
+        self.detached_sum[..=n].fill(0);
+        self.detached_max[..=n].fill(0);
+        self.min_side[..=n].fill(0);
+
+        if n < 3 || m < 2 {
+            return &self.min_side[..=n];
+        }
+
+        if self.head.len() < total_nodes {
+            self.head.resize(total_nodes, u32::MAX);
+            self.disc.resize(total_nodes, 0);
+            self.low.resize(total_nodes, 0);
+            self.sub_vars.resize(total_nodes, 0);
+        }
+        self.head[..total_nodes].fill(u32::MAX);
+        self.disc[..total_nodes].fill(0);
+        self.to.clear();
+        self.next.clear();
+
+        for cid in 0..m {
+            let cl = f.clause(cid);
+            if cl.len() < 2 {
+                continue;
+            }
+            let c_node = (n + 1 + cid) as u32;
+            for &l in cl {
+                let v = lit_var(l);
+                if v >= 1 && v <= n {
+                    let vu = v as u32;
+                    self.var_deg[v] = self.var_deg[v].saturating_add(1);
+                    self.add_edge(vu, c_node);
+                    self.add_edge(c_node, vu);
+                }
+            }
+        }
+
+        let n_u32 = n as u32;
+        let mut timer = 0u32;
+
+        for start_v in 1..=n {
+            if self.var_deg[start_v] == 0 || self.disc[start_v] != 0 {
+                continue;
+            }
+            let start = start_v as u32;
+            self.comp_vars.clear();
+            self.dfs.clear();
+
+            timer += 1;
+            self.disc[start_v] = timer;
+            self.low[start_v] = timer;
+            self.sub_vars[start_v] = 1;
+            self.comp_vars.push(start);
+            self.dfs.push((start, 0, self.head[start_v]));
+
+            while let Some((u, parent, edge)) = self.dfs.pop() {
+                if edge != u32::MAX {
+                    self.dfs.push((u, parent, self.next[edge as usize]));
+                    let w = self.to[edge as usize];
+                    if w == parent {
+                        continue;
+                    }
+                    let wi = w as usize;
+                    if self.disc[wi] == 0 {
+                        timer += 1;
+                        self.disc[wi] = timer;
+                        self.low[wi] = timer;
+                        if w <= n_u32 {
+                            self.sub_vars[wi] = 1;
+                            self.comp_vars.push(w);
+                        } else {
+                            self.sub_vars[wi] = 0;
+                        }
+                        self.dfs.push((w, u, self.head[wi]));
+                    } else if self.disc[wi] < self.low[u as usize] {
+                        self.low[u as usize] = self.disc[wi];
+                    }
+                } else if parent != 0 {
+                    let ui = u as usize;
+                    let pi = parent as usize;
+                    let sv = self.sub_vars[ui];
+                    self.sub_vars[pi] += sv;
+                    if self.low[ui] < self.low[pi] {
+                        self.low[pi] = self.low[ui];
+                    }
+                    if parent <= n_u32 && sv > 0 {
+                        let detached = parent == start || self.low[ui] >= self.disc[pi];
+                        if detached {
+                            self.detached_sum[pi] += sv;
+                            if sv > self.detached_max[pi] {
+                                self.detached_max[pi] = sv;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let comp_total = self.comp_vars.len() as u32;
+            if comp_total >= 3 {
+                for &vu in &self.comp_vars {
+                    let vi = vu as usize;
+                    let dsum = self.detached_sum[vi];
+                    if dsum > 0 {
+                        let rem = (comp_total - 1).saturating_sub(dsum);
+                        let max_c = self.detached_max[vi].max(rem);
+                        self.min_side[vi] = (comp_total - 1).saturating_sub(max_c);
+                    }
+                }
+            }
+        }
+
+        &self.min_side[..=n]
+    }
+
+    #[inline]
+    pub fn min_side(&self, v: usize) -> u32 {
+        self.min_side.get(v).copied().unwrap_or(0)
+    }
+}
+

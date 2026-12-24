@@ -37,7 +37,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage: blackboard_sat <file.cnf> [--threads N] [--verify] [--meter] [--stats] [--reduce-only] [--rfs] [--leaf-limit N] [--chalk-width W] [--ladder <csv|default|none>] [--split <asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--out <reduced.cnf>]"
+            "Usage: blackboard_sat <file.cnf> [--verify] [--meter] [--stats] [--reduce-only] [--leaf-limit N] [--ladder <csv|default|none>] [--split <big-ms|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--out <reduced.cnf>] [--legacy-scheduler [--threads N]]"
         );
         process::exit(2);
     }
@@ -49,9 +49,8 @@ fn main() {
     let mut meter = false;
     let mut show_stats = false;
     let mut reduce_only = false;
-    let mut use_rfs = false;
+    let mut use_legacy_scheduler = false;
     let mut leaf_limit: usize = 12;
-    let mut max_chalk_width: usize = 0;
     let mut trace_depth: Option<usize> = None;
     let mut ladder: Option<LadderSpec> = None;
     let mut split_rule = SplitRule::default();
@@ -75,17 +74,13 @@ fn main() {
             "--meter" => meter = true,
             "--stats" => show_stats = true,
             "--reduce-only" => reduce_only = true,
-            "--rfs" => use_rfs = true,
+            // RFS is now the default solver; keep `--rfs` accepted as a no-op compatibility alias.
+            "--rfs" => use_legacy_scheduler = false,
+            "--legacy-scheduler" => use_legacy_scheduler = true,
             "--leaf-limit" => {
                 i += 1;
                 if i < args.len() {
                     leaf_limit = args[i].parse().unwrap_or(12);
-                }
-            }
-            "--chalk-width" => {
-                i += 1;
-                if i < args.len() {
-                    max_chalk_width = args[i].parse().unwrap_or(0);
                 }
             }
             "--trace-depth" => {
@@ -194,10 +189,9 @@ fn main() {
         return;
     }
 
-    if use_rfs {
+    if !use_legacy_scheduler {
         let cfg = RfsConfig {
             leaf_limit,
-            max_chalk_width,
             trace_depth,
             ladder,
             split_rule,
@@ -230,6 +224,7 @@ fn main() {
         return;
     }
 
+    eprintln!("c WARNING: --legacy-scheduler is deprecated; RFS is now the default solver.");
     let (outcome, stats, rstats, bb) = solve_parallel_detailed(&formula, threads);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let peak_kb = alloc::peak_bytes() as f64 / 1024.0;

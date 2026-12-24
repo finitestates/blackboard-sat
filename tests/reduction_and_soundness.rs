@@ -412,8 +412,7 @@ fn test_rfs_and_bit_leaf_differential_fuzz() {
         for leaf_limit in [0usize, 7, 10] {
             let cfg = RfsConfig {
                 leaf_limit,
-                max_chalk_width: 4,
-                ..RfsConfig::default()
+                    ..RfsConfig::default()
             };
             let (out, _rfs_stats, _rstats) = solve_rfs(&f, cfg);
             match out {
@@ -570,7 +569,6 @@ fn test_gate_aware_bve_differential_fuzz() {
         let expected_sat = brute_force_sat(&f);
         let cfg = RfsConfig {
             leaf_limit: 0,
-            max_chalk_width: 4,
             ..RfsConfig::default()
         };
         let (out, _rfs_stats, rstats) = solve_rfs(&f, cfg);
@@ -715,7 +713,6 @@ fn test_amk_totalizer_bin_peel_and_xor_parity_gap() {
         &f_sat,
         blackboard_sat::rfs::RfsConfig {
             leaf_limit: 0,
-            max_chalk_width: 4,
             ..blackboard_sat::rfs::RfsConfig::default()
         },
     );
@@ -1670,6 +1667,7 @@ fn test_custom_ladder_spec_and_soundness() {
     assert!(LadderSpec::parse("ple,ple").is_err());
     assert!(LadderSpec::parse("not_a_pass").is_err());
 
+    assert_eq!(SplitRule::parse("big-ms").unwrap(), SplitRule::BigMs);
     assert_eq!(SplitRule::parse("asymm-ms").unwrap(), SplitRule::AsymmMs);
     assert_eq!(SplitRule::parse("sym-ms").unwrap(), SplitRule::SymMs);
     assert_eq!(SplitRule::parse("vanilla-ms").unwrap(), SplitRule::VanillaMs);
@@ -1680,7 +1678,12 @@ fn test_custom_ladder_spec_and_soundness() {
         LadderSpec::parse("fl1,vivify,dl,ple,autarky,bve,horn").unwrap(),
         LadderSpec::parse("ple,autarky,oneway_fl,oneway_bin,ssr,fl,vivify,bve,horn").unwrap(),
     ];
-    let split_rules = [SplitRule::AsymmMs, SplitRule::SymMs, SplitRule::VanillaMs];
+    let split_rules = [
+        SplitRule::BigMs,
+        SplitRule::AsymmMs,
+        SplitRule::SymMs,
+        SplitRule::VanillaMs,
+    ];
 
     let mut seed: u64 = 0x1ADD_E500_CAFE_BABEu64;
     let mut next_u64 = || {
@@ -1713,8 +1716,7 @@ fn test_custom_ladder_spec_and_soundness() {
             let split_rule = split_rules[(case + li) % split_rules.len()];
             let cfg = RfsConfig {
                 leaf_limit: 0,
-                max_chalk_width: 4,
-                trace_depth: None,
+                    trace_depth: None,
                 ladder: Some(ladder),
                 split_rule,
             };
@@ -1826,4 +1828,429 @@ fn test_selective_triple_lookahead_depth3_failed_lit() {
     }
 }
 
+#[test]
+fn test_bit_leaf_3tier_swar_up_to_22_vars() {
+    use blackboard_sat::rfs::{bit_leaf_solve, solve_rfs, RfsConfig, SplitRule};
 
+    let mut seed: u64 = 0x5A5A_1234_9E37_79B9u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    // Exercise Tier B (14) and Tier C (15..=22, including chunk 0 and chunk 1 of top_valid[2])
+    // against pure RFS (`leaf_limit: 0`) across both SAT and UNSAT random 3-SAT instances.
+    let sizes = [14usize, 15, 16, 18, 20, 21, 22];
+    let mut sat_seen = 0usize;
+    let mut unsat_seen = 0usize;
+
+    for &n in &sizes {
+        for rep in 0..8 {
+            let m = ((n as f64) * 4.25).round() as usize + (rep % 3);
+            let mut cls = Vec::with_capacity(m);
+            for _ in 0..m {
+                let mut cl = Vec::with_capacity(3);
+                while cl.len() < 3 {
+                    let v = 1 + (next_u64() as usize % n) as i32;
+                    let l = if (next_u64() & 1) == 0 { v } else { -v };
+                    if !cl.iter().any(|&x: &i32| x.abs() == v) {
+                        cl.push(l);
+                    }
+                }
+                cls.push(cl);
+            }
+            // Also inject a unit literal on rep == 7 to exercise Tier B/C unit folding on all tiers.
+            if rep == 7 {
+                cls.push(vec![n as i32]);
+            }
+            let f = Formula::parse_dimacs(&make_dimacs(n, &cls)).unwrap();
+
+            let (ref_out, _, _) = solve_rfs(
+                &f,
+                RfsConfig {
+                    leaf_limit: 0,
+                    split_rule: SplitRule::BigMs,
+                    ..RfsConfig::default()
+                },
+            );
+            let ref_sat = matches!(ref_out, SolveOutcome::Sat(_));
+            if ref_sat {
+                sat_seen += 1;
+            } else {
+                unsat_seen += 1;
+            }
+
+            match bit_leaf_solve(&f) {
+                Some(model) => {
+                    assert!(ref_sat, "n={n} rep={rep}: bit_leaf_solve claimed SAT on UNSAT");
+                    assert!(f.verify_model(&model), "n={n} rep={rep}: invalid leaf model");
+                }
+                None => {
+                    assert!(!ref_sat, "n={n} rep={rep}: bit_leaf_solve claimed UNSAT on SAT");
+                }
+            }
+        }
+    }
+
+    assert!(sat_seen > 0 && unsat_seen > 0, "Expected both SAT and UNSAT cases");
+}
+
+#[test]
+fn test_articulation_scratch_cut_balance() {
+    use blackboard_sat::lit::ArticulationScratch;
+
+    // 1. Two 5-var blocks {1,2,3,4,5} and {1,6,7,8,9} sharing DFS-root cut-vertex 1.
+    let cls_root = vec![
+        vec![1, 2, 3],
+        vec![2, 3, 4],
+        vec![3, 4, 5],
+        vec![4, 5, 1],
+        vec![1, 6, 7],
+        vec![6, 7, 8],
+        vec![7, 8, 9],
+        vec![8, 9, 1],
+    ];
+    let f_root = Formula::parse_dimacs(&make_dimacs(9, &cls_root)).unwrap();
+    let mut art = ArticulationScratch::new(16);
+    let ms = art.compute_cut_balance(&f_root);
+    assert_eq!(ms[1], 4, "DFS root cut-vertex 1 must have min_side=4, got {:?}", ms);
+    for v in 2..=9 {
+        assert_eq!(ms[v], 0, "Non-cut var {v} must have min_side=0, got {:?}", ms);
+    }
+
+    // 2. Same topology with internal (non-root) cut-vertex 5: {1,2,3,4,5} and {5,6,7,8,9}.
+    let cls_int = vec![
+        vec![1, 2, 3],
+        vec![2, 3, 4],
+        vec![3, 4, 5],
+        vec![4, 5, 1],
+        vec![5, 6, 7],
+        vec![6, 7, 8],
+        vec![7, 8, 9],
+        vec![8, 9, 5],
+    ];
+    let f_int = Formula::parse_dimacs(&make_dimacs(9, &cls_int)).unwrap();
+    let ms_int = art.compute_cut_balance(&f_int);
+    assert_eq!(ms_int[5], 4, "Internal cut-vertex 5 must have min_side=4, got {:?}", ms_int);
+    for v in 1..=9 {
+        if v != 5 {
+            assert_eq!(ms_int[v], 0, "Non-cut var {v} must have min_side=0, got {:?}", ms_int);
+        }
+    }
+
+    // 3. Add a cross-edge between {2} and {7} -> 2-connected, zero cut-vertices!
+    let mut cls_2conn = cls_int.clone();
+    cls_2conn.push(vec![2, 7]);
+    let f_2conn = Formula::parse_dimacs(&make_dimacs(9, &cls_2conn)).unwrap();
+    let ms_2conn = art.compute_cut_balance(&f_2conn);
+    for v in 1..=9 {
+        assert_eq!(ms_2conn[v], 0, "2-connected graph must have no cut-vertices, got {:?}", ms_2conn);
+    }
+
+    // 4. Three 4-var petals sharing cut-vertex 5: comp_total = 10, each petal has 3 other vars,
+    //    so max remaining component is 3 and min_side[5] = (10 - 1) - 3 = 6!
+    let cls_3petal = vec![
+        vec![5, 1, 2],
+        vec![1, 2, 3],
+        vec![2, 3, 5],
+        vec![5, 4, 6],
+        vec![4, 6, 7],
+        vec![6, 7, 5],
+        vec![5, 8, 9],
+        vec![8, 9, 10],
+        vec![9, 10, 5],
+    ];
+    let f_3petal = Formula::parse_dimacs(&make_dimacs(10, &cls_3petal)).unwrap();
+    let ms_3petal = art.compute_cut_balance(&f_3petal);
+    assert_eq!(ms_3petal[5], 6, "3-petal cut-vertex 5 must have min_side=6, got {:?}", ms_3petal);
+}
+
+#[test]
+fn test_coupled_bridge_bve_protection_and_cut_split() {
+    use blackboard_sat::rfs::{solve_rfs, RfsConfig, SplitRule};
+
+    // Build two independent 35-variable random 3-SAT blocks (A: vars 1..=35, B: vars 36..=70)
+    // glued ONLY by a single bridge variable `v_cut = 71` with 2 pos clauses in A and 2 neg clauses in B.
+    // Without BVE cut-vertex protection, BVE resolves v_cut away into 4 four-clauses stitching A & B.
+    // With BVE protection + articulation-vertex split, BigMs splits on v_cut at depth 0 and immediately
+    // triggers Step 4 AND-factoring (`comp_splits >= 1`)!
+    let mut seed: u64 = 0xC0B1_D6E1_1234_5678u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let n_half = 35usize;
+    let m_half = 148usize; // ~4.23 ratio (survives root reduction, non-trivial core)
+    let v_cut = (2 * n_half + 1) as i32;
+    let mut cls: Vec<Vec<i32>> = Vec::with_capacity(2 * m_half + 4);
+
+    // Block A (1..=35): planted SAT so it doesn't trivially refute at root.
+    let mut planted = vec![false; n_half + 1];
+    for v in 1..=n_half {
+        planted[v] = (next_u64() & 1) == 1;
+    }
+    for _ in 0..m_half {
+        let mut cl = Vec::with_capacity(3);
+        while cl.len() < 3 {
+            let v = 1 + (next_u64() as usize % n_half);
+            if !cl.iter().any(|&x: &i32| x.unsigned_abs() as usize == v) {
+                let sign = (next_u64() & 1) == 1;
+                cl.push(if sign { v as i32 } else { -(v as i32) });
+            }
+        }
+        // Ensure satisfied by planted assignment
+        let sat = cl.iter().any(|&l| (l > 0) == planted[l.unsigned_abs() as usize]);
+        if !sat {
+            cl[0] = -cl[0];
+        }
+        cls.push(cl);
+    }
+
+    // Block B (36..=70): planted SAT as well (testing full model reconstruction across cut + factor!)
+    let mut planted_b = vec![false; n_half + 1];
+    for v in 1..=n_half {
+        planted_b[v] = (next_u64() & 1) == 1;
+    }
+    for _ in 0..m_half {
+        let mut cl = Vec::with_capacity(3);
+        while cl.len() < 3 {
+            let v = 1 + (next_u64() as usize % n_half);
+            let gv = (n_half + v) as i32;
+            if !cl.iter().any(|&x: &i32| x.abs() == gv) {
+                let sign = (next_u64() & 1) == 1;
+                cl.push(if sign { gv } else { -gv });
+            }
+        }
+        let sat = cl
+            .iter()
+            .any(|&l| (l > 0) == planted_b[(l.unsigned_abs() as usize) - n_half]);
+        if !sat {
+            cl[0] = -cl[0];
+        }
+        cls.push(cl);
+    }
+
+    // Bridge clauses on `v_cut`: 2 pos into A, 2 neg into B (balanced, non-blocked, non-binary-sub!).
+    // All 4 satisfied if `v_cut` matches or via planted literals; keep `v_cut` non-forced either way.
+    cls.push(vec![v_cut, 1, 2]);
+    cls.push(vec![v_cut, -3, 4]);
+    cls.push(vec![-v_cut, (n_half + 1) as i32, (n_half + 2) as i32]);
+    cls.push(vec![-v_cut, -((n_half + 3) as i32), (n_half + 4) as i32]);
+
+    let f = Formula::parse_dimacs(&make_dimacs(v_cut as usize, &cls)).unwrap();
+    let (out, stats, _) = solve_rfs(
+        &f,
+        RfsConfig {
+            leaf_limit: 14,
+            split_rule: SplitRule::BigMs,
+            ..RfsConfig::default()
+        },
+    );
+    match out {
+        SolveOutcome::Sat(model) => {
+            assert!(f.verify_model(&model), "Model failed verification on coupled bridge!");
+        }
+        _ => panic!("Planted coupled-bridge formula must be SAT!"),
+    }
+    assert!(
+        stats.cut_splits >= 1,
+        "Expected BigMs to fire cut-vertex split on bridge variable, stats={}",
+        stats.format_summary()
+    );
+    assert!(
+        stats.comp_splits >= 1,
+        "Expected Step 4 AND-factoring after cut-vertex split, stats={}",
+        stats.format_summary()
+    );
+}
+
+#[test]
+fn test_xor_rref_out_of_order_pivots_sound() {
+    use blackboard_sat::rfs::{solve_rfs, RfsConfig};
+
+    // Out-of-order consistent pure 3-XOR system where a higher-column pivot (`x3 ^ x4 ^ x5 = 1`)
+    // is extracted before a lower-column row referencing it (`x1 ^ x2 ^ x3 = 0`, `x2 ^ x4 ^ x5 = 0`).
+    // Without reducing higher pivots `q > c` out of `work`, `piv_row` stays upper-triangular instead
+    // of RREF and `t1_xor_sat` emits a model violating `x1 ^ x2 ^ x3 = 0` (the `dubois100` bug!).
+    let mut cls = Vec::new();
+    cls.extend(xor3_clauses(3, 4, 5, 1));
+    cls.extend(xor3_clauses(1, 2, 3, 0));
+    cls.extend(xor3_clauses(2, 4, 5, 0));
+    cls.extend(xor3_clauses(1, 5, 6, 1));
+    cls.extend(xor3_clauses(2, 3, 6, 0));
+
+    let f = Formula::parse_dimacs(&make_dimacs(6, &cls)).unwrap();
+    let (out, _, rstats) = solve_rfs(&f, RfsConfig::default());
+    match out {
+        SolveOutcome::Sat(model) => {
+            assert!(
+                f.verify_model(&model),
+                "XOR RREF model failed verification! rstats={}",
+                rstats.format_summary()
+            );
+        }
+        other => panic!("Consistent pure XOR system must be SAT, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_wave_2sat_and_renamable_horn_sat_captures() {
+    use blackboard_sat::fl_probe::{fl_probe_in_tree, FlProbeScratch};
+    use blackboard_sat::reduce::{reduce_with_config, ReduceConfig};
+
+    // 1. Total-Trail Wave Capture (`t3_fl_trail_sat`):
+    //    `+19` triggers `+1` (via `[1, -19]` after `+18` is derived) which cascades `+2..+17`
+    //    and `20..24`, assigning all 24 variables consistently at depth 1.
+    let mut cls_trail: Vec<Vec<i32>> = Vec::new();
+    for v in 2..=17 {
+        cls_trail.push(vec![-1, v]);
+    }
+    cls_trail.push(vec![1, 18, 19]);
+    cls_trail.push(vec![1, -18, -19]);
+    cls_trail.push(vec![18, 19]);
+    cls_trail.push(vec![-19, 20]);
+    cls_trail.push(vec![-20, -21]);
+    cls_trail.push(vec![21, 22]);
+    cls_trail.push(vec![-22, 23]);
+    cls_trail.push(vec![-23, 24]);
+    cls_trail.push(vec![18, -24]);
+
+    let f_trail = Formula::parse_dimacs(&make_dimacs(24, &cls_trail)).unwrap();
+    let bb_trail = Arc::new(GlobalBlackboard::new(f_trail.num_vars));
+    let mut scratch_trail = FlProbeScratch::new(f_trail.num_vars);
+    let res_trail = fl_probe_in_tree(&f_trail, &bb_trail, &mut scratch_trail);
+    assert!(!res_trail.unsat);
+    assert_eq!(
+        res_trail.sat_kind,
+        Some("t3_fl_trail_sat"),
+        "Expected surviving-wave total-trail capture"
+    );
+    let model_trail = res_trail
+        .sat_model
+        .expect("Expected captured total-trail model");
+    assert!(
+        f_trail.verify_model(&model_trail),
+        "Captured wave total-trail model failed verification"
+    );
+
+    // 2. Pure Residual 2-SAT Wave Capture (`t3_fl_2sat_capture`, BlackboardSpec.v Sec 21d):
+    //    `+1` cascades `+2..+17` (trail_len = 17 >= 16, < 24) and satisfies every 3-clause,
+    //    leaving an asymmetric 2-SAT chain over `{18..24}` (zero depth-1 units/equivs so DL runs,
+    //    and no total trail), captured directly by Tarjan SCC at level 1.
+    let mut cls_2sat: Vec<Vec<i32>> = Vec::new();
+    for v in 2..=17 {
+        cls_2sat.push(vec![-1, v]);
+    }
+    cls_2sat.push(vec![1, 18, 20]);
+    cls_2sat.push(vec![1, -18, -20]);
+    cls_2sat.push(vec![1, 22, -24]);
+    cls_2sat.push(vec![1, -22, 24]);
+    // Asymmetric 2-SAT clauses over `{18..24}` (zero depth-1 failed lits, backbones, or equivs).
+    cls_2sat.push(vec![18, 19]);
+    cls_2sat.push(vec![-19, 20]);
+    cls_2sat.push(vec![20, 21]);
+    cls_2sat.push(vec![-21, 22]);
+    cls_2sat.push(vec![22, 23]);
+    cls_2sat.push(vec![-23, 24]);
+    cls_2sat.push(vec![18, 24]);
+
+    let f_2sat = Formula::parse_dimacs(&make_dimacs(24, &cls_2sat)).unwrap();
+    let bb_2sat = Arc::new(GlobalBlackboard::new(f_2sat.num_vars));
+    let mut scratch_2sat = FlProbeScratch::new(f_2sat.num_vars);
+    let res_2sat = fl_probe_in_tree(&f_2sat, &bb_2sat, &mut scratch_2sat);
+    assert!(!res_2sat.unsat);
+    assert_eq!(
+        res_2sat.sat_kind,
+        Some("t3_fl_2sat_capture"),
+        "Expected surviving-wave pure 2-SAT capture"
+    );
+    let model_2sat = res_2sat
+        .sat_model
+        .expect("Expected captured 2-SAT model");
+    assert!(
+        f_2sat.verify_model(&model_2sat),
+        "Captured wave 2-SAT model failed verification"
+    );
+
+    // 2. Lewis/Aspvall Renamable-Horn Wave Capture (`t3_fl_renhorn_capture`, BlackboardSpec.v Sec 21e):
+    //    At level 0, the 4 clauses `(1, +/-18, +/-19)` make the formula non-Renamable-Horn.
+    //    Under the `+1` wave (`+1 => +2..+17`), all 4 blockers vanish, leaving 6 non-Horn,
+    //    non-dual-Horn 3-clauses over 13 variables `{18..30}` that ARE Renamable-Horn (flip even vars),
+    //    captured in O(n + m) via Lewis/Aspvall 2-SAT inversion without any splits!
+    let mut cls_rh: Vec<Vec<i32>> = Vec::new();
+    for v in 2..=17 {
+        cls_rh.push(vec![-1, v]);
+    }
+    // Non-Renamable-Horn blockers killed by `+1`.
+    cls_rh.push(vec![1, 18, 19]);
+    cls_rh.push(vec![1, 18, -19]);
+    cls_rh.push(vec![1, -18, 19]);
+    cls_rh.push(vec![1, -18, -19]);
+    // Surviving 3-clauses over `{18..30}` (neither Horn nor dual-Horn, but Renamable-Horn under
+    // `rho_rh(even) = true, rho_rh(odd) = false`, so `~rho_rh` satisfies all clauses).
+    cls_rh.push(vec![18, 19, 21]);
+    cls_rh.push(vec![-18, -19, -20]);
+    cls_rh.push(vec![22, 23, 25]);
+    cls_rh.push(vec![-22, -23, -24]);
+    cls_rh.push(vec![26, 27, 29]);
+    cls_rh.push(vec![-26, -27, -28]);
+    // Additional surviving binaries over `{20..30}` consistent with `rho_rh`.
+    cls_rh.push(vec![-20, 21]);
+    cls_rh.push(vec![-24, 25]);
+    cls_rh.push(vec![-28, 29]);
+    cls_rh.push(vec![-30, 29]);
+    cls_rh.push(vec![30, 27]);
+
+    let f_rh = Formula::parse_dimacs(&make_dimacs(30, &cls_rh)).unwrap();
+    let bb_rh = Arc::new(GlobalBlackboard::new(f_rh.num_vars));
+    let mut scratch_rh = FlProbeScratch::new(f_rh.num_vars);
+    let res_rh = fl_probe_in_tree(&f_rh, &bb_rh, &mut scratch_rh);
+    assert!(!res_rh.unsat);
+    assert_eq!(
+        res_rh.sat_kind,
+        Some("t3_fl_renhorn_capture"),
+        "Expected surviving-wave Renamable-Horn capture"
+    );
+    let model_rh = res_rh
+        .sat_model
+        .expect("Expected captured Renamable-Horn model");
+    assert!(
+        f_rh.verify_model(&model_rh),
+        "Captured wave Renamable-Horn model failed verification"
+    );
+
+    // Also verify end-to-end `reduce_with_config` lifts and returns a valid global model at 0 splits.
+    let bb_end = Arc::new(GlobalBlackboard::new(f_rh.num_vars));
+    let mut cfg = ReduceConfig::full();
+    cfg.enable_oneway_bin = false;
+    cfg.enable_ssr = false;
+    cfg.enable_vivify = false;
+    cfg.enable_xor = false;
+    cfg.enable_amo = false;
+    cfg.enable_amk = false;
+    cfg.enable_tier2 = false;
+    cfg.enable_hbr_sub = false;
+    cfg.enable_probe_hbr = false;
+    cfg.enable_autarky = false;
+    cfg.enable_bve = false;
+    cfg.enable_bce = false;
+    cfg.enable_horn = false;
+    let (out, stats) = reduce_with_config(&f_rh, &bb_end, cfg);
+    match out {
+        ReduceOutcome::Sat(m) => {
+            assert!(f_rh.verify_model(&m), "Lifted wave Renamable-Horn model invalid");
+            assert_eq!(
+                stats.solved_by,
+                Some("t3_fl_renhorn_capture"),
+                "Expected end-to-end solve via t3_fl_renhorn_capture, got {}",
+                stats.format_summary()
+            );
+        }
+        _ => panic!("Expected Sat via t3_fl_renhorn_capture, got {}", stats.format_summary()),
+    }
+}

@@ -92,21 +92,44 @@ pub fn detect_gate(
         return None;
     }
 
+    let mut pos_bins = 0usize;
+    let mut pos_terns = 0usize;
+    for &cid in pos_live {
+        match f.clause(cid).len() {
+            2 => pos_bins += 1,
+            3 => pos_terns += 1,
+            _ => {}
+        }
+    }
+    let mut neg_bins = 0usize;
+    let mut neg_terns = 0usize;
+    for &cid in neg_live {
+        match f.clause(cid).len() {
+            2 => neg_bins += 1,
+            3 => neg_terns += 1,
+            _ => {}
+        }
+    }
+
     // 1. AND / OR gate:
     //    `out_lit <-> AND(l_1, ..., l_r)` encoded by:
     //      - 1 long clause `(out_lit \/ ~l_1 \/ ... \/ ~l_r)` (len 3..=9)
     //      - r binary clauses `(~out_lit \/ l_i)`
-    for (out_is_pos, long_side, bin_side) in [
-        (true, pos_live, neg_live),
-        (false, neg_live, pos_live),
+    for (out_is_pos, long_side, bin_side, bin_cnt) in [
+        (true, pos_live, neg_live, neg_bins),
+        (false, neg_live, pos_live, pos_bins),
     ] {
+        if bin_cnt < 2 {
+            continue;
+        }
         for &long_cid in long_side {
             let cl = f.clause(long_cid);
-            if cl.len() < 3 || cl.len() > 9 {
+            if cl.len() < 3 || cl.len() > 9 || cl.len() - 1 > bin_cnt {
                 continue;
             }
-            let mut inputs: Vec<Lit> = Vec::with_capacity(cl.len() - 1);
-            let mut bin_cids: Vec<usize> = Vec::with_capacity(cl.len() - 1);
+            let mut inputs = [0u32; 8];
+            let mut bin_cids = [0usize; 8];
+            let mut n_inp = 0usize;
             let mut ok = true;
             for &l in cl {
                 if lit_var(l) == v {
@@ -114,29 +137,32 @@ pub fn detect_gate(
                 }
                 let inp = lit_neg(l);
                 if let Some(bcid) = find_binary_with(f, bin_side, v, inp) {
-                    inputs.push(inp);
-                    bin_cids.push(bcid);
+                    inputs[n_inp] = inp;
+                    bin_cids[n_inp] = bcid;
+                    n_inp += 1;
                 } else {
                     ok = false;
                     break;
                 }
             }
-            if ok && inputs.len() == cl.len() - 1 {
-                inputs.sort_unstable();
-                inputs.dedup();
-                if inputs.len() == cl.len() - 1 {
+            if ok && n_inp == cl.len() - 1 {
+                let inp_slice = &mut inputs[..n_inp];
+                inp_slice.sort_unstable();
+                let unique = inp_slice.windows(2).all(|w| w[0] != w[1]);
+                if unique {
                     let out_lit = if out_is_pos {
                         lit_pos(v)
                     } else {
                         lit_neg(lit_pos(v))
                     };
+                    let bin_vec = bin_cids[..n_inp].to_vec();
                     let (def_pos, def_neg) = if out_is_pos {
-                        (vec![long_cid], bin_cids)
+                        (vec![long_cid], bin_vec)
                     } else {
-                        (bin_cids, vec![long_cid])
+                        (bin_vec, vec![long_cid])
                     };
                     return Some(DetectedGate {
-                        key: GateKey::And(inputs),
+                        key: GateKey::And(inp_slice.to_vec()),
                         out_lit,
                         def_pos,
                         def_neg,
@@ -149,7 +175,7 @@ pub fn detect_gate(
     // 2. 2-input XOR / XNOR gate:
     //    `(+v \/ a \/ b)`, `(+v \/ ~a \/ ~b)`, `(-v \/ ~a \/ b)`, `(-v \/ a \/ ~b)`
     //    defines `v <-> (a == b)`.
-    if pos_live.len() >= 2 && neg_live.len() >= 2 {
+    if pos_terns >= 2 && neg_terns >= 2 {
         for &c1 in pos_live {
             let Some((a, b)) = other_lits_2(f.clause(c1), v) else {
                 continue;
@@ -181,7 +207,7 @@ pub fn detect_gate(
     // 3. ITE / MUX gate:
     //    `(+v \/ ~s \/ ~t)`, `(+v \/ s \/ ~e)`, `(-v \/ ~s \/ t)`, `(-v \/ s \/ e)`
     //    defines `v <-> ITE(s, t, e)`.
-    if pos_live.len() >= 2 && neg_live.len() >= 2 {
+    if pos_terns >= 2 && neg_terns >= 2 {
         for i in 0..pos_live.len() {
             let c1 = pos_live[i];
             let Some((p1, p2)) = other_lits_2(f.clause(c1), v) else {

@@ -2129,6 +2129,328 @@ Proof.
   exact (triple_lookahead_level2_refutation_sound F x y v Hpos Hneg rho' HF' Hx').
 Qed.
 
+(* ========================================================================= *)
+(* 19. Residual 2-SAT Percolation Refutation, Transient BIG SCC Harvesting,  *)
+(*     TL Level-2 Cross-Polarity Escalation & Exact Binary Variable Split    *)
+(* ========================================================================= *)
+
+(* 19a. Residual 2-SAT Percolation Refutation (`run_residual_2sat_scc`):
+   If `F /\ x` entails every clause in a residual binary projection `B`
+   (original surviving binaries plus length >= 3 clauses reduced to 2 literals
+   under the level-1 trail) and `B` is unsatisfiable (e.g. Tarjan SCC finds
+   `comp[+v] = comp[-v]`), then `F |= neg_lit x` with zero model lifting. *)
+Theorem residual_2sat_percolation_refutation_sound : forall F B x,
+  (forall rho, sat_cnf rho F -> eval_lit rho x = true -> sat_cnf rho B) ->
+  (forall rho, ~ sat_cnf rho B) ->
+  forall rho, sat_cnf rho F -> eval_lit rho (neg_lit x) = true.
+Proof.
+  intros F B x Hent Hunsat rho HF.
+  rewrite eval_neg_lit.
+  destruct (eval_lit rho x) eqn:Ex; [| reflexivity].
+  exfalso. exact (Hunsat rho (Hent rho HF Ex)).
+Qed.
+
+(* 19b. Transient BIG SCC Equivalence & UNSAT Harvesting (`run_transient_bin_scc`):
+   If `F` entails every edge of a binary implication set `B` (original binaries
+   plus transient HBR and 3-clause two-of-three binaries), then any symmetric
+   implication pair `a ->* b` and `b ->* a` entailed by `B` yields an exact
+   level-0 equivalence `a <-> b` (and `v <-> ~v` yields global UNSAT). *)
+Theorem transient_bin_scc_equiv_sound : forall F B a b,
+  (forall rho, sat_cnf rho F -> sat_cnf rho B) ->
+  (forall rho, sat_cnf rho B -> eval_lit rho a = true -> eval_lit rho b = true) ->
+  (forall rho, sat_cnf rho B -> eval_lit rho b = true -> eval_lit rho a = true) ->
+  forall rho, sat_cnf rho F -> eval_lit rho a = eval_lit rho b.
+Proof.
+  intros F B a b Hent Hab Hba rho HF.
+  pose proof (Hent rho HF) as HB.
+  destruct (eval_lit rho a) eqn:Ea, (eval_lit rho b) eqn:Eb; try reflexivity.
+  - pose proof (Hab rho HB Ea) as Hb. rewrite Eb in Hb. discriminate.
+  - pose proof (Hba rho HB Eb) as Ha. rewrite Ea in Ha. discriminate.
+Qed.
+
+(* 19c. Depth-3 Level-2 Cross-Polarity Backbone Escalation (`I_2(x, +y) \cap I_2(x, -y)`):
+   If both `(F /\ x /\ +y)` and `(F /\ x /\ -y)` entail `u` (after any sound
+   level-2 retentions from inner `z` probes), then `F /\ x |= u`, justifying
+   escalating `u` back to level 1 under `x`. *)
+Theorem tl_cross_polarity_level1_escalation_sound : forall F x v u,
+  (forall rho, sat_cnf rho F -> eval_lit rho x = true -> eval_lit rho (v, true) = true -> eval_lit rho u = true) ->
+  (forall rho, sat_cnf rho F -> eval_lit rho x = true -> eval_lit rho (v, false) = true -> eval_lit rho u = true) ->
+  forall rho, sat_cnf rho F -> eval_lit rho x = true -> eval_lit rho u = true.
+Proof.
+  intros F x v u Hpos Hneg rho HF Hx.
+  destruct (rho v) eqn:Ev.
+  - apply (Hpos rho HF Hx). unfold eval_lit; simpl; rewrite Ev; reflexivity.
+  - apply (Hneg rho HF Hx). unfold eval_lit; simpl; rewrite Ev; reflexivity.
+Qed.
+
+(* 19d. Exact Variable Partition (`SplitRule::BigMs` when `min_len == 2`):
+   Splitting `F` into the two disjoint unit cubes `[+v]` and `[-v]` is exact
+   and preserves satisfiability bidirectionally. *)
+Theorem binary_var_split_exact_partition : forall F (v : Var),
+  (exists rho, sat_cnf rho F) <->
+  ((exists rho, sat_cnf rho F /\ eval_lit rho (v, true) = true) \/
+   (exists rho, sat_cnf rho F /\ eval_lit rho (v, false) = true)).
+Proof.
+  intros F v. split.
+  - intros [rho HF]. destruct (rho v) eqn:Ev.
+    + left. exists rho. split; [exact HF | unfold eval_lit; simpl; rewrite Ev; reflexivity].
+    + right. exists rho. split; [exact HF | unfold eval_lit; simpl; rewrite Ev; reflexivity].
+  - intros [[rho [HF _]] | [rho [HF _]]]; exists rho; exact HF.
+Qed.
+
+(* ========================================================================= *)
+(* 20. Inductive Deep Wavefront Dilemma & Supercritical Percolation (d >= 4) *)
+(*     ("The Supercriticality Conjecture": arbitrary-depth dilemma soundness *)
+(*      under any supercritical wavefront gating schedule wf_bins / wf_vars) *)
+(* ========================================================================= *)
+
+(* Note on the empirical Supercriticality Conjecture:
+   On critical random 3-SAT expanders (n = 150..240, alpha ~ 4.267),
+   residual 2-SAT wavefront density `r = wf_bins / wf_vars` exhibits a sharp
+   percolation sigmoid for deep dilemma refutation probability:
+     r < 0.65: ~1.5%  |  r in [0.75, 0.85): ~44%  |  r in [0.85, 0.95): ~78%
+     r in [0.95, 1.10): ~96%  |  r >= 1.10: 100%.
+   The theorems below prove that arbitrary-depth Wavefront Dilemma refutations
+   are unconditionally sound for ANY gating predicate (including the empirical
+   supercritical staircase 0.75 / 0.85 / 0.95 at depths 4 / 5 / 6). *)
+
+(* Uses `sat_cube` defined in Section 17 (`Forall (fun l => eval_lit rho l = true) A`). *)
+
+(* 20a. Arbitrary-Depth Failed-Branch Retention:
+   For any assumption cube `A`, if `F /\ A /\ l` is unsatisfiable, then
+   every model of `F /\ A` satisfies `neg_lit l`. *)
+Theorem deep_dilemma_failed_branch_sound : forall F A l,
+  (forall rho, sat_cnf rho F -> sat_cube rho (l :: A) -> False) ->
+  forall rho, sat_cnf rho F -> sat_cube rho A -> eval_lit rho (neg_lit l) = true.
+Proof.
+  intros F A l Hunsat rho HF HA.
+  rewrite eval_neg_lit.
+  destruct (eval_lit rho l) eqn:El; [| reflexivity].
+  exfalso. apply (Hunsat rho HF).
+  constructor; [exact El | exact HA].
+Qed.
+
+(* 20b. Arbitrary-Depth Cross-Polarity Dilemma Intersection:
+   For any assumption cube `A` and variable `v`, if both `F /\ A /\ +v` and
+   `F /\ A /\ -v` entail `u`, then `F /\ A` entails `u`. *)
+Theorem deep_dilemma_intersection_sound : forall F A (v : Var) u,
+  (forall rho, sat_cnf rho F -> sat_cube rho ((v, true) :: A) -> eval_lit rho u = true) ->
+  (forall rho, sat_cnf rho F -> sat_cube rho ((v, false) :: A) -> eval_lit rho u = true) ->
+  forall rho, sat_cnf rho F -> sat_cube rho A -> eval_lit rho u = true.
+Proof.
+  intros F A v u Hpos Hneg rho HF HA.
+  destruct (rho v) eqn:Ev.
+  - apply (Hpos rho HF). constructor; [unfold eval_lit; simpl; rewrite Ev; reflexivity | exact HA].
+  - apply (Hneg rho HF). constructor; [unfold eval_lit; simpl; rewrite Ev; reflexivity | exact HA].
+Qed.
+
+(* 20c. Arbitrary-Depth Residual 2-SAT Percolation Refutation:
+   If `F /\ A` entails every clause of a residual binary projection `B`
+   (surviving binaries plus clauses shortened to 2 unassigned literals under `A`),
+   and `B` is unsatisfiable (e.g. Tarjan SCC detects `v <-> ~v`), then `F /\ A` is UNSAT. *)
+Theorem deep_dilemma_residual_2sat_refutation_sound : forall F A B,
+  (forall rho, sat_cnf rho F -> sat_cube rho A -> sat_cnf rho B) ->
+  (forall rho, ~ sat_cnf rho B) ->
+  forall rho, sat_cnf rho F -> sat_cube rho A -> False.
+Proof.
+  intros F A B Hent Hunsat rho HF HA.
+  exact (Hunsat rho (Hent rho HF HA)).
+Qed.
+
+(* 20d. Inductive Arbitrary-Depth Wavefront Dilemma Derivation Tree:
+   Captures recursive `wavefront_dilemma_dive` across any depth `d >= 1`
+   combining direct UP conflict, residual 2-SAT SCC percolation collapse,
+   retained forced literals (from failed branches or cross-polarity intersections),
+   and case-splitting both polarities of a wavefront variable `v`. *)
+Inductive DilemmaRefutes (F : list (list Lit)) : list Lit -> Prop :=
+  | DR_DirectUnsat : forall A,
+      (forall rho, sat_cnf rho F -> sat_cube rho A -> False) ->
+      DilemmaRefutes F A
+  | DR_Residual2Sat : forall A B,
+      (forall rho, sat_cnf rho F -> sat_cube rho A -> sat_cnf rho B) ->
+      (forall rho, ~ sat_cnf rho B) ->
+      DilemmaRefutes F A
+  | DR_Retain : forall A u,
+      (forall rho, sat_cnf rho F -> sat_cube rho A -> eval_lit rho u = true) ->
+      DilemmaRefutes F (u :: A) ->
+      DilemmaRefutes F A
+  | DR_SplitRefute : forall A (v : Var),
+      DilemmaRefutes F ((v, true) :: A) ->
+      DilemmaRefutes F ((v, false) :: A) ->
+      DilemmaRefutes F A.
+
+Theorem deep_dilemma_refutation_tree_sound : forall F A,
+  DilemmaRefutes F A ->
+  forall rho, sat_cnf rho F -> sat_cube rho A -> False.
+Proof.
+  intros F A Hdr.
+  induction Hdr; intros rho HF HA.
+  - exact (H rho HF HA).
+  - exact (deep_dilemma_residual_2sat_refutation_sound F A B H H0 rho HF HA).
+  - apply (IHHdr rho HF). constructor; [exact (H rho HF HA) | exact HA].
+  - destruct (rho v) eqn:Ev.
+    + apply (IHHdr1 rho HF). constructor; [unfold eval_lit; simpl; rewrite Ev; reflexivity | exact HA].
+    + apply (IHHdr2 rho HF). constructor; [unfold eval_lit; simpl; rewrite Ev; reflexivity | exact HA].
+Qed.
+
+(* 20e. Level-0 Failed-Literal Escalation Corollary ("Lightning Strike"):
+   Any arbitrary-depth dilemma refutation of `F /\ [x]` entails `neg_lit x` at level 0
+   with zero model lifting and without breaching the `reduce`/`split` firewall. *)
+Theorem deep_dilemma_level0_failed_lit_sound : forall F x,
+  DilemmaRefutes F [x] ->
+  forall rho, sat_cnf rho F -> eval_lit rho (neg_lit x) = true.
+Proof.
+  intros F x Hdr rho HF.
+  rewrite eval_neg_lit.
+  destruct (eval_lit rho x) eqn:Ex; [| reflexivity].
+  exfalso.
+  apply (deep_dilemma_refutation_tree_sound F [x] Hdr rho HF).
+  constructor; [exact Ex | constructor].
+Qed.
+
+(* ========================================================================= *)
+(* 21. Surviving-Wave SAT Capture: Residual 2-SAT & Lewis/Aspvall            *)
+(*     Renamable-Horn Inversion Theorem (`t3_fl_2sat_capture` &              *)
+(*     `t3_fl_renhorn_capture` in `src/fl_probe.rs`)                         *)
+(* ========================================================================= *)
+
+(* Lewis/Aspvall pairwise 2-SAT renaming encoding for a clause:
+   Every distinct literal pair (a, b) in clause C emits `(~a \/ ~b)`,
+   enforcing that at most one literal of C evaluates to `true` under `rho`. *)
+Fixpoint pair_with_neg (a : Lit) (rest : list Lit) : list (list Lit) :=
+  match rest with
+  | [] => []
+  | b :: tl => [neg_lit a; neg_lit b] :: pair_with_neg a tl
+  end.
+
+Fixpoint ren_horn_clause_2sat (C : list Lit) : list (list Lit) :=
+  match C with
+  | [] => []
+  | a :: tl => pair_with_neg a tl ++ ren_horn_clause_2sat tl
+  end.
+
+Fixpoint ren_horn_cnf_2sat (G : list (list Lit)) : list (list Lit) :=
+  match G with
+  | [] => []
+  | C :: tl => ren_horn_clause_2sat C ++ ren_horn_cnf_2sat tl
+  end.
+
+(* 21a. Polarity-Inversion Evaluation Identity:
+   Inverting an assignment `rho` to `fun v => negb (rho v)` negates every literal. *)
+Lemma eval_lit_flip_env : forall (rho : Env) (l : Lit),
+  eval_lit (fun v => negb (rho v)) l = negb (eval_lit rho l).
+Proof.
+  intros rho [v [|]]; unfold eval_lit; simpl; destruct (rho v); reflexivity.
+Qed.
+
+(* 21b. Clause-Level Lewis/Aspvall Renamable-Horn Inversion Theorem:
+   For any clause `C` of length >= 2 (`a :: b :: rest`), if a 2-SAT assignment
+   `rho` satisfies `ren_horn_clause_2sat C`, then `~rho` directly satisfies `C`
+   (no Horn unit propagation pass is required when `C` has >= 2 literals). *)
+Theorem ren_horn_clause_inversion_sound : forall (rho : Env) (a b : Lit) (rest : list Lit),
+  sat_cnf rho (ren_horn_clause_2sat (a :: b :: rest)) ->
+  sat_clause (fun v => negb (rho v)) (a :: b :: rest).
+Proof.
+  intros rho a b rest Hsat.
+  unfold sat_cnf in Hsat. simpl in Hsat.
+  inversion Hsat as [| ? ? Hab _]; subst.
+  unfold sat_clause in Hab.
+  inversion Hab as [? ? Ha | ? ? Hb]; subst.
+  - apply Exists_cons_hd.
+    rewrite eval_lit_flip_env.
+    rewrite eval_neg_lit in Ha. exact Ha.
+  - inversion Hb as [? ? Hb' | ? ? Hnil]; subst.
+    + apply Exists_cons_tl, Exists_cons_hd.
+      rewrite eval_lit_flip_env.
+      rewrite eval_neg_lit in Hb'. exact Hb'.
+    + inversion Hnil.
+Qed.
+
+(* 21c. CNF-Level Unit-Free Renamable-Horn Inversion Theorem:
+   If every clause of a residual CNF `G` has length >= 2 (guaranteed at a UP
+   fixpoint) and `rho` satisfies the Lewis/Aspvall 2-SAT renaming formula
+   `ren_horn_cnf_2sat G`, then `fun v => negb (rho v)` is a model of `G`. *)
+Theorem ren_horn_cnf_inversion_sound : forall (rho : Env) (G : list (list Lit)),
+  Forall (fun C => 2 <= length C) G ->
+  sat_cnf rho (ren_horn_cnf_2sat G) ->
+  sat_cnf (fun v => negb (rho v)) G.
+Proof.
+  intros rho G Hlen Hsat.
+  induction G as [| C tl IH].
+  - constructor.
+  - inversion Hlen as [| ? ? HC Htl]; subst.
+    unfold sat_cnf in Hsat. simpl in Hsat.
+    apply Forall_app in Hsat as [HsatC HsatTl].
+    constructor.
+    + destruct C as [| a [| b rest]]; simpl in HC; try lia.
+      exact (ren_horn_clause_inversion_sound rho a b rest HsatC).
+    + exact (IH Htl HsatTl).
+Qed.
+
+(* 21d. Surviving-Wave Residual 2-SAT Capture (`t3_fl_2sat_capture`):
+   Under any consistent counterfactual wave (`assigned`, `rho_t`), if every
+   clause `C` of `F` is either already satisfied by an assigned trail literal
+   or has an unassigned residual subclause `R` satisfied by a Tarjan 2-SAT
+   model `rho_2sat` on unassigned variables, then the merged assignment
+   `rho_ext` is a global satisfying model of `F`. *)
+Theorem wave_2sat_capture_sound :
+  forall (F : list (list Lit)) (assigned : Var -> bool) (rho_t rho_2sat : Env),
+    let rho_ext := fun v => if assigned v then rho_t v else rho_2sat v in
+    Forall (fun C =>
+      (exists l, In l C /\ assigned (fst l) = true /\ eval_lit rho_t l = true) \/
+      (exists R, Forall (fun l => In l C /\ assigned (fst l) = false) R /\ sat_clause rho_2sat R)
+    ) F ->
+    sat_cnf rho_ext F.
+Proof.
+  intros F assigned rho_t rho_2sat rho_ext Hcov.
+  unfold sat_cnf.
+  rewrite Forall_forall in *.
+  intros C HInC.
+  destruct (Hcov C HInC) as [[l [HlC [Hass Hval]]] | [R [HR HsatR]]].
+  - unfold sat_clause. apply Exists_exists.
+    exists l. split; [exact HlC |].
+    unfold rho_ext, eval_lit in *.
+    rewrite Hass. exact Hval.
+  - unfold sat_clause in *.
+    apply Exists_exists in HsatR as [l [HlR Hval]].
+    rewrite Forall_forall in HR.
+    destruct (HR l HlR) as [HlC Hunass].
+    apply Exists_exists.
+    exists l. split; [exact HlC |].
+    unfold rho_ext, eval_lit in *.
+    rewrite Hunass. exact Hval.
+Qed.
+
+(* 21e. Surviving-Wave Renamable-Horn Capture (`t3_fl_renhorn_capture`):
+   Under any consistent counterfactual wave (`assigned`, `rho_t`), if every
+   clause `C` of `F` is either already satisfied by an assigned trail literal
+   or has an unassigned residual subclause `R` of length >= 2 whose Lewis/Aspvall
+   2-SAT renaming `ren_horn_clause_2sat R` is satisfied by `rho_rh`, then
+   `rho_ext v := if assigned v then rho_t v else negb (rho_rh v)` is a global
+   satisfying model of `F` (certifying `exists m, sat_cnf m F` in O(n + m)). *)
+Theorem wave_renamable_horn_capture_sound :
+  forall (F : list (list Lit)) (assigned : Var -> bool) (rho_t rho_rh : Env),
+    let rho_ext := fun v => if assigned v then rho_t v else negb (rho_rh v) in
+    Forall (fun C =>
+      (exists l, In l C /\ assigned (fst l) = true /\ eval_lit rho_t l = true) \/
+      (exists R,
+         Forall (fun l => In l C /\ assigned (fst l) = false) R /\
+         2 <= length R /\
+         sat_cnf rho_rh (ren_horn_clause_2sat R))
+    ) F ->
+    sat_cnf rho_ext F.
+Proof.
+  intros F assigned rho_t rho_rh rho_ext Hcov.
+  apply (wave_2sat_capture_sound F assigned rho_t (fun v => negb (rho_rh v))).
+  rewrite Forall_forall in *.
+  intros C HInC.
+  destruct (Hcov C HInC) as [Hfixed | [R [HR [Hlen HsatRH]]]].
+  - left. exact Hfixed.
+  - right. exists R. split; [exact HR |].
+    destruct R as [| a [| b rest]]; simpl in Hlen; try lia.
+    exact (ren_horn_clause_inversion_sound rho_rh a b rest HsatRH).
+Qed.
+
 (* --- Native OCaml Extraction for Differential Fuzzing -------------------- *)
 
 Extraction "spec/blackboard_oracle.ml"

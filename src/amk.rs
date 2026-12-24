@@ -159,11 +159,11 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
     //    Look for any `c1` with two incoming implications `a1 -> c1` and `b1 -> c1` where
     //    `a1` and `b1` are the first outputs of two disjoint certified nodes `A` and `B`.
     let mut seen_merges: HashSet<(usize, usize)> = HashSet::new();
-    const MAX_NODES: usize = 2048;
-    const MAX_INPUTS: usize = 32;
-    const MAX_K: usize = 12;
+    const MAX_NODES: usize = 4096;
+    const MAX_INPUTS: usize = 64;
+    const MAX_K: usize = 32;
 
-    for _round in 0..32 {
+    for _round in 0..MAX_INPUTS {
         let mut added_any = false;
         let cur_targets: Vec<Lit> = impl_in
             .iter()
