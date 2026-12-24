@@ -6,7 +6,7 @@ use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, pack_bin, unpack_bin, Ca
 
 pub const BB_BIN_CAP: usize = 512;
 pub const BB_STAB_CAP: usize = 32;
-pub const BB_XOR_CAP: usize = 128;
+pub const BB_XOR_CAP: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublishRes {
@@ -71,7 +71,7 @@ impl GlobalBlackboard {
             equiv_log_len: AtomicUsize::new(0),
             stabs: Mutex::new(Vec::with_capacity(BB_STAB_CAP)),
             stab_len: AtomicUsize::new(0),
-            xors: Mutex::new(Vec::with_capacity(BB_XOR_CAP)),
+            xors: Mutex::new(Vec::with_capacity(64)),
             xor_len: AtomicUsize::new(0),
         }
     }

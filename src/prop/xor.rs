@@ -385,7 +385,18 @@ impl WatchedXor {
                     }
                     rhs ^= piv_rhs[c];
                 } else {
-                    // Back-substitute into earlier pivots to maintain RREF.
+                    // Eliminate any higher pivot columns `q > c` already present in `work`
+                    // so `piv_row[c]` has zero other pivot bits (true RREF).
+                    for q in (c + 1)..ncols {
+                        if has_piv[q] && ((work[q >> 6] >> (q & 63)) & 1) != 0 {
+                            let pq = &piv_row[q];
+                            for wi in 0..words {
+                                work[wi] ^= pq[wi];
+                            }
+                            rhs ^= piv_rhs[q];
+                        }
+                    }
+                    // Back-substitute into earlier pivots `p < c` to maintain true RREF.
                     for p in 0..c {
                         if has_piv[p] && ((piv_row[p][c >> 6] >> (c & 63)) & 1) != 0 {
                             for wi in 0..words {

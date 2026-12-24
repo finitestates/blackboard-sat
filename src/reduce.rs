@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::amk::extract_amk_counters;
 use crate::autarky::{polarity_autarky_elim, AutarkyScratch};
-use crate::blackboard::{GlobalBlackboard, PublishRes};
+use crate::blackboard::{GlobalBlackboard, PublishRes, BB_STAB_CAP};
 use crate::gates::{detect_gate, gate_structural_hash};
 use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, pack_bin, ArticulationScratch, Formula, Lit, XorCut};
 use crate::oneway_bin::{oneway_big_failed_literals, oneway_binary_implication_reduce, OnewayBinScratch};
@@ -538,6 +538,7 @@ pub struct ReduceConfig {
     pub enable_oneway_bin: bool,
     pub enable_xor: bool,
     pub enable_amo: bool,
+    pub enable_amk: bool,
     pub enable_tier2: bool,
     pub enable_ssr: bool,
     pub enable_gate_hash: bool,
@@ -564,6 +565,7 @@ impl ReduceConfig {
             enable_oneway_bin: true,
             enable_xor: true,
             enable_amo: true,
+            enable_amk: true,
             enable_tier2: true,
             enable_ssr: true,
             enable_gate_hash: true,
@@ -587,21 +589,23 @@ impl ReduceConfig {
         has_amo: bool,
         enable_horn: bool,
         enable_bve: bool,
+        low_structure: bool,
     ) -> Self {
         Self {
-            enable_oneway_bin: true,
+            enable_oneway_bin: !low_structure,
             enable_xor: has_xor,
             enable_amo: has_amo,
+            enable_amk: false,
             enable_tier2: has_xor || has_amo,
-            enable_ssr: true,
+            enable_ssr: !low_structure,
             enable_gate_hash: false,
-            enable_vivify: true,
+            enable_vivify: !low_structure,
             enable_fl_probe: true,
             enable_cpr: false,
             enable_hbr_sub: false,
             enable_probe_hbr: false,
             enable_autarky: true,
-            enable_bve,
+            enable_bve: enable_bve && !low_structure,
             enable_bce: false,
             enable_horn,
             max_rounds: 16,
@@ -708,7 +712,7 @@ fn pass_tier0_up_scc(ctx: &mut ReduceCtx<'_>) -> RuleStep {
 }
 
 fn pass_tier0_oneway_fl(ctx: &mut ReduceCtx<'_>) -> RuleStep {
-    if !ctx.cfg.enable_oneway_bin {
+    if !ctx.cfg.enable_oneway_bin && !ctx.cfg.enable_fl_probe {
         return RuleStep::NoChange;
     }
     let ep_before = ctx.bb.epoch();
@@ -951,8 +955,8 @@ fn pass_tier1_amo(ctx: &mut ReduceCtx<'_>) -> RuleStep {
 }
 
 fn pass_tier1_amk(ctx: &mut ReduceCtx<'_>) -> RuleStep {
-    // Only extract Sinz / Totalizer AM-k counters when Tier 2 is enabled (root or AMO/XOR subtrees).
-    if !ctx.cfg.enable_tier2 {
+    // Only extract Sinz / Totalizer AM-k counters at root while the blackboard stab buffer has room.
+    if !ctx.cfg.enable_amk || !ctx.cfg.enable_tier2 || ctx.bb.stats_summary().4 >= BB_STAB_CAP {
         return RuleStep::NoChange;
     }
     match extract_amk_counters(&ctx.cur, ctx.bb) {

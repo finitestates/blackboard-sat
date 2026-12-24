@@ -2069,5 +2069,35 @@ fn test_coupled_bridge_bve_protection_and_cut_split() {
     );
 }
 
+#[test]
+fn test_xor_rref_out_of_order_pivots_sound() {
+    use blackboard_sat::rfs::{solve_rfs, RfsConfig};
+
+    // Out-of-order consistent pure 3-XOR system where a higher-column pivot (`x3 ^ x4 ^ x5 = 1`)
+    // is extracted before a lower-column row referencing it (`x1 ^ x2 ^ x3 = 0`, `x2 ^ x4 ^ x5 = 0`).
+    // Without reducing higher pivots `q > c` out of `work`, `piv_row` stays upper-triangular instead
+    // of RREF and `t1_xor_sat` emits a model violating `x1 ^ x2 ^ x3 = 0` (the `dubois100` bug!).
+    let mut cls = Vec::new();
+    cls.extend(xor3_clauses(3, 4, 5, 1));
+    cls.extend(xor3_clauses(1, 2, 3, 0));
+    cls.extend(xor3_clauses(2, 4, 5, 0));
+    cls.extend(xor3_clauses(1, 5, 6, 1));
+    cls.extend(xor3_clauses(2, 3, 6, 0));
+
+    let f = Formula::parse_dimacs(&make_dimacs(6, &cls)).unwrap();
+    let (out, _, rstats) = solve_rfs(&f, RfsConfig::default());
+    match out {
+        SolveOutcome::Sat(model) => {
+            assert!(
+                f.verify_model(&model),
+                "XOR RREF model failed verification! rstats={}",
+                rstats.format_summary()
+            );
+        }
+        other => panic!("Consistent pure XOR system must be SAT, got {other:?}"),
+    }
+}
+
+
 
 

@@ -99,11 +99,12 @@ impl Default for RfsConfig {
     }
 }
 
-/// Monotonic per-subtree flags tracking whether XOR or AMO structures are still present.
+/// Monotonic per-subtree flags tracking algebraic structure and low-structure expander mode.
 #[derive(Clone, Copy, Debug)]
 struct SubtreeFlags {
     has_xor: bool,
     has_amo: bool,
+    low_structure: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -117,6 +118,7 @@ pub struct RfsStats {
     pub leaf_sat: u64,
     pub leaf_unsat: u64,
     pub max_depth: usize,
+    pub low_structure: bool,
     /// Exact fraction of the search space refuted so far (reaches `1.000000` on UNSAT).
     pub space_closed: f64,
 }
@@ -1380,6 +1382,7 @@ pub fn solve_rfs(
     let root_flags = SubtreeFlags {
         has_xor: true,
         has_amo: true,
+        low_structure: false,
     };
     let (outcome, root_rstats) = solve_rfs_node(
         formula,
@@ -1444,7 +1447,14 @@ fn solve_rfs_node(
     let mut rcfg = if depth == 0 {
         ReduceConfig::full()
     } else {
-        ReduceConfig::in_tree(flags.has_xor, flags.has_amo, true, true).with_leaf_bailout(leaf_cap)
+        ReduceConfig::in_tree(
+            flags.has_xor,
+            flags.has_amo,
+            true,
+            true,
+            flags.low_structure,
+        )
+        .with_leaf_bailout(leaf_cap)
     };
     if let Some(l) = cfg.ladder {
         rcfg = rcfg.with_ladder(l);
@@ -1479,6 +1489,34 @@ fn solve_rfs_node(
         (ReduceOutcome::Reduced(rf, u), rs) => (rf, u, rs),
     };
 
+    let low_structure = if depth == 0 {
+        // Root low-structure discriminant: if full root reduction detects zero algebraic
+        // structure (XOR/AMO/AM-k/Gate) and < 5% non-FL Tier-3 structural yield on a
+        // nontrivial core, switch in-tree reduction to fast expander mode (T0 + oneway_fl
+        // + fl + ple + autarky + horn), skipping heavy oneway_bin / ssr / vivify / bve.
+        let has_algebra = rstats.final_has_xor
+            || rstats.final_has_amo
+            || rstats.t1_amk_stabs > 0
+            || rstats.t3_gate_equivs > 0
+            || rstats.t3_gate_bve_vars > 0;
+        let t3_struct_hits = rstats.t0_oneway_subsumed
+            + rstats.t0_oneway_strengthened
+            + rstats.t3_oneway_trd
+            + rstats.t3_fwd_subsumed
+            + rstats.t3_ssr_lits
+            + rstats.t3_vivify_at
+            + rstats.t3_vivify_lits
+            + rstats.t3_bve_vars;
+        let ls = cfg.ladder.is_none()
+            && !has_algebra
+            && cur.num_clauses() >= 64
+            && t3_struct_hits * 20 <= cur.num_clauses();
+        stats.low_structure = ls;
+        ls
+    } else {
+        flags.low_structure
+    };
+
     let next_flags = SubtreeFlags {
         has_xor: if depth == 0 {
             rstats.final_has_xor
@@ -1490,6 +1528,7 @@ fn solve_rfs_node(
         } else {
             flags.has_amo && rstats.final_has_amo
         },
+        low_structure,
     };
     let root_rs = if depth == 0 { Some(rstats) } else { None };
 
