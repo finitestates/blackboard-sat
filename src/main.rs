@@ -27,7 +27,7 @@ use crate::blackboard::GlobalBlackboard;
 use crate::lit::Formula;
 use crate::parallel::solve_parallel_detailed;
 use crate::reduce::{reduce_with_config, LadderSpec, ReduceConfig, ReduceOutcome};
-use crate::rfs::{solve_rfs, RfsConfig, SplitRule};
+use crate::rfs::{solve_rfs_parallel, RfsConfig, SplitRule};
 use crate::scheduler::SolveOutcome;
 
 #[global_allocator]
@@ -37,7 +37,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage: blackboard_sat <file.cnf> [--verify] [--meter] [--stats] [--reduce-only] [--leaf-limit N] [--ladder <csv|default|none>] [--split <up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--out <reduced.cnf>] [--legacy-scheduler [--threads N]]"
+            "Usage: blackboard_sat <file.cnf> [--threads N] [--verify] [--meter] [--stats] [--reduce-only] [--leaf-limit N] [--ladder <csv|default|none>] [--split <up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--out <reduced.cnf>] [--legacy-scheduler]"
         );
         process::exit(2);
     }
@@ -196,7 +196,7 @@ fn main() {
             ladder,
             split_rule,
         };
-        let (outcome, rfs_stats, rstats) = solve_rfs(&formula, cfg);
+        let (outcome, rfs_stats, rstats) = solve_rfs_parallel(&formula, cfg, threads);
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let peak_kb = alloc::peak_bytes() as f64 / 1024.0;
         match outcome {
@@ -213,12 +213,13 @@ fn main() {
         if show_stats || meter {
             println!("c reduce {}", rstats.format_summary());
             println!(
-                "c rfs time={:.2}ms leaf_limit={} {} peak={:.1}KB lits={}",
+                "c rfs time={:.2}ms leaf_limit={} {} peak={:.1}KB lits={} threads={}",
                 elapsed_ms,
                 leaf_limit,
                 rfs_stats.format_summary(),
                 peak_kb,
-                formula.input_lits()
+                formula.input_lits(),
+                threads
             );
         }
         return;

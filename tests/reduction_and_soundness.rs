@@ -2355,3 +2355,124 @@ fn test_up_big_and_polar_heavy_split_soundness() {
     }
 }
 
+#[test]
+fn test_stateless_parallel_rfs_soundness_and_space_conservation() {
+    use blackboard_sat::reduce::LadderSpec;
+    use blackboard_sat::rfs::{solve_rfs_parallel, RfsConfig, SplitRule};
+
+    let none_ladder = LadderSpec::parse("none").unwrap();
+    let mut seed: u64 = 0x9A2A_11E1_57A7_E1E5u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    // 1. Differential fuzzing across 1, 2, and 4 threads with leaf_limit = 0 and T0-only
+    //    ladder so OR-branch offloading + deep StackLift materialization execute heavily.
+    for case in 0..80 {
+        let n = 12 + (next_u64() as usize % 5);
+        let m = 44 + (next_u64() as usize % 28);
+        let mut cls = Vec::with_capacity(m);
+        for _ in 0..m {
+            let k = if (next_u64() % 5) == 0 { 2 } else { 3 };
+            let mut cl = Vec::with_capacity(k);
+            while cl.len() < k {
+                let v = 1 + (next_u64() as usize % n) as i32;
+                let l = if (next_u64() & 1) == 0 { v } else { -v };
+                if !cl.iter().any(|&x: &i32| x.abs() == v) {
+                    cl.push(l);
+                }
+            }
+            cls.push(cl);
+        }
+        let f = Formula::parse_dimacs(&make_dimacs(n, &cls)).unwrap();
+        let cfg = RfsConfig {
+            leaf_limit: 0,
+            trace_depth: None,
+            ladder: Some(none_ladder),
+            split_rule: if case % 2 == 0 {
+                SplitRule::UpBig
+            } else {
+                SplitRule::BigMs
+            },
+        };
+
+        let (out1, st1, _) = solve_rfs_parallel(&f, cfg, 1);
+        let expect_sat = matches!(out1, SolveOutcome::Sat(_));
+
+        for &threads in &[2usize, 4usize] {
+            let (out_p, st_p, _) = solve_rfs_parallel(&f, cfg, threads);
+            match out_p {
+                SolveOutcome::Sat(model) => {
+                    assert!(
+                        expect_sat,
+                        "Parallel RFS ({threads}T) returned SAT on UNSAT case {case}"
+                    );
+                    assert!(
+                        f.verify_model(&model),
+                        "Parallel RFS ({threads}T) produced invalid lifted model on case {case}"
+                    );
+                }
+                SolveOutcome::Unsat => {
+                    assert!(
+                        !expect_sat,
+                        "Parallel RFS ({threads}T) returned UNSAT on SAT case {case}"
+                    );
+                    assert!(
+                        (st_p.space_closed - 1.0).abs() < 1e-6,
+                        "Space conservation violated ({threads}T, case {case}): 1T={:.6} vs {threads}T={:.6}",
+                        st1.space_closed,
+                        st_p.space_closed
+                    );
+                }
+                SolveOutcome::Interrupted => panic!("Unexpected Interrupted"),
+            }
+        }
+    }
+
+    // 2. Disconnected multi-component AND-parallelism test (2 large SAT components + 1 UNSAT variant).
+    let mut comp_cls = Vec::new();
+    for block in 0..2 {
+        let base = block * 36;
+        for c in 0..115 {
+            let v1 = base + 1 + ((c * 7 + block * 3) % 36);
+            let v2 = base + 1 + ((c * 13 + 5) % 36);
+            let v3 = base + 1 + ((c * 19 + 11) % 36);
+            if v1 != v2 && v2 != v3 && v1 != v3 {
+                // Planted all-true model: make first literal positive so every clause is SAT.
+                comp_cls.push(vec![v1 as i32, -(v2 as i32), -(v3 as i32)]);
+            }
+        }
+    }
+    let f_and_sat = Formula::parse_dimacs(&make_dimacs(72, &comp_cls)).unwrap();
+    let cfg_full = RfsConfig {
+        leaf_limit: 8,
+        trace_depth: None,
+        ladder: Some(none_ladder),
+        split_rule: SplitRule::UpBig,
+    };
+    let (out_sat, st_sat, _) = solve_rfs_parallel(&f_and_sat, cfg_full, 4);
+    match out_sat {
+        SolveOutcome::Sat(m) => {
+            assert!(f_and_sat.verify_model(&m), "AND-parallel SAT model invalid");
+            assert!(st_sat.comp_splits >= 1, "Expected root component factoring");
+        }
+        other => panic!("Expected SAT on 2-component formula, got {:?}", other),
+    }
+
+    // Add a small contradictory block inside component 1 -> must detect UNSAT across 4T.
+    comp_cls.push(vec![37, 38]);
+    comp_cls.push(vec![37, -38]);
+    comp_cls.push(vec![-37, 38]);
+    comp_cls.push(vec![-37, -38]);
+    let f_and_unsat = Formula::parse_dimacs(&make_dimacs(72, &comp_cls)).unwrap();
+    let (out_unsat, _, _) = solve_rfs_parallel(&f_and_unsat, cfg_full, 4);
+    assert!(
+        matches!(out_unsat, SolveOutcome::Unsat),
+        "Expected UNSAT on contradictory 2-component formula"
+    );
+}
+
+
