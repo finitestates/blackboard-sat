@@ -23,15 +23,22 @@ const MASK128: [u128; 7] = [
 /// Maximum active variables supported by `bit_leaf_solve` (3-tier SWAR: 8 top + 7 mid + 7 inner).
 pub const MAX_LEAF_LIMIT: usize = 22;
 
-/// Selectable zero-lookahead split decision rule behind the `reduce`/`split` firewall.
+/// Selectable split decision rule behind the `reduce`/`split` firewall.
 /// Every rule has read-only access only to `(&Formula, &mut SplitScratch)` and emits a
 /// disjoint cube partition (`SplitPlan`) covering all models of `Formula`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SplitRule {
-    /// v27 default: Full-BIG transitive closure with static O(L) 2-hop percolation weighting
-    /// `w(+v) * w(-v)` when `min_len == 2`, and 6-permutation asymmetric 3-clause MS when `min_len == 3`.
+    /// v28 default: Pure-`&Formula` read-only UP + BIG-welding + `/rem_vars` density feeder
+    /// over top-32 static BIG candidates, with 2-way global variable splitting on `min_len == 3`,
+    /// 1-separator Tarjan cut-vertex priority, and asymmetric heavy-first polarity (`>= 1.5x`).
     #[default]
+    UpBig,
+    /// v27 baseline: Strictly zero-UP Full-BIG transitive closure with static O(L) 2-hop
+    /// percolation weighting `w(+v) * w(-v)` when `min_len == 2`, and 6-permutation asymmetric
+    /// 3-clause MS when `min_len == 3` (lighter-first polarity).
     BigMs,
+    /// Zero-UP `BigMs` with always-heavier-first polarity ordering (excels on one-hot/AMO/CSP SAT).
+    PolarHeavy,
     /// v24 baseline: Asymmetric 2-clause Monien-Speckenmeyer perturbation product
     /// `(d(~a)+1)*(d(a)+d(~b)+1)` for `min_len == 2`, balanced product for `min_len >= 3`.
     AsymmMs,
@@ -42,11 +49,14 @@ pub enum SplitRule {
 }
 
 impl SplitRule {
-    pub const VALID_NAMES: &'static str = "big-ms, asymm-ms, sym-ms, vanilla-ms";
+    pub const VALID_NAMES: &'static str =
+        "up-big, big-ms, polar-heavy, asymm-ms, sym-ms, vanilla-ms";
 
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "default" | "big-ms" | "big_ms" | "big" => Ok(Self::BigMs),
+            "default" | "up-big" | "up_big" | "up-asym" | "up_asym" => Ok(Self::UpBig),
+            "big-ms" | "big_ms" | "big" => Ok(Self::BigMs),
+            "polar-heavy" | "polar_heavy" | "heavy" => Ok(Self::PolarHeavy),
             "asymm-ms" | "asymm_ms" | "asymm" => Ok(Self::AsymmMs),
             "sym-ms" | "sym_ms" | "sym" => Ok(Self::SymMs),
             "vanilla-ms" | "vanilla_ms" | "vanilla" | "ms" => Ok(Self::VanillaMs),
@@ -59,8 +69,10 @@ impl SplitRule {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::AsymmMs => "asymm-ms",
+            Self::UpBig => "up-big",
             Self::BigMs => "big-ms",
+            Self::PolarHeavy => "polar-heavy",
+            Self::AsymmMs => "asymm-ms",
             Self::SymMs => "sym-ms",
             Self::VanillaMs => "vanilla-ms",
         }
@@ -68,8 +80,10 @@ impl SplitRule {
 
     fn pick(self, formula: &Formula, scratch: &mut SplitScratch) -> Option<SplitPlan> {
         match self {
+            Self::UpBig => pick_split_up_big(formula, scratch),
+            Self::BigMs => pick_split_big_ms(formula, scratch, false),
+            Self::PolarHeavy => pick_split_big_ms(formula, scratch, true),
             Self::AsymmMs => pick_split_ms_weighted(formula, scratch, true),
-            Self::BigMs => pick_split_big_ms(formula, scratch),
             Self::SymMs => pick_split_ms_weighted(formula, scratch, false),
             Self::VanillaMs => pick_split_vanilla_ms(formula),
         }
@@ -151,6 +165,14 @@ struct SplitScratch {
     vis_ep: u32,
     bfs_q: Vec<Lit>,
     art: ArticulationScratch,
+    // Lazily allocated buffers for `SplitRule::UpBig` read-only UP scoring:
+    big_reach: Vec<u32>,
+    occ3: Vec<Vec<u32>>,
+    up_val: Vec<i8>,
+    up_trail: Vec<Lit>,
+    cid_mark: Vec<u32>,
+    cid_ep: u32,
+    cands: Vec<(u128, usize)>,
 }
 
 impl SplitScratch {
@@ -164,6 +186,13 @@ impl SplitScratch {
             vis_ep: 0,
             bfs_q: Vec::with_capacity(64),
             art: ArticulationScratch::new(max_vars),
+            big_reach: Vec::new(),
+            occ3: Vec::new(),
+            up_val: Vec::new(),
+            up_trail: Vec::new(),
+            cid_mark: Vec::new(),
+            cid_ep: 0,
+            cands: Vec::new(),
         }
     }
 
@@ -185,6 +214,19 @@ impl SplitScratch {
         }
         self.vis_ep += 1;
         self.vis_ep
+    }
+
+    #[inline]
+    fn next_cid_ep(&mut self, m: usize) -> u32 {
+        if self.cid_mark.len() < m {
+            self.cid_mark.resize(m, 0);
+        }
+        if self.cid_ep == u32::MAX {
+            self.cid_mark[..m].fill(0);
+            self.cid_ep = 0;
+        }
+        self.cid_ep += 1;
+        self.cid_ep
     }
 }
 
@@ -1161,7 +1203,11 @@ fn pick_split_ms_weighted(
 ///   asymmetric 3-branch geometric perturbation product
 ///   `(d(~a)+1)^2 * (d(a)+d(~b)+1) * (d(a)+d(b)+d(~c)+1)` and emits the exact MS partition.
 /// - When `min_len >= 4`: delegates to `pick_split_ms_weighted`.
-fn pick_split_big_ms(formula: &Formula, scratch: &mut SplitScratch) -> Option<SplitPlan> {
+fn pick_split_big_ms(
+    formula: &Formula,
+    scratch: &mut SplitScratch,
+    heavy_first: bool,
+) -> Option<SplitPlan> {
     let n = formula.num_vars;
     let m = formula.num_clauses();
     if m == 0 {
@@ -1311,7 +1357,13 @@ fn pick_split_big_ms(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
                 best_prod = prod;
                 best_sum = sum;
                 best_var = v;
-                best_first_lit = if wn < wp { ln } else { lp };
+                best_first_lit = if heavy_first {
+                    if wp >= wn { lp } else { ln }
+                } else if wn < wp {
+                    ln
+                } else {
+                    lp
+                };
             }
         }
         if best_var == 0 {
@@ -1370,6 +1422,397 @@ fn pick_split_big_ms(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
     }
 
     pick_split_ms_weighted(formula, scratch, false)
+}
+
+#[derive(Clone, Copy, Default)]
+struct UpProbeRes {
+    conflict: bool,
+    units: u64,
+    weld_score: u64,
+}
+
+/// Strictly read-only, zero-mutation Unit Propagation probe inside `SplitScratch`
+/// for pure-`&Formula` `SplitRule::UpBig` scoring.
+fn eval_up_readonly(formula: &Formula, start: Lit, scratch: &mut SplitScratch) -> UpProbeRes {
+    let m = formula.num_clauses();
+    let ep = scratch.next_cid_ep(m);
+    scratch.up_trail.clear();
+
+    let mut res = UpProbeRes::default();
+
+    let v0 = lit_var(start);
+    let s0 = if lit_is_neg(start) { -1i8 } else { 1i8 };
+    scratch.up_val[v0] = s0;
+    scratch.up_trail.push(start);
+
+    let mut head = 0usize;
+    'prop: while head < scratch.up_trail.len() {
+        let u = scratch.up_trail[head];
+        head += 1;
+
+        // 1) Binary implication closure edges `u -> w`
+        let blen = scratch.big_adj[u as usize].len();
+        for j in 0..blen {
+            let w = scratch.big_adj[u as usize][j];
+            let wv = lit_var(w);
+            let ws = if lit_is_neg(w) { -1i8 } else { 1i8 };
+            let cur = scratch.up_val[wv];
+            if cur == 0 {
+                scratch.up_val[wv] = ws;
+                scratch.up_trail.push(w);
+            } else if cur != ws {
+                res.conflict = true;
+                break 'prop;
+            }
+        }
+
+        // 2) Long clauses (`len >= 3`) containing `~u`
+        let neg_u = lit_neg(u) as usize;
+        let olen = scratch.occ3[neg_u].len();
+        for j in 0..olen {
+            let cid = scratch.occ3[neg_u][j] as usize;
+            let cl = formula.clause(cid);
+            let mut sat = false;
+            let mut unass = 0u32;
+            let mut r0: Lit = 0;
+            let mut r1: Lit = 0;
+            for &l in cl {
+                let lv = lit_var(l);
+                let ls = if lit_is_neg(l) { -1i8 } else { 1i8 };
+                let cur = scratch.up_val[lv];
+                if cur == ls {
+                    sat = true;
+                    break;
+                } else if cur == 0 {
+                    if unass == 0 {
+                        r0 = l;
+                    } else if unass == 1 {
+                        r1 = l;
+                    }
+                    unass += 1;
+                    if unass > 2 {
+                        break;
+                    }
+                }
+            }
+            if sat {
+                continue;
+            }
+            match unass {
+                0 => {
+                    res.conflict = true;
+                    break 'prop;
+                }
+                1 => {
+                    let rv = lit_var(r0);
+                    let rs = if lit_is_neg(r0) { -1i8 } else { 1i8 };
+                    scratch.up_val[rv] = rs;
+                    scratch.up_trail.push(r0);
+                }
+                2 => {
+                    if scratch.cid_mark[cid] != ep {
+                        scratch.cid_mark[cid] = ep;
+                        let d = scratch.lit_deg[lit_neg(r0) as usize] as u64
+                            + scratch.lit_deg[lit_neg(r1) as usize] as u64
+                            + 8;
+                        let br0 = scratch.big_reach[r0 as usize] as u64;
+                        let br1 = scratch.big_reach[r1 as usize] as u64;
+                        let w = (br0 * br1).min(4096) * 4 + d;
+                        res.weld_score = res.weld_score.saturating_add(w);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    res.units = scratch.up_trail.len() as u64;
+    for &l in &scratch.up_trail {
+        scratch.up_val[lit_var(l)] = 0;
+    }
+    res
+}
+
+/// Pure-`&Formula` Read-Only UP + BIG-Welding + Asymmetric-Polarity Splitter (`SplitRule::UpBig`, v28 default).
+///
+/// Strictly behind the `reduce`/`split` firewall (reads ONLY `&Formula`, mutates ONLY `&mut SplitScratch`):
+/// 1. 1-Separator Tarjan articulation-vertex priority (`min_side >= 4`) guarantees Step 4 AND-factoring.
+/// 2. Pre-filters active variables via static Full-BIG 2-hop percolation (`w(+v) * w(-v)`) to the top-32 candidates.
+/// 3. Runs read-only Unit Propagation (`eval_up_readonly`) on both polarities of each candidate, scoring
+///    exact `3 -> 1` UP cascades (`64 * (units - 1)`), BIG-welding transitive gain (`|BIG(r0)| * |BIG(r1)|`)
+///    on newly created binaries, and child core shrinkage (`/ rem_vars`), maximizing `score(+v) * score(-v)`.
+/// 4. Orders branches with asymmetric heavy-first polarity (`max/min >= 1.5x` -> heavier polarity first
+///    to trigger AMO/CSP collapse; balanced -> lighter polarity first).
+/// 5. Always emits an unconditionally sound disjoint `[first] / [~first]` partition (delegates `min_len >= 4`
+///    to `pick_split_ms_weighted`).
+fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<SplitPlan> {
+    let n = formula.num_vars;
+    let m = formula.num_clauses();
+    if m == 0 {
+        return None;
+    }
+    scratch.ensure_vars(n);
+    let num_lits = (n + 1) * 2;
+    scratch.lit_deg[..num_lits].fill(0);
+    scratch.long_deg[..num_lits].fill(0);
+    for l in 2..num_lits {
+        scratch.big_adj[l].clear();
+    }
+
+    let mut min_len = usize::MAX;
+    for cid in 0..m {
+        let cl = formula.clause(cid);
+        if cl.is_empty() {
+            continue;
+        }
+        if cl.len() < min_len {
+            min_len = cl.len();
+        }
+        if cl.len() == 2 {
+            let (a, b) = (cl[0], cl[1]);
+            scratch.big_adj[lit_neg(a) as usize].push(b);
+            scratch.big_adj[lit_neg(b) as usize].push(a);
+            scratch.lit_deg[a as usize] = scratch.lit_deg[a as usize].saturating_add(16);
+            scratch.lit_deg[b as usize] = scratch.lit_deg[b as usize].saturating_add(16);
+        } else {
+            let w: u32 = if cl.len() == 3 { 4 } else { 1 };
+            for &l in cl {
+                scratch.lit_deg[l as usize] = scratch.lit_deg[l as usize].saturating_add(w);
+            }
+        }
+    }
+    if min_len == usize::MAX {
+        return None;
+    }
+
+    // 1-Separator Tarjan articulation-vertex priority (identical to BigMs).
+    if n >= 9 {
+        scratch.art.compute_cut_balance(formula);
+        let mut best_cut_v = 0usize;
+        let mut best_cut_key = (0u32, 0u32);
+        for v in 1..=n {
+            let ms = scratch.art.min_side(v);
+            if ms >= 4 {
+                let lp = lit_pos(v);
+                let deg = scratch.lit_deg[lp as usize]
+                    .saturating_add(scratch.lit_deg[lit_neg(lp) as usize]);
+                let key = (ms, deg);
+                if key > best_cut_key {
+                    best_cut_key = key;
+                    best_cut_v = v;
+                }
+            }
+        }
+        if best_cut_v != 0 {
+            let lp = lit_pos(best_cut_v);
+            let ln = lit_neg(lp);
+            let first = if scratch.lit_deg[lp as usize] >= scratch.lit_deg[ln as usize] {
+                lp
+            } else {
+                ln
+            };
+            return Some(SplitPlan {
+                clause_len: 1,
+                branches: vec![(vec![first], 0.5), (vec![lit_neg(first)], 0.5)],
+                pruned_mass: 0.0,
+                is_cut_split: true,
+            });
+        }
+    }
+
+    if min_len >= 4 {
+        return pick_split_ms_weighted(formula, scratch, false);
+    }
+
+    let mut active_vars = 0usize;
+    for v in 1..=n {
+        let lp = lit_pos(v);
+        if scratch.lit_deg[lp as usize] > 0 || scratch.lit_deg[lit_neg(lp) as usize] > 0 {
+            active_vars += 1;
+        }
+    }
+
+    // Precompute `big_reach[l] = |BIG(l)|` for BIG-welding transitive gain on new binaries.
+    if scratch.big_reach.len() < num_lits {
+        scratch.big_reach.resize(num_lits, 1);
+    }
+    scratch.big_reach[..num_lits].fill(1);
+    if min_len == 2 {
+        for l in 2..num_lits {
+            if scratch.big_adj[l].is_empty() {
+                continue;
+            }
+            let ep = scratch.next_ep(num_lits);
+            scratch.bfs_q.clear();
+            scratch.vis[l] = ep;
+            scratch.bfs_q.push(l as Lit);
+            let mut head = 0usize;
+            while head < scratch.bfs_q.len() {
+                let u = scratch.bfs_q[head];
+                head += 1;
+                let alen = scratch.big_adj[u as usize].len();
+                for j in 0..alen {
+                    let w = scratch.big_adj[u as usize][j];
+                    let wi = w as usize;
+                    if scratch.vis[wi] != ep {
+                        scratch.vis[wi] = ep;
+                        scratch.bfs_q.push(w);
+                    }
+                }
+            }
+            scratch.big_reach[l] = scratch.bfs_q.len() as u32;
+        }
+    }
+
+    // Static O(L) 2-hop percolation weights for top-32 candidate pre-filtering.
+    for cid in 0..m {
+        let cl = formula.clause(cid);
+        if cl.len() == 3 {
+            let (a, b, c) = (cl[0], cl[1], cl[2]);
+            let da = scratch.lit_deg[lit_neg(a) as usize];
+            let db = scratch.lit_deg[lit_neg(b) as usize];
+            let dc = scratch.lit_deg[lit_neg(c) as usize];
+            scratch.long_deg[a as usize] = scratch.long_deg[a as usize].saturating_add(db + dc + 4);
+            scratch.long_deg[b as usize] = scratch.long_deg[b as usize].saturating_add(da + dc + 4);
+            scratch.long_deg[c as usize] = scratch.long_deg[c as usize].saturating_add(da + db + 4);
+        } else if cl.len() >= 4 {
+            for &l in cl {
+                scratch.long_deg[l as usize] = scratch.long_deg[l as usize].saturating_add(1);
+            }
+        }
+    }
+
+    #[inline]
+    fn big_prefilter_weight(start: Lit, scratch: &mut SplitScratch, num_lits: usize) -> u64 {
+        if scratch.big_adj[start as usize].is_empty() {
+            return scratch.long_deg[lit_neg(start) as usize] as u64 + 1;
+        }
+        let ep = scratch.next_ep(num_lits);
+        scratch.bfs_q.clear();
+        scratch.vis[start as usize] = ep;
+        scratch.bfs_q.push(start);
+        let mut head = 0usize;
+        let mut total = 0u64;
+        while head < scratch.bfs_q.len() {
+            let u = scratch.bfs_q[head];
+            head += 1;
+            total = total.saturating_add(scratch.long_deg[lit_neg(u) as usize] as u64 + 1);
+            let alen = scratch.big_adj[u as usize].len();
+            for j in 0..alen {
+                let w = scratch.big_adj[u as usize][j];
+                let wi = w as usize;
+                if scratch.vis[wi] != ep {
+                    scratch.vis[wi] = ep;
+                    scratch.bfs_q.push(w);
+                }
+            }
+        }
+        total
+    }
+
+    scratch.cands.clear();
+    for v in 1..=n {
+        let lp = lit_pos(v);
+        let ln = lit_neg(lp);
+        if scratch.lit_deg[lp as usize] == 0 && scratch.lit_deg[ln as usize] == 0 {
+            continue;
+        }
+        let wp = big_prefilter_weight(lp, scratch, num_lits);
+        let wn = big_prefilter_weight(ln, scratch, num_lits);
+        scratch.cands.push(((wp as u128) * (wn as u128), v));
+    }
+    if scratch.cands.is_empty() {
+        return None;
+    }
+    scratch.cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let k_lim = scratch.cands.len().min(32);
+
+    // Build read-only occurrence lists for `len >= 3` clauses inside `SplitScratch`.
+    if scratch.occ3.len() < num_lits {
+        scratch.occ3.resize_with(num_lits, Vec::new);
+    }
+    for l in 2..num_lits {
+        scratch.occ3[l].clear();
+    }
+    for cid in 0..m {
+        let cl = formula.clause(cid);
+        if cl.len() >= 3 {
+            let c32 = cid as u32;
+            for &l in cl {
+                scratch.occ3[l as usize].push(c32);
+            }
+        }
+    }
+    if scratch.up_val.len() <= n {
+        scratch.up_val.resize(n + 1, 0);
+    }
+
+    let mut best_var = 0usize;
+    let mut best_prod = 0u128;
+    let mut best_sum = 0u64;
+    let mut best_first_lit: Lit = 0;
+
+    for idx in 0..k_lim {
+        let v = scratch.cands[idx].1;
+        let lp = lit_pos(v);
+        let ln = lit_neg(lp);
+        let rp = eval_up_readonly(formula, lp, scratch);
+        let rn = eval_up_readonly(formula, ln, scratch);
+
+        let score_side = |r: UpProbeRes| -> u64 {
+            if r.conflict {
+                return 1u64 << 36;
+            }
+            let extra_u = r.units.saturating_sub(1);
+            let rem_vars = (active_vars as u64).saturating_sub(r.units).max(1);
+            let base = r
+                .weld_score
+                .saturating_add(extra_u.saturating_mul(64))
+                .saturating_add(1);
+            (base.saturating_mul(1024) / rem_vars).saturating_add(1)
+        };
+
+        let sp = score_side(rp);
+        let sn = score_side(rn);
+        let prod = (sp as u128) * (sn as u128);
+        let sum = sp.saturating_add(sn);
+        if prod > best_prod || (prod == best_prod && sum >= best_sum) {
+            best_prod = prod;
+            best_sum = sum;
+            best_var = v;
+            best_first_lit = if rp.conflict && !rn.conflict {
+                ln
+            } else if rn.conflict && !rp.conflict {
+                lp
+            } else {
+                // Asymmetric heavy-first polarity: when one polarity is >= 1.5x stronger
+                // (one-hot / AMO / CSP signature), assign it first; when balanced, lighter first.
+                let (hi, lo, hi_lit, lo_lit) = if sp >= sn {
+                    (sp, sn, lp, ln)
+                } else {
+                    (sn, sp, ln, lp)
+                };
+                if hi.saturating_mul(2) >= lo.saturating_mul(3) {
+                    hi_lit
+                } else {
+                    lo_lit
+                }
+            };
+        }
+    }
+
+    if best_var == 0 {
+        return None;
+    }
+    Some(SplitPlan {
+        clause_len: min_len,
+        branches: vec![
+            (vec![best_first_lit], 0.5),
+            (vec![lit_neg(best_first_lit)], 0.5),
+        ],
+        pruned_mass: 0.0,
+        is_cut_split: false,
+    })
 }
 
 /// Explicit Reduce-Factor-Split + Bit-Parallel Leaf Engine (strictly zero lookahead, zero backjumping).
