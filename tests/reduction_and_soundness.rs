@@ -2355,3 +2355,134 @@ fn test_up_big_and_polar_heavy_split_soundness() {
     }
 }
 
+#[test]
+fn test_logical_compiler_witness_roundtrip_and_model_parsing() {
+    use blackboard_sat::reduce::{
+        format_dimacs_model, parse_solver_model, reduce_with_config, ReduceConfig, ReduceOutcome,
+        WitnessFile,
+    };
+    use blackboard_sat::rfs::{solve_rfs, RfsConfig};
+
+    // 1. Verify solver model parser handles SAT-comp v-lines, MiniSat format, and raw literals.
+    let sat_comp = "c comment\ns SATISFIABLE\nv 1 -2 3\nv -4 5 0\n";
+    let m1 = parse_solver_model(sat_comp, 5).unwrap();
+    assert_eq!(&m1[1..=5], &[1, 0, 1, 0, 1]);
+
+    let minisat_fmt = "SAT\n1 -2 3 -4 5 0\n";
+    let m2 = parse_solver_model(minisat_fmt, 5).unwrap();
+    assert_eq!(&m2[1..=5], &[1, 0, 1, 0, 1]);
+
+    let raw_fmt = "-1 2 -3 4 -5 0";
+    let m3 = parse_solver_model(raw_fmt, 5).unwrap();
+    assert_eq!(&m3[1..=5], &[0, 1, 0, 1, 0]);
+    assert!(parse_solver_model("s UNSATISFIABLE\n", 5).is_err());
+
+    // 2. End-to-end compile -> compact_dense -> serialize witness -> parse witness ->
+    //    solve compiled CNF -> format DIMACS model -> parse_solver_model -> reconstruct -> verify!
+    let mut seed: u64 = 0xC0DE_5A70_BEEF_1234u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let mut compiled_sat_cases = 0usize;
+    for case in 0..30 {
+        let full_mode = case < 10;
+        let n = if full_mode { 60 } else { 26 + (next_u64() as usize % 8) };
+        let m = if full_mode { 246 } else { n * 3 };
+        let planted: Option<Vec<bool>> = if full_mode {
+            None
+        } else {
+            Some((0..=n).map(|_| (next_u64() & 1) == 0).collect())
+        };
+        let mut cls = Vec::with_capacity(m + 6);
+        for _ in 0..m {
+            let k = if (next_u64() % 10) == 0 { 2 } else { 3 };
+            let mut cl = Vec::with_capacity(k);
+            while cl.len() < k {
+                let v = 1 + (next_u64() as usize % n) as i32;
+                let l = if (next_u64() & 1) == 0 { v } else { -v };
+                if !cl.iter().any(|&x: &i32| x.abs() == v) {
+                    cl.push(l);
+                }
+            }
+            if let Some(ref p) = planted {
+                let sat = cl.iter().any(|&l| (l > 0) == p[l.unsigned_abs() as usize]);
+                if !sat {
+                    cl[0] = -cl[0];
+                }
+            }
+            cls.push(cl);
+        }
+        // Inject an explicit equivalence pair on non-full cases to exercise CopyEquiv (`E`) records.
+        if !full_mode {
+            let p = planted.as_ref().unwrap();
+            let same = p[1] == p[2];
+            if same {
+                cls.push(vec![-1, 2]);
+                cls.push(vec![1, -2]);
+            } else {
+                cls.push(vec![-1, -2]);
+                cls.push(vec![1, 2]);
+            }
+        }
+
+        let orig = Formula::parse_dimacs(&make_dimacs(n, &cls)).unwrap();
+        let bb = Arc::new(GlobalBlackboard::new(orig.num_vars));
+        let mut rcfg = ReduceConfig::full();
+        if !full_mode {
+            // Keep T0/equiv/BVE/BCE/PLE/autarky/SSR/vivify active while leaving a nontrivial core.
+            rcfg.enable_fl_probe = false;
+            rcfg.enable_horn = false;
+        }
+        let (outcome, _) = reduce_with_config(&orig, &bb, rcfg);
+        match outcome {
+            ReduceOutcome::Sat(model) => {
+                assert!(orig.verify_model(&model), "Root SAT model invalid on case {case}");
+            }
+            ReduceOutcome::Unsat => {
+                assert!(planted.is_none(), "Planted SAT reported UNSAT on case {case}");
+            }
+            ReduceOutcome::Reduced(rf, undo) => {
+                let (compacted, l2g) = rf.compact_dense();
+                let dimacs_text = compacted.to_dimacs();
+                let reparsed = Formula::parse_dimacs(&dimacs_text).unwrap();
+
+                let wf = WitnessFile {
+                    orig_vars: orig.num_vars,
+                    reduced_vars: compacted.num_vars,
+                    remap: l2g,
+                    undo,
+                };
+                let w_text = wf.to_witness_string();
+                let wf2 = WitnessFile::parse(&w_text).expect("Witness roundtrip parse failed");
+
+                let (out, _, _) = solve_rfs(&reparsed, RfsConfig::default());
+                match out {
+                    SolveOutcome::Sat(sub_m) => {
+                        let solver_out = format!("s SATISFIABLE\n{}", format_dimacs_model(&sub_m));
+                        let parsed_sub = parse_solver_model(&solver_out, wf2.reduced_vars).unwrap();
+                        let full_m = wf2.reconstruct_model(&parsed_sub);
+                        assert!(
+                            orig.verify_model(&full_m),
+                            "Reconstructed model failed verification on case {case}!"
+                        );
+                        compiled_sat_cases += 1;
+                    }
+                    SolveOutcome::Unsat => {
+                        assert!(planted.is_none(), "Planted SAT compiled to UNSAT on case {case}");
+                    }
+                    SolveOutcome::Interrupted => panic!("Unexpected Interrupted"),
+                }
+            }
+        }
+    }
+    assert!(
+        compiled_sat_cases >= 10,
+        "Expected >= 10 Reduced->SAT witness roundtrips, got {compiled_sat_cases}"
+    );
+}
+
+

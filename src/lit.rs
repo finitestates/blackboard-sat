@@ -148,6 +148,51 @@ impl Formula {
         out
     }
 
+    /// Compacts active variables occurring in `unit_lits` or `clauses` onto dense IDs `1..=k`.
+    /// Returns `(compacted_formula, local_to_global)` where `local_to_global[lv] = global_var`
+    /// for `lv in 1..=k` (with `local_to_global[0] = 0`).
+    pub fn compact_dense(&self) -> (Self, Vec<usize>) {
+        let mut used = vec![false; self.num_vars + 1];
+        for &u in &self.unit_lits {
+            let v = lit_var(u);
+            if v >= 1 && v <= self.num_vars {
+                used[v] = true;
+            }
+        }
+        for &l in &self.lit_slab {
+            let v = lit_var(l);
+            if v >= 1 && v <= self.num_vars {
+                used[v] = true;
+            }
+        }
+        let mut g2l = vec![0usize; self.num_vars + 1];
+        let mut l2g = vec![0usize];
+        for v in 1..=self.num_vars {
+            if used[v] {
+                g2l[v] = l2g.len();
+                l2g.push(v);
+            }
+        }
+        let remap_lit = |l: Lit| -> Lit {
+            let lv = g2l[lit_var(l)];
+            if lit_is_neg(l) {
+                lit_neg(lit_pos(lv))
+            } else {
+                lit_pos(lv)
+            }
+        };
+        let unit_lits: Vec<Lit> = self.unit_lits.iter().map(|&u| remap_lit(u)).collect();
+        let lit_slab: Vec<Lit> = self.lit_slab.iter().map(|&l| remap_lit(l)).collect();
+        let compacted = Self {
+            num_vars: l2g.len() - 1,
+            lit_slab,
+            clause_offs: self.clause_offs.clone(),
+            unit_lits,
+            unsat_on_load: self.unsat_on_load,
+        };
+        (compacted, l2g)
+    }
+
     #[inline]
     pub fn clause(&self, cid: usize) -> &[Lit] {
         let s = self.clause_offs[cid] as usize;
