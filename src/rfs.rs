@@ -1,4 +1,6 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 
 use crate::blackboard::GlobalBlackboard;
 use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, ArticulationScratch, Formula, Lit};
@@ -138,6 +140,21 @@ pub struct RfsStats {
 }
 
 impl RfsStats {
+    pub fn merge(&mut self, other: &Self) {
+        self.nodes += other.nodes;
+        self.splits += other.splits;
+        self.clause_splits += other.clause_splits;
+        self.cut_splits += other.cut_splits;
+        self.comp_splits += other.comp_splits;
+        self.leaf_calls += other.leaf_calls;
+        self.leaf_sat += other.leaf_sat;
+        self.leaf_unsat += other.leaf_unsat;
+        if other.max_depth > self.max_depth {
+            self.max_depth = other.max_depth;
+        }
+        self.space_closed += other.space_closed;
+    }
+
     pub fn format_summary(&self) -> String {
         format!(
             "nodes={} splits={} (ms_cl:{},cut:{}) comp_splits={} leaf=(calls:{},sat:{},unsat:{}) max_depth={} space_closed={:.6}",
@@ -2087,4 +2104,822 @@ fn solve_rfs_node(
     }
 
     (SolveOutcome::Unsat, root_rs)
+}
+
+/// Immutable reconstruction frame for an offloaded OR-branch in `solve_rfs_parallel`.
+/// Allocated ONLY when a sibling branch is actually handed off to the work-stealing queue.
+struct NodeLiftFrame {
+    undo: Option<UndoStack>,
+    remap: Option<Vec<usize>>,
+    orig_num_vars: usize,
+    /// Cube applied by `parent` to produce this frame's input formula (empty at root).
+    entry_cube: Vec<Lit>,
+    parent: Option<Arc<NodeLiftFrame>>,
+}
+
+/// Zero-allocation stack-linked reconstruction chain during local depth-first recursion.
+/// Materialized into `Arc<NodeLiftFrame>` on demand only when a sibling is offloaded.
+#[derive(Clone, Copy)]
+struct LocalLift<'a> {
+    undo: Option<&'a UndoStack>,
+    remap: Option<&'a [usize]>,
+    orig_num_vars: usize,
+    entry_cube: &'a [Lit],
+    prev: LocalParent<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum LocalParent<'a> {
+    Arc(Option<&'a Arc<NodeLiftFrame>>),
+    Local(&'a LocalLift<'a>),
+}
+
+fn materialize_parent(p: LocalParent<'_>) -> Option<Arc<NodeLiftFrame>> {
+    match p {
+        LocalParent::Arc(a) => a.cloned(),
+        LocalParent::Local(lf) => Some(materialize_lift(lf)),
+    }
+}
+
+fn materialize_lift(lf: &LocalLift<'_>) -> Arc<NodeLiftFrame> {
+    let parent = materialize_parent(lf.prev);
+    Arc::new(NodeLiftFrame {
+        undo: lf.undo.cloned(),
+        remap: lf.remap.map(|r| r.to_vec()),
+        orig_num_vars: lf.orig_num_vars,
+        entry_cube: lf.entry_cube.to_vec(),
+        parent,
+    })
+}
+
+/// Lifts a model of an `OrJob`'s `formula` all the way back to the root formula's variables.
+fn lift_job_model_to_root(
+    mut m: Vec<u8>,
+    entry_cube: &[Lit],
+    parent: Option<&Arc<NodeLiftFrame>>,
+) -> Vec<u8> {
+    for &l in entry_cube {
+        m[lit_var(l)] = if lit_is_neg(l) { 0 } else { 1 };
+    }
+    let mut cur = parent.map(|a| a.as_ref());
+    while let Some(frame) = cur {
+        m = lift_model(m, frame.undo.as_ref(), frame.remap.as_deref(), frame.orig_num_vars);
+        for &l in &frame.entry_cube {
+            m[lit_var(l)] = if lit_is_neg(l) { 0 } else { 1 };
+        }
+        cur = frame.parent.as_deref();
+    }
+    m
+}
+
+struct OrJob {
+    formula: Formula,
+    depth: usize,
+    weight: f64,
+    flags: SubtreeFlags,
+    entry_cube: Vec<Lit>,
+    parent: Option<Arc<NodeLiftFrame>>,
+}
+
+struct PoolState {
+    queue: Vec<OrJob>,
+    busy: usize,
+    done: bool,
+    sat_model: Option<Vec<u8>>,
+    agg_stats: RfsStats,
+}
+
+/// Stateless work-stealing OR-tree pool:
+/// - Zero shared mutable solver state (no clause DB, no trail, no locks on the hot path).
+/// - Each worker owns 1 reusable `NodeScratch` (`O(T * (n + m + L))` linear memory).
+/// - Shallowest-depth-first stealing (`min depth` popped from the small bounded frontier).
+/// - Lock-free `stop` cancellation the instant any worker discovers a SAT model.
+struct ParOrPool {
+    state: Mutex<PoolState>,
+    cv: Condvar,
+    stop: AtomicBool,
+    idle_workers: AtomicUsize,
+    queued_approx: AtomicUsize,
+    max_queue: usize,
+}
+
+impl ParOrPool {
+    fn new(threads: usize, initial_jobs: Vec<OrJob>, initial_busy: usize) -> Self {
+        let qlen = initial_jobs.len();
+        Self {
+            state: Mutex::new(PoolState {
+                queue: initial_jobs,
+                busy: initial_busy,
+                done: false,
+                sat_model: None,
+                agg_stats: RfsStats::default(),
+            }),
+            cv: Condvar::new(),
+            stop: AtomicBool::new(false),
+            idle_workers: AtomicUsize::new(0),
+            queued_approx: AtomicUsize::new(qlen),
+            max_queue: (threads * 4).max(8),
+        }
+    }
+
+    fn push_jobs(&self, jobs: Vec<OrJob>) {
+        if jobs.is_empty() || self.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let n_pushed = jobs.len();
+        let mut st = self.state.lock().unwrap();
+        if st.done || self.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        st.queue.extend(jobs);
+        self.queued_approx.store(st.queue.len(), Ordering::Relaxed);
+        if n_pushed == 1 {
+            self.cv.notify_one();
+        } else {
+            self.cv.notify_all();
+        }
+    }
+
+    fn report_sat(&self, root_model: Vec<u8>) {
+        let mut st = self.state.lock().unwrap();
+        if st.sat_model.is_none() {
+            st.sat_model = Some(root_model);
+        }
+        st.done = true;
+        self.stop.store(true, Ordering::Release);
+        self.cv.notify_all();
+    }
+
+    /// Pops the shallowest-depth `OrJob` from `queue`, blocking while other workers are busy.
+    /// `was_busy` is true when returning from executing a previous job (decrements `busy`).
+    fn pop_next(&self, was_busy: bool) -> Option<OrJob> {
+        let mut st = self.state.lock().unwrap();
+        if was_busy {
+            st.busy -= 1;
+        }
+        loop {
+            if st.done || self.stop.load(Ordering::Acquire) {
+                return None;
+            }
+            if !st.queue.is_empty() {
+                // Pop minimum-depth job (shallowest = largest subtree stolen first).
+                let mut best_i = 0usize;
+                let mut best_d = st.queue[0].depth;
+                for i in 1..st.queue.len() {
+                    if st.queue[i].depth < best_d {
+                        best_d = st.queue[i].depth;
+                        best_i = i;
+                    }
+                }
+                let job = st.queue.swap_remove(best_i);
+                st.busy += 1;
+                self.queued_approx.store(st.queue.len(), Ordering::Relaxed);
+                return Some(job);
+            }
+            if st.busy == 0 {
+                st.done = true;
+                self.cv.notify_all();
+                return None;
+            }
+            self.idle_workers.fetch_add(1, Ordering::Relaxed);
+            st = self.cv.wait(st).unwrap();
+            self.idle_workers.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn merge_worker_stats(&self, local: &RfsStats) {
+        let mut st = self.state.lock().unwrap();
+        st.agg_stats.merge(local);
+    }
+}
+
+/// Stateless Multi-Core Reduce-Factor-Split solver (`--threads N`).
+///
+/// - When `threads <= 1`, delegates directly to single-threaded `solve_rfs` with zero overhead.
+/// - Runs root reduction & factoring on the calling thread so 0-split algebraic solves spawn
+///   zero threads.
+/// - For root AND-component splits with multiple large components, solves components concurrently
+///   with instant UNSAT cancellation; for a single large component, hands all threads to it.
+/// - For OR-splits, spawns a fixed `threads`-worker stateless work-stealing pool (`std::thread::scope`)
+///   where Worker 0 reuses the calling thread's `NodeScratch` and explores the preferred SAT branch
+///   depth-first while helper threads steal the shallowest sibling subtrees.
+pub fn solve_rfs_parallel(
+    formula: &Formula,
+    cfg: RfsConfig,
+    threads: usize,
+) -> (SolveOutcome, RfsStats, ReduceStats) {
+    if threads <= 1 {
+        return solve_rfs(formula, cfg);
+    }
+    solve_rfs_parallel_inner(formula, cfg, threads, None)
+}
+
+fn solve_rfs_parallel_inner(
+    input: &Formula,
+    cfg: RfsConfig,
+    threads: usize,
+    ext_stop: Option<&AtomicBool>,
+) -> (SolveOutcome, RfsStats, ReduceStats) {
+    let mut stats = RfsStats::default();
+    if ext_stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        return (SolveOutcome::Interrupted, stats, ReduceStats::default());
+    }
+
+    let mut scratch = NodeScratch::new(input.num_vars);
+    stats.nodes += 1;
+
+    // Step 1: Compact root variables in-place.
+    let (work_owned, remap): (Option<Formula>, Option<Vec<usize>>) =
+        match compact_active_vars(input, &mut scratch.graph) {
+            Some((c, map)) => (Some(c), Some(map)),
+            None => (None, None),
+        };
+    let work: &Formula = work_owned.as_ref().unwrap_or(input);
+    let leaf_cap = cfg.leaf_limit.min(MAX_LEAF_LIMIT);
+
+    // Step 3 (root): Full reduction to fixpoint on calling thread (0 threads spawned if solved!).
+    scratch.reduce.ensure_vars(work.num_vars);
+    scratch.reduce.bb.reset(work.num_vars);
+    let mut rcfg = ReduceConfig::full();
+    if let Some(l) = cfg.ladder {
+        rcfg = rcfg.with_ladder(l);
+    }
+
+    let (cur, undo, rstats) = match reduce_with_config_scratch(
+        work,
+        &scratch.reduce.bb,
+        rcfg,
+        &mut scratch.reduce.rscratch,
+    ) {
+        (ReduceOutcome::Unsat, rs) => {
+            stats.space_closed += 1.0;
+            return (SolveOutcome::Unsat, stats, rs);
+        }
+        (ReduceOutcome::Sat(m), rs) => {
+            let lifted = lift_model(m, None, remap.as_deref(), input.num_vars);
+            return (SolveOutcome::Sat(lifted), stats, rs);
+        }
+        (ReduceOutcome::Reduced(rf, u), rs) => (rf, u, rs),
+    };
+
+    let has_algebra = rstats.final_has_xor
+        || rstats.final_has_amo
+        || rstats.t1_amk_stabs > 0
+        || rstats.t3_gate_equivs > 0
+        || rstats.t3_gate_bve_vars > 0;
+    let t3_struct_hits = rstats.t0_oneway_subsumed
+        + rstats.t0_oneway_strengthened
+        + rstats.t3_oneway_trd
+        + rstats.t3_fwd_subsumed
+        + rstats.t3_ssr_lits
+        + rstats.t3_vivify_at
+        + rstats.t3_vivify_lits
+        + rstats.t3_bve_vars;
+    let low_structure = cfg.ladder.is_none()
+        && !has_algebra
+        && cur.num_clauses() >= 64
+        && t3_struct_hits * 20 <= cur.num_clauses();
+    stats.low_structure = low_structure;
+
+    let next_flags = SubtreeFlags {
+        has_xor: rstats.final_has_xor,
+        has_amo: rstats.final_has_amo,
+        low_structure,
+    };
+
+    // Post-reduction leaf check at root.
+    if leaf_cap > 0 && cur.active_vars() <= leaf_cap {
+        stats.leaf_calls += 1;
+        return match bit_leaf_solve(&cur) {
+            Some(m) => {
+                stats.leaf_sat += 1;
+                let lifted = lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
+                (SolveOutcome::Sat(lifted), stats, rstats)
+            }
+            None => {
+                stats.leaf_unsat += 1;
+                stats.space_closed += 1.0;
+                (SolveOutcome::Unsat, stats, rstats)
+            }
+        };
+    }
+
+    // Step 4 (root): Connected-component AND-factoring.
+    // Solve tiny components (< 32 vars) first for instant fail-fast UNSAT; then parallelize
+    // multiple large components concurrently (with UNSAT early abort) or hand all threads to
+    // a single large component.
+    if scratch.graph.has_multiple_components(&cur) {
+        if let Some(components) = split_connected_components(&cur) {
+            stats.comp_splits += 1;
+            let mut combined = vec![0u8; work.num_vars + 1];
+            let mut big_comps = Vec::new();
+
+            for (sub_f, local_to_global) in components {
+                if ext_stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    return (SolveOutcome::Interrupted, stats, rstats);
+                }
+                if sub_f.active_vars() < 32 {
+                    let (sub_out, _) = solve_rfs_node_par(
+                        &sub_f,
+                        0,
+                        1.0,
+                        next_flags,
+                        cfg,
+                        &mut scratch,
+                        &mut stats,
+                        None,
+                        ext_stop,
+                        &[],
+                        LocalParent::Arc(None),
+                    );
+                    match sub_out {
+                        SolveOutcome::Unsat => return (SolveOutcome::Unsat, stats, rstats),
+                        SolveOutcome::Interrupted => {
+                            return (SolveOutcome::Interrupted, stats, rstats)
+                        }
+                        SolveOutcome::Sat(sub_m) => {
+                            for lv in 1..local_to_global.len() {
+                                combined[local_to_global[lv]] = sub_m[lv];
+                            }
+                        }
+                    }
+                } else {
+                    big_comps.push((sub_f, local_to_global));
+                }
+            }
+
+            if big_comps.len() == 1 {
+                let (sub_f, local_to_global) = big_comps.pop().unwrap();
+                let (sub_out, sub_stats, _) =
+                    solve_rfs_parallel_inner(&sub_f, cfg, threads, ext_stop);
+                stats.merge(&sub_stats);
+                match sub_out {
+                    SolveOutcome::Unsat => return (SolveOutcome::Unsat, stats, rstats),
+                    SolveOutcome::Interrupted => return (SolveOutcome::Interrupted, stats, rstats),
+                    SolveOutcome::Sat(sub_m) => {
+                        for lv in 1..local_to_global.len() {
+                            combined[local_to_global[lv]] = sub_m[lv];
+                        }
+                    }
+                }
+            } else if big_comps.len() >= 2 {
+                let comp_stop = AtomicBool::new(false);
+                let per_comp_threads = (threads / big_comps.len()).max(1);
+                let results: Vec<(SolveOutcome, RfsStats, Vec<usize>)> = thread::scope(|s| {
+                    let handles: Vec<_> = big_comps
+                        .into_iter()
+                        .map(|(sub_f, l2g)| {
+                            let stop_ref = &comp_stop;
+                            s.spawn(move || {
+                                let (out, st, _) = solve_rfs_parallel_inner(
+                                    &sub_f,
+                                    cfg,
+                                    per_comp_threads,
+                                    Some(stop_ref),
+                                );
+                                if matches!(out, SolveOutcome::Unsat) {
+                                    stop_ref.store(true, Ordering::Release);
+                                }
+                                (out, st, l2g)
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                let mut any_unsat = false;
+                let mut any_int = false;
+                for (out, st, l2g) in results {
+                    stats.merge(&st);
+                    match out {
+                        SolveOutcome::Sat(sub_m) => {
+                            for lv in 1..l2g.len() {
+                                combined[l2g[lv]] = sub_m[lv];
+                            }
+                        }
+                        SolveOutcome::Unsat => any_unsat = true,
+                        SolveOutcome::Interrupted => any_int = true,
+                    }
+                }
+                if any_unsat {
+                    return (SolveOutcome::Unsat, stats, rstats);
+                }
+                if any_int {
+                    return (SolveOutcome::Interrupted, stats, rstats);
+                }
+            }
+
+            let lifted = lift_model(combined, Some(&undo), remap.as_deref(), input.num_vars);
+            return (SolveOutcome::Sat(lifted), stats, rstats);
+        }
+    }
+
+    // Step 5 (root): Pure-`&Formula` Split -> launch stateless work-stealing OR-pool!
+    let Some(plan) = cfg.split_rule.pick(&cur, &mut scratch.split) else {
+        let mut m = vec![0u8; work.num_vars + 1];
+        for &u in &cur.unit_lits {
+            m[lit_var(u)] = if lit_is_neg(u) { 0 } else { 1 };
+        }
+        let lifted = lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
+        return (SolveOutcome::Sat(lifted), stats, rstats);
+    };
+
+    stats.splits += 1;
+    if plan.is_cut_split {
+        stats.cut_splits += 1;
+    } else {
+        stats.clause_splits += 1;
+    }
+    stats.space_closed += plan.pruned_mass;
+
+    let root_frame = Arc::new(NodeLiftFrame {
+        undo: Some(undo),
+        remap,
+        orig_num_vars: input.num_vars,
+        entry_cube: Vec::new(),
+        parent: None,
+    });
+
+    let mut init_jobs: Vec<OrJob> = Vec::with_capacity(plan.branches.len());
+    for (cube, frac) in plan.branches {
+        if let Some(sub_f) = restrict_lits(&cur, &cube, &mut scratch.graph) {
+            init_jobs.push(OrJob {
+                formula: sub_f,
+                depth: 1,
+                weight: frac,
+                flags: next_flags,
+                entry_cube: cube,
+                parent: Some(Arc::clone(&root_frame)),
+            });
+        } else {
+            stats.space_closed += frac;
+        }
+    }
+
+    if init_jobs.is_empty() {
+        return (SolveOutcome::Unsat, stats, rstats);
+    }
+
+    // Worker 0 immediately executes the preferred SAT branch (`init_jobs[0]`), while
+    // sibling branches go into the shallow-first queue for helper threads.
+    let first_job = init_jobs.remove(0);
+    let helper_vars = cur.num_vars;
+    let pool = ParOrPool::new(threads, init_jobs, 1);
+
+    let run_worker = |initial: Option<OrJob>, mut local_scratch: NodeScratch, pool: &ParOrPool| {
+        let mut local_stats = RfsStats::default();
+        let mut cur_job = initial;
+        let mut was_busy = cur_job.is_some();
+        loop {
+            let job = match cur_job.take() {
+                Some(j) => j,
+                None => match pool.pop_next(was_busy) {
+                    Some(j) => {
+                        was_busy = true;
+                        j
+                    }
+                    None => break,
+                },
+            };
+            if ext_stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                pool.stop.store(true, Ordering::Release);
+                pool.cv.notify_all();
+                break;
+            }
+            let (out, _) = solve_rfs_node_par(
+                &job.formula,
+                job.depth,
+                job.weight,
+                job.flags,
+                cfg,
+                &mut local_scratch,
+                &mut local_stats,
+                Some(pool),
+                Some(&pool.stop),
+                &job.entry_cube,
+                LocalParent::Arc(job.parent.as_ref()),
+            );
+            if let SolveOutcome::Sat(m) = out {
+                let root_m = lift_job_model_to_root(m, &job.entry_cube, job.parent.as_ref());
+                pool.report_sat(root_m);
+                break;
+            }
+        }
+        pool.merge_worker_stats(&local_stats);
+    };
+
+    thread::scope(|s| {
+        for _ in 1..threads {
+            let pool_ref = &pool;
+            s.spawn(move || {
+                let worker_scratch = NodeScratch::new(helper_vars);
+                run_worker(None, worker_scratch, pool_ref);
+            });
+        }
+        // Calling thread acts as Worker 0, reusing the already-allocated root `scratch`.
+        run_worker(Some(first_job), scratch, &pool);
+    });
+
+    let mut st = pool.state.into_inner().unwrap();
+    stats.merge(&st.agg_stats);
+
+    if let Some(m) = st.sat_model.take() {
+        (SolveOutcome::Sat(m), stats, rstats)
+    } else if ext_stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        (SolveOutcome::Interrupted, stats, rstats)
+    } else {
+        (SolveOutcome::Unsat, stats, rstats)
+    }
+}
+
+/// Parallel-aware recursive RFS node.
+/// - Checks lock-free `stop` cancellation on entry.
+/// - When `pool.is_some()` and either an idle worker exists or the shallow frontier buffer
+///   has room (`depth <= 8 && queued < max_queue`), offloads sibling OR-branches to `pool`
+///   and recurses depth-first on the preferred branch.
+/// - When all workers are busy and the frontier buffer is full, runs at 100% native
+///   single-threaded speed with zero mutex locks, zero `Arc`, and zero frame cloning.
+#[allow(clippy::too_many_arguments)]
+fn solve_rfs_node_par(
+    input: &Formula,
+    depth: usize,
+    weight: f64,
+    flags: SubtreeFlags,
+    cfg: RfsConfig,
+    scratch: &mut NodeScratch,
+    stats: &mut RfsStats,
+    pool: Option<&ParOrPool>,
+    stop: Option<&AtomicBool>,
+    my_entry_cube: &[Lit],
+    my_parent: LocalParent<'_>,
+) -> (SolveOutcome, Option<ReduceStats>) {
+    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        return (SolveOutcome::Interrupted, None);
+    }
+
+    stats.nodes += 1;
+    if depth > stats.max_depth {
+        stats.max_depth = depth;
+    }
+
+    // Step 1: Compact sparse variable IDs in-place.
+    let (work_owned, remap): (Option<Formula>, Option<Vec<usize>>) =
+        match compact_active_vars(input, &mut scratch.graph) {
+            Some((c, map)) => (Some(c), Some(map)),
+            None => (None, None),
+        };
+    let work: &Formula = work_owned.as_ref().unwrap_or(input);
+    let leaf_cap = cfg.leaf_limit.min(MAX_LEAF_LIMIT);
+
+    // Step 2: Fast bit-parallel leaf shortcut.
+    if depth > 0 && leaf_cap > 0 && work.active_vars() <= leaf_cap {
+        stats.leaf_calls += 1;
+        return match bit_leaf_solve(work) {
+            Some(m) => {
+                stats.leaf_sat += 1;
+                (
+                    SolveOutcome::Sat(lift_model(m, None, remap.as_deref(), input.num_vars)),
+                    None,
+                )
+            }
+            None => {
+                stats.leaf_unsat += 1;
+                stats.space_closed += weight;
+                (SolveOutcome::Unsat, None)
+            }
+        };
+    }
+
+    // Step 3: Reduce to fixpoint.
+    scratch.reduce.ensure_vars(work.num_vars);
+    scratch.reduce.bb.reset(work.num_vars);
+    let mut rcfg = if depth == 0 {
+        ReduceConfig::full()
+    } else {
+        ReduceConfig::in_tree(
+            flags.has_xor,
+            flags.has_amo,
+            true,
+            true,
+            flags.low_structure,
+        )
+        .with_leaf_bailout(leaf_cap)
+    };
+    if let Some(l) = cfg.ladder {
+        rcfg = rcfg.with_ladder(l);
+    }
+
+    let (cur, undo, rstats) = match reduce_with_config_scratch(
+        work,
+        &scratch.reduce.bb,
+        rcfg,
+        &mut scratch.reduce.rscratch,
+    ) {
+        (ReduceOutcome::Unsat, rs) => {
+            stats.space_closed += weight;
+            return (SolveOutcome::Unsat, if depth == 0 { Some(rs) } else { None });
+        }
+        (ReduceOutcome::Sat(m), rs) => {
+            let lifted = lift_model(m, None, remap.as_deref(), input.num_vars);
+            return (
+                SolveOutcome::Sat(lifted),
+                if depth == 0 { Some(rs) } else { None },
+            );
+        }
+        (ReduceOutcome::Reduced(rf, u), rs) => (rf, u, rs),
+    };
+
+    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        return (SolveOutcome::Interrupted, None);
+    }
+
+    let next_flags = SubtreeFlags {
+        has_xor: flags.has_xor && rstats.final_has_xor,
+        has_amo: flags.has_amo && rstats.final_has_amo,
+        low_structure: flags.low_structure,
+    };
+
+    // Post-reduction leaf check.
+    if leaf_cap > 0 && cur.active_vars() <= leaf_cap {
+        stats.leaf_calls += 1;
+        return match bit_leaf_solve(&cur) {
+            Some(m) => {
+                stats.leaf_sat += 1;
+                let lifted = lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
+                (SolveOutcome::Sat(lifted), None)
+            }
+            None => {
+                stats.leaf_unsat += 1;
+                stats.space_closed += weight;
+                (SolveOutcome::Unsat, None)
+            }
+        };
+    }
+
+    // Step 4: Factor disconnected components (runs sequentially inside an OR-worker with
+    // `pool = None` so partial component models never mix with root OR-models, while still
+    // honoring `stop` for instant cancellation).
+    if scratch.graph.has_multiple_components(&cur) {
+        if let Some(components) = split_connected_components(&cur) {
+            stats.comp_splits += 1;
+            let mut combined = vec![0u8; work.num_vars + 1];
+            for (sub_f, local_to_global) in components {
+                if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    return (SolveOutcome::Interrupted, None);
+                }
+                let (sub_out, _) = solve_rfs_node_par(
+                    &sub_f,
+                    depth,
+                    weight,
+                    next_flags,
+                    cfg,
+                    scratch,
+                    stats,
+                    None,
+                    stop,
+                    &[],
+                    LocalParent::Arc(None),
+                );
+                match sub_out {
+                    SolveOutcome::Unsat => return (SolveOutcome::Unsat, None),
+                    SolveOutcome::Interrupted => return (SolveOutcome::Interrupted, None),
+                    SolveOutcome::Sat(sub_m) => {
+                        for lv in 1..local_to_global.len() {
+                            combined[local_to_global[lv]] = sub_m[lv];
+                        }
+                    }
+                }
+            }
+            let lifted = lift_model(combined, Some(&undo), remap.as_deref(), input.num_vars);
+            return (SolveOutcome::Sat(lifted), None);
+        }
+    }
+
+    // Step 5: Pure-`&Formula` split.
+    let Some(plan) = cfg.split_rule.pick(&cur, &mut scratch.split) else {
+        let mut m = vec![0u8; work.num_vars + 1];
+        for &u in &cur.unit_lits {
+            m[lit_var(u)] = if lit_is_neg(u) { 0 } else { 1 };
+        }
+        let lifted = lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
+        return (SolveOutcome::Sat(lifted), None);
+    };
+
+    stats.splits += 1;
+    if plan.is_cut_split {
+        stats.cut_splits += 1;
+    } else {
+        stats.clause_splits += 1;
+    }
+    stats.space_closed += weight * plan.pruned_mass;
+
+    let this_local = LocalLift {
+        undo: Some(&undo),
+        remap: remap.as_deref(),
+        orig_num_vars: input.num_vars,
+        entry_cube: my_entry_cube,
+        prev: my_parent,
+    };
+
+    let want_offload = pool.is_some_and(|p| {
+        plan.branches.len() >= 2
+            && cur.active_vars() > leaf_cap + 4
+            && (p.idle_workers.load(Ordering::Relaxed) > 0
+                || (depth <= 8 && p.queued_approx.load(Ordering::Relaxed) < p.max_queue))
+    });
+
+    if want_offload {
+        let p = pool.unwrap();
+        let shared_frame = materialize_lift(&this_local);
+        let mut iter = plan.branches.into_iter();
+        let first = iter.next().unwrap();
+
+        let mut offload = Vec::new();
+        for (cube, frac) in iter {
+            let child_weight = weight * frac;
+            if let Some(sub_f) = restrict_lits(&cur, &cube, &mut scratch.graph) {
+                offload.push(OrJob {
+                    formula: sub_f,
+                    depth: depth + 1,
+                    weight: child_weight,
+                    flags: next_flags,
+                    entry_cube: cube,
+                    parent: Some(Arc::clone(&shared_frame)),
+                });
+            } else {
+                stats.space_closed += child_weight;
+            }
+        }
+        if !offload.is_empty() {
+            p.push_jobs(offload);
+        }
+
+        let (cube0, frac0) = first;
+        let child_weight0 = weight * frac0;
+        if let Some(sub_f0) = restrict_lits(&cur, &cube0, &mut scratch.graph) {
+            let (out, _) = solve_rfs_node_par(
+                &sub_f0,
+                depth + 1,
+                child_weight0,
+                next_flags,
+                cfg,
+                scratch,
+                stats,
+                pool,
+                stop,
+                &cube0,
+                LocalParent::Arc(Some(&shared_frame)),
+            );
+            if let SolveOutcome::Sat(mut m) = out {
+                for &l in &cube0 {
+                    m[lit_var(l)] = if lit_is_neg(l) { 0 } else { 1 };
+                }
+                let lifted = lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
+                return (SolveOutcome::Sat(lifted), None);
+            }
+            if matches!(out, SolveOutcome::Interrupted) {
+                return (SolveOutcome::Interrupted, None);
+            }
+        } else {
+            stats.space_closed += child_weight0;
+        }
+        return (SolveOutcome::Unsat, None);
+    }
+
+    // Zero-overhead local sequential branch loop (no Arc, no Mutex, no cloning).
+    for (cube, frac) in plan.branches {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return (SolveOutcome::Interrupted, None);
+        }
+        let child_weight = weight * frac;
+        if let Some(sub_f) = restrict_lits(&cur, &cube, &mut scratch.graph) {
+            let (out, _) = solve_rfs_node_par(
+                &sub_f,
+                depth + 1,
+                child_weight,
+                next_flags,
+                cfg,
+                scratch,
+                stats,
+                pool,
+                stop,
+                &cube,
+                LocalParent::Local(&this_local),
+            );
+            match out {
+                SolveOutcome::Sat(mut m) => {
+                    for &l in &cube {
+                        m[lit_var(l)] = if lit_is_neg(l) { 0 } else { 1 };
+                    }
+                    let lifted = lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
+                    return (SolveOutcome::Sat(lifted), None);
+                }
+                SolveOutcome::Interrupted => return (SolveOutcome::Interrupted, None),
+                SolveOutcome::Unsat => {}
+            }
+        } else {
+            stats.space_closed += child_weight;
+        }
+    }
+
+    (SolveOutcome::Unsat, None)
 }

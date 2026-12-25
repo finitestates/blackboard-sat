@@ -5,7 +5,10 @@ use crate::amk::extract_amk_counters;
 use crate::autarky::{polarity_autarky_elim, AutarkyScratch};
 use crate::blackboard::{GlobalBlackboard, PublishRes, BB_STAB_CAP};
 use crate::gates::{detect_gate, gate_structural_hash};
-use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, pack_bin, ArticulationScratch, Formula, Lit, XorCut};
+use crate::lit::{
+    lit_from_dimacs, lit_is_neg, lit_neg, lit_pos, lit_to_dimacs, lit_var, pack_bin,
+    ArticulationScratch, Formula, Lit, XorCut,
+};
 use crate::oneway_bin::{oneway_big_failed_literals, oneway_binary_implication_reduce, OnewayBinScratch};
 use crate::prop::amo::WatchedAmo;
 use crate::prop::binary::BinaryGraph;
@@ -105,6 +108,314 @@ impl UndoStack {
             }
         }
     }
+}
+
+/// Self-contained witness bundle for standalone compiler / preprocessor mode
+/// (`--reduce-only --out compiled.cnf --witness file.undo` + `--reconstruct`).
+#[derive(Clone, Debug)]
+pub struct WitnessFile {
+    pub orig_vars: usize,
+    pub reduced_vars: usize,
+    /// `local_to_global[lv] = orig_var` for `lv in 1..=reduced_vars` (empty if identity).
+    pub remap: Vec<usize>,
+    pub undo: UndoStack,
+}
+
+impl WitnessFile {
+    pub fn to_witness_string(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "bb-witness 1 {} {}\n",
+            self.orig_vars, self.reduced_vars
+        ));
+        if self.remap.len() > 1 {
+            out.push('R');
+            for &gv in &self.remap[1..] {
+                out.push_str(&format!(" {gv}"));
+            }
+            out.push('\n');
+        }
+        for op in &self.undo.ops {
+            match op {
+                UndoOp::SetLit(l) => {
+                    out.push_str(&format!("U {}\n", lit_to_dimacs(*l)));
+                }
+                UndoOp::CopyEquiv { var, rep } => {
+                    out.push_str(&format!("E {} {}\n", var, lit_to_dimacs(*rep)));
+                }
+                UndoOp::ElimVar { var, pos_clauses } => {
+                    out.push_str(&format!("V {} {}\n", var, pos_clauses.len()));
+                    for cl in pos_clauses {
+                        out.push('C');
+                        for &l in cl {
+                            out.push_str(&format!(" {}", lit_to_dimacs(l)));
+                        }
+                        out.push_str(" 0\n");
+                    }
+                }
+                UndoOp::BlockedClause { pivot, clause } => {
+                    out.push_str(&format!("B {}", lit_to_dimacs(*pivot)));
+                    for &l in clause {
+                        out.push_str(&format!(" {}", lit_to_dimacs(l)));
+                    }
+                    out.push_str(" 0\n");
+                }
+            }
+        }
+        out
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+        let header = lines
+            .next()
+            .ok_or_else(|| "Empty witness file".to_string())?;
+        let hp: Vec<&str> = header.split_whitespace().collect();
+        if hp.len() != 4 || hp[0] != "bb-witness" || hp[1] != "1" {
+            return Err(format!("Invalid witness header: '{header}'"));
+        }
+        let orig_vars: usize = hp[2]
+            .parse()
+            .map_err(|_| format!("Bad orig_vars in header: '{}'", hp[2]))?;
+        let reduced_vars: usize = hp[3]
+            .parse()
+            .map_err(|_| format!("Bad reduced_vars in header: '{}'", hp[3]))?;
+
+        let mut remap = Vec::new();
+        let mut undo = UndoStack::default();
+
+        while let Some(line) = lines.next() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.is_empty() {
+                continue;
+            }
+            match parts[0] {
+                "R" => {
+                    remap.clear();
+                    remap.push(0);
+                    for tok in &parts[1..] {
+                        let gv: usize = tok
+                            .parse()
+                            .map_err(|_| format!("Bad remap var '{tok}'"))?;
+                        remap.push(gv);
+                    }
+                }
+                "U" => {
+                    if parts.len() != 2 {
+                        return Err(format!("Bad U record: '{line}'"));
+                    }
+                    let d: i32 = parts[1]
+                        .parse()
+                        .map_err(|_| format!("Bad U lit '{}'", parts[1]))?;
+                    if d == 0 {
+                        return Err("Zero literal in U record".to_string());
+                    }
+                    undo.push(UndoOp::SetLit(lit_from_dimacs(d)));
+                }
+                "E" => {
+                    if parts.len() != 3 {
+                        return Err(format!("Bad E record: '{line}'"));
+                    }
+                    let var: usize = parts[1]
+                        .parse()
+                        .map_err(|_| format!("Bad E var '{}'", parts[1]))?;
+                    let d: i32 = parts[2]
+                        .parse()
+                        .map_err(|_| format!("Bad E rep '{}'", parts[2]))?;
+                    if d == 0 {
+                        return Err("Zero literal in E record".to_string());
+                    }
+                    undo.push(UndoOp::CopyEquiv {
+                        var,
+                        rep: lit_from_dimacs(d),
+                    });
+                }
+                "V" => {
+                    if parts.len() != 3 {
+                        return Err(format!("Bad V record: '{line}'"));
+                    }
+                    let var: usize = parts[1]
+                        .parse()
+                        .map_err(|_| format!("Bad V var '{}'", parts[1]))?;
+                    let ncl: usize = parts[2]
+                        .parse()
+                        .map_err(|_| format!("Bad V clause count '{}'", parts[2]))?;
+                    let mut pos_clauses = Vec::with_capacity(ncl);
+                    for _ in 0..ncl {
+                        let cline = lines
+                            .next()
+                            .ok_or_else(|| "Unexpected EOF inside V pos_clauses".to_string())?;
+                        let cp: Vec<&str> = cline.split_whitespace().collect();
+                        if cp.is_empty() || cp[0] != "C" {
+                            return Err(format!("Expected C record, got '{cline}'"));
+                        }
+                        let mut cl = Vec::new();
+                        for tok in &cp[1..] {
+                            let d: i32 = tok
+                                .parse()
+                                .map_err(|_| format!("Bad C lit '{tok}'"))?;
+                            if d == 0 {
+                                break;
+                            }
+                            cl.push(lit_from_dimacs(d));
+                        }
+                        pos_clauses.push(cl);
+                    }
+                    undo.push(UndoOp::ElimVar { var, pos_clauses });
+                }
+                "B" => {
+                    if parts.len() < 3 {
+                        return Err(format!("Bad B record: '{line}'"));
+                    }
+                    let piv: i32 = parts[1]
+                        .parse()
+                        .map_err(|_| format!("Bad B pivot '{}'", parts[1]))?;
+                    if piv == 0 {
+                        return Err("Zero pivot in B record".to_string());
+                    }
+                    let mut clause = Vec::new();
+                    for tok in &parts[2..] {
+                        let d: i32 = tok
+                            .parse()
+                            .map_err(|_| format!("Bad B lit '{tok}'"))?;
+                        if d == 0 {
+                            break;
+                        }
+                        clause.push(lit_from_dimacs(d));
+                    }
+                    undo.push(UndoOp::BlockedClause {
+                        pivot: lit_from_dimacs(piv),
+                        clause,
+                    });
+                }
+                other => return Err(format!("Unknown witness record '{other}'")),
+            }
+        }
+
+        Ok(Self {
+            orig_vars,
+            reduced_vars,
+            remap,
+            undo,
+        })
+    }
+
+    /// Lifts a model of the compiled (compacted) formula back to `1..=orig_vars`.
+    pub fn reconstruct_model(&self, reduced_model: &[u8]) -> Vec<u8> {
+        let mut global = vec![0u8; self.orig_vars + 1];
+        if self.remap.len() > 1 {
+            for (lv, &gv) in self.remap.iter().enumerate().skip(1) {
+                if lv < reduced_model.len() && gv < global.len() {
+                    global[gv] = reduced_model[lv];
+                }
+            }
+        } else {
+            let lim = reduced_model.len().min(global.len());
+            global[1..lim].copy_from_slice(&reduced_model[1..lim]);
+        }
+        self.undo.reconstruct_self(&mut global);
+        global
+    }
+}
+
+/// Parses a downstream SAT solver's model output into a 1-indexed `Vec<u8>` assignment.
+/// Supports:
+/// - Standard SAT Competition stdout (`v 1 -2 3 ... 0`, ignoring `c`/`s` lines)
+/// - MiniSat model file format (`SAT\n1 -2 3 ... 0`)
+/// - Raw whitespace-separated DIMACS signed integers (`1 -2 3 ... 0`)
+pub fn parse_solver_model(text: &str, num_vars: usize) -> Result<Vec<u8>, String> {
+    let mut model = vec![0u8; num_vars + 1];
+    let mut saw_v_lines = false;
+    let mut saw_any_lit = false;
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('c') {
+            continue;
+        }
+        if line.starts_with('s') {
+            if line.contains("UNSATISFIABLE") {
+                return Err("Solver output reports UNSATISFIABLE".to_string());
+            }
+            continue;
+        }
+        if line == "UNSAT" {
+            return Err("Solver output reports UNSAT".to_string());
+        }
+        if line == "SAT" {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('v') {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                saw_v_lines = true;
+                for tok in rest.split_whitespace() {
+                    let d: i32 = tok
+                        .parse()
+                        .map_err(|_| format!("Invalid literal '{tok}' in v-line"))?;
+                    if d == 0 {
+                        break;
+                    }
+                    let v = d.unsigned_abs() as usize;
+                    if v < model.len() {
+                        model[v] = if d > 0 { 1 } else { 0 };
+                    }
+                    saw_any_lit = true;
+                }
+            }
+        }
+    }
+
+    if !saw_v_lines {
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('c') || line.starts_with('s') || line == "SAT" {
+                continue;
+            }
+            for tok in line.split_whitespace() {
+                let d: i32 = tok
+                    .parse()
+                    .map_err(|_| format!("Invalid literal '{tok}' in model output"))?;
+                if d == 0 {
+                    break;
+                }
+                let v = d.unsigned_abs() as usize;
+                if v < model.len() {
+                    model[v] = if d > 0 { 1 } else { 0 };
+                }
+                saw_any_lit = true;
+            }
+        }
+    }
+
+    if !saw_any_lit && num_vars > 0 {
+        return Err("No model literals found in solver output".to_string());
+    }
+    Ok(model)
+}
+
+/// Formats a 1-indexed assignment `model[1..=num_vars]` as standard DIMACS `v ... 0` lines.
+pub fn format_dimacs_model(model: &[u8]) -> String {
+    let mut out = String::new();
+    let n = model.len().saturating_sub(1);
+    let mut col = 0usize;
+    for v in 1..=n {
+        if col == 0 {
+            out.push('v');
+        }
+        let d = if model[v] != 0 { v as i32 } else { -(v as i32) };
+        out.push_str(&format!(" {d}"));
+        col += 1;
+        if col == 16 {
+            out.push('\n');
+            col = 0;
+        }
+    }
+    if col == 0 {
+        out.push_str("v 0\n");
+    } else {
+        out.push_str(" 0\n");
+    }
+    out
 }
 
 pub enum ReduceOutcome {
@@ -609,6 +920,35 @@ impl ReduceConfig {
             enable_bce: false,
             enable_horn,
             max_rounds: 16,
+            ladder: LadderSpec::default_ladder(),
+            leaf_bailout: 0,
+        }
+    }
+
+    /// Fast algebraic compiler profile (`--compile-fast`) designed as a front-end for
+    /// downstream CDCL solvers (CaDiCaL, MiniSat, CryptoMiniSat5, Kissat):
+    /// keeps full Tier-0 (UP/SCC/ELS), Tier-1 (XOR Gauss, AMO Packing, AM-k), Tier-2
+    /// (Cross-Theory Schaefer Exchange), Gate Structural Hashing, PLE/Autarky, BVE, and
+    /// Horn exits, while skipping heavy deep FL/DL/TL, vivification, SSR, and OnewayBin.
+    pub fn compiler_algebraic() -> Self {
+        Self {
+            enable_oneway_bin: false,
+            enable_xor: true,
+            enable_amo: true,
+            enable_amk: true,
+            enable_tier2: true,
+            enable_ssr: false,
+            enable_gate_hash: true,
+            enable_vivify: false,
+            enable_fl_probe: false,
+            enable_cpr: false,
+            enable_hbr_sub: false,
+            enable_probe_hbr: false,
+            enable_autarky: true,
+            enable_bve: true,
+            enable_bce: false,
+            enable_horn: true,
+            max_rounds: 32,
             ladder: LadderSpec::default_ladder(),
             leaf_bailout: 0,
         }

@@ -2355,3 +2355,254 @@ fn test_up_big_and_polar_heavy_split_soundness() {
     }
 }
 
+#[test]
+fn test_logical_compiler_witness_roundtrip_and_model_parsing() {
+    use blackboard_sat::reduce::{
+        format_dimacs_model, parse_solver_model, reduce_with_config, ReduceConfig, ReduceOutcome,
+        WitnessFile,
+    };
+    use blackboard_sat::rfs::{solve_rfs, RfsConfig};
+
+    // 1. Verify solver model parser handles SAT-comp v-lines, MiniSat format, and raw literals.
+    let sat_comp = "c comment\ns SATISFIABLE\nv 1 -2 3\nv -4 5 0\n";
+    let m1 = parse_solver_model(sat_comp, 5).unwrap();
+    assert_eq!(&m1[1..=5], &[1, 0, 1, 0, 1]);
+
+    let minisat_fmt = "SAT\n1 -2 3 -4 5 0\n";
+    let m2 = parse_solver_model(minisat_fmt, 5).unwrap();
+    assert_eq!(&m2[1..=5], &[1, 0, 1, 0, 1]);
+
+    let raw_fmt = "-1 2 -3 4 -5 0";
+    let m3 = parse_solver_model(raw_fmt, 5).unwrap();
+    assert_eq!(&m3[1..=5], &[0, 1, 0, 1, 0]);
+    assert!(parse_solver_model("s UNSATISFIABLE\n", 5).is_err());
+
+    // 2. End-to-end compile -> compact_dense -> serialize witness -> parse witness ->
+    //    solve compiled CNF -> format DIMACS model -> parse_solver_model -> reconstruct -> verify!
+    let mut seed: u64 = 0xC0DE_5A70_BEEF_1234u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let mut compiled_sat_cases = 0usize;
+    for case in 0..30 {
+        let full_mode = case < 10;
+        let n = if full_mode { 60 } else { 26 + (next_u64() as usize % 8) };
+        let m = if full_mode { 246 } else { n * 3 };
+        let planted: Option<Vec<bool>> = if full_mode {
+            None
+        } else {
+            Some((0..=n).map(|_| (next_u64() & 1) == 0).collect())
+        };
+        let mut cls = Vec::with_capacity(m + 6);
+        for _ in 0..m {
+            let k = if (next_u64() % 10) == 0 { 2 } else { 3 };
+            let mut cl = Vec::with_capacity(k);
+            while cl.len() < k {
+                let v = 1 + (next_u64() as usize % n) as i32;
+                let l = if (next_u64() & 1) == 0 { v } else { -v };
+                if !cl.iter().any(|&x: &i32| x.abs() == v) {
+                    cl.push(l);
+                }
+            }
+            if let Some(ref p) = planted {
+                let sat = cl.iter().any(|&l| (l > 0) == p[l.unsigned_abs() as usize]);
+                if !sat {
+                    cl[0] = -cl[0];
+                }
+            }
+            cls.push(cl);
+        }
+        // Inject an explicit equivalence pair on non-full cases to exercise CopyEquiv (`E`) records.
+        if !full_mode {
+            let p = planted.as_ref().unwrap();
+            let same = p[1] == p[2];
+            if same {
+                cls.push(vec![-1, 2]);
+                cls.push(vec![1, -2]);
+            } else {
+                cls.push(vec![-1, -2]);
+                cls.push(vec![1, 2]);
+            }
+        }
+
+        let orig = Formula::parse_dimacs(&make_dimacs(n, &cls)).unwrap();
+        let bb = Arc::new(GlobalBlackboard::new(orig.num_vars));
+        let mut rcfg = ReduceConfig::full();
+        if !full_mode {
+            // Keep T0/equiv/BVE/BCE/PLE/autarky/SSR/vivify active while leaving a nontrivial core.
+            rcfg.enable_fl_probe = false;
+            rcfg.enable_horn = false;
+        }
+        let (outcome, _) = reduce_with_config(&orig, &bb, rcfg);
+        match outcome {
+            ReduceOutcome::Sat(model) => {
+                assert!(orig.verify_model(&model), "Root SAT model invalid on case {case}");
+            }
+            ReduceOutcome::Unsat => {
+                assert!(planted.is_none(), "Planted SAT reported UNSAT on case {case}");
+            }
+            ReduceOutcome::Reduced(rf, undo) => {
+                let (compacted, l2g) = rf.compact_dense();
+                let dimacs_text = compacted.to_dimacs();
+                let reparsed = Formula::parse_dimacs(&dimacs_text).unwrap();
+
+                let wf = WitnessFile {
+                    orig_vars: orig.num_vars,
+                    reduced_vars: compacted.num_vars,
+                    remap: l2g,
+                    undo,
+                };
+                let w_text = wf.to_witness_string();
+                let wf2 = WitnessFile::parse(&w_text).expect("Witness roundtrip parse failed");
+
+                let (out, _, _) = solve_rfs(&reparsed, RfsConfig::default());
+                match out {
+                    SolveOutcome::Sat(sub_m) => {
+                        let solver_out = format!("s SATISFIABLE\n{}", format_dimacs_model(&sub_m));
+                        let parsed_sub = parse_solver_model(&solver_out, wf2.reduced_vars).unwrap();
+                        let full_m = wf2.reconstruct_model(&parsed_sub);
+                        assert!(
+                            orig.verify_model(&full_m),
+                            "Reconstructed model failed verification on case {case}!"
+                        );
+                        compiled_sat_cases += 1;
+                    }
+                    SolveOutcome::Unsat => {
+                        assert!(planted.is_none(), "Planted SAT compiled to UNSAT on case {case}");
+                    }
+                    SolveOutcome::Interrupted => panic!("Unexpected Interrupted"),
+                }
+            }
+        }
+    }
+    assert!(
+        compiled_sat_cases >= 10,
+        "Expected >= 10 Reduced->SAT witness roundtrips, got {compiled_sat_cases}"
+    );
+}
+
+#[test]
+fn test_stateless_parallel_rfs_soundness_and_space_conservation() {
+    use blackboard_sat::reduce::LadderSpec;
+    use blackboard_sat::rfs::{solve_rfs_parallel, RfsConfig, SplitRule};
+
+    let none_ladder = LadderSpec::parse("none").unwrap();
+    let mut seed: u64 = 0x9A2A_11E1_57A7_E1E5u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    // 1. Differential fuzzing across 1, 2, and 4 threads with leaf_limit = 0 and T0-only
+    //    ladder so OR-branch offloading + deep StackLift materialization execute heavily.
+    for case in 0..80 {
+        let n = 12 + (next_u64() as usize % 5);
+        let m = 44 + (next_u64() as usize % 28);
+        let mut cls = Vec::with_capacity(m);
+        for _ in 0..m {
+            let k = if (next_u64() % 5) == 0 { 2 } else { 3 };
+            let mut cl = Vec::with_capacity(k);
+            while cl.len() < k {
+                let v = 1 + (next_u64() as usize % n) as i32;
+                let l = if (next_u64() & 1) == 0 { v } else { -v };
+                if !cl.iter().any(|&x: &i32| x.abs() == v) {
+                    cl.push(l);
+                }
+            }
+            cls.push(cl);
+        }
+        let f = Formula::parse_dimacs(&make_dimacs(n, &cls)).unwrap();
+        let cfg = RfsConfig {
+            leaf_limit: 0,
+            trace_depth: None,
+            ladder: Some(none_ladder),
+            split_rule: if case % 2 == 0 {
+                SplitRule::UpBig
+            } else {
+                SplitRule::BigMs
+            },
+        };
+
+        let (out1, st1, _) = solve_rfs_parallel(&f, cfg, 1);
+        let expect_sat = matches!(out1, SolveOutcome::Sat(_));
+
+        for &threads in &[2usize, 4usize] {
+            let (out_p, st_p, _) = solve_rfs_parallel(&f, cfg, threads);
+            match out_p {
+                SolveOutcome::Sat(model) => {
+                    assert!(
+                        expect_sat,
+                        "Parallel RFS ({threads}T) returned SAT on UNSAT case {case}"
+                    );
+                    assert!(
+                        f.verify_model(&model),
+                        "Parallel RFS ({threads}T) produced invalid lifted model on case {case}"
+                    );
+                }
+                SolveOutcome::Unsat => {
+                    assert!(
+                        !expect_sat,
+                        "Parallel RFS ({threads}T) returned UNSAT on SAT case {case}"
+                    );
+                    assert!(
+                        (st_p.space_closed - 1.0).abs() < 1e-6,
+                        "Space conservation violated ({threads}T, case {case}): 1T={:.6} vs {threads}T={:.6}",
+                        st1.space_closed,
+                        st_p.space_closed
+                    );
+                }
+                SolveOutcome::Interrupted => panic!("Unexpected Interrupted"),
+            }
+        }
+    }
+
+    // 2. Disconnected multi-component AND-parallelism test (2 large SAT components + 1 UNSAT variant).
+    let mut comp_cls = Vec::new();
+    for block in 0..2 {
+        let base = block * 36;
+        for c in 0..115 {
+            let v1 = base + 1 + ((c * 7 + block * 3) % 36);
+            let v2 = base + 1 + ((c * 13 + 5) % 36);
+            let v3 = base + 1 + ((c * 19 + 11) % 36);
+            if v1 != v2 && v2 != v3 && v1 != v3 {
+                // Planted all-true model: make first literal positive so every clause is SAT.
+                comp_cls.push(vec![v1 as i32, -(v2 as i32), -(v3 as i32)]);
+            }
+        }
+    }
+    let f_and_sat = Formula::parse_dimacs(&make_dimacs(72, &comp_cls)).unwrap();
+    let cfg_full = RfsConfig {
+        leaf_limit: 8,
+        trace_depth: None,
+        ladder: Some(none_ladder),
+        split_rule: SplitRule::UpBig,
+    };
+    let (out_sat, st_sat, _) = solve_rfs_parallel(&f_and_sat, cfg_full, 4);
+    match out_sat {
+        SolveOutcome::Sat(m) => {
+            assert!(f_and_sat.verify_model(&m), "AND-parallel SAT model invalid");
+            assert!(st_sat.comp_splits >= 1, "Expected root component factoring");
+        }
+        other => panic!("Expected SAT on 2-component formula, got {:?}", other),
+    }
+
+    // Add a small contradictory block inside component 1 -> must detect UNSAT across 4T.
+    comp_cls.push(vec![37, 38]);
+    comp_cls.push(vec![37, -38]);
+    comp_cls.push(vec![-37, 38]);
+    comp_cls.push(vec![-37, -38]);
+    let f_and_unsat = Formula::parse_dimacs(&make_dimacs(72, &comp_cls)).unwrap();
+    let (out_unsat, _, _) = solve_rfs_parallel(&f_and_unsat, cfg_full, 4);
+    assert!(
+        matches!(out_unsat, SolveOutcome::Unsat),
+        "Expected UNSAT on contradictory 2-component formula"
+    );
+}
+
+
