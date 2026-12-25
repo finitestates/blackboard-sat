@@ -30,7 +30,7 @@ use crate::reduce::{
     format_dimacs_model, parse_solver_model, reduce_with_config, LadderSpec, ReduceConfig,
     ReduceOutcome, WitnessFile,
 };
-use crate::rfs::{solve_rfs, RfsConfig, SplitRule};
+use crate::rfs::{solve_rfs_parallel, RfsConfig, SplitRule};
 use crate::scheduler::SolveOutcome;
 
 #[global_allocator]
@@ -40,7 +40,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage:\n  blackboard_sat <file.cnf> [--verify] [--model] [--meter] [--stats] [--leaf-limit N] [--ladder <csv|default|none>] [--split <up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D]\n  blackboard_sat <file.cnf> --compile|--compile-fast|--reduce-only [--out <compiled.cnf>] [--witness <file.undo>] [--verify] [--model] [--ladder <spec>]\n  blackboard_sat [orig.cnf] --reconstruct <file.undo> <solver_model.txt> [--verify] [--out <full_model.txt>]"
+            "Usage:\n  blackboard_sat <file.cnf> [--threads N] [--verify] [--model] [--meter] [--stats] [--leaf-limit N] [--ladder <csv|default|none>] [--split <up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D]\n  blackboard_sat <file.cnf> --compile|--compile-fast|--reduce-only [--out <compiled.cnf>] [--witness <file.undo>] [--verify] [--model] [--ladder <spec>]\n  blackboard_sat [orig.cnf] --reconstruct <file.undo> <solver_model.txt> [--verify] [--out <full_model.txt>]"
         );
         process::exit(2);
     }
@@ -295,7 +295,7 @@ fn main() {
             ladder,
             split_rule,
         };
-        let (outcome, rfs_stats, rstats) = solve_rfs(&formula, cfg);
+        let (outcome, rfs_stats, rstats) = solve_rfs_parallel(&formula, cfg, threads);
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let peak_kb = alloc::peak_bytes() as f64 / 1024.0;
         match outcome {
@@ -315,12 +315,13 @@ fn main() {
         if show_stats || meter {
             println!("c reduce {}", rstats.format_summary());
             println!(
-                "c rfs time={:.2}ms leaf_limit={} {} peak={:.1}KB lits={}",
+                "c rfs time={:.2}ms leaf_limit={} {} peak={:.1}KB lits={} threads={}",
                 elapsed_ms,
                 leaf_limit,
                 rfs_stats.format_summary(),
                 peak_kb,
-                formula.input_lits()
+                formula.input_lits(),
+                threads
             );
         }
         return;
