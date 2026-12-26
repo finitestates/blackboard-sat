@@ -6018,3 +6018,107 @@ pub fn substitute_equiv(formula: &Formula, v1: usize, v2: usize, negated: bool) 
         unsat_on_load: false,
     })
 }
+
+/// Returns `formula /\ (l_1 \/ ... \/ l_k)` (for `--pilot` semantic clause cuts).
+/// Returns `None` if `formula` is already UNSAT, `lits` is empty, or a unit contradiction occurs.
+pub fn add_clause_to_formula(formula: &Formula, lits: &[Lit]) -> Option<Formula> {
+    if formula.unsat_on_load {
+        return None;
+    }
+    if lits.is_empty() {
+        return None;
+    }
+    if lits
+        .iter()
+        .any(|&l| lit_var(l) == 0 || lit_var(l) > formula.num_vars)
+    {
+        return Some(formula.clone());
+    }
+
+    let mut clean: Vec<Lit> = Vec::with_capacity(lits.len());
+    for &l in lits {
+        if clean.contains(&lit_neg(l)) {
+            return Some(formula.clone());
+        }
+        if !clean.contains(&l) {
+            clean.push(l);
+        }
+    }
+
+    let mut next = formula.clone();
+    if clean.len() == 1 {
+        let u = clean[0];
+        if next.unit_lits.contains(&lit_neg(u)) {
+            return None;
+        }
+        if !next.unit_lits.contains(&u) {
+            next.unit_lits.push(u);
+        }
+        return Some(next);
+    }
+
+    next.lit_slab.extend_from_slice(&clean);
+    next.clause_offs.push(next.lit_slab.len() as u32);
+    Some(next)
+}
+
+/// Returns `formula /\ (x_{v1} ^ x_{v2} ^ x_{v3} == odd)` encoded as 4 CNF 3-clauses
+/// (for `--pilot` 3-variable XOR/parity partitions).
+pub fn add_xor3_parity(
+    formula: &Formula,
+    v1: usize,
+    v2: usize,
+    v3: usize,
+    odd: bool,
+) -> Option<Formula> {
+    if formula.unsat_on_load {
+        return None;
+    }
+    if v1 == 0
+        || v2 == 0
+        || v3 == 0
+        || v1 > formula.num_vars
+        || v2 > formula.num_vars
+        || v3 > formula.num_vars
+        || v1 == v2
+        || v1 == v3
+        || v2 == v3
+    {
+        return Some(formula.clone());
+    }
+
+    let p1 = lit_pos(v1);
+    let n1 = lit_neg(p1);
+    let p2 = lit_pos(v2);
+    let n2 = lit_neg(p2);
+    let p3 = lit_pos(v3);
+    let n3 = lit_neg(p3);
+
+    let clauses: [[Lit; 3]; 4] = if odd {
+        // Forbid even-weight assignments (0,0,0), (0,1,1), (1,0,1), (1,1,0)
+        [
+            [p1, p2, p3],
+            [p1, n2, n3],
+            [n1, p2, n3],
+            [n1, n2, p3],
+        ]
+    } else {
+        // Forbid odd-weight assignments (1,1,1), (1,0,0), (0,1,0), (0,0,1)
+        [
+            [n1, n2, n3],
+            [n1, p2, p3],
+            [p1, n2, p3],
+            [p1, p2, n3],
+        ]
+    };
+
+    let mut next = formula.clone();
+    next.lit_slab.reserve(12);
+    next.clause_offs.reserve(4);
+    for cl in &clauses {
+        next.lit_slab.extend_from_slice(cl);
+        next.clause_offs.push(next.lit_slab.len() as u32);
+    }
+    Some(next)
+}
+

@@ -18,7 +18,7 @@ First record an `obs-v1` trace, then jump straight to any `node_path` (e.g. `0.b
 ./target/release/blackboard_sat --pilot --replay problem.cnf trace.jsonl --at-node 0.b0 --leaf-limit 14
 ```
 
-Add `--json` for line-delimited JSON `status` records when driving `--pilot` from a script or AI agent.
+Add `--json` for strict line-delimited JSON (NDJSON) output across **every** command (`status`, `cands`, `inspect`, `probe`, `pass`, `eval-*`, `sweep`, `autopilot`, and errors) when driving `--pilot` from a script or AI agent.
 
 ---
 
@@ -51,6 +51,10 @@ Every step prints a 1-line status bar:
 | :--- | :--- |
 | `pass <name>` | Run one reduction pass (`t0`, `oneway_fl`, `fl`, `fl1`, `dl`, `vivify`, `ssr`, `bve`, `ple`, `autarky`, `xor`, `amo`, `horn`, or `full`). Explicit single passes like `pass fl` **bypass** the FSS gate so you can measure what `fl` would have cost or found in flat water. |
 | `split <rule> [idx]` | Commit a built-in pure-`&Formula` splitter (`sp-cube4`, `sp-tau4`, `beam2-tau4`, `up-big`, `big-ms`, `polar-heavy`, `asymm-ms`, `sym-ms`, `vanilla-ms`), enter branch `idx` (default `0`), and save the other branches as siblings. |
+| `branch <c1> \| <c2> ...` | Commit a manual disjoint cube partition and enter branch 0 (saving the rest as siblings). |
+| `eqsplit <v1> <v2>` | Commit a 2-variable equivalence/parity cut `(v1 == v2) \| (v1 != v2)`. |
+| `xorsplit <v1> <v2> <v3>` | Commit a 3-variable XOR parity cut `(v1 ^ v2 ^ v3 == 0) \| (v1 ^ v2 ^ v3 == 1)`. |
+| `clausesplit <l1> [l2 ...]` | Commit a semantic clause cut `(F /\ (l1 v ... v lk)) \| F[~l1, ..., ~lk]`. |
 | `next` | Pop and enter the next saved sibling branch on the current frame. |
 | `undo` (`u`) | Pop back to the previous formula state. |
 | `save <path.cnf>` | Export the current formula to a DIMACS file. |
@@ -60,13 +64,16 @@ Every step prints a 1-line status bar:
 | :--- | :--- |
 | `autopilot` (`auto`) | Solve the current formula to completion with the default v35 solver and report `Nodes`, `Splits`, `CacheTicks`, and wall time. |
 | `eval-split <rule>` | Solve **every** branch of `<rule>` with autopilot and print total + per-branch `CacheTicks`. |
-| `eval-var <v>` | Counterfactual 2-way split `[+v] | [-v]`. |
-| `eval-eq <v1> <v2>` | Counterfactual equivalence/parity cut `(v1 == v2) | (v1 != v2)`. |
+| `eval-var <v>` | Counterfactual 2-way split `[+v] \| [-v]`. |
+| `eval-eq <v1> <v2>` | Counterfactual 2-variable equivalence/parity cut `(v1 == v2) \| (v1 != v2)`. |
+| `eval-xor3 <v1> <v2> <v3>` | Counterfactual 3-variable XOR parity cut `(v1 ^ v2 ^ v3 == 0) \| (v1 ^ v2 ^ v3 == 1)`. |
+| `eval-clause <l1> [l2 ...]` | Counterfactual semantic clause cut `(F /\ C) \| F[~C]`. |
 | `eval-branch <c1> \| <c2> ...` | Counterfactual arbitrary manual cube partition (see Section 4). |
+| `sweep [K]` | Batch counterfactual: evaluate `autopilot`, `sp-tau4`, `up-big`, `big-ms`, and the top-$K$ degree variables (default 6), ranked by `CacheTicks` and ratio vs. `autopilot`. |
 
 ---
 
-## 4. Inserting Arbitrary Manual Moves (`branch`, `eval-branch`, `eqsplit`)
+## 4. Inserting Arbitrary Manual Moves (`branch`, `eqsplit`, `xorsplit`, `clausesplit`)
 
 The main research payoff of `--pilot` is testing moves that **do not exist** in the solver's built-in menu before writing any heuristic code.
 
@@ -85,10 +92,6 @@ The main research payoff of `--pilot` is testing moves that **do not exist** in 
 # Standard 2-way split on variable 108
 eval-branch 108 | -108
 
-# Asymmetric 3-way cube (like Monien-Speckenmeyer on a 3-clause (12 v 17 v -5))
-eval-branch 12 | -12 17 | -12 -17 -5
-# Note: missing 1/8 assignment (-12 -17 5) unless (12 v 17 v -5) is already a clause in F!
-
 # Exact 3-way asymmetric partition covering all 4 assignments of (12, 17)
 eval-branch 12 | -12 17 | -12 -17
 
@@ -99,7 +102,7 @@ eval-branch 8 108 | 8 -108 | -8 108 | -8 -108
 branch 12 | -12 17 | -12 -17
 ```
 
-### B. Equivalence / Parity Cuts (`eqsplit` and `eval-eq`)
+### B. 2-Variable Equivalence / Parity Cuts (`eqsplit` and `eval-eq`)
 `blackboard_sat` does not have a built-in equivalence-splitting rule, so `--pilot` provides one directly:
 ```text
 eval-eq 53 108
@@ -109,9 +112,29 @@ This partitions $F$ into two strictly disjoint branches:
 1. $F[x_{108} := +x_{53}]$ (enforcing $x_{53} = x_{108}$), and
 2. $F[x_{108} := -x_{53}]$ (enforcing $x_{53} \ne x_{108}$).
 
-Both branches simplify tautologies and duplicate literals immediately, letting you test whether a parity cut accelerates collapse on a given formula family.
+Both branches simplify tautologies, duplicate literals, and unit clauses immediately, letting you test whether a parity cut accelerates collapse on a given formula family.
 
-### C. Multi-Literal Dry-Run Probing (`probe`)
+### C. 3-Variable XOR Parity Partitions (`xorsplit` and `eval-xor3`)
+Test whether injecting a 3-variable GF(2) parity constraint unlocks Tier-1 XOR RREF and Tier-2 `XOR3 + bin` exchange:
+```text
+eval-xor3 12 45 108
+xorsplit 12 45 108
+```
+This partitions $F$ into two strictly disjoint, exhaustive branches by appending the 4 CNF 3-clauses encoding:
+1. $x_{12} \oplus x_{45} \oplus x_{108} = 0$ (even parity), and
+2. $x_{12} \oplus x_{45} \oplus x_{108} = 1$ (odd parity).
+
+### D. Semantic Clause / Lemma Cuts (`clausesplit` and `eval-clause`)
+Test whether adding a candidate binary edge or lemma $C = (l_1 \lor \dots \lor l_k)$ triggers a `T0` / `fl` cascade while preserving exact completeness:
+```text
+eval-clause 12 -45
+clausesplit 12 -45
+```
+This partitions $F$ into two strictly disjoint, exhaustive branches:
+1. $F \land (l_1 \lor \dots \lor l_k)$ (adds the candidate clause directly, e.g. adding a binary edge to BIG), and
+2. $F[\neg l_1, \dots, \neg l_k]$ (restricts by falsifying every literal in $C$; collapses immediately if $C$ is entailed or near-entailed).
+
+### E. Multi-Literal Dry-Run Probing (`probe`)
 Want to see if a specific 2- or 3-literal assignment punches into supercritical water before committing?
 ```text
 probe -108
@@ -121,22 +144,21 @@ probe -108 45
 
 ---
 
-## 5. Typical Research Workflow (Scripted or Interactive)
+## 5. Typical Research Workflow (Scripted, Batch, or Interactive)
 
-You can pipe a short investigation script straight into `--pilot`:
+You can pipe an investigation or batch `sweep` script straight into `--pilot` (add `--json` for machine-parseable NDJSON records on every line):
 ```bash
-./target/release/blackboard_sat --pilot --replay problem.cnf trace.jsonl --at-node 0.b0 --leaf-limit 14 << 'EOF'
-cands 8
-probe 108
-probe -108
-eval-var 78
-eval-var 108
+./target/release/blackboard_sat --pilot --json --replay problem.cnf trace.jsonl --at-node 0.b0 --leaf-limit 14 << 'EOF'
+sweep 8
 eval-branch -108 | 108 45 | 108 -45
 eval-eq 108 45
+eval-xor3 108 45 78
+eval-clause 108 -45
 quit
 EOF
 ```
 
-Compare `CacheTicks` across `eval-split`, `eval-var`, `eval-branch`, and `eval-eq`:
-- If `eval-var` beats `eval-split`, you have a **ranking/scoring blind spot** ("solver did X instead of Y because of Z").
-- If `eval-branch` or `eval-eq` beats every built-in rule, you have quantitative evidence for a **missing solver operator**.
+Compare `CacheTicks` across `sweep`, `eval-split`, `eval-var`, `eval-branch`, `eval-eq`, `eval-xor3`, and `eval-clause`:
+- If `eval-var` (or `sweep`'s top variable) beats `autopilot` / `eval-split`, you have a **ranking/scoring blind spot** ("solver did X instead of Y because of Z").
+- If `eval-branch`, `eval-eq`, `eval-xor3`, or `eval-clause` beats every built-in rule and single-variable split, you have quantitative evidence for a **missing solver operator**.
+

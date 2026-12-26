@@ -3670,8 +3670,8 @@ quit\n";
         "m3 must exclude unit_lits (expected m=5, m2=4, m3=0): {transcript}"
     );
     assert!(
-        transcript.contains("eval-eq    (1,2   ) -> UNSAT"),
-        "eval-eq on UNSAT formula with unit_lits must report UNSAT: {transcript}"
+        transcript.contains("\"event\":\"eval_eq\",\"v1\":1,\"v2\":2,\"verdict\":\"UNSAT\""),
+        "eval-eq on UNSAT formula with unit_lits must report UNSAT in JSON mode: {transcript}"
     );
     assert!(transcript.contains("Literal 999 out of range 1..=4"));
     assert!(transcript.contains("Variable 0 out of range 1..=4"));
@@ -3679,4 +3679,157 @@ quit\n";
     assert!(transcript.contains("Variables (1, 999) out of range 1..=4"));
     assert!(transcript.contains("eval-eq requires two distinct variables"));
 }
+
+#[test]
+fn test_v35_pilot_xor3_clause_cut_sweep_and_json_mode() {
+    use blackboard_sat::lit::{lit_from_dimacs, lit_neg, Formula};
+    use blackboard_sat::pilot::{run_pilot_io, PilotConfig};
+    use blackboard_sat::reduce::DEFAULT_FL_FSS_REACH;
+    use blackboard_sat::rfs::{
+        add_clause_to_formula, add_xor3_parity, restrict_formula_lits, solve_rfs_parallel_obs,
+        RfsConfig,
+    };
+    use blackboard_sat::scheduler::SolveOutcome;
+    use std::io::Cursor;
+
+    let cfg = RfsConfig::default();
+    let is_sat = |f: &Formula| -> bool {
+        matches!(
+            solve_rfs_parallel_obs(f, cfg, 1, None).0,
+            SolveOutcome::Sat(_)
+        )
+    };
+
+    // 1. Differential soundness of 3-var XOR parity partition and semantic clause cut
+    //    over 20 deterministic random 3-SAT instances (both SAT and UNSAT).
+    let mut seed: u64 = 0x35_00_C0DE_BEEF_1234u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut saw_sat = false;
+    let mut saw_unsat = false;
+    for trial in 0..20 {
+        let n = 8usize;
+        let m = if trial % 2 == 0 { 28 } else { 42 };
+        let mut cls = Vec::with_capacity(m);
+        for _ in 0..m {
+            let mut cl = Vec::with_capacity(3);
+            while cl.len() < 3 {
+                let v = 1 + (next_u64() as usize % n) as i32;
+                let l = if (next_u64() & 1) == 0 { v } else { -v };
+                if !cl.iter().any(|&x: &i32| x.abs() == v) {
+                    cl.push(l);
+                }
+            }
+            cls.push(cl);
+        }
+        let f = Formula::parse_dimacs(&make_dimacs(n, &cls)).unwrap();
+        let orig = is_sat(&f);
+        if orig {
+            saw_sat = true;
+        } else {
+            saw_unsat = true;
+        }
+
+        // Exact 3-var XOR parity partition: F is SAT iff (F /\ xor3==0) or (F /\ xor3==1) is SAT.
+        let even_sat = add_xor3_parity(&f, 1, 2, 3, false).is_some_and(|fe| is_sat(&fe));
+        let odd_sat = add_xor3_parity(&f, 1, 2, 3, true).is_some_and(|fo| is_sat(&fo));
+        assert_eq!(
+            orig,
+            even_sat || odd_sat,
+            "add_xor3_parity violated soundness on trial {trial}"
+        );
+
+        // Exact semantic clause cut: F is SAT iff (F /\ (1 v -2 v 4)) or F[-1, 2, -4] is SAT.
+        let cut_lits = [lit_from_dimacs(1), lit_from_dimacs(-2), lit_from_dimacs(4)];
+        let neg_cube: Vec<_> = cut_lits.iter().map(|&l| lit_neg(l)).collect();
+        let c_pos_sat = add_clause_to_formula(&f, &cut_lits).is_some_and(|fp| is_sat(&fp));
+        let c_neg_sat = restrict_formula_lits(&f, &neg_cube).is_some_and(|fn_| is_sat(&fn_));
+        assert_eq!(
+            orig,
+            c_pos_sat || c_neg_sat,
+            "clausesplit violated soundness on trial {trial}"
+        );
+    }
+    assert!(saw_sat && saw_unsat, "Expected both SAT and UNSAT random trials");
+
+    // 2. Unit contradiction & tautology edge cases on add_clause_to_formula
+    let f_unit = Formula::parse_dimacs("p cnf 3 1\n1 0\n").unwrap();
+    assert!(add_clause_to_formula(&f_unit, &[lit_from_dimacs(-1)]).is_none());
+    let f_taut = add_clause_to_formula(&f_unit, &[lit_from_dimacs(2), lit_from_dimacs(-2)]).unwrap();
+    assert_eq!(f_taut.num_clauses(), f_unit.num_clauses());
+
+    // 3. End-to-end strict NDJSON session exercising every new operator + sweep
+    let dimacs = "p cnf 6 10\n1 2 3 0\n-1 -2 4 0\n2 -3 5 0\n-2 3 -5 0\n1 -4 6 0\n-1 4 -6 0\n3 4 5 0\n-3 -4 6 0\n-5 6 1 0\n2 4 -6 0\n";
+    let f = Formula::parse_dimacs(dimacs).unwrap();
+    let script = "\
+status\n\
+cands 2\n\
+inspect 1\n\
+probe 1\n\
+eval-split up-big\n\
+eval-var 1\n\
+eval-eq 1 2\n\
+eval-xor3 1 2 3\n\
+eval-clause 1 -2\n\
+eval-branch 1 | -1 2 | -1 -2\n\
+xorsplit 1 2 3\n\
+next\n\
+undo\n\
+undo\n\
+clausesplit 1 -2\n\
+next\n\
+undo\n\
+undo\n\
+sweep 2\n\
+autopilot\n\
+xorsplit 1 1 2\n\
+eval-clause 99\n\
+quit\n";
+    let mut out_buf = Vec::<u8>::new();
+    run_pilot_io(
+        f,
+        PilotConfig {
+            leaf_limit: 12,
+            fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            json_mode: true,
+            start_label: "ndjson_root".to_string(),
+        },
+        Cursor::new(script.as_bytes()),
+        &mut out_buf,
+    );
+    let transcript = String::from_utf8(out_buf).unwrap();
+    let lines: Vec<&str> = transcript.lines().collect();
+    assert!(lines.len() >= 18, "Expected >= 18 NDJSON lines, got {}", lines.len());
+    for (idx, line) in lines.iter().enumerate() {
+        assert!(
+            line.starts_with('{') && line.ends_with('}') && line.contains("\"event\":"),
+            "Line {idx} in --json mode is not a valid NDJSON event object: {line}"
+        );
+    }
+    for expected_event in [
+        "\"event\":\"status\"",
+        "\"event\":\"cands\"",
+        "\"event\":\"inspect\"",
+        "\"event\":\"probe\"",
+        "\"event\":\"eval_split\"",
+        "\"event\":\"eval_var\"",
+        "\"event\":\"eval_eq\"",
+        "\"event\":\"eval_xor3\"",
+        "\"event\":\"eval_clause\"",
+        "\"event\":\"eval_branch\"",
+        "\"event\":\"sweep\"",
+        "\"event\":\"autopilot\"",
+        "\"event\":\"error\"",
+    ] {
+        assert!(
+            transcript.contains(expected_event),
+            "Missing {expected_event} in --json transcript"
+        );
+    }
+}
+
 

@@ -77,7 +77,7 @@ Solve_{L, S}(F):
 
 - **Formal Verification (`spec/BlackboardSpec.v`)**
   - `spec/BlackboardSpec.v` verified cleanly with `coqc`: **`173 Qed.`, `0 Admitted.`, `0 Axiom`** (Sections 1–25, covering Tier-0/1/2/3 entailment, BVE/BCE/Autarky equisatisfiability, DL v2, Monien–Speckenmeyer exact partitions, Depth-3 Triple Lookahead, Supercritical Wavefront Dilemmas Depths 4–6, Surviving-Wave 2-SAT / Renamable-Horn SAT Captures, Concrete BIG Bicycle/Pigeonhole-SCC/Closed-Core Collapse Bounds, Directed Percolation Energy `Lambda_BIG = E_perc / m_2`, Parameter-Bounded Recursion Complexity, the Supercritical Ratchet Collapse Theorem, and 2-Ply 4-Way / Asymmetric-3 Disjoint Cube-Jumping Partitions).
-  - Unit tests and brute-force / multi-threaded / compiler-roundtrip / observatory-replay differential fuzzing in `tests/reduction_and_soundness.rs` (**`51` tests, 0 warnings**).
+  - Unit tests and brute-force / multi-threaded / compiler-roundtrip / observatory-replay differential fuzzing in `tests/reduction_and_soundness.rs` (**`52` tests, 0 warnings**).
 
 ## Benchmarks (v31)
 
@@ -130,15 +130,15 @@ Solve_{L, S}(F):
 
 ## Interactive Pilot (`--pilot`)
 
-Drop into the root of any CNF—or teleport to any mid-search `node_path` from an Observatory trace—to inspect the wavefront (`n`, `m2`, `a2`, `fss_deficit = 0.85n - m2`, `fl=OPEN/CLOSED`), preview built-in splitters, inject **arbitrary manual cube partitions** (`branch` / `eval-branch` with automatic exact-cover checking) or **equivalence/parity cuts** (`eqsplit` / `eval-eq`), and score every counterfactual in exact `CacheTicks`. See **[`PILOT_MANUAL.md`](PILOT_MANUAL.md)** for the full crash-course user's manual and worked syntax examples.
+Drop into the root of any CNF—or teleport to any mid-search `node_path` from an Observatory trace—to inspect the wavefront (`n`, `m2`, `a2`, `fss_deficit = 0.85n - m2`, `fl=OPEN/CLOSED`), preview built-in splitters, inject **arbitrary manual cube partitions** (`branch` / `eval-branch` with automatic exact-cover checking), **2-var equivalence cuts** (`eqsplit` / `eval-eq`), **3-var XOR parity cuts** (`xorsplit` / `eval-xor3`), or **semantic clause/lemma cuts** (`clausesplit` / `eval-clause`), run ranked **batch counterfactual sweeps** (`sweep [K]`), and stream machine-parseable NDJSON (`--json`) for automated agent exploration. See **[`PILOT_MANUAL.md`](PILOT_MANUAL.md)** for the full crash-course user's manual and worked syntax examples.
 
 ## Changelog
 
 - **v35**: Added **Interactive Pilot (`--pilot`)** (`src/pilot.rs`) and crash-course manual (`PILOT_MANUAL.md`) for human and AI-driven mid-search exploration:
-  - Supports launching from root (`--pilot <file.cnf>`) or hash-verified Observatory replay (`--pilot --replay <orig.cnf> <trace.jsonl> --at-node <node_path>`), with optional `--json` status output for script/agent driving.
-  - Exposes wavefront dashboard (`status`), built-in splitter & top-$K$ `T0` previews (`cands`), variable neighborhood inspection (`inspect`), non-mutating multi-literal dry-runs (`probe`), single-pass triggers (`pass <name>`, bypassing the FSS gate on explicit `pass fl`), undo/sibling stack (`split`, `next`, `undo`, `save`), and counterfactual `CacheTicks` evaluators (`autopilot`, `eval-split`, `eval-var`, `eval-branch`, `eval-eq`).
-  - Supports arbitrary manual disjoint cube partitions (`branch <c1> | <c2> ...` with exact $2^k$ cover/overlap verification up to 12 variables) and a manual equivalence/parity cut operator (`eqsplit <v1> <v2>`, `v2 := +v1 | v2 := -v1`) for discovering ranking blind spots and missing solver operators.
-  - Bumped `SOLVER_VERSION` to `"v35"` and expanded `tests/reduction_and_soundness.rs` to **`51` tests (0 warnings)**.
+  - Supports launching from root (`--pilot <file.cnf>`) or hash-verified Observatory replay (`--pilot --replay <orig.cnf> <trace.jsonl> --at-node <node_path>`), with strict NDJSON `--json` output across every command (`status`, `cands`, `inspect`, `probe`, `pass`, `eval-*`, `sweep`, `autopilot`, and errors) for script/agent driving.
+  - Exposes wavefront dashboard (`status`), built-in splitter & top-$K$ `T0` previews (`cands`), variable neighborhood inspection (`inspect`), non-mutating multi-literal dry-runs (`probe`), single-pass triggers (`pass <name>`, bypassing the FSS gate on explicit `pass fl`), undo/sibling stack (`split`, `next`, `undo`, `save`), ranked batch counterfactual sweeps (`sweep [K]`), and per-move `CacheTicks` evaluators (`autopilot`, `eval-split`, `eval-var`, `eval-branch`, `eval-eq`, `eval-xor3`, `eval-clause`).
+  - Supports arbitrary manual disjoint cube partitions (`branch <c1> | <c2> ...` with exact $2^k$ cover/overlap verification up to 12 variables), 2-var equivalence/parity cuts (`eqsplit <v1> <v2>`, `v2 := +v1 | v2 := -v1`), 3-var XOR parity partitions (`xorsplit <v1> <v2> <v3>`, `v1^v2^v3 == 0 | 1`), and semantic clause/lemma cuts (`clausesplit <l1> [l2 ...]`, `F /\ C | F[~C]`) for discovering ranking blind spots and missing solver operators.
+  - Bumped `SOLVER_VERSION` to `"v35"` and expanded `tests/reduction_and_soundness.rs` to **`52` tests (0 warnings)**.
 - **v34**: Promoted the **Finite-Size-Scaling (FSS) Constant-Reach `fl` Gate** (`fl_passes_fss_gate`, default `DEFAULT_FL_FSS_REACH = 75.0`) into the default reduction ladder:
   - Gates `PassId::Fl` in both `is_pass_active` (zero wasted fallback ticks or spurious `fl` observatory entries) and `pass_tier3_fl_probe` via the constant-reach scaling law $0.85\,n_{\text{active}} - m_2 \le R$ ($\alpha_2 \ge 0.85 - R / n_{\text{active}}$), where `0.85` is the depth-5 staircase threshold and `R = 75` is the constant reach of bounded depth 1..6 wavefront diving. Small formulas ($n_{\text{active}} \le 88$) always pass even at $m_2 = 0$.
   - Cuts `CacheTicks` across $n \in \{150, 175, 200, 225, 250\}$ to **`0.777×` → `0.649×`** (**-22.3% to -35.1%**) and wall time to **`0.824×` → `0.661×`**, with zero impact on structured suites or soundness.
@@ -174,7 +174,7 @@ Drop into the root of any CNF—or teleport to any mid-search `node_path` from a
 # Verify Rocq/Coq specification (173 Qed., 0 Admitted., 0 Axiom)
 coqc spec/BlackboardSpec.v
 
-# Run full test suite (51 tests: unit, differential fuzz, multi-core, compiler roundtrip, v32 structural checks, v33 observatory & replay, v34 FSS gate, v35 pilot)
+# Run full test suite (52 tests: unit, differential fuzz, multi-core, compiler roundtrip, v32 structural checks, v33 observatory & replay, v34 FSS gate, v35 pilot)
 cargo test --release
 cargo build --release --bin blackboard_sat
 
