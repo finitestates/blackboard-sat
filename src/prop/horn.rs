@@ -187,7 +187,7 @@ impl HornExit {
 
         // Gate full Aspvall O(L) 2-SAT recognition:
         // - Always run at root (decision_level == 0)
-        // - Run whenever the cached renaming is close to Horn (<= 16 violations)
+        // - Run whenever the cached renaming is close to Horn (<= 3 violations)
         // - Otherwise sample periodically (every 64 quiescence calls) to catch deep islands cheaply.
         self.aspvall_calls += 1;
         let should_run_aspvall = trail.decision_level() == 0

@@ -1,5 +1,6 @@
 use crate::blackboard::{GlobalBlackboard, PublishRes};
 use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, Formula, Lit};
+use crate::work::Work;
 
 /// Maximum candidate variables probed per pass (filtered to variables touching >= 1 binary clause).
 const MAX_FL_CANDS: usize = 64;
@@ -100,6 +101,7 @@ pub struct FlProbeScratch {
     captured_sat_model: Option<Vec<u8>>,
     captured_sat_kind: Option<&'static str>,
     cache_state: FlCacheState,
+    pub work: Work,
 }
 
 impl FlProbeScratch {
@@ -158,6 +160,7 @@ impl FlProbeScratch {
             captured_sat_model: None,
             captured_sat_kind: None,
             cache_state: FlCacheState::Empty,
+            work: Work::default(),
         }
     }
 
@@ -284,11 +287,14 @@ impl FlProbeScratch {
         self.vals[lit_var(l)] = if lit_is_neg(l) { -1 } else { 1 };
         self.trail.push(l);
         self.direct_long.push(is_long);
+        self.work.trail_pushes += 1;
         true
     }
 
     #[inline]
     fn backtrack_to(&mut self, target_len: usize) {
+        let popped = self.trail.len().saturating_sub(target_len);
+        self.work.trail_pops += popped as u64;
         while self.trail.len() > target_len {
             let l = self.trail.pop().unwrap();
             self.direct_long.pop();
@@ -330,6 +336,10 @@ impl FlProbeScratch {
         new_bins: &mut u32,
     ) -> bool {
         let mut qhead = qhead_start;
+        let mut bin_e: u64 = 0;
+        let mut w_vis: u64 = 0;
+        let mut cl_vis: u64 = 0;
+        let mut lit_r: u64 = 0;
         while qhead < self.trail.len() {
             let p = self.trail[qhead];
             qhead += 1;
@@ -338,8 +348,13 @@ impl FlProbeScratch {
             // 1. Direct binary implications `p -> q`.
             let b_len = self.bin_adj[p as usize].len();
             for i in 0..b_len {
+                bin_e += 1;
                 let q = self.bin_adj[p as usize][i];
                 if !self.assign(q, false) {
+                    self.work.binary_edges += bin_e;
+                    self.work.watch_visits += w_vis;
+                    self.work.clause_visits += cl_vis;
+                    self.work.literal_reads += lit_r;
                     return false;
                 }
             }
@@ -349,6 +364,7 @@ impl FlProbeScratch {
             let fi = falsified as usize;
             let mut i = 0usize;
             while i < self.watches[fi].len() {
+                w_vis += 1;
                 let (cid, blocker) = self.watches[fi][i];
                 if self.eval(blocker) > 0 {
                     i += 1;
@@ -359,6 +375,7 @@ impl FlProbeScratch {
                     continue;
                 }
 
+                cl_vis += 1;
                 let cl = f.clause(cid);
                 let other_w = if self.w0[cid] == falsified {
                     self.w1[cid]
@@ -372,12 +389,15 @@ impl FlProbeScratch {
                 }
 
                 let mut replacement = 0u32;
+                let mut scanned = 0u64;
                 for &r in cl {
+                    scanned += 1;
                     if r != other_w && r != falsified && self.eval(r) >= 0 {
                         replacement = r;
                         break;
                     }
                 }
+                lit_r += scanned;
                 if replacement != 0 {
                     if self.w0[cid] == falsified {
                         self.w0[cid] = replacement;
@@ -404,11 +424,19 @@ impl FlProbeScratch {
                 } else {
                     i += 1;
                     if !self.assign(other_w, true) {
+                        self.work.binary_edges += bin_e;
+                        self.work.watch_visits += w_vis;
+                        self.work.clause_visits += cl_vis;
+                        self.work.literal_reads += lit_r;
                         return false;
                     }
                 }
             }
         }
+        self.work.binary_edges += bin_e;
+        self.work.watch_visits += w_vis;
+        self.work.clause_visits += cl_vis;
+        self.work.literal_reads += lit_r;
         true
     }
 
@@ -429,6 +457,7 @@ impl FlProbeScratch {
 
         let mut timer = 0u32;
         let mut comp_cnt = 0u32;
+        let mut scc_e: u64 = 0;
 
         for start_l in 2..num_lits {
             let start = start_l as Lit;
@@ -470,6 +499,7 @@ impl FlProbeScratch {
                 };
 
                 if let Some(w) = next_w {
+                    scc_e += 1;
                     if self.eval(w) != 0 {
                         continue;
                     }
@@ -511,6 +541,8 @@ impl FlProbeScratch {
             }
         }
 
+        self.work.scc_vertices += timer as u64;
+        self.work.scc_edges += scc_e;
         for v in 1..=n {
             if self.vals[v] != 0 {
                 continue;
@@ -1353,20 +1385,24 @@ pub fn fl_probe_depth1(
     res
 }
 
-/// Supercriticality-Gated Wavefront Dilemma (Depths 4..=6, `BlackboardSpec.v` Section 20):
+/// Supercriticality-Gated Wavefront Dilemma (Depths 4..=6, `BlackboardSpec.v` Sections 20, 22–24):
 ///
-/// 1. Runs exact residual 2-SAT SCC (`BIG(F[trail])`) and selects the top `B` unassigned
-///    variables on the newly awakened `3 -> 2` binary percolation wavefront into a stack array.
-/// 2. Applies the empirical supercritical percolation staircase on `r = wf_bins / wf_vars`:
+/// 1. Runs exact residual 2-SAT SCC (`BIG(F[trail])`, Section 22c `big_bicycle_unsat`) and selects
+///    the top `B` unassigned variables on the newly awakened `3 -> 2` binary percolation wavefront
+///    into a stack array.
+/// 2. Applies the empirical supercritical percolation staircase on the new-wavefront ratio
+///    `r = wf_bins / wf_vars ~= c / (1 - exp(-2*c))` (where `c = wf_bins / rem_vars`):
 ///    - Depth 4 (`B = 6`): `r >= 0.75` (`wf_bins * 4 >= wf_vars * 3`)
 ///    - Depth 5 (`B = 3`): `r >= 0.85` (`wf_bins * 20 >= wf_vars * 17`)
 ///    - Depth 6 (`B = 2`): `r >= 0.95` (`wf_bins * 20 >= wf_vars * 19`)
+///    (Worst-case recursive call envelope `max_dive_calls staircase_width 2 = 85`, Section 24b.)
 /// 3. Probes `+w` and `-w` via UP (recursively escalating on hot cascades `delta >= 4`),
 ///    retaining forced literals from failed branches or cross-polarity intersections
 ///    (`I(base, +w) \cap I(base, -w)`) using the LIFO `wf_implied_slab` with zero heap churn.
 ///
-/// Unconditionally sound by `BlackboardSpec.v` Theorems 20a–20e regardless of gating predicate.
-/// Returns `true` iff `F /\ base` is refuted.
+/// Unconditionally sound and resource-bounded by `BlackboardSpec.v` Theorems 20a–20e & 24a–24g
+/// (`BoundedDilemmaRefutes`, `bounded_dilemma_sound`, `SupercriticalCollapseRegion`) regardless
+/// of gating predicate. Returns `true` iff `F /\ base` is refuted.
 fn wavefront_dilemma_dive(
     f: &Formula,
     scratch: &mut FlProbeScratch,
