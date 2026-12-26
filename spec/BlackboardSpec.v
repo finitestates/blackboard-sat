@@ -947,7 +947,7 @@ Proof.
   induction Hdiv as [| [l w] rest Hw Hrest IH]; simpl in *; [lia |].
   rewrite Nat.mul_add_distr_l, IH.
   destruct (eval_lit rho l); [| lia].
-  pose proof (Nat.div_exact w g Hg) as [_ Hex].
+  pose proof (Nat.Div0.div_exact w g) as [_ Hex].
   rewrite <- (Hex Hw). reflexivity.
 Qed.
 
@@ -961,7 +961,7 @@ Proof.
   intros rho terms bound g Hg Hdiv Hle.
   pose proof (wcard_sum_div_exact rho terms g Hg Hdiv) as Hex.
   rewrite <- Hex in Hle.
-  pose proof (Nat.div_le_mono _ _ g Hg Hle) as Hd.
+  pose proof (Nat.Div0.div_le_mono _ _ g Hle) as Hd.
   rewrite Nat.mul_comm, Nat.div_mul in Hd by exact Hg.
   exact Hd.
 Qed.
@@ -2204,15 +2204,21 @@ Qed.
 (*      under any supercritical wavefront gating schedule wf_bins / wf_vars) *)
 (* ========================================================================= *)
 
-(* Note on the empirical Supercriticality Conjecture:
-   On critical random 3-SAT expanders (n = 150..240, alpha ~ 4.267),
-   residual 2-SAT wavefront density `r = wf_bins / wf_vars` exhibits a sharp
-   percolation sigmoid for deep dilemma refutation probability:
+(* Note on the empirical Supercriticality Conjecture (formalized in Sec. 22–24):
+   In `src/fl_probe.rs` (`run_residual_2sat_scc_counted`), `wf_bins` counts newly
+   shortened `3 -> 2` clauses under the probe trail and `wf_vars` counts distinct
+   unassigned variables touched by them. For `c = wf_bins / rem_vars`, coupon-collector
+   coverage yields `r = wf_bins / wf_vars ~= c / (1 - exp(-2*c))`, mapping the pure
+   2-SAT percolation threshold `c = 1` to `r ~= 1.156` and producing the empirical
+   refutation sigmoid on critical random 3-SAT (n = 150..240, alpha ~ 4.267):
      r < 0.65: ~1.5%  |  r in [0.75, 0.85): ~44%  |  r in [0.85, 0.95): ~78%
      r in [0.95, 1.10): ~96%  |  r >= 1.10: 100%.
-   The theorems below prove that arbitrary-depth Wavefront Dilemma refutations
-   are unconditionally sound for ANY gating predicate (including the empirical
-   supercritical staircase 0.75 / 0.85 / 0.95 at depths 4 / 5 / 6). *)
+   Section 20 proves unconditional soundness of arbitrary-depth Wavefront Dilemma
+   refutations for ANY gating predicate. Sections 22–24 formally prove the concrete
+   2-SAT BIG collapse bounds (bicycle UNSAT, pigeonhole SCC > n, closed active-core
+   cycles, deterministic planted/monotone tightness), the directed percolation energy
+   `Lambda_BIG = E_perc / m_2` branching-hub theorem, parameter-bounded recursion
+   complexity (`max_dive_calls`), and the Supercritical Ratchet Collapse Theorem. *)
 
 (* Uses `sat_cube` defined in Section 17 (`Forall (fun l => eval_lit rho l = true) A`). *)
 
@@ -2449,6 +2455,1328 @@ Proof.
   - right. exists R. split; [exact HR |].
     destruct R as [| a [| b rest]]; simpl in Hlen; try lia.
     exact (ren_horn_clause_inversion_sound rho_rh a b rest HsatRH).
+Qed.
+
+(* ========================================================================= *)
+(* 22. Concrete 2-SAT BIG Collapse Bounds, Pigeonhole SCC > n, Closed Cores, *)
+(*     Deterministic Planted/Monotone Tightness & Bitset Dilemma Soundness   *)
+(* ========================================================================= *)
+
+Lemma neg_lit_involutive : forall l, neg_lit (neg_lit l) = l.
+Proof.
+  intros [v [|]]; reflexivity.
+Qed.
+
+Lemma lit_eqb_refl : forall l, lit_eqb l l = true.
+Proof.
+  intros [v s]. unfold lit_eqb; simpl.
+  rewrite Nat.eqb_refl, eqb_reflx. reflexivity.
+Qed.
+
+Lemma lit_eqb_false_iff : forall a b, lit_eqb a b = false <-> a <> b.
+Proof.
+  intros a b. split.
+  - intros Hf Heq. subst. rewrite lit_eqb_refl in Hf. discriminate.
+  - intro Hneq. destruct (lit_eqb a b) eqn:E; [| reflexivity].
+    apply lit_eqb_eq in E. contradiction.
+Qed.
+
+(* Semantic satisfaction of a binary clause list `B`. *)
+Definition sat_bins (rho : Env) (B : list (Lit * Lit)) : Prop :=
+  Forall (fun p => sat_bin rho (fst p) (snd p)) B.
+
+(* 22a. Contraposition Symmetry of `big_edge` and `big_reach`. *)
+Lemma big_edge_contrapositive : forall B a b,
+  big_edge B a b -> big_edge B (neg_lit b) (neg_lit a).
+Proof.
+  intros B a b Hedge.
+  destruct Hedge as [x y Hin | x y Hin].
+  - rewrite neg_lit_involutive. exact (big_edge_rl B x y Hin).
+  - rewrite neg_lit_involutive. exact (big_edge_lr B x y Hin).
+Qed.
+
+Lemma big_reach_contrapositive : forall B a b,
+  big_reach B a b -> big_reach B (neg_lit b) (neg_lit a).
+Proof.
+  intros B a b Hreach.
+  induction Hreach as [a | a m c Hedge Hrest IH].
+  - exact (big_reach_refl B (neg_lit a)).
+  - apply (big_reach_trans B (neg_lit c) (neg_lit m) (neg_lit a) IH).
+    exact (big_reach_step B (neg_lit m) (neg_lit a) (neg_lit a)
+             (big_edge_contrapositive B a m Hedge)
+             (big_reach_refl B (neg_lit a))).
+Qed.
+
+(* 22b. Contradictory Implication Paths (`x ->* y` and `x ->* ~y`) Force `~x`. *)
+Theorem big_contradictory_paths_failed_lit : forall B x y,
+  big_reach B x y ->
+  big_reach B x (neg_lit y) ->
+  big_reach B x (neg_lit x) /\
+  (forall rho, sat_bins rho B -> eval_lit rho (neg_lit x) = true).
+Proof.
+  intros B x y Hxy Hxny.
+  assert (Hxx : big_reach B x (neg_lit x)).
+  { pose proof (big_reach_contrapositive B x (neg_lit y) Hxny) as Hynx.
+    rewrite neg_lit_involutive in Hynx.
+    exact (big_reach_trans B x y (neg_lit x) Hxy Hynx). }
+  split; [exact Hxx |].
+  intros rho HB.
+  exact (oneway_failed_lit_sound rho B x HB Hxx).
+Qed.
+
+(* 22c. Concrete Aspvall-Plass-Tarjan Contradictory Bicycle UNSAT Theorem:
+   Directly grounds `DR_Residual2Sat` in concrete `big_reach` paths:
+   if `x ->* ~x` and `~x ->* x` in `G(B)`, then `B` is deterministically UNSAT. *)
+Theorem big_bicycle_unsat : forall B x,
+  big_reach B x (neg_lit x) ->
+  big_reach B (neg_lit x) x ->
+  forall rho, ~ sat_bins rho B.
+Proof.
+  intros B x H1 H2 rho HB.
+  pose proof (oneway_failed_lit_sound rho B x HB H1) as Hnx.
+  pose proof (big_reach_sound rho B (neg_lit x) x HB H2 Hnx) as Hx.
+  rewrite eval_neg_lit, Hx in Hnx. discriminate.
+Qed.
+
+(* 22d. Deterministic Pigeonhole SCC-Size Bound:
+   Any strongly connected literal set `C` on variables `< n` with `|C| > n`
+   deterministically contains a complementary pair `(v, true), (v, false)`,
+   and therefore forces UNSAT with zero probabilistic assumptions. *)
+Definition strongly_connected (B : list (Lit * Lit)) (C : list Lit) : Prop :=
+  forall a b, In a C -> In b C -> big_reach B a b.
+
+Definition lits_vars_lt (n : nat) (C : list Lit) : Prop :=
+  forall l, In l C -> fst l < n.
+
+Lemma filter_len_partition : forall (A : Type) (p : A -> bool) (l : list A),
+  length (filter p l) + length (filter (fun x => negb (p x)) l) = length l.
+Proof.
+  intros A p l. induction l as [| a tl IH]; simpl; [reflexivity |].
+  destruct (p a); simpl; lia.
+Qed.
+
+Lemma lit_single_var_max2 : forall (v : Var) (C : list Lit),
+  NoDup C ->
+  (forall l, In l C -> fst l = v) ->
+  (In (v, true) C /\ In (v, false) C) \/ length C <= 1.
+Proof.
+  intros v C Hnd Hvar.
+  destruct C as [| [v1 s1] [| [v2 s2] tl]].
+  - right; simpl; lia.
+  - right; simpl; lia.
+  - assert (Hv1 : v1 = v) by (exact (Hvar (v1, s1) (or_introl eq_refl))).
+    assert (Hv2 : v2 = v) by (exact (Hvar (v2, s2) (or_intror (or_introl eq_refl)))).
+    subst v1 v2.
+    inversion Hnd as [| ? ? HnotIn _]; subst.
+    destruct s1, s2.
+    + exfalso; apply HnotIn; left; reflexivity.
+    + left; split; [left; reflexivity | right; left; reflexivity].
+    + left; split; [right; left; reflexivity | left; reflexivity].
+    + exfalso; apply HnotIn; left; reflexivity.
+Qed.
+
+Lemma lit_pigeonhole_opposite : forall n C,
+  NoDup C ->
+  lits_vars_lt n C ->
+  n < length C ->
+  exists v, v < n /\ In (v, true) C /\ In (v, false) C.
+Proof.
+  induction n as [| n' IH]; intros C Hnd Hlt Hlen.
+  - destruct C as [| l tl]; simpl in Hlen; [lia |].
+    pose proof (Hlt l (or_introl eq_refl)). lia.
+  - set (p := fun l : Lit => Nat.eqb (fst l) n').
+    set (C_top := filter p C).
+    set (C_lo := filter (fun l => negb (p l)) C).
+    assert (Hnd_top : NoDup C_top) by (apply NoDup_filter; exact Hnd).
+    assert (Hnd_lo : NoDup C_lo) by (apply NoDup_filter; exact Hnd).
+    assert (Hvar_top : forall l, In l C_top -> fst l = n').
+    { intros l Hin. apply filter_In in Hin as [_ Hp].
+      unfold p in Hp. apply Nat.eqb_eq in Hp. exact Hp. }
+    destruct (lit_single_var_max2 n' C_top Hnd_top Hvar_top) as [[Ht Hf] | Hle1].
+    + apply filter_In in Ht as [Ht _].
+      apply filter_In in Hf as [Hf _].
+      exists n'. repeat split; [lia | exact Ht | exact Hf].
+    + assert (Hpart : length C_top + length C_lo = length C)
+        by (exact (filter_len_partition Lit p C)).
+      assert (Hlen_lo : n' < length C_lo) by lia.
+      assert (Hlt_lo : lits_vars_lt n' C_lo).
+      { intros l Hin. apply filter_In in Hin as [HinC Hnp].
+        pose proof (Hlt l HinC) as Hls.
+        unfold p in Hnp.
+        destruct (Nat.eqb (fst l) n') eqn:Eeq; [discriminate |].
+        apply Nat.eqb_neq in Eeq. lia. }
+      destruct (IH C_lo Hnd_lo Hlt_lo Hlen_lo) as [v [Hv [Ht Hf]]].
+      apply filter_In in Ht as [Ht _].
+      apply filter_In in Hf as [Hf _].
+      exists v. repeat split; [lia | exact Ht | exact Hf].
+Qed.
+
+Theorem big_scc_pigeonhole_unsat : forall n B C,
+  NoDup C ->
+  lits_vars_lt n C ->
+  strongly_connected B C ->
+  n < length C ->
+  forall rho, ~ sat_bins rho B.
+Proof.
+  intros n B C Hnd Hlt Hsc Hlen rho HB.
+  destruct (lit_pigeonhole_opposite n C Hnd Hlt Hlen) as [v [_ [Ht Hf]]].
+  assert (H1 : big_reach B (v, true) (neg_lit (v, true)))
+    by (exact (Hsc (v, true) (v, false) Ht Hf)).
+  assert (H2 : big_reach B (neg_lit (v, true)) (v, true))
+    by (exact (Hsc (v, false) (v, true) Hf Ht)).
+  exact (big_bicycle_unsat B (v, true) H1 H2 rho HB).
+Qed.
+
+(* 22e. Finite Closed Active BIG Core Cycle / Collapse Theorem:
+   If every literal in a nonempty finite core `S` has at least one outgoing
+   implication edge inside `S` (minimum internal out-degree >= 1), then `G(B)`
+   deterministically contains a nontrivial directed cycle; if `B` is tautology-free,
+   that cycle forces either a literal equivalence collapse (ELS) or UNSAT. *)
+Inductive big_reach_plus (B : list (Lit * Lit)) : Lit -> Lit -> Prop :=
+  | big_reach_plus_intro : forall a b c,
+      big_edge B a b ->
+      big_reach B b c ->
+      big_reach_plus B a c.
+
+Inductive IsBigWalk (B : list (Lit * Lit)) : list Lit -> Prop :=
+  | BW_Nil : IsBigWalk B []
+  | BW_Single : forall x, IsBigWalk B [x]
+  | BW_Cons : forall x y tl,
+      big_edge B x y ->
+      IsBigWalk B (y :: tl) ->
+      IsBigWalk B (x :: y :: tl).
+
+Lemma dup_split_or_nodup : forall (w : list Lit),
+  NoDup w \/ exists l1 x l2 l3, w = l1 ++ x :: l2 ++ x :: l3.
+Proof.
+  induction w as [| a tl IH].
+  - left; constructor.
+  - destruct IH as [Hnd | [l1 [x [l2 [l3 Heq]]]]].
+    + destruct (in_dec lit_eq_dec a tl) as [Hin | Hnin].
+      * apply in_split in Hin as [l2 [l3 Heq]].
+        right; exists [], a, l2, l3; subst; reflexivity.
+      * left; constructor; assumption.
+    + right; exists (a :: l1), x, l2, l3; subst; reflexivity.
+Qed.
+
+Lemma big_walk_tail : forall B l1 l2,
+  IsBigWalk B (l1 ++ l2) -> IsBigWalk B l2.
+Proof.
+  intros B l1. induction l1 as [| a tl IH]; intros l2 Hw; simpl in Hw.
+  - exact Hw.
+  - apply IH. inversion Hw; subst.
+    + destruct tl; simpl in *; [constructor | discriminate].
+    + exact H2.
+Qed.
+
+Lemma big_walk_reach_head_to_in : forall B x l2 y l3,
+  IsBigWalk B (x :: l2 ++ y :: l3) ->
+  big_reach_plus B x y.
+Proof.
+  intros B x l2. revert x.
+  induction l2 as [| z tl IH]; intros x y l3 Hw; simpl in Hw.
+  - inversion Hw as [| | ? ? ? Hedge _]; subst.
+    exact (big_reach_plus_intro B x y y Hedge (big_reach_refl B y)).
+  - inversion Hw as [| | ? ? ? Hedge Hrest]; subst.
+    pose proof (IH z y l3 Hrest) as Hzy.
+    inversion Hzy as [? b ? H1 H2]; subst.
+    exact (big_reach_plus_intro B x z y Hedge (big_reach_step B z b y H1 H2)).
+Qed.
+
+Lemma build_big_walk_from : forall B S,
+  (forall x, In x S -> exists y, In y S /\ big_edge B x y) ->
+  forall k x0, In x0 S ->
+    exists tl, length tl = k /\ incl (x0 :: tl) S /\ IsBigWalk B (x0 :: tl).
+Proof.
+  intros B S Hclosed k.
+  induction k as [| k' IH]; intros x0 Hx0.
+  - exists []. repeat split.
+    + intros z Hz; simpl in Hz; destruct Hz as [-> | []]; exact Hx0.
+    + constructor.
+  - destruct (Hclosed x0 Hx0) as [y [Hy Hedge]].
+    destruct (IH y Hy) as [tl [Hlen [Hincl Hwalk]]].
+    exists (y :: tl). repeat split.
+    + simpl; rewrite Hlen; reflexivity.
+    + intros z Hz; simpl in Hz; destruct Hz as [-> | Hz'];
+        [exact Hx0 | exact (Hincl z Hz')].
+    + exact (BW_Cons B x0 y tl Hedge Hwalk).
+Qed.
+
+Theorem closed_big_core_forces_cycle : forall B S x0,
+  In x0 S ->
+  (forall x, In x S -> exists y, In y S /\ big_edge B x y) ->
+  exists x y, In x S /\ In y S /\ big_edge B x y /\ big_reach B y x.
+Proof.
+  intros B S x0 Hx0 Hclosed.
+  destruct (build_big_walk_from B S Hclosed (length S) x0 Hx0)
+    as [tl [Hlen [Hincl Hwalk]]].
+  set (w := x0 :: tl).
+  assert (Hwlen : length S < length w) by (unfold w; simpl; lia).
+  destruct (dup_split_or_nodup w) as [Hnd | [l1 [x [l2 [l3 Heq]]]]].
+  - pose proof (NoDup_incl_length Hnd Hincl) as Hle. lia.
+  - unfold w in Heq.
+    assert (Hw' : IsBigWalk B (x :: l2 ++ x :: l3)).
+    { apply (big_walk_tail B l1 (x :: l2 ++ x :: l3)).
+      rewrite <- Heq. exact Hwalk. }
+    assert (HxS : In x S).
+    { apply Hincl. rewrite Heq. apply in_or_app; right; left; reflexivity. }
+    destruct l2 as [| y l2']; simpl in Hw'.
+    + inversion Hw' as [| | ? ? ? Hedge _]; subst.
+      exists x, x. repeat split; [exact HxS | exact HxS | exact Hedge | exact (big_reach_refl B x)].
+    + inversion Hw' as [| | ? ? ? Hedge Hrest]; subst.
+      assert (HyS : In y S).
+      { apply Hincl. rewrite Heq. apply in_or_app; right; right; left; reflexivity. }
+      pose proof (big_walk_reach_head_to_in B y l2' x l3 Hrest) as Hyx.
+      inversion Hyx as [? m ? Hm1 Hm2]; subst.
+      exists x, y. repeat split;
+        [exact HxS | exact HyS | exact Hedge | exact (big_reach_step B y m x Hm1 Hm2)].
+Qed.
+
+(* Semantic collapse corollary for tautology-free BIGs:
+   every nonempty closed core forces either an ELS equivalence `x <-> y` (with `x <> y`)
+   or UNSAT (when `y = neg_lit x`). *)
+Theorem closed_big_core_forces_equiv_or_unsat : forall B S x0,
+  (forall a b, In (a, b) B -> a <> neg_lit b) ->
+  In x0 S ->
+  (forall x, In x S -> exists y, In y S /\ big_edge B x y) ->
+  exists x y, x <> y /\
+    (forall rho, sat_bins rho B -> eval_lit rho x = eval_lit rho y).
+Proof.
+  intros B S x0 Htaut Hx0 Hclosed.
+  destruct (closed_big_core_forces_cycle B S x0 Hx0 Hclosed)
+    as [x [y [_ [_ [Hxy Hyx]]]]].
+  assert (Hneq : x <> y).
+  { intro Heq. subst y.
+    inversion Hxy as [a b Hin Ha Hb | a b Hin Ha Hb]; subst.
+    - apply (Htaut a (neg_lit a) Hin). rewrite neg_lit_involutive. reflexivity.
+    - apply (Htaut (neg_lit b) b Hin). reflexivity. }
+  exists x, y. split; [exact Hneq |].
+  intros rho HB.
+  pose proof (big_edge_sound rho B x y HB Hxy) as H1.
+  pose proof (big_reach_sound rho B y x HB Hyx) as H2.
+  destruct (eval_lit rho x) eqn:Ex, (eval_lit rho y) eqn:Ey; try reflexivity.
+  - discriminate (H1 eq_refl).
+  - discriminate (H2 eq_refl).
+Qed.
+
+(* 22f. Deterministic Tightness / Non-Collapse Counterexamples:
+   Formalizes WHY constant edge-density thresholds (`m_2 / n > c`) are strictly
+   probabilistic (w.h.p. on random 2-SAT/3-SAT) rather than worst-case deterministic:
+   both arbitrary planted 2-CNFs (up to `3 * C(n, 2)` clauses) and arbitrary
+   all-positive 2-CNFs (up to `C(n, 2)` clauses) remain satisfiable at any density. *)
+Theorem planted_2cnf_always_sat : forall (rho : Env) (B : list (Lit * Lit)),
+  (forall a b, In (a, b) B -> sat_bin rho a b) ->
+  exists m, sat_bins m B.
+Proof.
+  intros rho B Hpl.
+  exists rho. unfold sat_bins. rewrite Forall_forall.
+  intros [a b] Hin. exact (Hpl a b Hin).
+Qed.
+
+Theorem monotone_2cnf_always_sat : forall (B : list (Lit * Lit)),
+  (forall a b, In (a, b) B -> snd a = true /\ snd b = true) ->
+  exists m, sat_bins m B.
+Proof.
+  intros B Hpos.
+  apply (planted_2cnf_always_sat (fun _ => true) B).
+  intros [va sa] [vb sb] Hin.
+  destruct (Hpos (va, sa) (vb, sb) Hin) as [Hsa _].
+  simpl in Hsa. subst sa. left. reflexivity.
+Qed.
+
+(* 22g. Bitset Transitive-Closure Dilemma & ELS Collapse Soundness:
+   Directly formalizes the O(1) bitset lookahead identities (`reach[r0] & reach[r1]`):
+   if a shortened binary `(r0 \/ r1)` lands on BIG literals sharing a reachable
+   target `w`, then `w` is immediately entailed; if `r0 ->* ~r1`, then `r0 <-> ~r1`. *)
+Theorem big_dilemma_unit_sound : forall rho B r0 r1 w,
+  sat_bins rho B ->
+  sat_bin rho r0 r1 ->
+  big_reach B r0 w ->
+  big_reach B r1 w ->
+  eval_lit rho w = true.
+Proof.
+  intros rho B r0 r1 w HB Hbin Hr0 Hr1.
+  destruct Hbin as [H0 | H1].
+  - exact (big_reach_sound rho B r0 w HB Hr0 H0).
+  - exact (big_reach_sound rho B r1 w HB Hr1 H1).
+Qed.
+
+Theorem big_equiv_collapse_sound : forall rho B r0 r1,
+  sat_bins rho B ->
+  sat_bin rho r0 r1 ->
+  big_reach B r0 (neg_lit r1) ->
+  eval_lit rho r0 = eval_lit rho (neg_lit r1).
+Proof.
+  intros rho B r0 r1 HB Hbin Hreach.
+  destruct (eval_lit rho r0) eqn:E0.
+  - symmetry. exact (big_reach_sound rho B r0 (neg_lit r1) HB Hreach E0).
+  - destruct Hbin as [H0 | H1]; [rewrite E0 in H0; discriminate |].
+    rewrite eval_neg_lit, H1. reflexivity.
+Qed.
+
+(* ========================================================================= *)
+(* 23. Directed Percolation Energy (`E_perc`), Polarity-Balanced Branching   *)
+(*     Factor (`Lambda_BIG = E_perc / m_2`), & Supercritical Amplifier Hub   *)
+(* ========================================================================= *)
+
+(* Literal occurrence degree `b(l)` in a binary clause list `B`.
+   By contraposition in `G(B)`, `d_in(l) = b(l)` and `d_out(l) = b(~l)`. *)
+Fixpoint lit_bin_deg (B : list (Lit * Lit)) (l : Lit) : nat :=
+  match B with
+  | [] => 0
+  | (a, b) :: rest =>
+      (if lit_eqb a l then 1 else 0) +
+      (if lit_eqb b l then 1 else 0) +
+      lit_bin_deg rest l
+  end.
+
+(* Percolation energy `E_perc(vars, B) = sum_{v in vars} b(+v) * b(-v)`:
+   the exact numerator of the directed Newman-Strogatz-Watts / Cooper-Frieze
+   branching factor `Lambda_BIG = E_perc / m_2`. *)
+Fixpoint perc_energy (vars : list Var) (B : list (Lit * Lit)) : nat :=
+  match vars with
+  | [] => 0
+  | v :: rest =>
+      lit_bin_deg B (v, true) * lit_bin_deg B (v, false) + perc_energy rest B
+  end.
+
+Fixpoint sum_var_bin_deg (vars : list Var) (B : list (Lit * Lit)) : nat :=
+  match vars with
+  | [] => 0
+  | v :: rest =>
+      lit_bin_deg B (v, true) + lit_bin_deg B (v, false) + sum_var_bin_deg rest B
+  end.
+
+(* Integer-exact supercriticality predicate: `Lambda_BIG = E_perc / m_2 > 1`. *)
+Definition is_supercritical_big (vars : list Var) (B : list (Lit * Lit)) : Prop :=
+  length B < perc_energy vars B.
+
+Definition bins_vars_in (vars : list Var) (B : list (Lit * Lit)) : Prop :=
+  forall a b, In (a, b) B -> In (fst a) vars /\ In (fst b) vars.
+
+Lemma lit_bin_deg_step_other : forall a b B l,
+  fst a <> fst l ->
+  fst b <> fst l ->
+  lit_bin_deg ((a, b) :: B) l = lit_bin_deg B l.
+Proof.
+  intros [va sa] [vb sb] B [vl sl] Ha Hb; simpl in *.
+  unfold lit_eqb; simpl.
+  destruct (Nat.eqb va vl) eqn:Ea; [apply Nat.eqb_eq in Ea; contradiction |].
+  destruct (Nat.eqb vb vl) eqn:Eb; [apply Nat.eqb_eq in Eb; contradiction |].
+  simpl; reflexivity.
+Qed.
+
+Lemma perc_energy_add_bin_notin : forall vars a b B,
+  ~ In (fst a) vars ->
+  ~ In (fst b) vars ->
+  perc_energy vars ((a, b) :: B) = perc_energy vars B.
+Proof.
+  induction vars as [| v rest IH]; intros a b B Hna Hnb; cbn [perc_energy]; [reflexivity |].
+  assert (Hva : fst a <> v) by (intro H; apply Hna; left; symmetry; exact H).
+  assert (Hvb : fst b <> v) by (intro H; apply Hnb; left; symmetry; exact H).
+  rewrite (lit_bin_deg_step_other a b B (v, true) Hva Hvb).
+  rewrite (lit_bin_deg_step_other a b B (v, false) Hva Hvb).
+  rewrite (IH a b B); [reflexivity | intro H; apply Hna; right; exact H | intro H; apply Hnb; right; exact H].
+Qed.
+
+Lemma perc_energy_add_bin_one : forall vars a b B,
+  NoDup vars ->
+  fst a <> fst b ->
+  In (fst a) vars ->
+  ~ In (fst b) vars ->
+  perc_energy vars ((a, b) :: B) = perc_energy vars B + lit_bin_deg B (neg_lit a).
+Proof.
+  induction vars as [| v rest IH]; intros [va sa] [vb sb] B Hnd Hneq Hina Hnb;
+    cbn [perc_energy In fst] in *.
+  - contradiction.
+  - inversion Hnd as [| ? ? HnotIn Hnd_rest]; subst.
+    assert (Hvb : vb <> v) by (intro H; apply Hnb; left; symmetry; exact H).
+    assert (Hnb_rest : ~ In vb rest) by (intro H; apply Hnb; right; exact H).
+    destruct Hina as [Hva | Hina_rest].
+    + subst va.
+      rewrite (perc_energy_add_bin_notin rest (v, sa) (vb, sb) B HnotIn Hnb_rest).
+      cbn [lit_bin_deg]. unfold lit_eqb, neg_lit; simpl.
+      rewrite Nat.eqb_refl.
+      destruct (Nat.eqb vb v) eqn:Evb; [apply Nat.eqb_eq in Evb; contradiction |].
+      destruct sa; simpl; lia.
+    + assert (Hva : va <> v) by (intro H; subst va; contradiction).
+      rewrite (lit_bin_deg_step_other (va, sa) (vb, sb) B (v, true) Hva Hvb).
+      rewrite (lit_bin_deg_step_other (va, sa) (vb, sb) B (v, false) Hva Hvb).
+      rewrite (IH (va, sa) (vb, sb) B Hnd_rest Hneq Hina_rest Hnb_rest).
+      lia.
+Qed.
+
+(* 23a. Exact Nucleation Increment Law (`perc_energy_add_bin`):
+   Adding a binary clause `(a, b)` on distinct variables in `vars` increases
+   `E_perc` by EXACTLY `b(~a) + b(~b)` — proving why internal chords touching
+   opposite-polarity binary hubs drive `Lambda_BIG` fastest while pure sinks add 0. *)
+Theorem perc_energy_add_bin : forall vars a b B,
+  NoDup vars ->
+  fst a <> fst b ->
+  In (fst a) vars ->
+  In (fst b) vars ->
+  perc_energy vars ((a, b) :: B) =
+    perc_energy vars B + lit_bin_deg B (neg_lit a) + lit_bin_deg B (neg_lit b).
+Proof.
+  induction vars as [| v rest IH]; intros [va sa] [vb sb] B Hnd Hneq Hina Hinb;
+    cbn [perc_energy In fst] in *.
+  - contradiction.
+  - inversion Hnd as [| ? ? HnotIn Hnd_rest]; subst.
+    destruct Hina as [Hva | Hina_rest]; destruct Hinb as [Hvb | Hinb_rest].
+    + subst; exfalso; exact (Hneq eq_refl).
+    + subst va.
+      assert (Hvb : vb <> v) by (intro H; subst vb; contradiction).
+      assert (Hswap : perc_energy rest (((v, sa), (vb, sb)) :: B) =
+                      perc_energy rest (((vb, sb), (v, sa)) :: B)).
+      { clear. induction rest as [| u r IHr]; cbn [perc_energy]; [reflexivity |].
+        rewrite IHr.
+        assert (Heq : forall l, lit_bin_deg (((v, sa), (vb, sb)) :: B) l =
+                                lit_bin_deg (((vb, sb), (v, sa)) :: B) l)
+          by (intro l; simpl; lia).
+        rewrite !Heq; reflexivity. }
+      rewrite Hswap.
+      rewrite (perc_energy_add_bin_one rest (vb, sb) (v, sa) B Hnd_rest (fun H => Hvb H) Hinb_rest HnotIn).
+      cbn [lit_bin_deg]. unfold lit_eqb, neg_lit; simpl.
+      rewrite Nat.eqb_refl.
+      destruct (Nat.eqb vb v) eqn:Evb; [apply Nat.eqb_eq in Evb; contradiction |].
+      destruct sa; simpl; lia.
+    + subst vb.
+      assert (Hva : va <> v) by (intro H; subst va; contradiction).
+      rewrite (perc_energy_add_bin_one rest (va, sa) (v, sb) B Hnd_rest Hva Hina_rest HnotIn).
+      cbn [lit_bin_deg]. unfold lit_eqb, neg_lit; simpl.
+      rewrite Nat.eqb_refl.
+      destruct (Nat.eqb va v) eqn:Eva; [apply Nat.eqb_eq in Eva; contradiction |].
+      destruct sb; simpl; lia.
+    + assert (Hva : va <> v) by (intro H; subst va; contradiction).
+      assert (Hvb : vb <> v) by (intro H; subst vb; contradiction).
+      rewrite (lit_bin_deg_step_other (va, sa) (vb, sb) B (v, true) Hva Hvb).
+      rewrite (lit_bin_deg_step_other (va, sa) (vb, sb) B (v, false) Hva Hvb).
+      rewrite (IH (va, sa) (vb, sb) B Hnd_rest Hneq Hina_rest Hinb_rest).
+      lia.
+Qed.
+
+(* 23b. Monotone / Pure-Polarity 2-CNFs Have Zero Percolation Energy (Never Supercritical). *)
+Lemma lit_bin_deg_neg_zero_of_all_pos : forall B v,
+  (forall a b, In (a, b) B -> snd a = true /\ snd b = true) ->
+  lit_bin_deg B (v, false) = 0.
+Proof.
+  induction B as [| [[va sa] [vb sb]] rest IH]; intros v Hpos; simpl; [reflexivity |].
+  destruct (Hpos (va, sa) (vb, sb) (or_introl eq_refl)) as [Hsa Hsb]; simpl in *.
+  subst sa sb.
+  unfold lit_eqb; simpl. rewrite !andb_false_r.
+  apply IH. intros a b Hin; exact (Hpos a b (or_intror Hin)).
+Qed.
+
+Theorem perc_energy_monotone_zero : forall vars B,
+  (forall a b, In (a, b) B -> snd a = true /\ snd b = true) ->
+  perc_energy vars B = 0 /\ ~ is_supercritical_big vars B.
+Proof.
+  intros vars B Hpos.
+  assert (Hz : perc_energy vars B = 0).
+  { induction vars as [| v rest IH]; simpl; [reflexivity |].
+    rewrite (lit_bin_deg_neg_zero_of_all_pos B v Hpos), IH. lia. }
+  split; [exact Hz | unfold is_supercritical_big; lia].
+Qed.
+
+(* 23c. Handshaking Lemma for Binary Clause Degrees: `sum_v (b(+v) + b(-v)) = 2 * m_2`. *)
+Lemma sum_indicator_lit_eq_0 : forall vars l,
+  ~ In (fst l) vars ->
+  fold_right Nat.add 0
+    (map (fun v => (if lit_eqb l (v, true) then 1 else 0) +
+                   (if lit_eqb l (v, false) then 1 else 0)) vars) = 0.
+Proof.
+  induction vars as [| v rest IH]; intros [vl sl] Hnin; simpl in *; [reflexivity |].
+  assert (Hneq : vl <> v) by (intro H; apply Hnin; left; symmetry; exact H).
+  rewrite (IH (vl, sl)); [| intro H; apply Hnin; right; exact H].
+  unfold lit_eqb; simpl.
+  destruct (Nat.eqb vl v) eqn:E; [apply Nat.eqb_eq in E; contradiction |].
+  simpl; reflexivity.
+Qed.
+
+Lemma sum_indicator_lit_eq_1 : forall vars l,
+  NoDup vars ->
+  In (fst l) vars ->
+  fold_right Nat.add 0
+    (map (fun v => (if lit_eqb l (v, true) then 1 else 0) +
+                   (if lit_eqb l (v, false) then 1 else 0)) vars) = 1.
+Proof.
+  induction vars as [| v rest IH]; intros [vl sl] Hnd Hin; simpl in *; [contradiction |].
+  inversion Hnd as [| ? ? HnotIn Hnd_rest]; subst.
+  destruct Hin as [Heq | Hin_rest].
+  - subst vl.
+    rewrite (sum_indicator_lit_eq_0 rest (v, sl) HnotIn).
+    unfold lit_eqb; simpl. rewrite Nat.eqb_refl.
+    destruct sl; simpl; reflexivity.
+  - assert (Hneq : vl <> v) by (intro H; subst; contradiction).
+    rewrite (IH (vl, sl) Hnd_rest Hin_rest).
+    unfold lit_eqb; simpl.
+    destruct (Nat.eqb vl v) eqn:E; [apply Nat.eqb_eq in E; contradiction |].
+    simpl; reflexivity.
+Qed.
+
+Lemma sum_var_bin_deg_cons : forall vars a b B,
+  sum_var_bin_deg vars ((a, b) :: B) =
+    fold_right Nat.add 0
+      (map (fun v => (if lit_eqb a (v, true) then 1 else 0) +
+                     (if lit_eqb a (v, false) then 1 else 0)) vars) +
+    fold_right Nat.add 0
+      (map (fun v => (if lit_eqb b (v, true) then 1 else 0) +
+                     (if lit_eqb b (v, false) then 1 else 0)) vars) +
+    sum_var_bin_deg vars B.
+Proof.
+  induction vars as [| v rest IH]; intros a b B; simpl; [reflexivity |].
+  rewrite IH. lia.
+Qed.
+
+Lemma sum_var_bin_deg_nil : forall vars, sum_var_bin_deg vars [] = 0.
+Proof.
+  induction vars as [| v rest IH]; simpl; [reflexivity | exact IH].
+Qed.
+
+Theorem sum_lit_bin_deg_eq_two_m2 : forall vars B,
+  NoDup vars ->
+  bins_vars_in vars B ->
+  sum_var_bin_deg vars B = 2 * length B.
+Proof.
+  intros vars B Hnd.
+  induction B as [| [a b] rest IH]; intros Hin; simpl.
+  - exact (sum_var_bin_deg_nil vars).
+  - destruct (Hin a b (or_introl eq_refl)) as [Ha Hb].
+    rewrite sum_var_bin_deg_cons.
+    rewrite (sum_indicator_lit_eq_1 vars a Hnd Ha).
+    rewrite (sum_indicator_lit_eq_1 vars b Hnd Hb).
+    rewrite IH; [lia |].
+    intros x y Hxy; exact (Hin x y (or_intror Hxy)).
+Qed.
+
+(* 23d. Positive Percolation Energy Deterministically Yields a 2-Hop BIG Chain. *)
+Lemma lit_bin_deg_pos_exists_clause : forall B l,
+  0 < lit_bin_deg B l ->
+  exists other, In (l, other) B \/ In (other, l) B.
+Proof.
+  induction B as [| [a b] rest IH]; intros l Hpos; simpl in Hpos; [lia |].
+  destruct (lit_eqb a l) eqn:Ea.
+  - apply lit_eqb_eq in Ea; subst a.
+    exists b; left; left; reflexivity.
+  - destruct (lit_eqb b l) eqn:Eb.
+    + apply lit_eqb_eq in Eb; subst b.
+      exists a; right; left; reflexivity.
+    + destruct (IH l ltac:(lia)) as [other [H1 | H2]];
+        exists other; [left; right; exact H1 | right; right; exact H2].
+Qed.
+
+Theorem perc_energy_pos_implies_2hop : forall vars B,
+  0 < perc_energy vars B ->
+  exists u m w, big_edge B u m /\ big_edge B m w.
+Proof.
+  induction vars as [| v rest IH]; intros B Hpos; simpl in Hpos; [lia |].
+  destruct (le_lt_dec 1 (lit_bin_deg B (v, true) * lit_bin_deg B (v, false))) as [Hv | H0].
+  - assert (Ht : 0 < lit_bin_deg B (v, true)) by nia.
+    assert (Hf : 0 < lit_bin_deg B (v, false)) by nia.
+    destruct (lit_bin_deg_pos_exists_clause B (v, true) Ht) as [o1 [H1 | H1]];
+    destruct (lit_bin_deg_pos_exists_clause B (v, false) Hf) as [o2 [H2 | H2]].
+    + exists (neg_lit o1), (v, true), o2. split.
+      * exact (big_edge_rl B (v, true) o1 H1).
+      * exact (big_edge_lr B (v, false) o2 H2).
+    + exists (neg_lit o1), (v, true), o2. split.
+      * exact (big_edge_rl B (v, true) o1 H1).
+      * exact (big_edge_rl B o2 (v, false) H2).
+    + exists (neg_lit o1), (v, true), o2. split.
+      * exact (big_edge_lr B o1 (v, true) H1).
+      * exact (big_edge_lr B (v, false) o2 H2).
+    + exists (neg_lit o1), (v, true), o2. split.
+      * exact (big_edge_lr B o1 (v, true) H1).
+      * exact (big_edge_rl B o2 (v, false) H2).
+  - apply IH. lia.
+Qed.
+
+(* 23e. Deterministic Supercritical Amplifier Hub Theorem:
+   Whenever `Lambda_BIG = E_perc / m_2 > 1` (`is_supercritical_big vars B`),
+   there deterministically exists a variable `v` in `vars` with `b(+v) >= 1`,
+   `b(-v) >= 1`, and `max(b(+v), b(-v)) >= 2` — i.e., a literal with incoming
+   degree >= 1 and outgoing branching degree >= 2 in `G(B)`. *)
+Lemma perc_energy_le_half_deg_if_no_hub : forall vars B,
+  (forall v, In v vars -> lit_bin_deg B (v, true) * lit_bin_deg B (v, false) <= 1) ->
+  2 * perc_energy vars B <= sum_var_bin_deg vars B.
+Proof.
+  induction vars as [| v rest IH]; intros B Hno; simpl; [lia |].
+  pose proof (Hno v (or_introl eq_refl)) as Hv.
+  assert (Hv_ineq : 2 * (lit_bin_deg B (v, true) * lit_bin_deg B (v, false)) <=
+                    lit_bin_deg B (v, true) + lit_bin_deg B (v, false)).
+  { destruct (lit_bin_deg B (v, true)) as [| [| t]];
+    destruct (lit_bin_deg B (v, false)) as [| [| f]]; simpl in *; lia. }
+  assert (Hrest : 2 * perc_energy rest B <= sum_var_bin_deg rest B)
+    by (apply IH; intros u Hu; exact (Hno u (or_intror Hu))).
+  lia.
+Qed.
+
+Lemma find_branching_hub_in_vars : forall vars B,
+  sum_var_bin_deg vars B < 2 * perc_energy vars B ->
+  exists v, In v vars /\
+    1 <= lit_bin_deg B (v, true) /\
+    1 <= lit_bin_deg B (v, false) /\
+    (2 <= lit_bin_deg B (v, true) \/ 2 <= lit_bin_deg B (v, false)).
+Proof.
+  induction vars as [| v rest IH]; intros B Hgt; simpl in Hgt; [lia |].
+  destruct (le_lt_dec 2 (lit_bin_deg B (v, true) * lit_bin_deg B (v, false))) as [Hhub | Hle1].
+  - exists v. repeat split; [left; reflexivity | nia | nia |].
+    destruct (lit_bin_deg B (v, true)) as [| [| t]];
+    destruct (lit_bin_deg B (v, false)) as [| [| f]]; simpl in *; lia.
+  - assert (Hv_ineq : 2 * (lit_bin_deg B (v, true) * lit_bin_deg B (v, false)) <=
+                      lit_bin_deg B (v, true) + lit_bin_deg B (v, false)).
+    { destruct (lit_bin_deg B (v, true)) as [| [| t]];
+      destruct (lit_bin_deg B (v, false)) as [| [| f]]; simpl in *; lia. }
+    destruct (IH B ltac:(lia)) as [u [Hu Hrest]].
+    exists u. split; [right; exact Hu | exact Hrest].
+Qed.
+
+Theorem supercritical_big_has_branching_hub : forall vars B,
+  NoDup vars ->
+  bins_vars_in vars B ->
+  is_supercritical_big vars B ->
+  exists v, In v vars /\
+    1 <= lit_bin_deg B (v, true) /\
+    1 <= lit_bin_deg B (v, false) /\
+    (2 <= lit_bin_deg B (v, true) \/ 2 <= lit_bin_deg B (v, false)).
+Proof.
+  intros vars B Hnd Hin Hsup.
+  unfold is_supercritical_big in Hsup.
+  pose proof (sum_lit_bin_deg_eq_two_m2 vars B Hnd Hin) as Hsum.
+  apply find_branching_hub_in_vars. lia.
+Qed.
+
+(* 23f. Executable Boolean Supercriticality Gate (`is_supercritical_big_b`):
+   Decidable integer reflection of `Lambda_BIG = E_perc / m_2 > 1`, ready to plug
+   directly into `DiveParams.dp_gate`. *)
+Definition is_supercritical_big_b (vars : list Var) (B : list (Lit * Lit)) : bool :=
+  Nat.ltb (length B) (perc_energy vars B).
+
+Lemma is_supercritical_big_b_iff : forall vars B,
+  is_supercritical_big_b vars B = true <-> is_supercritical_big vars B.
+Proof.
+  intros vars B. unfold is_supercritical_big_b, is_supercritical_big.
+  exact (Nat.ltb_lt (length B) (perc_energy vars B)).
+Qed.
+
+(* ========================================================================= *)
+(* 24. Parameter-Bounded Wavefront Dilemma Recursion &                       *)
+(*     The Failed-Literal Wave-Lightning Percolation Ratchet                 *)
+(* ========================================================================= *)
+
+(* 24a. Parameter-Bounded Recursion Envelope (`DiveParams`):
+   Explicitly models the resource-bounded recursive dive in `wavefront_dilemma_dive`:
+   - `dp_depth`  : maximum remaining recursion depth (`MAX_WAVEFRONT_DEPTH - cur_depth`)
+   - `dp_budget` : maximum total probe/step cost (`props_cap`)
+   - `dp_width`  : per-depth candidate width schedule (`B(d) = 6 / 3 / 2`)
+   - `dp_gate`   : supercriticality predicate (e.g., wavefront `r` staircase or `Lambda_BIG`) *)
+Record DiveParams := mkDiveParams {
+  dp_depth  : nat;
+  dp_budget : nat;
+  dp_width  : nat -> nat;
+  dp_gate   : list (list Lit) -> list Lit -> bool;
+}.
+
+(* Concrete parameter-bounded recursive refutation tree:
+   `BoundedDilemmaRefutes F P d cost A` certifies that `F /\ A` is refuted within
+   remaining recursion depth `d <= dp_depth P` and total step cost `cost <= dp_budget P`,
+   grounding 2-SAT percolation collapses in concrete `big_reach` bicycles (Sec. 22c). *)
+Inductive BoundedDilemmaRefutes
+    (F : list (list Lit)) (P : DiveParams) : nat -> nat -> list Lit -> Prop :=
+  | BDR_DirectUnsat : forall d A,
+      d <= dp_depth P ->
+      1 <= dp_budget P ->
+      (forall rho, sat_cnf rho F -> sat_cube rho A -> False) ->
+      BoundedDilemmaRefutes F P d 1 A
+  | BDR_Bicycle2Sat : forall d A B x,
+      d <= dp_depth P ->
+      1 <= dp_budget P ->
+      (forall rho, sat_cnf rho F -> sat_cube rho A -> sat_bins rho B) ->
+      big_reach B x (neg_lit x) ->
+      big_reach B (neg_lit x) x ->
+      BoundedDilemmaRefutes F P d 1 A
+  | BDR_RetainFailed : forall d c1 c2 A l,
+      BoundedDilemmaRefutes F P d c1 (l :: A) ->
+      BoundedDilemmaRefutes F P d c2 (neg_lit l :: A) ->
+      S (c1 + c2) <= dp_budget P ->
+      BoundedDilemmaRefutes F P d (S (c1 + c2)) A
+  | BDR_RetainInter : forall d c A (v : Var) u,
+      (forall rho, sat_cnf rho F -> sat_cube rho ((v, true) :: A) -> eval_lit rho u = true) ->
+      (forall rho, sat_cnf rho F -> sat_cube rho ((v, false) :: A) -> eval_lit rho u = true) ->
+      BoundedDilemmaRefutes F P d c (u :: A) ->
+      S c <= dp_budget P ->
+      BoundedDilemmaRefutes F P d (S c) A
+  | BDR_DiveSplit : forall d c1 c2 A (v : Var),
+      S d <= dp_depth P ->
+      dp_gate P F A = true ->
+      BoundedDilemmaRefutes F P d c1 ((v, true) :: A) ->
+      BoundedDilemmaRefutes F P d c2 ((v, false) :: A) ->
+      S (c1 + c2) <= dp_budget P ->
+      BoundedDilemmaRefutes F P (S d) (S (c1 + c2)) A.
+
+(* Resource bounds are enforced structurally on every derivation. *)
+Theorem bounded_dilemma_resource_bounds : forall F P d cost A,
+  BoundedDilemmaRefutes F P d cost A ->
+  d <= dp_depth P /\ cost <= dp_budget P.
+Proof.
+  intros F P d cost A H.
+  induction H; lia.
+Qed.
+
+(* Every bounded derivation embeds cleanly into Section 20's `DilemmaRefutes`. *)
+Theorem bounded_dilemma_lifts_to_dilemma : forall F P d cost A,
+  BoundedDilemmaRefutes F P d cost A ->
+  DilemmaRefutes F A.
+Proof.
+  intros F P d cost A H.
+  induction H.
+  - exact (DR_DirectUnsat F A H1).
+  - apply (DR_DirectUnsat F A).
+    intros rho HF HA.
+    exact (big_bicycle_unsat B x H2 H3 rho (H1 rho HF HA)).
+  - apply (DR_Retain F A (neg_lit l)).
+    + intros rho HF HA.
+      apply (deep_dilemma_failed_branch_sound F A l); [| exact HF | exact HA].
+      exact (deep_dilemma_refutation_tree_sound F (l :: A) IHBoundedDilemmaRefutes1).
+    + exact IHBoundedDilemmaRefutes2.
+  - apply (DR_Retain F A u).
+    + exact (deep_dilemma_intersection_sound F A v u H H0).
+    + exact IHBoundedDilemmaRefutes.
+  - exact (DR_SplitRefute F A v IHBoundedDilemmaRefutes1 IHBoundedDilemmaRefutes2).
+Qed.
+
+(* Unconditional soundness for ANY depth bound, budget, width schedule, and gate. *)
+Theorem bounded_dilemma_sound : forall F P d cost A,
+  BoundedDilemmaRefutes F P d cost A ->
+  forall rho, sat_cnf rho F -> sat_cube rho A -> False.
+Proof.
+  intros F P d cost A H.
+  exact (deep_dilemma_refutation_tree_sound F A
+           (bounded_dilemma_lifts_to_dilemma F P d cost A H)).
+Qed.
+
+(* Gate monotonicity: relaxing the supercriticality gate strictly expands coverage. *)
+Theorem bounded_dilemma_gate_monotone : forall F P1 P2 d cost A,
+  dp_depth P1 <= dp_depth P2 ->
+  dp_budget P1 <= dp_budget P2 ->
+  (forall A', dp_gate P1 F A' = true -> dp_gate P2 F A' = true) ->
+  BoundedDilemmaRefutes F P1 d cost A ->
+  BoundedDilemmaRefutes F P2 d cost A.
+Proof.
+  intros F P1 P2 d cost A Hdep Hbud Hgate H.
+  induction H.
+  - exact (BDR_DirectUnsat F P2 d A ltac:(lia) ltac:(lia) H1).
+  - exact (BDR_Bicycle2Sat F P2 d A B x ltac:(lia) ltac:(lia) H1 H2 H3).
+  - exact (BDR_RetainFailed F P2 d c1 c2 A l
+             IHBoundedDilemmaRefutes1 IHBoundedDilemmaRefutes2 ltac:(lia)).
+  - exact (BDR_RetainInter F P2 d c A v u H H0 IHBoundedDilemmaRefutes ltac:(lia)).
+  - exact (BDR_DiveSplit F P2 d c1 c2 A v ltac:(lia) (Hgate A H0)
+             IHBoundedDilemmaRefutes1 IHBoundedDilemmaRefutes2 ltac:(lia)).
+Qed.
+
+(* 24b. O(1) Parameter-Bounded Recursion Call Complexity (`max_dive_calls`):
+   Computes the exact worst-case recursive call envelope for width schedule `W`
+   and remaining dive depth `d`, independent of formula size `n`. *)
+Fixpoint max_dive_calls (W : nat -> nat) (rem_depth : nat) : nat :=
+  match rem_depth with
+  | 0 => 1
+  | S d' => 1 + 2 * W (S d') * max_dive_calls W d'
+  end.
+
+(* Exact staircase schedule of `wavefront_dilemma_dive` (depths 4 -> 5 -> 6):
+   `rem_depth = 2` (depth 4, width 6), `rem_depth = 1` (depth 5, width 3),
+   `rem_depth = 0` (depth 6, leaf with width 2 non-recursive probes). *)
+Definition staircase_width (rem_depth : nat) : nat :=
+  match rem_depth with
+  | 2 => 6
+  | 1 => 3
+  | _ => 2
+  end.
+
+Lemma staircase_4_6_call_bound : max_dive_calls staircase_width 2 = 85.
+Proof.
+  reflexivity.
+Qed.
+
+(* 24c. Level-0 Failed-Literal Wave-Lightning Percolation Ratchet:
+   Formalizes the monotone level-0 state `(U, B_ret)` driven by parameter-bounded
+   lightning strikes, cross-polarity backbones, retained binaries, and UP. *)
+Record RatchetState := mkRatchet {
+  rs_units : list Lit;
+  rs_bins  : list (Lit * Lit);
+}.
+
+Definition ratchet_empty : RatchetState := mkRatchet [] [].
+
+Definition ratchet_models (rho : Env) (st : RatchetState) : Prop :=
+  sat_cube rho (rs_units st) /\ sat_bins rho (rs_bins st).
+
+Inductive RatchetStep (F : list (list Lit)) (P : DiveParams)
+    : RatchetState -> RatchetState -> Prop :=
+  | RS_LightningStrike : forall st d cost x,
+      BoundedDilemmaRefutes F P d cost (x :: rs_units st) ->
+      RatchetStep F P st (mkRatchet (neg_lit x :: rs_units st) (rs_bins st))
+  | RS_BackboneUnit : forall st (v : Var) u,
+      (forall rho, sat_cnf rho F -> sat_cube rho ((v, true) :: rs_units st) -> eval_lit rho u = true) ->
+      (forall rho, sat_cnf rho F -> sat_cube rho ((v, false) :: rs_units st) -> eval_lit rho u = true) ->
+      RatchetStep F P st (mkRatchet (u :: rs_units st) (rs_bins st))
+  | RS_RetainBinary : forall st d cost x y,
+      BoundedDilemmaRefutes F P d cost (x :: y :: rs_units st) ->
+      RatchetStep F P st (mkRatchet (rs_units st) ((neg_lit x, neg_lit y) :: rs_bins st))
+  | RS_UnitProp : forall st C u,
+      In C F ->
+      In u C ->
+      (forall l, In l C -> l <> u -> In (neg_lit l) (rs_units st)) ->
+      RatchetStep F P st (mkRatchet (u :: rs_units st) (rs_bins st)).
+
+Inductive RatchetTrace (F : list (list Lit)) (P : DiveParams)
+    : nat -> RatchetState -> RatchetState -> Prop :=
+  | RT_Refl : forall st, RatchetTrace F P 0 st st
+  | RT_Step : forall k st1 st2 st3,
+      RatchetStep F P st1 st2 ->
+      RatchetTrace F P k st2 st3 ->
+      RatchetTrace F P (S k) st1 st3.
+
+(* Terminal collapse verdicts (zero further splits required). *)
+Inductive RatchetRefutes (F : list (list Lit)) (st : RatchetState) : Prop :=
+  | RR_ContradictoryUnit : forall l,
+      In l (rs_units st) ->
+      In (neg_lit l) (rs_units st) ->
+      RatchetRefutes F st
+  | RR_FalsifiedClause : forall C,
+      In C F ->
+      (forall l, In l C -> In (neg_lit l) (rs_units st)) ->
+      RatchetRefutes F st
+  | RR_ResidualBicycle : forall B x,
+      (forall rho, sat_cnf rho F -> sat_cube rho (rs_units st) -> sat_bins rho B) ->
+      big_reach B x (neg_lit x) ->
+      big_reach B (neg_lit x) x ->
+      RatchetRefutes F st.
+
+Inductive RatchetCapturesSat (F : list (list Lit)) (st : RatchetState) : Prop :=
+  | RC_ModelWitness : forall rho,
+      sat_cube rho (rs_units st) ->
+      sat_cnf rho F ->
+      RatchetCapturesSat F st.
+
+(* 24d. Ratchet Model-Preservation & Terminal Verdict Soundness. *)
+Theorem ratchet_step_sound : forall F P st1 st2 rho,
+  sat_cnf rho F ->
+  ratchet_models rho st1 ->
+  RatchetStep F P st1 st2 ->
+  ratchet_models rho st2.
+Proof.
+  intros F P st1 st2 rho HF [HU HB] Hstep.
+  inversion Hstep; subst; unfold ratchet_models; simpl.
+  - split; [| exact HB].
+    constructor; [| exact HU].
+    apply (deep_dilemma_failed_branch_sound F (rs_units st1) x); [| exact HF | exact HU].
+    exact (bounded_dilemma_sound F P d cost (x :: rs_units st1) H).
+  - split; [| exact HB].
+    constructor; [| exact HU].
+    exact (deep_dilemma_intersection_sound F (rs_units st1) v u H H0 rho HF HU).
+  - split; [exact HU |].
+    constructor; [| exact HB].
+    simpl. unfold sat_bin.
+    destruct (eval_lit rho x) eqn:Ex.
+    + right. rewrite eval_neg_lit.
+      destruct (eval_lit rho y) eqn:Ey; [| reflexivity].
+      exfalso.
+      apply (bounded_dilemma_sound F P d cost (x :: y :: rs_units st1) H rho HF).
+      constructor; [exact Ex | constructor; [exact Ey | exact HU]].
+    + left. rewrite eval_neg_lit, Ex. reflexivity.
+  - split; [| exact HB].
+    constructor; [| exact HU].
+    unfold sat_cnf in HF. rewrite Forall_forall in HF.
+    pose proof (HF C H) as HC.
+    unfold sat_clause in HC. rewrite Exists_exists in HC.
+    destruct HC as [l [HlC Hval]].
+    destruct (lit_eq_dec l u) as [-> | Hneq]; [exact Hval |].
+    pose proof (H1 l HlC Hneq) as Hnl.
+    unfold sat_cube in HU. rewrite Forall_forall in HU.
+    pose proof (HU (neg_lit l) Hnl) as Hnval.
+    rewrite eval_neg_lit, Hval in Hnval. discriminate.
+Qed.
+
+Theorem ratchet_trace_sound : forall F P k st1 st2 rho,
+  sat_cnf rho F ->
+  ratchet_models rho st1 ->
+  RatchetTrace F P k st1 st2 ->
+  ratchet_models rho st2.
+Proof.
+  intros F P k st1 st2 rho HF Hm Htr.
+  induction Htr; [exact Hm |].
+  exact (IHHtr (ratchet_step_sound F P st1 st2 rho HF Hm H)).
+Qed.
+
+Theorem ratchet_refutes_sound : forall F P k st_end,
+  RatchetTrace F P k ratchet_empty st_end ->
+  RatchetRefutes F st_end ->
+  forall rho, ~ sat_cnf rho F.
+Proof.
+  intros F P k st_end Htr Href rho HF.
+  assert (Hempty : ratchet_models rho ratchet_empty) by (split; constructor).
+  destruct (ratchet_trace_sound F P k ratchet_empty st_end rho HF Hempty Htr) as [HU _].
+  inversion Href; subst.
+  - unfold sat_cube in HU. rewrite Forall_forall in HU.
+    pose proof (HU l H) as Hl.
+    pose proof (HU (neg_lit l) H0) as Hnl.
+    rewrite eval_neg_lit, Hl in Hnl. discriminate.
+  - unfold sat_cnf in HF. rewrite Forall_forall in HF.
+    pose proof (HF C H) as HC.
+    unfold sat_clause in HC. rewrite Exists_exists in HC.
+    destruct HC as [l [HlC Hval]].
+    unfold sat_cube in HU. rewrite Forall_forall in HU.
+    pose proof (HU (neg_lit l) (H0 l HlC)) as Hnval.
+    rewrite eval_neg_lit, Hval in Hnval. discriminate.
+  - exact (big_bicycle_unsat B x H0 H1 rho (H rho HF HU)).
+Qed.
+
+Theorem ratchet_captures_sat_sound : forall F st,
+  RatchetCapturesSat F st ->
+  exists rho, sat_cnf rho F.
+Proof.
+  intros F st [rho _ HF]. exists rho; exact HF.
+Qed.
+
+(* 24e. Percolation Ratchet Residual-Binary Monotonicity Law:
+   A binary clause `(a, b)` is *awakened* by `(F, U)` if some clause `C in F`
+   reduces to `(a \/ b)` after falsifying literals whose negations sit in `U`.
+   Any ratchet step extending `U` to `U'` preserves every awakened binary's
+   entailment (monotonically feeding the residual BIG wavefront). *)
+Definition binary_awakened (F : list (list Lit)) (U : list Lit) (a b : Lit) : Prop :=
+  exists C, In C F /\
+    (forall l, In l C -> l = a \/ l = b \/ In (neg_lit l) U).
+
+Theorem binary_awakened_entailed : forall F U a b rho,
+  sat_cnf rho F ->
+  sat_cube rho U ->
+  binary_awakened F U a b ->
+  sat_bin rho a b.
+Proof.
+  intros F U a b rho HF HU [C [HC Hred]].
+  unfold sat_cnf in HF. rewrite Forall_forall in HF.
+  pose proof (HF C HC) as HsatC.
+  unfold sat_clause in HsatC. rewrite Exists_exists in HsatC.
+  destruct HsatC as [l [HlC Hval]].
+  destruct (Hred l HlC) as [-> | [-> | Hnl]].
+  - left; exact Hval.
+  - right; exact Hval.
+  - unfold sat_cube in HU. rewrite Forall_forall in HU.
+    pose proof (HU (neg_lit l) Hnl) as Hnval.
+    rewrite eval_neg_lit, Hval in Hnval. discriminate.
+Qed.
+
+Theorem ratchet_residual_binary_monotone : forall F U U' a b,
+  incl U U' ->
+  binary_awakened F U a b ->
+  binary_awakened F U' a b.
+Proof.
+  intros F U U' a b Hincl [C [HC Hred]].
+  exists C. split; [exact HC |].
+  intros l HlC.
+  destruct (Hred l HlC) as [H1 | [H2 | H3]];
+    [left; exact H1 | right; left; exact H2 | right; right; exact (Hincl _ H3)].
+Qed.
+
+Lemma ratchet_step_units_incl : forall F P st1 st2,
+  RatchetStep F P st1 st2 ->
+  incl (rs_units st1) (rs_units st2).
+Proof.
+  intros F P st1 st2 Hstep.
+  inversion Hstep; subst; simpl;
+    try (intros l Hl; right; exact Hl);
+    try (intros l Hl; exact Hl).
+Qed.
+
+Theorem ratchet_trace_preserves_awakened_binaries : forall F P k st1 st2 a b,
+  RatchetTrace F P k st1 st2 ->
+  binary_awakened F (rs_units st1) a b ->
+  binary_awakened F (rs_units st2) a b.
+Proof.
+  intros F P k st1 st2 a b Htr Haw.
+  induction Htr; [exact Haw |].
+  apply IHHtr.
+  exact (ratchet_residual_binary_monotone F (rs_units st1) (rs_units st2) a b
+           (ratchet_step_units_incl F P st1 st2 H) Haw).
+Qed.
+
+(* Bridges from Section 21 Surviving-Wave SAT Captures directly into `RatchetCapturesSat`:
+   certifying that both `t3_fl_2sat_capture` and `t3_fl_renhorn_capture` are valid
+   terminal collapse exits for `SupercriticalCollapseRegion`. *)
+Theorem ratchet_capture_from_2sat :
+  forall F st (assigned : Var -> bool) (rho_t rho_2sat : Env),
+    Forall (fun l => assigned (fst l) = true /\ eval_lit rho_t l = true) (rs_units st) ->
+    Forall (fun C =>
+      (exists l, In l C /\ assigned (fst l) = true /\ eval_lit rho_t l = true) \/
+      (exists R, Forall (fun l => In l C /\ assigned (fst l) = false) R /\ sat_clause rho_2sat R)
+    ) F ->
+    RatchetCapturesSat F st.
+Proof.
+  intros F st assigned rho_t rho_2sat Hunits Hcov.
+  set (rho_ext := fun v => if assigned v then rho_t v else rho_2sat v).
+  apply (RC_ModelWitness F st rho_ext).
+  - unfold sat_cube. rewrite Forall_forall in *.
+    intros [v s] Hin. destruct (Hunits (v, s) Hin) as [Hass Hval].
+    unfold rho_ext, eval_lit in *; simpl in *.
+    rewrite Hass. exact Hval.
+  - exact (wave_2sat_capture_sound F assigned rho_t rho_2sat Hcov).
+Qed.
+
+Theorem ratchet_capture_from_renhorn :
+  forall F st (assigned : Var -> bool) (rho_t rho_rh : Env),
+    Forall (fun l => assigned (fst l) = true /\ eval_lit rho_t l = true) (rs_units st) ->
+    Forall (fun C =>
+      (exists l, In l C /\ assigned (fst l) = true /\ eval_lit rho_t l = true) \/
+      (exists R,
+         Forall (fun l => In l C /\ assigned (fst l) = false) R /\
+         2 <= length R /\
+         sat_cnf rho_rh (ren_horn_clause_2sat R))
+    ) F ->
+    RatchetCapturesSat F st.
+Proof.
+  intros F st assigned rho_t rho_rh Hunits Hcov.
+  set (rho_ext := fun v => if assigned v then rho_t v else negb (rho_rh v)).
+  apply (RC_ModelWitness F st rho_ext).
+  - unfold sat_cube. rewrite Forall_forall in *.
+    intros [v s] Hin. destruct (Hunits (v, s) Hin) as [Hass Hval].
+    unfold rho_ext, eval_lit in *; simpl in *.
+    rewrite Hass. exact Hval.
+  - exact (wave_renamable_horn_capture_sound F assigned rho_t rho_rh Hcov).
+Qed.
+
+(* 24f. Strict Unassigned-Variable Measure & Guaranteed Ratchet Termination:
+   Every fresh-variable lightning strike strictly decreases `unassigned_count n U`,
+   so a wave-lightning ratchet terminates in at most `n` fresh strikes. *)
+Fixpoint var_in_lits (v : Var) (U : list Lit) : bool :=
+  match U with
+  | [] => false
+  | l :: rest => if Nat.eqb (fst l) v then true else var_in_lits v rest
+  end.
+
+Fixpoint unassigned_count (n : nat) (U : list Lit) : nat :=
+  match n with
+  | 0 => 0
+  | S n' => (if var_in_lits n' U then 0 else 1) + unassigned_count n' U
+  end.
+
+Lemma unassigned_count_le : forall n U, unassigned_count n U <= n.
+Proof.
+  induction n as [| n' IH]; intro U; simpl; [lia |].
+  destruct (var_in_lits n' U); pose proof (IH U); lia.
+Qed.
+
+Lemma unassigned_count_cons_le : forall n (l : Lit) U,
+  unassigned_count n (l :: U) <= unassigned_count n U.
+Proof.
+  induction n as [| n' IH]; intros l U; simpl; [lia |].
+  pose proof (IH l U).
+  destruct (Nat.eqb (fst l) n'), (var_in_lits n' U); lia.
+Qed.
+
+Theorem ratchet_unassigned_measure_decreases : forall n (l : Lit) U,
+  fst l < n ->
+  var_in_lits (fst l) U = false ->
+  unassigned_count n (l :: U) < unassigned_count n U.
+Proof.
+  induction n as [| n' IH]; intros l U Hlt Hfresh; simpl in *; [lia |].
+  destruct (Nat.eqb (fst l) n') eqn:Eeq.
+  - apply Nat.eqb_eq in Eeq. rewrite <- Eeq, Hfresh.
+    pose proof (unassigned_count_cons_le (fst l) l U). simpl. lia.
+  - apply Nat.eqb_neq in Eeq.
+    assert (Hlt' : fst l < n') by lia.
+    pose proof (IH l U Hlt' Hfresh).
+    destruct (var_in_lits n' U); lia.
+Qed.
+
+(* 24g. The Supercritical Ratchet Collapse Theorem (Formalizing the Conjecture):
+   Cleanly separates what is deterministically provable from the empirical/probabilistic
+   hypothesis on random 3-SAT:
+
+   A predicate `Phi : RatchetState -> Prop` is a *Supercritical Collapse Region* for
+   `(F, P, n)` if:
+     1. (Ratchet Closure) Every ratchet step from a `Phi`-state preserves `Phi`.
+     2. (Strike Progress) Every non-terminal `Phi`-state admits a bounded-depth
+        ratchet step strictly decreasing `unassigned_count n (rs_units st)`.
+
+   Theorem (`supercritical_region_necessarily_collapses`):
+     Once the solver reaches ANY state `st0` in `Phi`, the parameter-bounded
+     percolation ratchet NECESSARILY collapses the entire remaining subproblem
+     (to exact UNSAT or exact SAT capture) in at most `unassigned_count n (rs_units st0) <= n`
+     strikes and ZERO search splits.
+
+   The empirical Supercriticality Conjecture on random 3-SAT (`alpha ~ 4.267`) is then
+   precisely the probabilistic statement that `Lambda_BIG(F[U]) >= Lambda_ignite(k, d)`
+   (equivalently `p <= 0.806` globally, or a nucleated pocket `S` with `Lambda_BIG(S) > 1`)
+   constitutes a `SupercriticalCollapseRegion` with probability `1 - o(1)`. *)
+Record SupercriticalCollapseRegion
+    (F : list (list Lit)) (P : DiveParams) (n : nat)
+    (Phi : RatchetState -> Prop) : Prop := mkSupercriticalCollapseRegion {
+  scr_closed : forall st st',
+    Phi st -> RatchetStep F P st st' -> Phi st';
+  scr_progress : forall st,
+    Phi st ->
+    RatchetRefutes F st \/
+    RatchetCapturesSat F st \/
+    (exists st',
+       RatchetStep F P st st' /\
+       unassigned_count n (rs_units st') < unassigned_count n (rs_units st));
+}.
+
+Lemma supercritical_collapse_by_fuel : forall F P n Phi,
+  SupercriticalCollapseRegion F P n Phi ->
+  forall fuel st,
+    Phi st ->
+    unassigned_count n (rs_units st) <= fuel ->
+    exists k st_end,
+      k <= unassigned_count n (rs_units st) /\
+      RatchetTrace F P k st st_end /\
+      (RatchetRefutes F st_end \/ RatchetCapturesSat F st_end).
+Proof.
+  intros F P n Phi Hreg fuel.
+  induction fuel as [| fuel' IH]; intros st Hphi Hbound.
+  - destruct (scr_progress F P n Phi Hreg st Hphi) as [Href | [Hsat | [st' [_ Hdec]]]].
+    + exists 0, st; repeat split; [lia | constructor | left; exact Href].
+    + exists 0, st; repeat split; [lia | constructor | right; exact Hsat].
+    + lia.
+  - destruct (scr_progress F P n Phi Hreg st Hphi) as [Href | [Hsat | [st' [Hstep Hdec]]]].
+    + exists 0, st; repeat split; [lia | constructor | left; exact Href].
+    + exists 0, st; repeat split; [lia | constructor | right; exact Hsat].
+    + assert (Hphi' : Phi st') by (exact (scr_closed F P n Phi Hreg st st' Hphi Hstep)).
+      assert (Hbound' : unassigned_count n (rs_units st') <= fuel') by lia.
+      destruct (IH st' Hphi' Hbound') as [k [st_end [Hk [Htr Hterm]]]].
+      exists (S k), st_end. repeat split; [lia | exact (RT_Step F P k st st' st_end Hstep Htr) | exact Hterm].
+Qed.
+
+Theorem supercritical_region_necessarily_collapses : forall F P n Phi st0,
+  SupercriticalCollapseRegion F P n Phi ->
+  Phi st0 ->
+  exists k st_end,
+    k <= unassigned_count n (rs_units st0) /\
+    k <= n /\
+    RatchetTrace F P k st0 st_end /\
+    (RatchetRefutes F st_end \/ RatchetCapturesSat F st_end).
+Proof.
+  intros F P n Phi st0 Hreg Hphi0.
+  pose proof (unassigned_count_le n (rs_units st0)) as Hle_n.
+  destruct (supercritical_collapse_by_fuel F P n Phi Hreg
+              (unassigned_count n (rs_units st0)) st0 Hphi0 (le_n _))
+    as [k [st_end [Hk [Htr Hterm]]]].
+  exists k, st_end. repeat split; [exact Hk | lia | exact Htr | exact Hterm].
+Qed.
+
+(* End-to-end Soundness + Zero-Split Collapse Corollary from Root:
+   If an initial sequence of `k0` ratchet steps enters a `SupercriticalCollapseRegion`,
+   then the formula `F` is decided (certified UNSAT or SAT) in `<= k0 + n` total
+   parameter-bounded ratchet steps with ZERO search splits. *)
+Lemma ratchet_trace_app : forall F P k1 k2 st1 st2 st3,
+  RatchetTrace F P k1 st1 st2 ->
+  RatchetTrace F P k2 st2 st3 ->
+  RatchetTrace F P (k1 + k2) st1 st3.
+Proof.
+  intros F P k1 k2 st1 st2 st3 H1 H2.
+  induction H1; simpl; [exact H2 | exact (RT_Step F P _ _ _ _ H (IHRatchetTrace H2))].
+Qed.
+
+Theorem ratchet_supercritical_decision_sound_and_complete :
+  forall F P n Phi k0 st0,
+    RatchetTrace F P k0 ratchet_empty st0 ->
+    SupercriticalCollapseRegion F P n Phi ->
+    Phi st0 ->
+    exists k st_end,
+      k <= k0 + n /\
+      RatchetTrace F P k ratchet_empty st_end /\
+      ((RatchetRefutes F st_end /\ forall rho, ~ sat_cnf rho F) \/
+       (RatchetCapturesSat F st_end /\ exists rho, sat_cnf rho F)).
+Proof.
+  intros F P n Phi k0 st0 Htr0 Hreg Hphi0.
+  destruct (supercritical_region_necessarily_collapses F P n Phi st0 Hreg Hphi0)
+    as [k1 [st_end [_ [Hk1_n [Htr1 Hterm]]]]].
+  pose proof (ratchet_trace_app F P k0 k1 ratchet_empty st0 st_end Htr0 Htr1) as Htr_all.
+  exists (k0 + k1), st_end. repeat split; [lia | exact Htr_all |].
+  destruct Hterm as [Href | Hsat].
+  - left; split; [exact Href | exact (ratchet_refutes_sound F P (k0 + k1) st_end Htr_all Href)].
+  - right; split; [exact Hsat | exact (ratchet_captures_sat_sound F st_end Hsat)].
+Qed.
+
+(* ========================================================================= *)
+(* 25. 2-Ply Native Disjoint Cube-Jumping Partition Soundness                *)
+(*     (`try_emit_cube4_or_asym` in `src/rfs.rs`: 4-way and asym-3 splits)   *)
+(* ========================================================================= *)
+
+Definition cube4_branches (x0 y0 y1 : Lit) : list (list Lit) :=
+  [[x0; y0]; [x0; neg_lit y0]; [neg_lit x0; y1]; [neg_lit x0; neg_lit y1]].
+
+Definition asym3_branches (x0 y1 : Lit) : list (list Lit) :=
+  [[x0]; [neg_lit x0; y1]; [neg_lit x0; neg_lit y1]].
+
+Theorem cube4_partition_iff : forall rho F x0 y0 y1,
+  sat_cnf rho F <->
+  Exists (fun K => sat_cnf rho F /\ sat_cube rho K) (cube4_branches x0 y0 y1).
+Proof.
+  intros rho F x0 y0 y1. unfold cube4_branches, sat_cube. split.
+  - intro HF.
+    destruct (eval_lit rho x0) eqn:Hx.
+    + destruct (eval_lit rho y0) eqn:Hy0.
+      * apply Exists_cons_hd. split; [exact HF | repeat constructor; assumption].
+      * apply Exists_cons_tl, Exists_cons_hd. split; [exact HF | repeat constructor; [exact Hx | rewrite eval_neg_lit, Hy0; reflexivity]].
+    + destruct (eval_lit rho y1) eqn:Hy1.
+      * apply Exists_cons_tl, Exists_cons_tl, Exists_cons_hd. split; [exact HF | repeat constructor; [rewrite eval_neg_lit, Hx; reflexivity | exact Hy1]].
+      * apply Exists_cons_tl, Exists_cons_tl, Exists_cons_tl, Exists_cons_hd. split; [exact HF | repeat constructor; [rewrite eval_neg_lit, Hx; reflexivity | rewrite eval_neg_lit, Hy1; reflexivity]].
+  - intro H. apply Exists_exists in H as [K [_ [HF _]]]. exact HF.
+Qed.
+
+Theorem cube4_partition_disjoint : forall rho x0 y0 y1 i j Ki Kj,
+  nth_error (cube4_branches x0 y0 y1) i = Some Ki ->
+  nth_error (cube4_branches x0 y0 y1) j = Some Kj ->
+  sat_cube rho Ki ->
+  sat_cube rho Kj ->
+  i = j.
+Proof.
+  intros rho x0 y0 y1 i j Ki Kj Hi Hj Hsi Hsj.
+  unfold cube4_branches, sat_cube in *.
+  destruct i as [|[|[|[|i']]]]; simpl in Hi; try (destruct i'; discriminate); inversion Hi; subst;
+  destruct j as [|[|[|[|j']]]]; simpl in Hj; try (destruct j'; discriminate); inversion Hj; subst; try reflexivity;
+  repeat match goal with
+  | H : Forall _ (_ :: _) |- _ => inversion H; clear H; subst
+  end;
+  cbv beta in *;
+  repeat rewrite eval_neg_lit in *;
+  destruct (eval_lit rho x0), (eval_lit rho y0), (eval_lit rho y1);
+  simpl in *; congruence.
+Qed.
+
+Theorem asym3_partition_iff : forall rho F x0 y1,
+  sat_cnf rho F <->
+  Exists (fun K => sat_cnf rho F /\ sat_cube rho K) (asym3_branches x0 y1).
+Proof.
+  intros rho F x0 y1. unfold asym3_branches, sat_cube. split.
+  - intro HF.
+    destruct (eval_lit rho x0) eqn:Hx.
+    + apply Exists_cons_hd. split; [exact HF | repeat constructor; exact Hx].
+    + destruct (eval_lit rho y1) eqn:Hy1.
+      * apply Exists_cons_tl, Exists_cons_hd. split; [exact HF | repeat constructor; [rewrite eval_neg_lit, Hx; reflexivity | exact Hy1]].
+      * apply Exists_cons_tl, Exists_cons_tl, Exists_cons_hd. split; [exact HF | repeat constructor; [rewrite eval_neg_lit, Hx; reflexivity | rewrite eval_neg_lit, Hy1; reflexivity]].
+  - intro H. apply Exists_exists in H as [K [_ [HF _]]]. exact HF.
+Qed.
+
+Theorem asym3_partition_disjoint : forall rho x0 y1 i j Ki Kj,
+  nth_error (asym3_branches x0 y1) i = Some Ki ->
+  nth_error (asym3_branches x0 y1) j = Some Kj ->
+  sat_cube rho Ki ->
+  sat_cube rho Kj ->
+  i = j.
+Proof.
+  intros rho x0 y1 i j Ki Kj Hi Hj Hsi Hsj.
+  unfold asym3_branches, sat_cube in *.
+  destruct i as [|[|[|i']]]; simpl in Hi; try (destruct i'; discriminate); inversion Hi; subst;
+  destruct j as [|[|[|j']]]; simpl in Hj; try (destruct j'; discriminate); inversion Hj; subst; try reflexivity;
+  repeat match goal with
+  | H : Forall _ (_ :: _) |- _ => inversion H; clear H; subst
+  end;
+  cbv beta in *;
+  repeat rewrite eval_neg_lit in *;
+  destruct (eval_lit rho x0), (eval_lit rho y1);
+  simpl in *; congruence.
 Qed.
 
 (* --- Native OCaml Extraction for Differential Fuzzing -------------------- *)

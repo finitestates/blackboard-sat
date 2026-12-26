@@ -1667,7 +1667,11 @@ fn test_custom_ladder_spec_and_soundness() {
     assert!(LadderSpec::parse("ple,ple").is_err());
     assert!(LadderSpec::parse("not_a_pass").is_err());
 
-    assert_eq!(SplitRule::parse("default").unwrap(), SplitRule::UpBig);
+    assert_eq!(SplitRule::parse("default").unwrap(), SplitRule::SpCube4);
+    assert_eq!(SplitRule::parse("sp-cube4").unwrap(), SplitRule::SpCube4);
+    assert_eq!(SplitRule::parse("sp-tau4").unwrap(), SplitRule::SpTau4);
+    assert_eq!(SplitRule::parse("beam2-tau4").unwrap(), SplitRule::Beam2Tau4);
+    assert_eq!(SplitRule::parse("beam-tau2").unwrap(), SplitRule::Beam2Tau4);
     assert_eq!(SplitRule::parse("up-big").unwrap(), SplitRule::UpBig);
     assert_eq!(SplitRule::parse("big-ms").unwrap(), SplitRule::BigMs);
     assert_eq!(SplitRule::parse("polar-heavy").unwrap(), SplitRule::PolarHeavy);
@@ -1682,6 +1686,9 @@ fn test_custom_ladder_spec_and_soundness() {
         LadderSpec::parse("ple,autarky,oneway_fl,oneway_bin,ssr,fl,vivify,bve,horn").unwrap(),
     ];
     let split_rules = [
+        SplitRule::SpCube4,
+        SplitRule::SpTau4,
+        SplitRule::Beam2Tau4,
         SplitRule::UpBig,
         SplitRule::BigMs,
         SplitRule::PolarHeavy,
@@ -2265,7 +2272,10 @@ fn test_up_big_and_polar_heavy_split_soundness() {
     use blackboard_sat::reduce::LadderSpec;
     use blackboard_sat::rfs::{solve_rfs, RfsConfig, SplitRule};
 
-    assert_eq!(SplitRule::default(), SplitRule::UpBig);
+    assert_eq!(SplitRule::default(), SplitRule::SpCube4);
+    assert_eq!(SplitRule::SpCube4.name(), "sp-cube4");
+    assert_eq!(SplitRule::SpTau4.name(), "sp-tau4");
+    assert_eq!(SplitRule::Beam2Tau4.name(), "beam2-tau4");
     assert_eq!(SplitRule::UpBig.name(), "up-big");
     assert_eq!(SplitRule::PolarHeavy.name(), "polar-heavy");
 
@@ -2279,7 +2289,7 @@ fn test_up_big_and_polar_heavy_split_soundness() {
     };
 
     // Exercise min_len == 2, min_len == 3, and min_len == 4 regimes with leaf_limit = 0
-    // and T0-only ladder so UpBig and PolarHeavy drive every branch directly.
+    // and T0-only ladder so SpCube4, SpTau4, Beam2Tau4, UpBig, and PolarHeavy drive every branch directly.
     for case in 0..90 {
         let n = 8 + (next_u64() as usize % 5);
         let min_k = match case % 3 {
@@ -2312,7 +2322,13 @@ fn test_up_big_and_polar_heavy_split_soundness() {
         let f = Formula::parse_dimacs(&make_dimacs(n, &cls)).unwrap();
         let expected_sat = brute_force_sat(&f);
 
-        for &rule in &[SplitRule::UpBig, SplitRule::PolarHeavy] {
+        for &rule in &[
+            SplitRule::SpCube4,
+            SplitRule::SpTau4,
+            SplitRule::Beam2Tau4,
+            SplitRule::UpBig,
+            SplitRule::PolarHeavy,
+        ] {
             let cfg = RfsConfig {
                 leaf_limit: 0,
                 trace_depth: None,
@@ -2522,10 +2538,11 @@ fn test_stateless_parallel_rfs_soundness_and_space_conservation() {
             leaf_limit: 0,
             trace_depth: None,
             ladder: Some(none_ladder),
-            split_rule: if case % 2 == 0 {
-                SplitRule::UpBig
-            } else {
-                SplitRule::BigMs
+            split_rule: match case % 4 {
+                0 => SplitRule::SpCube4,
+                1 => SplitRule::SpTau4,
+                2 => SplitRule::Beam2Tau4,
+                _ => SplitRule::UpBig,
             },
         };
 

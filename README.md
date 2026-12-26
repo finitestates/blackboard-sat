@@ -1,4 +1,4 @@
-# `blackboard_sat` (v30)
+# `blackboard_sat` (v31)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
@@ -43,7 +43,7 @@ Solve_{L, S}(F):
     - **Multi-Depth Wavefront Probing & SAT Captures (`fl` = `fl1` + `dl`, `src/fl_probe.rs`)**:
       - Depth-1 failed literals, backbone units, equivalences, transient HBR, zero-extra-UP 3-clause case-split deduction.
       - **Selective Double Lookahead v2** (perturbed-frontier inner ranking, inner `(x, +y) \cap (x, -y)` backbone retention, depth-2 `I_2(x)` cross-polarity backbone/equiv harvesting, capped retained binaries).
-      - **Criticality-Gated Triple Lookahead (Depth-3)** (`BlackboardSpec.v` Section 18) and **Supercritical Staircase Wavefront Dilemma (Depths 4–6)** (`BlackboardSpec.v` Section 20: zero-allocation dive gated on wavefront binary-to-variable density `r = wf_bins / wf_vars >= 0.75 / 0.85 / 0.95`).
+      - **Criticality-Gated Triple Lookahead (Depth-3)** (`BlackboardSpec.v` Section 18) and **Supercritical Staircase Wavefront Dilemma (Depths 4–6)** (`BlackboardSpec.v` Sections 20, 22–24: parameter-bounded `O(1)`-call dive gated on wavefront binary-to-variable density `r = wf_bins / wf_vars >= 0.75 / 0.85 / 0.95`).
       - **Surviving-Wave Polynomial SAT Captures** (`BlackboardSpec.v` Section 21: `t3_fl_trail_sat`, `t3_fl_2sat_capture`, and `t3_fl_renhorn_capture` via Lewis/Aspvall 2-SAT renaming inversion — closing large structured/SAT instances in 0 splits).
     - **Binary-touch-filtered 3-order 2WL Vivification (`vivify`, `src/vivify.rs`)**.
     - Root-only binary hyper-subsumption (`hbr_sub`) and level-0 Probe HBR (`probe_hbr`).
@@ -54,10 +54,11 @@ Solve_{L, S}(F):
 - **Regime II — Stateless Multi-Core Reduce–Factor–Split (`src/rfs.rs`, default solver)**
   - **Compile-time firewall**: `NodeScratch` type-isolates `GraphScratch`, `SplitScratch`, and `ReduceWorkspace`; every split rule sees strictly `(&Formula, &mut SplitScratch)` with zero access to `GlobalBlackboard`, `ReduceScratch`, or lookahead probe telemetry.
   - **Selectable pure-`&Formula` split rules (`SplitRule`, `--split`)**:
-    - `up-big` (**default, v28**): 1-separator Tarjan articulation-vertex priority (`min_side >= 4`) + top-32 static Full-BIG prefilter + read-only Unit Propagation (`eval_up_readonly`) scoring `3 -> 1` unit cascades (`64 * (units - 1)`), BIG-welding transitive gain (`|BIG(r0)| * |BIG(r1)|`), and `/rem_vars` shrinkage, smooth 2-way global variable splitting on `min_len == 3`, and **asymmetric heavy-first polarity** (`max/min >= 1.5x`).
-    - `big-ms` (v27 zero-UP baseline): Full-BIG transitive closure with static `O(L)` 2-hop percolation (`min_len == 2`) and 6-permutation asymmetric 3-clause MS (`min_len == 3`), lighter-first polarity.
-    - `polar-heavy`: Zero-UP `big-ms` with always-heavier-first polarity ordering (strong on one-hot/AMO/CSP SAT).
-    - `asymm-ms` (v24), `sym-ms` (v22), and `vanilla-ms` (textbook MS control).
+    - `sp-cube4` (**default, v31**): 1-separator Tarjan articulation-vertex priority (`min_side >= 4`) + 6-iteration pure-product **1-RSB Survey Propagation** (zero inner `exp`/`ln`) feeding dynamic SP clause tightness and contradiction pressure into read-only UP + 8-word bitset BIG transitive-closure dilemma + `8×8` shallow 2-ply micro-beam (`m_2 * 4 < active_vars`) scored by exact **4-leaf Newton Kullmann-$\tau$** (`kullmann_eff_red4`) with log-calibrated reductions + **native 4-way / asymmetric 3-branch disjoint cube-jumping** (`BlackboardSpec.v` Section 25).
+    - `sp-tau4`: Same 1-RSB SP + 4-leaf Newton Kullmann-$\tau$ 2-ply beam with pure 2-way branching (no 4-way/asym-3 cube-jumping).
+    - `beam2-tau4` (alias `beam-tau2`): Zero-SP `UpBig` + bitset BIG dilemma + `8×8` shallow 2-ply beam scored by exact 4-leaf Newton Kullmann-$\tau$.
+    - `up-big` (v28 baseline): Top-32 static Full-BIG prefilter + read-only UP scoring `3 -> 1` unit cascades, BIG-welding transitive gain, and `/rem_vars` shrinkage, smooth 2-way `min_len == 3` splitting, and asymmetric heavy-first polarity (`>= 1.5x`).
+    - `big-ms` (v27 zero-UP baseline), `polar-heavy` (always-heavier-first `big-ms`), `asymm-ms` (v24), `sym-ms` (v22), and `vanilla-ms` (textbook MS control).
   - **Stateless multi-core work-stealing (`solve_rfs_parallel`, `--threads N`)**: Pure `std::thread::scope` (`ParOrPool`) with bounded shallow-first stealing, lock-free hot-path recursion when saturated, zero-alloc stack-linked `LocalLift` chains materialized only on offload, instant `AtomicBool` SAT cancellation, and root AND-component parallelism. Zero overhead when `threads <= 1` or on 0-split algebraic solves.
   - **3-Tier Bit-Parallel SWAR Leaf Solver (`bit_leaf_solve`, `--leaf-limit N`, max `22`)**: Evaluates up to `2^22` assignments via 8 top + 7 mid + 7 inner 128-bit SWAR masks, with mid-reduction bailout once `active_vars <= leaf_limit`.
   - **Dynamic connected-component factoring**: Zero-allocation multi-component detection splitting disconnected cores (`F = F_1 /\ ... /\ F_k`) smallest-first at every node.
@@ -68,16 +69,30 @@ Solve_{L, S}(F):
   - `--reconstruct <file.undo> <solver.out> [--verify]` parses SAT-Competition `v ... 0`, MiniSat `SAT\n...`, or raw literal outputs from any external solver and lifts them back to a verified model of the original variables.
 
 - **Formal Verification (`spec/BlackboardSpec.v`)**
-  - `spec/BlackboardSpec.v` verified cleanly with `coqc`: **`109 Qed.`, `0 Admitted.`, `0 Axiom`** (Sections 1–21, covering Tier-0/1/2/3 entailment, BVE/BCE/Autarky equisatisfiability, DL v2, Monien–Speckenmeyer exact partitions, Depth-3 Triple Lookahead, Supercritical Wavefront Dilemmas Depths 4–6, and Surviving-Wave 2-SAT / Renamable-Horn SAT Captures).
+  - `spec/BlackboardSpec.v` verified cleanly with `coqc`: **`173 Qed.`, `0 Admitted.`, `0 Axiom`** (Sections 1–25, covering Tier-0/1/2/3 entailment, BVE/BCE/Autarky equisatisfiability, DL v2, Monien–Speckenmeyer exact partitions, Depth-3 Triple Lookahead, Supercritical Wavefront Dilemmas Depths 4–6, Surviving-Wave 2-SAT / Renamable-Horn SAT Captures, Concrete BIG Bicycle/Pigeonhole-SCC/Closed-Core Collapse Bounds, Directed Percolation Energy `Lambda_BIG = E_perc / m_2`, Parameter-Bounded Recursion Complexity, the Supercritical Ratchet Collapse Theorem, and 2-Ply 4-Way / Asymmetric-3 Disjoint Cube-Jumping Partitions).
   - Unit tests and brute-force / multi-threaded / compiler-roundtrip differential fuzzing in `tests/reduction_and_soundness.rs` (**`37` tests, 0 warnings**).
 
-## Benchmarks (v30)
+## Benchmarks (v31)
 
-### 1. Standalone Solver (Single-Core & Multi-Core RFS, `--leaf-limit 14`)
+### 1. v31 Split Rule Comparison (Random 3-SAT at $\alpha \approx 4.267$, `--leaf-limit 14`, 100% Verified)
+
+| Suite | Rule | All Nodes | vs `up-big` | All Time | UNSAT AvgN | vs `up-big` | UNSAT AvgMs | MaxD |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 42-inst `n=150..225` (1T) | `up-big` (v28) | `2,559` | — | `8,374ms` | `80.8` | — | `249.5ms` | `13` |
+| 42-inst `n=150..225` (1T) | `beam2-tau4` | `2,020` | `-21.1%` | **`6,399ms`** | `71.4` | `-11.6%` | `232.0ms` | `13` |
+| 42-inst `n=150..225` (1T) | `sp-tau4` | `2,002` | `-21.8%` | `6,631ms` | `68.3` | `-15.4%` | `230.3ms` | `11` |
+| 42-inst `n=150..225` (1T) | **`sp-cube4` (v31)** | **`1,928`** | **`-24.7%`** | `6,865ms` | **`63.1`** | **`-21.9%`** | **`220.8ms`** | **`8`** |
+| Unseen 6-inst `n=250` (1T) | `up-big` (v28) | `1,980` | — | `9,748ms` | `404.0` | — | `1,944ms` | `13` |
+| Unseen 6-inst `n=250` (1T) | `beam2-tau4` | `1,610` | `-18.7%` | `8,132ms` | `360.0` | `-10.9%` | `1,768ms` | `14` |
+| Unseen 6-inst `n=250` (1T) | `sp-tau4` | `1,482` | `-25.2%` | `7,581ms` | `326.0` | `-19.3%` | `1,620ms` | `13` |
+| Unseen 6-inst `n=250` (1T) | **`sp-cube4` (v31)** | **`1,361`** | **`-31.3%`** | **`7,524ms`** | **`298.2`** | **`-26.2%`** | **`1,595ms`** | **`10`** |
+| Unseen 6-inst `n=250` (4T) | `up-big` (v28) | `2,025` | — | `2,606ms` | `404.0` | — | `505.7ms` | `13` |
+| Unseen 6-inst `n=250` (4T) | **`sp-cube4` (v31)** | **`1,303`** | **`-35.7%`** | **`1,885ms`** | **`298.2`** | **`-26.2%`** | **`421.8ms`** | **`10`** |
+
+### 2. Standalone Solver (v30 Structured & Multi-Core Baseline, `--leaf-limit 14`)
 - **212-inst SATLIB (17 families, 1T, 6s timeout):** **`183/212` solved (`86.3%`), 0 errors, `53.9s` wall time** — 100% solved on `phole`, `dubois`, `pret`, `aim`, `ssa`, `bf`, `jnh`, `ais`, `flat100`, `flat200`, `uf200`, `uuf200`, and `par8+par16` (`20/20`, max `364ms`).
 - **23-inst Synthetic Structured Suite:** `23/23` solved (`42` total nodes, `338.6ms`).
-- **Pure UNSAT Random 3-SAT Scaling (`n = 120..225`, `alpha ~ 4.267`, 1T):** `nodes ~ 1.0287^n = 2^(n / 24.50)`, `time ~ 1.0398^n = 2^(n / 17.77)` (`~980 KB` peak at `n = 200`).
-- **Stateless Multi-Core Scaling (4-Core VM, Pure UNSAT Random 3-SAT):**
+- **Stateless Multi-Core Scaling (4-Core VM, Pure UNSAT Random 3-SAT, `up-big` baseline):**
 
 | Size | 1T | 2T | 4T | 4T Speedup (Eff.) | Nodes (1T / 4T) | `space_closed` | 4T Peak RAM |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -86,7 +101,7 @@ Solve_{L, S}(F):
 | `n = 250` (2 UNSAT) | `3,365.6ms` | `1,727.9ms` (`1.95×`) | **`878.7ms`** | **`3.83×` (95.8%)** | `489.0 / 489.0` | `1.000000` | `4.16 MB` |
 | 65-inst R3SAT (`150..200`) | `9.62s` | `6.17s` (`1.56×`) | **`3.46s`** | **`2.78×`** (U `3.49×`) | `1518 / 1518` U | `1.000000` | `2.96 MB` |
 
-### 2. Standalone Logical Compiler (`--compile-fast`) in Front of Conventional CDCL Solvers
+### 3. Standalone Logical Compiler (`--compile-fast`) in Front of Conventional CDCL Solvers
 173 clean DIMACS instances (`phole` + PHP 10–13, Mutilated Chessboard, Tseitin, Urquhart, `dubois`, `pret`, `parity`, `ssa`, `bf`, `jnh`, `ais`, `logistics`, `blocks`, `qg`, `flat200`, `uf200`, `uuf200`, `r3-250`; 4s timeout; every SAT model reconstructed and verified against the original CNF with **0 errors**):
 
 | Downstream CDCL Solver | Raw Solved | Raw Time | **`BB-Compile-Fast + Solver`** | **Time** | **PHP 6–13 Speedup** | **Alg-Struct Speedup** | **Overall** |
@@ -97,6 +112,7 @@ Solve_{L, S}(F):
 
 ## Changelog
 
+- **v31**: Promoted pure-`&Formula` **`SplitRule::SpCube4`** (`--split sp-cube4`, fusing 6-iteration pure-product 1-RSB Survey Propagation + exact 4-leaf Newton Kullmann-$\tau$ 2-ply micro-beam + native 4-way / asymmetric 3-branch disjoint cube-jumping) as the default splitter, with `--split sp-tau4` and `--split beam2-tau4` (`beam-tau2`) retained behind flags. Cuts 42-instance random 3-SAT nodes by **-24.7%** (`2559 -> 1928`, UNSAT **-21.9%**) and unseen `n = 250` nodes by **-31.3%** (1T) / **-35.7%** (4T, UNSAT `404.0 -> 298.2` nodes, `1.89s` wall time). Formalized the Supercriticality Conjecture, directed percolation energy `Lambda_BIG = E_perc / m_2`, parameter-bounded staircase recursion (`85`-call bound), the Supercritical Ratchet Collapse Theorem, and 4-way/asymmetric-3 cube-jumping soundness in `spec/BlackboardSpec.v` (Sections 22–25; **`173 Qed., 0 Admitted., 0 Axiom`**).
 - **v30**: Added standalone Logical Compiler / Preprocessor pipeline (`--compile`, `--compile-fast` / `ReduceConfig::compiler_algebraic()`, `--witness <file.undo>`, `--reconstruct <file.undo> <solver.out>`, `--model`) with dense `1..=k` variable compaction (`Formula::compact_dense`) and multi-format solver model parsing (`WitnessFile`, `parse_solver_model`). Accelerates MiniSat (`+9` solves, `1.46×`), CaDiCaL (`+10` solves, `1.45×`), and CryptoMiniSat5 (`+9` solves, `1.43×`) across 173 benchmarks (`668×–705×` on PHP 6–13, `205×–233×` on Chessboard/Tseitin/Urquhart) with 0 verification errors.
 - **v29**: Implemented stateless multi-core work-stealing RFS (`solve_rfs_parallel`, `--threads N`) in pure `std::thread::scope` (`ParOrPool`, stack-linked `LocalLift`, lock-free `AtomicBool` SAT cancellation, root AND-component parallelism). Achieves **`3.83×` on 4 cores (`95.8%` efficiency)** at `n = 250` pure UNSAT (`3.37s -> 0.88s`, `4.16 MB` peak, exact `489.0` nodes, `space_closed = 1.000000`) and `4.88×` superlinear SAT speedup on `par16-5-c`.
 - **v28**: Promoted pure-`&Formula` **`SplitRule::UpBig`** (`--split up-big`) as the default splitter behind the `(&Formula, &mut SplitScratch)` firewall (read-only top-32 UP scoring `3 -> 1` unit cascades + BIG-welding `|BIG(r0)|*|BIG(r1)|` + `/rem_vars`, smooth 2-way `min_len == 3` splitting, and asymmetric heavy-first polarity `>= 1.5x`) and retained zero-UP `SplitRule::PolarHeavy` behind `--split polar-heavy`. Lifted SATLIB to **`183/212` in `53.9s`** (`par16` **46.3× fewer nodes**, `ais` **10.9×**, new `bmc-ibm-5` solve) and improved pure-UNSAT scaling to **`2^(n/24.50)`**.
@@ -110,19 +126,21 @@ Solve_{L, S}(F):
 ## Build & Usage
 
 ```bash
-# Verify Rocq/Coq specification (109 Qed., 0 Admitted., 0 Axiom)
+# Verify Rocq/Coq specification (173 Qed., 0 Admitted., 0 Axiom)
 coqc spec/BlackboardSpec.v
 
 # Run full test suite (37 tests: unit, differential fuzz, multi-core, compiler roundtrip)
 cargo test --release
 cargo build --release --bin blackboard_sat
 
-# Default stateless RFS solver (single-core or multi-core)
+# Default stateless RFS solver (sp-cube4 splitter, single-core or multi-core)
 ./target/release/blackboard_sat problem.cnf --leaf-limit 14 --verify --stats
 ./target/release/blackboard_sat problem.cnf --threads 4 --leaf-limit 14 --verify --stats
 
 # Experiment with custom reduction ladders and pure-&Formula split rules (zero recompile)
-./target/release/blackboard_sat problem.cnf --split polar-heavy --verify --stats
+./target/release/blackboard_sat problem.cnf --split sp-tau4 --verify --stats
+./target/release/blackboard_sat problem.cnf --split beam2-tau4 --verify --stats
+./target/release/blackboard_sat problem.cnf --split up-big --verify --stats
 ./target/release/blackboard_sat problem.cnf --ladder none --split big-ms --verify --stats
 
 # Standalone Logical Compiler pipeline with any external CDCL solver (e.g., CaDiCaL / MiniSat / Kissat)

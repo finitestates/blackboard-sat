@@ -1353,20 +1353,24 @@ pub fn fl_probe_depth1(
     res
 }
 
-/// Supercriticality-Gated Wavefront Dilemma (Depths 4..=6, `BlackboardSpec.v` Section 20):
+/// Supercriticality-Gated Wavefront Dilemma (Depths 4..=6, `BlackboardSpec.v` Sections 20, 22–24):
 ///
-/// 1. Runs exact residual 2-SAT SCC (`BIG(F[trail])`) and selects the top `B` unassigned
-///    variables on the newly awakened `3 -> 2` binary percolation wavefront into a stack array.
-/// 2. Applies the empirical supercritical percolation staircase on `r = wf_bins / wf_vars`:
+/// 1. Runs exact residual 2-SAT SCC (`BIG(F[trail])`, Section 22c `big_bicycle_unsat`) and selects
+///    the top `B` unassigned variables on the newly awakened `3 -> 2` binary percolation wavefront
+///    into a stack array.
+/// 2. Applies the empirical supercritical percolation staircase on the new-wavefront ratio
+///    `r = wf_bins / wf_vars ~= c / (1 - exp(-2*c))` (where `c = wf_bins / rem_vars`):
 ///    - Depth 4 (`B = 6`): `r >= 0.75` (`wf_bins * 4 >= wf_vars * 3`)
 ///    - Depth 5 (`B = 3`): `r >= 0.85` (`wf_bins * 20 >= wf_vars * 17`)
 ///    - Depth 6 (`B = 2`): `r >= 0.95` (`wf_bins * 20 >= wf_vars * 19`)
+///    (Worst-case recursive call envelope `max_dive_calls staircase_width 2 = 85`, Section 24b.)
 /// 3. Probes `+w` and `-w` via UP (recursively escalating on hot cascades `delta >= 4`),
 ///    retaining forced literals from failed branches or cross-polarity intersections
 ///    (`I(base, +w) \cap I(base, -w)`) using the LIFO `wf_implied_slab` with zero heap churn.
 ///
-/// Unconditionally sound by `BlackboardSpec.v` Theorems 20a–20e regardless of gating predicate.
-/// Returns `true` iff `F /\ base` is refuted.
+/// Unconditionally sound and resource-bounded by `BlackboardSpec.v` Theorems 20a–20e & 24a–24g
+/// (`BoundedDilemmaRefutes`, `bounded_dilemma_sound`, `SupercriticalCollapseRegion`) regardless
+/// of gating predicate. Returns `true` iff `F /\ base` is refuted.
 fn wavefront_dilemma_dive(
     f: &Formula,
     scratch: &mut FlProbeScratch,
