@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::blackboard::GlobalBlackboard;
 use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, Formula, Lit, XorCut};
@@ -29,7 +29,15 @@ pub struct WatchedXor {
     cursor: usize,
     pub propagations: u64,
     pub gauss_calls: u64,
+    /// Maximum heap bytes allowed for dense GF(2) RREF pivot rows before bailing out cleanly.
+    pub max_rref_bytes: usize,
+    pub gauss_budget_skips: u64,
+    /// Cumulative 64-bit XOR word operations executed inside `run_gauss_exit`.
+    pub rref_word_ops: u64,
 }
+
+/// Default memory budget for dense GF(2) RREF pivot tables (16 MiB).
+pub const DEFAULT_MAX_XOR_RREF_BYTES: usize = 16 * 1024 * 1024;
 
 impl WatchedXor {
     pub fn from_formula(f: &Formula) -> Self {
@@ -40,8 +48,8 @@ impl WatchedXor {
         let mut watches: Vec<Vec<u32>> = vec![Vec::new(); num_vars + 1];
 
         // Group length-3 and length-4 clauses by sorted variable tuple to detect full XOR blocks.
-        let mut groups3: HashMap<[u32; 3], Vec<(usize, u8)>> = HashMap::new();
-        let mut groups4: HashMap<[u32; 4], Vec<(usize, u8)>> = HashMap::new();
+        let mut groups3: BTreeMap<[u32; 3], Vec<(usize, u8)>> = BTreeMap::new();
+        let mut groups4: BTreeMap<[u32; 4], Vec<(usize, u8)>> = BTreeMap::new();
 
         for cid in 0..num_clauses {
             let cl = f.clause(cid);
@@ -165,6 +173,9 @@ impl WatchedXor {
             cursor: 0,
             propagations: 0,
             gauss_calls: 0,
+            max_rref_bytes: DEFAULT_MAX_XOR_RREF_BYTES,
+            gauss_budget_skips: 0,
+            rref_word_ops: 0,
         }
     }
 
@@ -339,12 +350,24 @@ impl WatchedXor {
         }
         let words = (ncols + 63) / 64;
 
-        // Build pivot table (dense bitset RREF; O(rank * words) memory, zero blowup).
+        // Enforce explicit memory budget on dense GF(2) pivot rows before allocating.
+        let max_rank = self.rows.len().min(ncols);
+        let row_bytes = words.saturating_mul(std::mem::size_of::<u64>());
+        let table_header_bytes = ncols.saturating_mul(std::mem::size_of::<Vec<u64>>());
+        let est_pivot_bytes = table_header_bytes.saturating_add(max_rank.saturating_mul(row_bytes));
+        if est_pivot_bytes > self.max_rref_bytes {
+            self.gauss_budget_skips += 1;
+            return PropResult::NoChange;
+        }
+
+        // Build pivot table (dense bitset RREF; bounded by `max_rref_bytes`).
         let mut piv_row: Vec<Vec<u64>> = vec![Vec::new(); ncols];
+        let mut allocated_pivot_bytes = table_header_bytes;
         let mut piv_rhs: Vec<u8> = vec![0; ncols];
         let mut has_piv: Vec<bool> = vec![false; ncols];
 
         let mut work = vec![0u64; words];
+        let mut wops: u64 = 0;
         for row in &self.rows {
             for w in &mut work {
                 *w = 0;
@@ -374,6 +397,7 @@ impl WatchedXor {
                 }
                 let Some(c) = lead else {
                     if rhs != 0 {
+                        self.rref_word_ops += wops;
                         return PropResult::Conflict;
                     }
                     break;
@@ -383,6 +407,7 @@ impl WatchedXor {
                     for wi in 0..words {
                         work[wi] ^= pr[wi];
                     }
+                    wops += words as u64;
                     rhs ^= piv_rhs[c];
                 } else {
                     // Eliminate any higher pivot columns `q > c` already present in `work`
@@ -393,6 +418,7 @@ impl WatchedXor {
                             for wi in 0..words {
                                 work[wi] ^= pq[wi];
                             }
+                            wops += words as u64;
                             rhs ^= piv_rhs[q];
                         }
                     }
@@ -402,8 +428,14 @@ impl WatchedXor {
                             for wi in 0..words {
                                 piv_row[p][wi] ^= work[wi];
                             }
+                            wops += words as u64;
                             piv_rhs[p] ^= rhs;
                         }
+                    }
+                    allocated_pivot_bytes = allocated_pivot_bytes.saturating_add(row_bytes);
+                    if allocated_pivot_bytes > self.max_rref_bytes {
+                        self.gauss_budget_skips += 1;
+                        return PropResult::NoChange;
                     }
                     piv_row[c] = work.clone();
                     piv_rhs[c] = rhs;
@@ -413,6 +445,7 @@ impl WatchedXor {
             }
         }
 
+        self.rref_word_ops += wops;
         // Extract forced units (weight-1), level-0 equivalences (weight-2), and weight-3 XOR cuts.
         let at_root = trail.decision_level() == 0;
         let start_len = trail.len();

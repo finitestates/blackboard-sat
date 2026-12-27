@@ -1667,7 +1667,11 @@ fn test_custom_ladder_spec_and_soundness() {
     assert!(LadderSpec::parse("ple,ple").is_err());
     assert!(LadderSpec::parse("not_a_pass").is_err());
 
-    assert_eq!(SplitRule::parse("default").unwrap(), SplitRule::UpBig);
+    assert_eq!(SplitRule::parse("default").unwrap(), SplitRule::SpCube4);
+    assert_eq!(SplitRule::parse("sp-cube4").unwrap(), SplitRule::SpCube4);
+    assert_eq!(SplitRule::parse("sp-tau4").unwrap(), SplitRule::SpTau4);
+    assert_eq!(SplitRule::parse("beam2-tau4").unwrap(), SplitRule::Beam2Tau4);
+    assert_eq!(SplitRule::parse("beam-tau2").unwrap(), SplitRule::Beam2Tau4);
     assert_eq!(SplitRule::parse("up-big").unwrap(), SplitRule::UpBig);
     assert_eq!(SplitRule::parse("big-ms").unwrap(), SplitRule::BigMs);
     assert_eq!(SplitRule::parse("polar-heavy").unwrap(), SplitRule::PolarHeavy);
@@ -1682,6 +1686,9 @@ fn test_custom_ladder_spec_and_soundness() {
         LadderSpec::parse("ple,autarky,oneway_fl,oneway_bin,ssr,fl,vivify,bve,horn").unwrap(),
     ];
     let split_rules = [
+        SplitRule::SpCube4,
+        SplitRule::SpTau4,
+        SplitRule::Beam2Tau4,
         SplitRule::UpBig,
         SplitRule::BigMs,
         SplitRule::PolarHeavy,
@@ -1724,7 +1731,8 @@ fn test_custom_ladder_spec_and_soundness() {
                     trace_depth: None,
                 ladder: Some(ladder),
                 split_rule,
-            };
+                    fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+    };
             let (out, _, _) = solve_rfs(&f, cfg);
             match out {
                 SolveOutcome::Sat(model) => {
@@ -2265,7 +2273,10 @@ fn test_up_big_and_polar_heavy_split_soundness() {
     use blackboard_sat::reduce::LadderSpec;
     use blackboard_sat::rfs::{solve_rfs, RfsConfig, SplitRule};
 
-    assert_eq!(SplitRule::default(), SplitRule::UpBig);
+    assert_eq!(SplitRule::default(), SplitRule::SpCube4);
+    assert_eq!(SplitRule::SpCube4.name(), "sp-cube4");
+    assert_eq!(SplitRule::SpTau4.name(), "sp-tau4");
+    assert_eq!(SplitRule::Beam2Tau4.name(), "beam2-tau4");
     assert_eq!(SplitRule::UpBig.name(), "up-big");
     assert_eq!(SplitRule::PolarHeavy.name(), "polar-heavy");
 
@@ -2279,7 +2290,7 @@ fn test_up_big_and_polar_heavy_split_soundness() {
     };
 
     // Exercise min_len == 2, min_len == 3, and min_len == 4 regimes with leaf_limit = 0
-    // and T0-only ladder so UpBig and PolarHeavy drive every branch directly.
+    // and T0-only ladder so SpCube4, SpTau4, Beam2Tau4, UpBig, and PolarHeavy drive every branch directly.
     for case in 0..90 {
         let n = 8 + (next_u64() as usize % 5);
         let min_k = match case % 3 {
@@ -2312,13 +2323,20 @@ fn test_up_big_and_polar_heavy_split_soundness() {
         let f = Formula::parse_dimacs(&make_dimacs(n, &cls)).unwrap();
         let expected_sat = brute_force_sat(&f);
 
-        for &rule in &[SplitRule::UpBig, SplitRule::PolarHeavy] {
+        for &rule in &[
+            SplitRule::SpCube4,
+            SplitRule::SpTau4,
+            SplitRule::Beam2Tau4,
+            SplitRule::UpBig,
+            SplitRule::PolarHeavy,
+        ] {
             let cfg = RfsConfig {
                 leaf_limit: 0,
                 trace_depth: None,
                 ladder: Some(none_ladder),
                 split_rule: rule,
-            };
+                    fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+    };
             let (out, stats, _) = solve_rfs(&f, cfg);
             match out {
                 SolveOutcome::Sat(model) => {
@@ -2522,10 +2540,12 @@ fn test_stateless_parallel_rfs_soundness_and_space_conservation() {
             leaf_limit: 0,
             trace_depth: None,
             ladder: Some(none_ladder),
-            split_rule: if case % 2 == 0 {
-                SplitRule::UpBig
-            } else {
-                SplitRule::BigMs
+            fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+            split_rule: match case % 4 {
+                0 => SplitRule::SpCube4,
+                1 => SplitRule::SpTau4,
+                2 => SplitRule::Beam2Tau4,
+                _ => SplitRule::UpBig,
             },
         };
 
@@ -2582,6 +2602,7 @@ fn test_stateless_parallel_rfs_soundness_and_space_conservation() {
         trace_depth: None,
         ladder: Some(none_ladder),
         split_rule: SplitRule::UpBig,
+            fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
     };
     let (out_sat, st_sat, _) = solve_rfs_parallel(&f_and_sat, cfg_full, 4);
     match out_sat {
@@ -2606,3 +2627,1441 @@ fn test_stateless_parallel_rfs_soundness_and_space_conservation() {
 }
 
 
+
+
+// ============================================================================
+// v32 Structural Remediation Regression Tests
+// ============================================================================
+
+#[test]
+fn test_v32_empty_clause_dimacs_roundtrip() {
+    use blackboard_sat::blackboard::GlobalBlackboard;
+    use blackboard_sat::reduce::{reduce_with_config, ReduceConfig, ReduceOutcome, ReduceStopReason};
+    use std::sync::Arc;
+
+    let orig_dimacs = "p cnf 1 1\n0\n";
+    let f = Formula::parse_dimacs(orig_dimacs).expect("parse empty-clause CNF");
+    assert!(f.unsat_on_load, "parser must flag empty clause");
+
+    let serialized = f.to_dimacs();
+    assert!(
+        serialized.lines().any(|l| l.trim() == "0"),
+        "to_dimacs must serialize an explicit empty clause; got:\n{serialized}"
+    );
+
+    let reparsed = Formula::parse_dimacs(&serialized).expect("reparse serialized CNF");
+    assert!(
+        reparsed.unsat_on_load,
+        "round-tripped empty-clause CNF must remain unsat_on_load"
+    );
+
+    let bb = Arc::new(GlobalBlackboard::new(reparsed.num_vars));
+    let (out, stats) = reduce_with_config(&reparsed, &bb, ReduceConfig::full());
+    assert!(matches!(out, ReduceOutcome::Unsat));
+    assert_eq!(stats.stop_reason, ReduceStopReason::TerminalUnsat);
+    assert_eq!(stats.solved_by, Some("parse_unsat"));
+}
+
+#[test]
+fn test_v32_parse_solver_model_rejects_malformed_inputs() {
+    use blackboard_sat::reduce::parse_solver_model;
+
+    // Out-of-range variable ID must be rejected (not silently ignored).
+    assert!(
+        parse_solver_model("v 4 0\n", 3).is_err(),
+        "out-of-range literal v 4 0 on 3-var formula must fail"
+    );
+    assert!(
+        parse_solver_model("4 0\n", 3).is_err(),
+        "out-of-range raw literal 4 0 on 3-var formula must fail"
+    );
+
+    // Contradictory signs for the same variable must be rejected.
+    assert!(
+        parse_solver_model("v 1 -1 2 3 0\n", 3).is_err(),
+        "contradictory assignment 1 and -1 must fail"
+    );
+    assert!(
+        parse_solver_model("v 1 2 0\nv -2 3 0\n", 3).is_err(),
+        "contradictory assignment across v-lines must fail"
+    );
+
+    // UNKNOWN / INDETERMINATE / UNSAT status followed by literals must be rejected.
+    assert!(
+        parse_solver_model("s UNKNOWN\nv 1 2 3 0\n", 3).is_err(),
+        "s UNKNOWN followed by literals must fail"
+    );
+    assert!(
+        parse_solver_model("UNKNOWN\n1 2 3 0\n", 3).is_err(),
+        "bare UNKNOWN followed by literals must fail"
+    );
+    assert!(
+        parse_solver_model("s INDETERMINATE\nv 1 2 3 0\n", 3).is_err(),
+        "s INDETERMINATE followed by literals must fail"
+    );
+    assert!(
+        parse_solver_model("s UNSATISFIABLE\nv 1 2 3 0\n", 3).is_err(),
+        "s UNSATISFIABLE followed by literals must fail"
+    );
+    assert!(
+        parse_solver_model("s\nv 1 2 3 0\n", 3).is_err(),
+        "empty s-line must fail"
+    );
+
+    // Valid outputs in all 3 supported formats must still succeed.
+    let m1 = parse_solver_model("c comment\ns SATISFIABLE\nv 1 -2 3 0\n", 3).unwrap();
+    assert_eq!(&m1[1..=3], &[1, 0, 1]);
+    let m2 = parse_solver_model("SAT\n-1 2 -3 0\n", 3).unwrap();
+    assert_eq!(&m2[1..=3], &[0, 1, 0]);
+    let m3 = parse_solver_model("1 2 3 0\n", 3).unwrap();
+    assert_eq!(&m3[1..=3], &[1, 1, 1]);
+}
+
+#[test]
+fn test_v32_lazy_ms_prefix_and_xor_rref_budget() {
+    use blackboard_sat::blackboard::GlobalBlackboard;
+    use blackboard_sat::prop::xor::WatchedXor;
+    use blackboard_sat::prop::PropResult;
+    use blackboard_sat::reduce::LadderSpec;
+    use blackboard_sat::rfs::{solve_rfs, RfsConfig, SplitRule};
+    use blackboard_sat::scheduler::SolveOutcome;
+    use blackboard_sat::trail::Trail;
+
+    // 1. Wide single clause (width 2048) with t0-only ladder and leaf_limit=0:
+    //    must solve cleanly without quadratic prefix allocation.
+    let width = 2048usize;
+    let mut dimacs = format!("p cnf {width} 1\n");
+    for v in 1..=width {
+        dimacs.push_str(&format!("{v} "));
+    }
+    dimacs.push_str("0\n");
+    let f = Formula::parse_dimacs(&dimacs).unwrap();
+
+    for rule in [SplitRule::VanillaMs, SplitRule::SpCube4] {
+        let cfg = RfsConfig {
+            leaf_limit: 0,
+            trace_depth: None,
+            ladder: Some(LadderSpec::parse("none").unwrap()),
+            split_rule: rule,
+                fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+    };
+        let (out, stats, _) = solve_rfs(&f, cfg);
+        match out {
+            SolveOutcome::Sat(m) => assert!(f.verify_model(&m), "wide clause model invalid"),
+            other => panic!("expected SAT on wide clause, got {other:?}"),
+        }
+        assert!(stats.splits >= 1);
+    }
+
+    // 2. Dense XOR RREF memory budget: build a small 3-XOR system and set a tight cap.
+    let mut xor_dimacs = String::from("p cnf 9 12\n");
+    for &(a, b, c) in &[(1, 2, 3), (4, 5, 6), (7, 8, 9)] {
+        // a ^ b ^ c = 1 (forbid even number of true literals: 0 or 2 true)
+        xor_dimacs.push_str(&format!("{a} {b} {c} 0\n"));
+        xor_dimacs.push_str(&format!("-{a} -{b} {c} 0\n"));
+        xor_dimacs.push_str(&format!("-{a} {b} -{c} 0\n"));
+        xor_dimacs.push_str(&format!("{a} -{b} -{c} 0\n"));
+    }
+    let xf = Formula::parse_dimacs(&xor_dimacs).unwrap();
+    let mut wx = WatchedXor::from_formula(&xf);
+    assert!(wx.num_rows() >= 3);
+    wx.max_rref_bytes = 16; // Force budget bailout cleanly
+    let mut trail = Trail::new(xf.num_vars);
+    let bb = GlobalBlackboard::new(xf.num_vars);
+    let res = wx.run_gauss_exit(&mut trail, &xf.lit_slab, &xf.clause_offs, &bb);
+    assert!(matches!(res, PropResult::NoChange));
+    assert_eq!(wx.gauss_budget_skips, 1);
+}
+
+#[test]
+fn test_v32_disjoint_and_components_space_closed_conservation() {
+    use blackboard_sat::reduce::LadderSpec;
+    use blackboard_sat::rfs::{solve_rfs_parallel, RfsConfig, SplitRule};
+    use blackboard_sat::scheduler::SolveOutcome;
+
+    // Component 1 (vars 1..4): satisfiable 4-literal clause (closes 1/16 = 0.0625 if split).
+    // Component 2 (vars 5..7): unsatisfiable 3-var core that survives t0-only reduction.
+    let dimacs = "\
+p cnf 7 9
+1 2 3 4 0
+5 6 7 0
+5 6 -7 0
+5 -6 7 0
+5 -6 -7 0
+-5 6 7 0
+-5 6 -7 0
+-5 -6 7 0
+-5 -6 -7 0
+";
+    let f = Formula::parse_dimacs(dimacs).unwrap();
+
+    for threads in [1usize, 2, 4] {
+        let cfg = RfsConfig {
+            leaf_limit: 0,
+            trace_depth: None,
+            ladder: Some(LadderSpec::parse("none").unwrap()),
+            split_rule: SplitRule::VanillaMs,
+                fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+    };
+        let (out, stats, _) = solve_rfs_parallel(&f, cfg, threads);
+        assert!(
+            matches!(out, SolveOutcome::Unsat),
+            "expected UNSAT at {threads}T"
+        );
+        assert!(
+            stats.comp_splits >= 1,
+            "expected AND component split at {threads}T"
+        );
+        assert!(
+            (stats.space_closed - 1.0).abs() < 1e-9,
+            "overlapping AND weights bug at {threads}T: space_closed={}",
+            stats.space_closed
+        );
+    }
+}
+
+#[test]
+fn test_v32_thread_and_queue_caps_enforced() {
+    use blackboard_sat::reduce::LadderSpec;
+    use blackboard_sat::rfs::{solve_rfs_parallel, RfsConfig, SplitRule};
+    use blackboard_sat::scheduler::SolveOutcome;
+
+    // 1. Twelve large disjoint components (>= 36 vars each) under --threads 2:
+    //    peak OS threads must stay <= 2.
+    let num_comps = 12usize;
+    let vars_per_comp = 36usize;
+    let total_vars = num_comps * vars_per_comp;
+    let mut clauses = Vec::new();
+    for c in 0..num_comps {
+        let base = c * vars_per_comp;
+        // Build a connected 3-CNF chain across all 36 vars that is easily SAT (all true)
+        // and survives t0-only reduction without collapsing below 32 vars.
+        for i in 0..(vars_per_comp - 2) {
+            let a = base + i + 1;
+            let b = base + i + 2;
+            let d = base + i + 3;
+            clauses.push(format!("{a} {b} {d} 0"));
+            clauses.push(format!("-{a} {b} {d} 0"));
+        }
+    }
+    let mut dimacs = format!("p cnf {total_vars} {}\n", clauses.len());
+    for cl in &clauses {
+        dimacs.push_str(cl);
+        dimacs.push('\n');
+    }
+    let f = Formula::parse_dimacs(&dimacs).unwrap();
+    let cfg = RfsConfig {
+        leaf_limit: 0,
+        trace_depth: None,
+        ladder: Some(LadderSpec::parse("none").unwrap()),
+        split_rule: SplitRule::VanillaMs,
+            fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+    };
+    let (out, stats, _) = solve_rfs_parallel(&f, cfg, 2);
+    match out {
+        SolveOutcome::Sat(m) => assert!(f.verify_model(&m)),
+        other => panic!("expected SAT on 12-component formula, got {other:?}"),
+    }
+    assert!(stats.comp_splits >= 1);
+    assert!(
+        stats.peak_os_threads <= 2,
+        "thread budget exceeded: peak_os_threads={} > 2",
+        stats.peak_os_threads
+    );
+
+    // 2. Wide root clause (width 64) under --threads 2:
+    //    queue length must never exceed max_queue = max(4 * 2, 8) = 8.
+    let w = 64usize;
+    let mut wide = format!("p cnf {w} 1\n");
+    for v in 1..=w {
+        wide.push_str(&format!("{v} "));
+    }
+    wide.push_str("0\n");
+    let wf = Formula::parse_dimacs(&wide).unwrap();
+    let (wout, wstats, _) = solve_rfs_parallel(&wf, cfg, 2);
+    match wout {
+        SolveOutcome::Sat(m) => assert!(wf.verify_model(&m)),
+        other => panic!("expected SAT on wide root clause, got {other:?}"),
+    }
+    assert!(
+        wstats.peak_queue_len <= 8,
+        "queue cap exceeded: peak_queue_len={} > 8",
+        wstats.peak_queue_len
+    );
+    assert!(wstats.peak_os_threads <= 2);
+}
+
+#[test]
+fn test_v32_reduce_stop_reasons_and_terminal_sizes() {
+    use blackboard_sat::blackboard::GlobalBlackboard;
+    use blackboard_sat::reduce::{
+        reduce_with_config, LadderSpec, ReduceConfig, ReduceOutcome, ReduceStopReason,
+    };
+    use std::sync::Arc;
+
+    // 1. Quiet fixpoint sweep
+    let f_fp = Formula::parse_dimacs("p cnf 4 2\n1 2 3 0\n-1 -2 4 0\n").unwrap();
+    let bb = Arc::new(GlobalBlackboard::new(f_fp.num_vars));
+    let (out, st) = reduce_with_config(
+        &f_fp,
+        &bb,
+        ReduceConfig::full().with_ladder(LadderSpec::parse("none").unwrap()),
+    );
+    assert!(matches!(out, ReduceOutcome::Reduced(_, _)));
+    assert_eq!(st.stop_reason, ReduceStopReason::Fixpoint);
+    assert_eq!(st.final_vars, 4);
+    assert!(st.format_summary().contains("stop=fixpoint"));
+
+    // 2. Early leaf bailout
+    let bb2 = Arc::new(GlobalBlackboard::new(f_fp.num_vars));
+    let (out2, st2) = reduce_with_config(
+        &f_fp,
+        &bb2,
+        ReduceConfig::full().with_leaf_bailout(6),
+    );
+    assert!(matches!(out2, ReduceOutcome::Reduced(_, _)));
+    assert_eq!(st2.stop_reason, ReduceStopReason::LeafBailout);
+    assert!(st2.format_summary().contains("stop=leaf_bailout"));
+
+    // 3. Round limit exhaustion (max_rounds = 1 with a pass that restarts)
+    let f_rl = Formula::parse_dimacs("p cnf 4 3\n1 2 3 0\n-1 2 4 0\n1 -2 3 0\n").unwrap();
+    let bb3 = Arc::new(GlobalBlackboard::new(f_rl.num_vars));
+    let mut rcfg_rl = ReduceConfig::full();
+    rcfg_rl.max_rounds = 1;
+    let (_out3, st3) = reduce_with_config(&f_rl, &bb3, rcfg_rl);
+    assert!(
+        matches!(
+            st3.stop_reason,
+            ReduceStopReason::RoundLimit
+                | ReduceStopReason::Fixpoint
+                | ReduceStopReason::TerminalSat
+                | ReduceStopReason::TerminalUnsat
+        ),
+        "unexpected stop reason: {:?}",
+        st3.stop_reason
+    );
+
+    // 4. Terminal UNSAT populates final_vars from pre-exit residual instead of default 0
+    let f_unsat = Formula::parse_dimacs("p cnf 2 2\n1 0\n-1 0\n").unwrap();
+    let bb4 = Arc::new(GlobalBlackboard::new(f_unsat.num_vars));
+    let (out4, st4) = reduce_with_config(&f_unsat, &bb4, ReduceConfig::full());
+    assert!(matches!(out4, ReduceOutcome::Unsat));
+    assert_eq!(st4.stop_reason, ReduceStopReason::TerminalUnsat);
+    assert!(
+        st4.final_vars >= 1,
+        "terminal UNSAT before compaction should preserve pre-exit active vars, got {}",
+        st4.final_vars
+    );
+    assert!(st4.format_summary().contains("stop=terminal_unsat"));
+}
+
+#[test]
+fn test_v33_work_accounting_nonzero_and_cost_models() {
+    use blackboard_sat::reduce::LadderSpec;
+    use blackboard_sat::rfs::{solve_rfs, RfsConfig, SplitRule};
+    use blackboard_sat::work::CostModel;
+
+    // Build a non-trivial UNSAT random 3-SAT instance (PHP(5,4) style or dense 3-SAT)
+    // so probing, reduction, and splitting all execute and populate the Work vector.
+    let mut seed: u64 = 0x517C_C1B7_2722_0A95u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let n = 20usize;
+    let m = 95usize;
+    let mut cls = Vec::with_capacity(m);
+    for idx in 0..m {
+        let k = if idx % 4 == 0 { 2 } else { 3 };
+        let mut cl = Vec::with_capacity(k);
+        while cl.len() < k {
+            let v = 1 + (next_u64() as usize % n) as i32;
+            let l = if (next_u64() & 1) == 0 { v } else { -v };
+            if !cl.iter().any(|&x: &i32| x.abs() == v) {
+                cl.push(l);
+            }
+        }
+        cls.push(cl);
+    }
+    let f = Formula::parse_dimacs(&make_dimacs(n, &cls)).unwrap();
+    let cfg = RfsConfig {
+        leaf_limit: 4,
+        trace_depth: None,
+        ladder: Some(LadderSpec::parse("t0,fl1,vivify").unwrap()),
+        split_rule: SplitRule::SpCube4,
+            fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+    };
+    let (_out, rfs_stats, rstats) = solve_rfs(&f, cfg);
+
+    assert!(
+        !rfs_stats.work.is_zero(),
+        "Expected non-zero Work vector after RFS solve"
+    );
+    assert!(
+        rfs_stats.work.literal_reads > 0 || rfs_stats.work.clause_visits > 0,
+        "Expected literal_reads or clause_visits > 0, got {:?}",
+        rfs_stats.work
+    );
+    assert!(
+        rfs_stats.work.trail_pushes > 0 || rstats.work.trail_pushes > 0,
+        "Expected trail_pushes > 0 during propagation/probing"
+    );
+
+    let u = rfs_stats.work.weighted_cost(CostModel::Uniform);
+    let c = rfs_stats.work.weighted_cost(CostModel::CacheTicks);
+    let mt = rfs_stats.work.weighted_cost(CostModel::MemTraffic);
+    assert!(u > 0 && c > 0 && mt > 0, "All 3 abstract cost models must be > 0");
+    assert!(
+        c >= u,
+        "CacheTicks ({c}) should be >= Uniform ({u}) due to clause/watch weights"
+    );
+    assert!(
+        rfs_stats.work.format_compact().contains("ticks="),
+        "format_compact should include ticks="
+    );
+}
+
+#[test]
+fn test_v33_observatory_jsonl_schema_and_pass_events() {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    use blackboard_sat::observatory::{
+        formula_fingerprint, FormulaSnap, ObsLevel, Observatory, ParsedTrace, SCHEMA_VERSION,
+    };
+    use blackboard_sat::work::ACCOUNTING_VERSION;
+    use blackboard_sat::reduce::LadderSpec;
+    use blackboard_sat::rfs::{solve_rfs_obs, RfsConfig, SplitRule};
+
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Build a small UNSAT 3-SAT formula that forces multiple reduction passes and splits.
+    let mut seed: u64 = 0xC0FF_EE12_3456_789Au64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let n = 18usize;
+    let m = 90usize;
+    let mut cls = Vec::with_capacity(m);
+    for _ in 0..m {
+        let mut cl = Vec::with_capacity(3);
+        while cl.len() < 3 {
+            let v = 1 + (next_u64() as usize % n) as i32;
+            let l = if (next_u64() & 1) == 0 { v } else { -v };
+            if !cl.iter().any(|&x: &i32| x.abs() == v) {
+                cl.push(l);
+            }
+        }
+        cls.push(cl);
+    }
+    let f = Formula::parse_dimacs(&make_dimacs(n, &cls)).unwrap();
+
+    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let obs = Arc::new(Observatory::from_writer(
+        Box::new(SharedBuf(Arc::clone(&buf))),
+        ObsLevel::Passes,
+    ));
+    let root_hash = formula_fingerprint(&f);
+    obs.emit_run_header(
+        &root_hash,
+        FormulaSnap::of(&f),
+        Some(42),
+        SplitRule::UpBig.name(),
+        Some("t0,fl1"),
+        0,
+        1,
+        Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+    );
+    let cfg = RfsConfig {
+        leaf_limit: 0,
+        trace_depth: None,
+        ladder: Some(LadderSpec::parse("t0,fl1").unwrap()),
+        split_rule: SplitRule::UpBig,
+            fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+    };
+    let (out, rfs_stats, _rstats) = solve_rfs_obs(&f, cfg, Some(&obs));
+    let verdict = match out {
+        SolveOutcome::Sat(_) => "sat",
+        SolveOutcome::Unsat => "unsat",
+        SolveOutcome::Interrupted => "unknown",
+    };
+    obs.emit_run_footer(
+        verdict,
+        &rfs_stats.work,
+        rfs_stats.nodes,
+        rfs_stats.splits,
+        rfs_stats.space_closed,
+        1.25,
+        65536,
+        1,
+    );
+
+    let jsonl = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    let lines: Vec<&str> = jsonl.lines().collect();
+    assert!(lines.len() >= 5, "Expected >= 5 JSONL lines, got {}", lines.len());
+    assert!(lines[0].contains("\"type\":\"run_header\""));
+    assert!(lines[0].contains(&format!("\"schema_version\":\"{SCHEMA_VERSION}\"")));
+    assert!(lines[0].contains(&format!("\"accounting_version\":\"{ACCOUNTING_VERSION}\"")));
+    assert!(lines.iter().any(|l| l.contains("\"type\":\"node_enter\"")));
+    assert!(lines.iter().any(|l| l.contains("\"type\":\"pass_end\"")));
+    assert!(lines.iter().any(|l| l.contains("\"type\":\"branch_split\"")));
+    assert!(lines.iter().any(|l| l.contains("\"type\":\"node_exit\"")));
+    assert!(lines.last().unwrap().contains("\"type\":\"run_footer\""));
+    assert!(lines.last().unwrap().contains("\"host_telemetry\":{"));
+
+    let parsed = ParsedTrace::parse_jsonl(&jsonl).expect("ParsedTrace should parse emitted JSONL");
+    assert_eq!(parsed.formula_hash, root_hash);
+    assert_eq!(parsed.split_rule, "up-big");
+    assert_eq!(parsed.ladder_spec.as_deref(), Some("t0,fl1"));
+    assert!(parsed.node_hashes.contains_key("0"));
+    assert!(!parsed.split_cubes.is_empty());
+}
+
+#[test]
+fn test_v33_replay_and_counterfactual_hash_verification() {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    use blackboard_sat::observatory::{
+        formula_fingerprint, FormulaSnap, ObsLevel, Observatory, ParsedTrace,
+    };
+    use blackboard_sat::reduce::LadderSpec;
+    use blackboard_sat::rfs::{replay_to_node, solve_rfs, solve_rfs_obs, RfsConfig, SplitRule};
+
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Build a 16-variable formula with leaf_limit=0 and ladder=none so we get a deep
+    // deterministic branch tree with multiple hops ("0.b0.b0", etc.).
+    let mut seed: u64 = 0xDEAD_BEEF_1357_2468u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let n = 16usize;
+    let m = 72usize;
+    let mut cls = Vec::with_capacity(m);
+    for _ in 0..m {
+        let mut cl = Vec::with_capacity(3);
+        while cl.len() < 3 {
+            let v = 1 + (next_u64() as usize % n) as i32;
+            let l = if (next_u64() & 1) == 0 { v } else { -v };
+            if !cl.iter().any(|&x: &i32| x.abs() == v) {
+                cl.push(l);
+            }
+        }
+        cls.push(cl);
+    }
+    let f = Formula::parse_dimacs(&make_dimacs(n, &cls)).unwrap();
+
+    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let obs = Arc::new(Observatory::from_writer(
+        Box::new(SharedBuf(Arc::clone(&buf))),
+        ObsLevel::Nodes,
+    ));
+    let root_hash = formula_fingerprint(&f);
+    obs.emit_run_header(
+        &root_hash,
+        FormulaSnap::of(&f),
+        Some(7),
+        SplitRule::SpCube4.name(),
+        Some("none"),
+        0,
+        1,
+        Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+    );
+    let cfg = RfsConfig {
+        leaf_limit: 0,
+        trace_depth: None,
+        ladder: Some(LadderSpec::parse("none").unwrap()),
+        split_rule: SplitRule::SpCube4,
+            fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+    };
+    let (_out, rfs_stats, _) = solve_rfs_obs(&f, cfg, Some(&obs));
+    obs.emit_run_footer(
+        "unsat",
+        &rfs_stats.work,
+        rfs_stats.nodes,
+        rfs_stats.splits,
+        rfs_stats.space_closed,
+        0.5,
+        1024,
+        1,
+    );
+
+    let jsonl = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    let trace = ParsedTrace::parse_jsonl(&jsonl).unwrap();
+
+    // Pick the deepest recorded node_path in the trace.
+    let target = trace
+        .node_hashes
+        .keys()
+        .max_by_key(|p| p.matches('.').count())
+        .cloned()
+        .expect("Trace must have at least one node_path");
+    assert!(
+        target.contains('.'),
+        "Expected a non-root node_path for replay test, got '{target}'"
+    );
+
+    let replayed = replay_to_node(&f, &trace, &target).expect("Replay to deep node should succeed");
+    assert_eq!(replayed.node_path, target);
+    assert!(
+        replayed.verified_hops >= 2,
+        "Expected >= 2 verified hash hops (root + target), got {}",
+        replayed.verified_hops
+    );
+    assert_eq!(
+        replayed.formula_hash,
+        trace.node_hashes[&target],
+        "Replayed node formula hash must match trace node_enter hash"
+    );
+
+    // Tampering with the expected hash must be rejected.
+    let mut bad_trace = trace.clone();
+    bad_trace
+        .node_hashes
+        .insert(target.clone(), "00000000000000000000000000000000".to_string());
+    assert!(
+        replay_to_node(&f, &bad_trace, &target).is_err(),
+        "Replay must fail when a node formula_hash does not match"
+    );
+
+    // Counterfactual solve from the replayed node using a different split rule.
+    let cf_cfg = RfsConfig {
+        leaf_limit: 6,
+        trace_depth: None,
+        ladder: Some(LadderSpec::parse("t0").unwrap()),
+        split_rule: SplitRule::VanillaMs,
+            fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+    };
+    let (cf_out, cf_stats, _) = solve_rfs(&replayed.formula, cf_cfg);
+    if let SolveOutcome::Sat(model) = cf_out {
+        assert!(
+            replayed.formula.verify_model(&model),
+            "Counterfactual SAT model must satisfy replayed subformula"
+        );
+    }
+    assert!(cf_stats.nodes >= 1);
+}
+
+#[test]
+fn test_v33_parallel_node_path_alignment() {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    use blackboard_sat::observatory::{
+        formula_fingerprint, FormulaSnap, ObsLevel, Observatory, ParsedTrace,
+    };
+    use blackboard_sat::reduce::LadderSpec;
+    use blackboard_sat::rfs::{solve_rfs_parallel_obs, RfsConfig, SplitRule};
+
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut seed: u64 = 0x1122_3344_5566_7788u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let n = 16usize;
+    let m = 78usize;
+    let mut cls = Vec::with_capacity(m);
+    for _ in 0..m {
+        let mut cl = Vec::with_capacity(3);
+        while cl.len() < 3 {
+            let v = 1 + (next_u64() as usize % n) as i32;
+            let l = if (next_u64() & 1) == 0 { v } else { -v };
+            if !cl.iter().any(|&x: &i32| x.abs() == v) {
+                cl.push(l);
+            }
+        }
+        cls.push(cl);
+    }
+    let f = Formula::parse_dimacs(&make_dimacs(n, &cls)).unwrap();
+
+    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let obs = Arc::new(Observatory::from_writer(
+        Box::new(SharedBuf(Arc::clone(&buf))),
+        ObsLevel::Nodes,
+    ));
+    let root_hash = formula_fingerprint(&f);
+    obs.emit_run_header(
+        &root_hash,
+        FormulaSnap::of(&f),
+        None,
+        SplitRule::SpTau4.name(),
+        Some("none"),
+        0,
+        2,
+        Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+    );
+    let cfg = RfsConfig {
+        leaf_limit: 0,
+        trace_depth: None,
+        ladder: Some(LadderSpec::parse("none").unwrap()),
+        split_rule: SplitRule::SpTau4,
+            fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+    };
+    let (_out, rfs_stats, _) = solve_rfs_parallel_obs(&f, cfg, 2, Some(&obs));
+    obs.emit_run_footer(
+        "unsat",
+        &rfs_stats.work,
+        rfs_stats.nodes,
+        rfs_stats.splits,
+        rfs_stats.space_closed,
+        2.0,
+        32768,
+        rfs_stats.peak_os_threads,
+    );
+
+    let jsonl = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    let trace = ParsedTrace::parse_jsonl(&jsonl).expect("Parallel JSONL trace must parse cleanly");
+    assert_eq!(trace.formula_hash, root_hash);
+    assert!(trace.node_hashes.contains_key("0"));
+    assert!(
+        trace.node_hashes.keys().any(|k| k.starts_with("0.b")),
+        "Expected parallel worker child node_paths starting with 0.b"
+    );
+    assert!(!rfs_stats.work.is_zero(), "Parallel RFS must merge worker Work");
+}
+
+#[test]
+fn test_v34_fss_fl_gate_boundary_and_small_formula_passthrough() {
+    use blackboard_sat::lit::Formula;
+    use blackboard_sat::reduce::{fl_passes_fss_gate, DEFAULT_FL_FSS_REACH};
+
+    // 1. Small formula (n = 80 <= 88): 0.85 * 80 = 68 <= 75, so gate ALWAYS passes even at m_2 = 0.
+    let mut dimacs_small = format!("p cnf 80 78\n");
+    for i in 1..=78 {
+        dimacs_small.push_str(&format!("{i} {} {} 0\n", i + 1, i + 2));
+    }
+    let f_small = Formula::parse_dimacs(&dimacs_small).unwrap();
+    assert!(
+        fl_passes_fss_gate(&f_small, Some(DEFAULT_FL_FSS_REACH)),
+        "Small formulas (n <= 88) must always pass the FSS gate even with 0 binary clauses"
+    );
+
+    // 2. Large formula (n = 200): threshold is 0.85 * 200 - 75 = 95 binary clauses.
+    let mut body_200 = String::new();
+    for i in 1..=198 {
+        body_200.push_str(&format!("{i} {} {} 0\n", i + 1, i + 2));
+    }
+    for i in 1..=94 {
+        body_200.push_str(&format!("{i} -{} 0\n", i + 1));
+    }
+    let f_below = Formula::parse_dimacs(&format!("p cnf 200 {}\n{}", 198 + 94, body_200)).unwrap();
+    assert!(
+        !fl_passes_fss_gate(&f_below, Some(DEFAULT_FL_FSS_REACH)),
+        "At n=200, m2=94 (< 95) must be gated out by FSS reach=75"
+    );
+    assert!(
+        fl_passes_fss_gate(&f_below, None),
+        "Disabling the gate (None) must always allow fl"
+    );
+
+    // Add 95th binary clause -> exact boundary passes.
+    body_200.push_str("95 -96 0\n");
+    let f_at = Formula::parse_dimacs(&format!("p cnf 200 {}\n{}", 198 + 95, body_200)).unwrap();
+    assert!(
+        fl_passes_fss_gate(&f_at, Some(DEFAULT_FL_FSS_REACH)),
+        "At n=200, m2=95 (0.85*200 - 95 == 75) must pass the FSS gate"
+    );
+}
+
+#[test]
+fn test_v34_fss_gate_soundness_and_observatory_replay() {
+    use blackboard_sat::lit::Formula;
+    use blackboard_sat::observatory::{
+        formula_fingerprint, FormulaSnap, ObsLevel, Observatory, ParsedTrace,
+    };
+    use blackboard_sat::reduce::{ReduceConfig, DEFAULT_FL_FSS_REACH};
+    use blackboard_sat::rfs::{replay_to_node, solve_rfs_parallel_obs, RfsConfig, SplitRule};
+    use blackboard_sat::scheduler::SolveOutcome;
+    use std::sync::{Arc, Mutex};
+
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Build a deterministic 120-var random 3-SAT formula at m=512 (alpha ~= 4.27, m_2 = 0 at root).
+    // At n=120, 0.85*120 - 75 = 27 > 0, so the FSS gate actively skips root fl in flat water.
+    let mut rng: u64 = 0x5EED_0034_CAFE_BABEu64;
+    let mut next_u64 = || -> u64 {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        rng
+    };
+    let n = 120usize;
+    let mut dimacs = format!("p cnf {n} 512\n");
+    for _ in 0..512 {
+        let mut vars = [0usize; 3];
+        for j in 0..3 {
+            loop {
+                let v = (next_u64() as usize % n) + 1;
+                if !vars[..j].contains(&v) {
+                    vars[j] = v;
+                    break;
+                }
+            }
+        }
+        let l0 = if (next_u64() & 1) == 0 { vars[0] as i32 } else { -(vars[0] as i32) };
+        let l1 = if (next_u64() & 1) == 0 { vars[1] as i32 } else { -(vars[1] as i32) };
+        let l2 = if (next_u64() & 1) == 0 { vars[2] as i32 } else { -(vars[2] as i32) };
+        dimacs.push_str(&format!("{l0} {l1} {l2} 0\n"));
+    }
+    let f = Formula::parse_dimacs(&dimacs).unwrap();
+
+    // Verify ReduceConfig::full() defaults to Some(75.0)
+    assert_eq!(ReduceConfig::full().fl_fss_reach, Some(DEFAULT_FL_FSS_REACH));
+
+    // Solve with FSS gate ON (v34 default) + Observatory trace
+    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let obs = Arc::new(Observatory::from_writer(
+        Box::new(SharedBuf(Arc::clone(&buf))),
+        ObsLevel::Nodes,
+    ));
+    let root_hash = formula_fingerprint(&f);
+    obs.emit_run_header(
+        &root_hash,
+        FormulaSnap::of(&f),
+        Some(34),
+        SplitRule::SpCube4.name(),
+        None,
+        14,
+        1,
+        Some(DEFAULT_FL_FSS_REACH),
+    );
+    let cfg_gated = RfsConfig {
+        leaf_limit: 14,
+        trace_depth: None,
+        ladder: None,
+        split_rule: SplitRule::SpCube4,
+        fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+    };
+    let (out_gated, stats_gated, _) = solve_rfs_parallel_obs(&f, cfg_gated, 1, Some(&obs));
+
+    // Solve with FSS gate OFF (v33 baseline)
+    let cfg_ungated = RfsConfig {
+        leaf_limit: 14,
+        trace_depth: None,
+        ladder: None,
+        split_rule: SplitRule::SpCube4,
+        fl_fss_reach: None,
+    };
+    let (out_ungated, _stats_ungated, _) = solve_rfs_parallel_obs(&f, cfg_ungated, 1, None);
+
+    match (&out_gated, &out_ungated) {
+        (SolveOutcome::Sat(m1), SolveOutcome::Sat(m2)) => {
+            assert!(f.verify_model(m1), "Gated SAT model must verify");
+            assert!(f.verify_model(m2), "Ungated SAT model must verify");
+        }
+        (SolveOutcome::Unsat, SolveOutcome::Unsat) => {}
+        _ => panic!("FSS gated and ungated solves disagreed on SAT/UNSAT verdict!"),
+    }
+
+    // Verify Observatory run_header recorded fl_reach=75 and replay verifies a child node
+    obs.emit_run_footer(
+        if matches!(out_gated, SolveOutcome::Sat(_)) {
+            "sat"
+        } else {
+            "unsat"
+        },
+        &stats_gated.work,
+        stats_gated.nodes,
+        stats_gated.splits,
+        stats_gated.space_closed,
+        1.0,
+        65536,
+        stats_gated.peak_os_threads,
+    );
+    let jsonl = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    assert!(jsonl.contains(&format!("\"solver_version\":\"{}\"", blackboard_sat::observatory::SOLVER_VERSION)));
+    assert!(jsonl.contains("\"fl_reach\":75"));
+    let trace = ParsedTrace::parse_jsonl(&jsonl).expect("v34 trace must parse cleanly");
+    assert_eq!(trace.fl_reach, Some(75.0));
+    if let Some(child_path) = trace
+        .node_hashes
+        .keys()
+        .find(|k| k.starts_with("0.b"))
+        .cloned()
+    {
+        let replayed = replay_to_node(&f, &trace, &child_path)
+            .expect("v34 replay_to_node must verify hashes with trace.fl_reach=Some(75.0)");
+        assert!(replayed.verified_hops >= 2);
+    }
+}
+
+#[test]
+fn test_v35_pilot_io_cube_cover_and_parity_cut_soundness() {
+    use blackboard_sat::lit::Formula;
+    use blackboard_sat::pilot::{
+        check_cube_partition_cover, parse_cube_specs, run_pilot_io, CubeCover, PilotConfig,
+    };
+    use blackboard_sat::reduce::DEFAULT_FL_FSS_REACH;
+    use blackboard_sat::rfs::{solve_rfs_parallel_obs, substitute_equiv, RfsConfig};
+    use blackboard_sat::scheduler::SolveOutcome;
+    use std::io::Cursor;
+
+    // 1. Exact vs imperfect manual cube-partition cover verification
+    let exact_3way = parse_cube_specs("1 | -1 2 | -1 -2").unwrap();
+    assert_eq!(check_cube_partition_cover(&exact_3way), CubeCover::Exact);
+
+    let exact_4way = parse_cube_specs("1 2 | 1 -2 | -1 2 | -1 -2").unwrap();
+    assert_eq!(check_cube_partition_cover(&exact_4way), CubeCover::Exact);
+
+    let missing_one = parse_cube_specs("1 2 | 1 -2 | -1 2").unwrap();
+    assert_eq!(
+        check_cube_partition_cover(&missing_one),
+        CubeCover::Imperfect { missing: 1, overlap: 0, total: 4 }
+    );
+
+    let overlapping = parse_cube_specs("1 | 2 | -1 -2").unwrap();
+    assert_eq!(
+        check_cube_partition_cover(&overlapping),
+        CubeCover::Imperfect { missing: 0, overlap: 1, total: 4 }
+    );
+
+    // 2. Equivalence/parity cut soundness: F is SAT iff F[v2:=+v1] or F[v2:=-v1] is SAT
+    let dimacs = "p cnf 5 7\n1 2 3 0\n-1 -2 4 0\n2 -3 5 0\n-2 3 -5 0\n1 -4 5 0\n-1 4 -5 0\n3 4 5 0\n";
+    let f = Formula::parse_dimacs(dimacs).unwrap();
+    let cfg = RfsConfig::default();
+    let orig_sat = matches!(solve_rfs_parallel_obs(&f, cfg, 1, None).0, SolveOutcome::Sat(_));
+    let eq_sat = substitute_equiv(&f, 1, 2, false)
+        .is_some_and(|fe| matches!(solve_rfs_parallel_obs(&fe, cfg, 1, None).0, SolveOutcome::Sat(_)));
+    let neq_sat = substitute_equiv(&f, 1, 2, true)
+        .is_some_and(|fn_| matches!(solve_rfs_parallel_obs(&fn_, cfg, 1, None).0, SolveOutcome::Sat(_)));
+    assert_eq!(orig_sat, eq_sat || neq_sat);
+
+    // 3. End-to-end scripted pilot IO session (cands, probe, eval-branch, eval-eq, branch, undo, quit)
+    let script = "status\ncands 3\nprobe 1\neval-branch 1 | -1 2 | -1 -2\neval-eq 1 2\nbranch 1 | -1\nundo\nquit\n";
+    let mut out_buf = Vec::<u8>::new();
+    run_pilot_io(
+        f,
+        PilotConfig {
+            leaf_limit: 12,
+            fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            json_mode: false,
+            eval_all_branches: false,
+            start_label: "test_root".to_string(),
+        },
+        Cursor::new(script.as_bytes()),
+        &mut out_buf,
+    );
+    let transcript = String::from_utf8(out_buf).unwrap();
+    assert!(transcript.contains("[step 0 | test_root"));
+    assert!(transcript.contains("Built-in splitter proposals:"));
+    assert!(transcript.contains("eval-branch [cover=EXACT] -> SAT"));
+    assert!(transcript.contains("eval-eq"));
+    assert!(transcript.contains("branch cover=EXACT"));
+}
+
+#[test]
+fn test_v35_substitute_equiv_units_and_pilot_bounds_safety() {
+    use blackboard_sat::lit::Formula;
+    use blackboard_sat::pilot::{run_pilot_io, PilotConfig};
+    use blackboard_sat::reduce::DEFAULT_FL_FSS_REACH;
+    use blackboard_sat::rfs::{solve_rfs_parallel_obs, substitute_equiv, RfsConfig};
+    use blackboard_sat::scheduler::SolveOutcome;
+    use std::io::Cursor;
+
+    // 1. UNSAT formula whose contradiction depends on a unit clause in `formula.unit_lits`.
+    let unsat_with_unit = "p cnf 4 5\n1 0\n-1 2 0\n-2 3 0\n-3 4 0\n-4 -1 0\n";
+    let f_unsat = Formula::parse_dimacs(unsat_with_unit).unwrap();
+    assert_eq!(f_unsat.unit_lits.len(), 1);
+    let cfg = RfsConfig::default();
+
+    for (v1, v2) in [(1, 2), (2, 1), (1, 4), (2, 3)] {
+        let eq_sat = substitute_equiv(&f_unsat, v1, v2, false)
+            .is_some_and(|fe| matches!(solve_rfs_parallel_obs(&fe, cfg, 1, None).0, SolveOutcome::Sat(_)));
+        let neq_sat = substitute_equiv(&f_unsat, v1, v2, true)
+            .is_some_and(|fn_| matches!(solve_rfs_parallel_obs(&fn_, cfg, 1, None).0, SolveOutcome::Sat(_)));
+        assert!(
+            !eq_sat && !neq_sat,
+            "substitute_equiv({v1}, {v2}) must preserve UNSAT when formula has unit_lits"
+        );
+    }
+
+    // 2. Direct unit contradiction, unsat_on_load, and self-inequality (v1 == v2, negated=true).
+    let f_two_units = Formula::parse_dimacs("p cnf 2 2\n1 0\n-2 0\n").unwrap();
+    assert!(substitute_equiv(&f_two_units, 1, 2, false).is_none());
+    assert!(substitute_equiv(&f_two_units, 1, 2, true).is_some());
+
+    let f_empty_cl = Formula::parse_dimacs("p cnf 2 1\n0\n").unwrap();
+    assert!(f_empty_cl.unsat_on_load);
+    assert!(substitute_equiv(&f_empty_cl, 1, 2, false).is_none());
+    assert!(substitute_equiv(&f_empty_cl, 1, 2, true).is_none());
+
+    assert!(substitute_equiv(&f_unsat, 1, 1, true).is_none());
+    assert!(substitute_equiv(&f_unsat, 1, 1, false).is_some());
+
+    // 3. Pilot out-of-range variable commands must print clean errors instead of panicking,
+    //    and `eval-eq 1 2` on `f_unsat` must report UNSAT.
+    let script = "\
+eval-eq 1 2\n\
+probe 999\n\
+eval-var 0\n\
+eval-var 999\n\
+branch 999 | -999\n\
+eval-branch 999 | -999\n\
+eqsplit 1 999\n\
+eval-eq 1 1\n\
+quit\n";
+    let mut out_buf = Vec::<u8>::new();
+    run_pilot_io(
+        f_unsat.clone(),
+        PilotConfig {
+            leaf_limit: 12,
+            fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            json_mode: true,
+            eval_all_branches: false,
+            start_label: "lbl\"with\\quote".to_string(),
+        },
+        Cursor::new(script.as_bytes()),
+        &mut out_buf,
+    );
+    let transcript = String::from_utf8(out_buf).unwrap();
+    assert!(
+        transcript.contains("\"label\":\"lbl\\\"with\\\\quote\""),
+        "JSON status label must be escaped: {transcript}"
+    );
+    assert!(
+        transcript.contains("\"m\":5,\"m2\":4,\"m3\":0"),
+        "m3 must exclude unit_lits (expected m=5, m2=4, m3=0): {transcript}"
+    );
+    assert!(
+        transcript.contains("\"event\":\"eval_eq\",\"v1\":1,\"v2\":2,\"verdict\":\"UNSAT\""),
+        "eval-eq on UNSAT formula with unit_lits must report UNSAT in JSON mode: {transcript}"
+    );
+    assert!(transcript.contains("Literal 999 out of range 1..=4"));
+    assert!(transcript.contains("Variable 0 out of range 1..=4"));
+    assert!(transcript.contains("Variable 999 out of range 1..=4"));
+    assert!(transcript.contains("Variables (1, 999) out of range 1..=4"));
+    assert!(transcript.contains("eval-eq requires two distinct variables"));
+}
+
+#[test]
+fn test_v35_pilot_xor3_clause_cut_sweep_and_json_mode() {
+    use blackboard_sat::lit::{lit_from_dimacs, lit_neg, Formula};
+    use blackboard_sat::pilot::{run_pilot_io, PilotConfig};
+    use blackboard_sat::reduce::DEFAULT_FL_FSS_REACH;
+    use blackboard_sat::rfs::{
+        add_clause_to_formula, add_xor3_parity, restrict_formula_lits, solve_rfs_parallel_obs,
+        RfsConfig,
+    };
+    use blackboard_sat::scheduler::SolveOutcome;
+    use std::io::Cursor;
+
+    let cfg = RfsConfig::default();
+    let is_sat = |f: &Formula| -> bool {
+        matches!(
+            solve_rfs_parallel_obs(f, cfg, 1, None).0,
+            SolveOutcome::Sat(_)
+        )
+    };
+
+    // 1. Differential soundness of 3-var XOR parity partition and semantic clause cut
+    //    over 20 deterministic random 3-SAT instances (both SAT and UNSAT).
+    let mut seed: u64 = 0x35_00_C0DE_BEEF_1234u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut saw_sat = false;
+    let mut saw_unsat = false;
+    for trial in 0..20 {
+        let n = 8usize;
+        let m = if trial % 2 == 0 { 28 } else { 42 };
+        let mut cls = Vec::with_capacity(m);
+        for _ in 0..m {
+            let mut cl = Vec::with_capacity(3);
+            while cl.len() < 3 {
+                let v = 1 + (next_u64() as usize % n) as i32;
+                let l = if (next_u64() & 1) == 0 { v } else { -v };
+                if !cl.iter().any(|&x: &i32| x.abs() == v) {
+                    cl.push(l);
+                }
+            }
+            cls.push(cl);
+        }
+        let f = Formula::parse_dimacs(&make_dimacs(n, &cls)).unwrap();
+        let orig = is_sat(&f);
+        if orig {
+            saw_sat = true;
+        } else {
+            saw_unsat = true;
+        }
+
+        // Exact 3-var XOR parity partition: F is SAT iff (F /\ xor3==0) or (F /\ xor3==1) is SAT.
+        let even_sat = add_xor3_parity(&f, 1, 2, 3, false).is_some_and(|fe| is_sat(&fe));
+        let odd_sat = add_xor3_parity(&f, 1, 2, 3, true).is_some_and(|fo| is_sat(&fo));
+        assert_eq!(
+            orig,
+            even_sat || odd_sat,
+            "add_xor3_parity violated soundness on trial {trial}"
+        );
+
+        // Exact semantic clause cut: F is SAT iff (F /\ (1 v -2 v 4)) or F[-1, 2, -4] is SAT.
+        let cut_lits = [lit_from_dimacs(1), lit_from_dimacs(-2), lit_from_dimacs(4)];
+        let neg_cube: Vec<_> = cut_lits.iter().map(|&l| lit_neg(l)).collect();
+        let c_pos_sat = add_clause_to_formula(&f, &cut_lits).is_some_and(|fp| is_sat(&fp));
+        let c_neg_sat = restrict_formula_lits(&f, &neg_cube).is_some_and(|fn_| is_sat(&fn_));
+        assert_eq!(
+            orig,
+            c_pos_sat || c_neg_sat,
+            "clausesplit violated soundness on trial {trial}"
+        );
+    }
+    assert!(saw_sat && saw_unsat, "Expected both SAT and UNSAT random trials");
+
+    // 2. Unit contradiction & tautology edge cases on add_clause_to_formula
+    let f_unit = Formula::parse_dimacs("p cnf 3 1\n1 0\n").unwrap();
+    assert!(add_clause_to_formula(&f_unit, &[lit_from_dimacs(-1)]).is_none());
+    let f_taut = add_clause_to_formula(&f_unit, &[lit_from_dimacs(2), lit_from_dimacs(-2)]).unwrap();
+    assert_eq!(f_taut.num_clauses(), f_unit.num_clauses());
+
+    // 3. End-to-end strict NDJSON session exercising every new operator + sweep
+    let dimacs = "p cnf 6 10\n1 2 3 0\n-1 -2 4 0\n2 -3 5 0\n-2 3 -5 0\n1 -4 6 0\n-1 4 -6 0\n3 4 5 0\n-3 -4 6 0\n-5 6 1 0\n2 4 -6 0\n";
+    let f = Formula::parse_dimacs(dimacs).unwrap();
+    let script = "\
+status\n\
+cands 2\n\
+inspect 1\n\
+probe 1\n\
+eval-split up-big\n\
+eval-var 1\n\
+eval-eq 1 2\n\
+eval-xor3 1 2 3\n\
+eval-clause 1 -2\n\
+eval-branch 1 | -1 2 | -1 -2\n\
+xorsplit 1 2 3\n\
+next\n\
+undo\n\
+undo\n\
+clausesplit 1 -2\n\
+next\n\
+undo\n\
+undo\n\
+sweep 2\n\
+autopilot\n\
+xorsplit 1 1 2\n\
+eval-clause 99\n\
+quit\n";
+    let mut out_buf = Vec::<u8>::new();
+    run_pilot_io(
+        f,
+        PilotConfig {
+            leaf_limit: 12,
+            fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            json_mode: true,
+            eval_all_branches: false,
+            start_label: "ndjson_root".to_string(),
+        },
+        Cursor::new(script.as_bytes()),
+        &mut out_buf,
+    );
+    let transcript = String::from_utf8(out_buf).unwrap();
+    let lines: Vec<&str> = transcript.lines().collect();
+    assert!(lines.len() >= 18, "Expected >= 18 NDJSON lines, got {}", lines.len());
+    for (idx, line) in lines.iter().enumerate() {
+        assert!(
+            line.starts_with('{') && line.ends_with('}') && line.contains("\"event\":"),
+            "Line {idx} in --json mode is not a valid NDJSON event object: {line}"
+        );
+    }
+    for expected_event in [
+        "\"event\":\"status\"",
+        "\"event\":\"cands\"",
+        "\"event\":\"inspect\"",
+        "\"event\":\"probe\"",
+        "\"event\":\"eval_split\"",
+        "\"event\":\"eval_var\"",
+        "\"event\":\"eval_eq\"",
+        "\"event\":\"eval_xor3\"",
+        "\"event\":\"eval_clause\"",
+        "\"event\":\"eval_branch\"",
+        "\"event\":\"sweep\"",
+        "\"event\":\"autopilot\"",
+        "\"event\":\"error\"",
+    ] {
+        assert!(
+            transcript.contains(expected_event),
+            "Missing {expected_event} in --json transcript"
+        );
+    }
+}
+
+
+
+#[test]
+fn test_pilot_er_and_resolve_soundness() {
+    use blackboard_sat::lit::{lit_neg, lit_pos};
+    use blackboard_sat::rfs::{define_and, define_or, define_xor2, resolve_var, solve_rfs, RfsConfig};
+    use blackboard_sat::scheduler::SolveOutcome;
+
+    let cfg = RfsConfig::default();
+
+    // 1. SAT formula with partial XOR3 + shared literal pairs
+    let sat_cnf = "\
+p cnf 5 6
+1 2 3 0
+-1 -2 3 0
+1 -2 -3 0
+1 2 4 0
+-4 5 0
+-3 -5 0
+";
+    let f_sat = Formula::parse_dimacs(sat_cnf).unwrap();
+    assert!(matches!(solve_rfs(&f_sat, cfg).0, SolveOutcome::Sat(_)));
+
+    // define_or: z <-> (1 \/ 2) rewrites (1 2 3) and (1 2 4)
+    let (f_or, z_or, rew_or) = define_or(&f_sat, lit_pos(1), lit_pos(2)).unwrap();
+    assert_eq!(z_or, 6);
+    assert_eq!(rew_or, 2);
+    assert!(matches!(solve_rfs(&f_or, cfg).0, SolveOutcome::Sat(_)));
+
+    // define_and: z <-> (-1 /\ -2) -> ~z <-> (1 \/ 2), rewrites (1 2 3) and (1 2 4)
+    let (f_and, z_and, rew_and) = define_and(&f_sat, lit_neg(lit_pos(1)), lit_neg(lit_pos(2))).unwrap();
+    assert_eq!(z_and, 6);
+    assert_eq!(rew_and, 2);
+    assert!(matches!(solve_rfs(&f_and, cfg).0, SolveOutcome::Sat(_)));
+
+    // define_xor2: z <-> (1 ^ 2) compresses (1 2 3) & (-1 -2 3) into (z 3)
+    let (f_xor, z_xor, comp_xor) = define_xor2(&f_sat, 1, 2).unwrap();
+    assert_eq!(z_xor, 6);
+    assert_eq!(comp_xor, 1);
+    assert!(matches!(solve_rfs(&f_xor, cfg).0, SolveOutcome::Sat(_)));
+
+    // resolve_var: eliminate var 3
+    let (f_res, rem, add) = resolve_var(&f_sat, 3, 256).unwrap().unwrap();
+    assert!(rem >= 3 && add >= 1);
+    assert!(matches!(solve_rfs(&f_res, cfg).0, SolveOutcome::Sat(_)));
+
+    // 2. UNSAT formula (4-clause XOR3 parity contradiction + extra clause)
+    let unsat_cnf = "\
+p cnf 3 8
+1 2 3 0
+1 -2 -3 0
+-1 2 -3 0
+-1 -2 3 0
+-1 -2 -3 0
+-1 2 3 0
+1 -2 3 0
+1 2 -3 0
+";
+    let f_unsat = Formula::parse_dimacs(unsat_cnf).unwrap();
+    assert!(matches!(solve_rfs(&f_unsat, cfg).0, SolveOutcome::Unsat));
+    let (u_or, _, _) = define_or(&f_unsat, lit_pos(1), lit_pos(2)).unwrap();
+    assert!(matches!(solve_rfs(&u_or, cfg).0, SolveOutcome::Unsat));
+    let (u_and, _, _) = define_and(&f_unsat, lit_pos(1), lit_pos(2)).unwrap();
+    assert!(matches!(solve_rfs(&u_and, cfg).0, SolveOutcome::Unsat));
+    if let Some((u_xor, _, _)) = define_xor2(&f_unsat, 1, 2) {
+        assert!(matches!(solve_rfs(&u_xor, cfg).0, SolveOutcome::Unsat));
+    }
+    if let Ok(Some((u_res, _, _))) = resolve_var(&f_unsat, 3, 256) {
+        assert!(matches!(solve_rfs(&u_res, cfg).0, SolveOutcome::Unsat));
+    }
+}
+
+#[test]
+fn test_pilot_discovery_er_and_sweep_ops_ndjson() {
+    use blackboard_sat::pilot::{run_pilot_io, PilotConfig};
+    use blackboard_sat::reduce::DEFAULT_FL_FSS_REACH;
+    use std::io::Cursor;
+
+    let cnf = "\
+p cnf 6 10
+1 2 3 0
+-1 -2 3 0
+1 -2 -3 0
+-1 4 0
+-2 4 0
+-4 5 0
+-5 6 0
+1 2 6 0
+-3 5 6 0
+-1 -6 0
+";
+    let f = Formula::parse_dimacs(cnf).unwrap();
+    let script = "\
+pairs 4\n\
+motifs 4\n\
+wave 4\n\
+inspect 1\n\
+eval-all on\n\
+eval-pass fl\n\
+eval-def-or 1 2\n\
+eval-def-and 1 2\n\
+eval-def-xor 1 2\n\
+eval-resolve 3\n\
+def-or 1 2\n\
+undo\n\
+def-xor 1 2\n\
+undo\n\
+resolve 3\n\
+undo\n\
+sweep-ops 2\n\
+quit\n";
+    let mut out_buf = Vec::<u8>::new();
+    run_pilot_io(
+        f,
+        PilotConfig {
+            leaf_limit: 12,
+            fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            json_mode: true,
+            eval_all_branches: false,
+            start_label: "disc_root".to_string(),
+        },
+        Cursor::new(script.as_bytes()),
+        &mut out_buf,
+    );
+    let transcript = String::from_utf8(out_buf).unwrap();
+    for (idx, line) in transcript.lines().enumerate() {
+        assert!(
+            line.starts_with('{') && line.ends_with('}') && line.contains("\"event\":"),
+            "Line {idx} is not valid NDJSON: {line}"
+        );
+    }
+    for expected in [
+        "\"event\":\"pairs\"",
+        "\"event\":\"motifs\"",
+        "\"event\":\"wave\"",
+        "\"event\":\"inspect\"",
+        "\"event\":\"eval_all\"",
+        "\"event\":\"eval_pass\"",
+        "\"event\":\"eval_def_or\"",
+        "\"event\":\"eval_def_and\"",
+        "\"event\":\"eval_def_xor\"",
+        "\"event\":\"eval_resolve\"",
+        "\"event\":\"def_or\"",
+        "\"event\":\"def_xor\"",
+        "\"event\":\"resolve\"",
+        "\"event\":\"sweep_ops\"",
+    ] {
+        assert!(
+            transcript.contains(expected),
+            "Missing {expected} in NDJSON transcript:\n{transcript}"
+        );
+    }
+}
+
+#[test]
+fn test_xor_cache_ticks_determinism() {
+    use blackboard_sat::rfs::{solve_rfs_parallel_obs, RfsConfig};
+
+    let cnf = "\
+p cnf 6 12
+1 2 3 0
+1 -2 -3 0
+-1 2 -3 0
+-1 -2 3 0
+-3 4 5 0
+-3 -4 -5 0
+3 4 -5 0
+3 -4 5 0
+4 5 6 0
+4 -5 -6 0
+-4 5 -6 0
+-4 -5 6 0
+";
+    let f = Formula::parse_dimacs(cnf).unwrap();
+    let cfg = RfsConfig::default();
+    let (_, s1, _) = solve_rfs_parallel_obs(&f, cfg, 1, None);
+    let (_, s2, _) = solve_rfs_parallel_obs(&f, cfg, 1, None);
+    let (_, s3, _) = solve_rfs_parallel_obs(&f, cfg, 1, None);
+    assert_eq!(s1.work.cache_ticks(), s2.work.cache_ticks());
+    assert_eq!(s2.work.cache_ticks(), s3.work.cache_ticks());
+}
+
+#[test]
+fn test_pilot_ready_framing_bookmarks_and_k6_pairs() {
+    use blackboard_sat::pilot::{run_pilot_io, PilotConfig};
+    use blackboard_sat::reduce::DEFAULT_FL_FSS_REACH;
+    use std::io::Cursor;
+
+    // 4-clause-only formula so k=4..6 pairs must fire
+    let cnf = "\
+p cnf 6 4
+1 2 3 4 0
+1 2 5 6 0
+-1 -2 3 5 0
+-3 -4 -5 -6 0
+";
+    let f = Formula::parse_dimacs(cnf).unwrap();
+    let script = "\
+pairs 3\n\
+mark start\n\
+marks\n\
+def-or 1 2\n\
+def-or 3 4\n\
+undo 2\n\
+goto start\n\
+undo all\n\
+badcmd\n\
+quit\n";
+    let mut out_buf = Vec::<u8>::new();
+    run_pilot_io(
+        f,
+        PilotConfig {
+            leaf_limit: 12,
+            fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            json_mode: true,
+            eval_all_branches: false,
+            start_label: "k6_root".to_string(),
+        },
+        Cursor::new(script.as_bytes()),
+        &mut out_buf,
+    );
+    let transcript = String::from_utf8(out_buf).unwrap();
+    let ready_count = transcript.lines().filter(|l| l.contains("\"event\":\"ready\"")).count();
+    // 1 startup ready + 9 non-quit commands = 10 ready sentinels
+    assert_eq!(ready_count, 10, "Expected 10 ready sentinels, got {ready_count}:\n{transcript}");
+    assert!(transcript.contains("\"v1\":1,\"v2\":2"), "Expected (1,2) in 4-clause pairs:\n{transcript}");
+    assert!(transcript.contains("\"event\":\"mark\",\"name\":\"start\""));
+    assert!(transcript.contains("\"event\":\"marks\",\"names\":[\"start\"]"));
+    assert!(transcript.contains("goto:start(k6_root)"));
+}

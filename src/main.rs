@@ -6,8 +6,10 @@ mod branch;
 mod fl_probe;
 mod gates;
 mod lit;
+mod observatory;
 mod oneway_bin;
 mod parallel;
+mod pilot;
 mod prop;
 mod reduce;
 mod rfs;
@@ -15,6 +17,7 @@ mod scheduler;
 mod subsumption;
 mod trail;
 mod vivify;
+mod work;
 
 use std::env;
 use std::fs;
@@ -25,12 +28,13 @@ use std::time::Instant;
 use crate::alloc::TrackingAlloc;
 use crate::blackboard::GlobalBlackboard;
 use crate::lit::Formula;
+use crate::observatory::{formula_fingerprint, FormulaSnap, ObsLevel, Observatory, ParsedTrace};
 use crate::parallel::solve_parallel_detailed;
 use crate::reduce::{
     format_dimacs_model, parse_solver_model, reduce_with_config, LadderSpec, ReduceConfig,
-    ReduceOutcome, WitnessFile,
+    ReduceOutcome, WitnessFile, DEFAULT_FL_FSS_REACH,
 };
-use crate::rfs::{solve_rfs_parallel, RfsConfig, SplitRule};
+use crate::rfs::{replay_to_node, solve_rfs_parallel_obs, RfsConfig, SplitRule};
 use crate::scheduler::SolveOutcome;
 
 #[global_allocator]
@@ -40,7 +44,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage:\n  blackboard_sat <file.cnf> [--threads N] [--verify] [--model] [--meter] [--stats] [--leaf-limit N] [--ladder <csv|default|none>] [--split <up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D]\n  blackboard_sat <file.cnf> --compile|--compile-fast|--reduce-only [--out <compiled.cnf>] [--witness <file.undo>] [--verify] [--model] [--ladder <spec>]\n  blackboard_sat [orig.cnf] --reconstruct <file.undo> <solver_model.txt> [--verify] [--out <full_model.txt>]"
+            "Usage:\n  blackboard_sat <file.cnf> [--threads N] [--verify] [--model] [--meter] [--stats] [--leaf-limit N] [--fl-reach <R|off>] [--ladder <csv|default|none>] [--split <sp-cube4|sp-tau4|beam2-tau4|up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--observe <trace.jsonl>] [--obs-level <nodes|passes>] [--seed N]\n  blackboard_sat <file.cnf> --compile|--compile-fast|--reduce-only [--out <compiled.cnf>] [--witness <file.undo>] [--verify] [--model] [--ladder <spec>]\n  blackboard_sat [orig.cnf] --reconstruct <file.undo> <solver_model.txt> [--verify] [--out <full_model.txt>]\n  blackboard_sat --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--out <node.cnf>] [--counterfactual] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--fl-reach <R|off>] [--threads N] [--observe <cf.jsonl>] [--obs-level <nodes|passes>] [--verify]\n  blackboard_sat --pilot <file.cnf> [--leaf-limit N] [--fl-reach <R|off>] [--json] [--eval-all]\n  blackboard_sat --pilot --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--leaf-limit N] [--fl-reach <R|off>] [--json] [--eval-all]"
         );
         process::exit(2);
     }
@@ -49,6 +53,15 @@ fn main() {
     let mut out_path: Option<String> = None;
     let mut witness_path: Option<String> = None;
     let mut reconstruct_paths: Option<(String, String)> = None;
+    let mut replay_paths: Option<(String, String)> = None;
+    let mut at_node: String = String::from("0");
+    let mut counterfactual = false;
+    let mut pilot_mode = false;
+    let mut json_mode = false;
+    let mut eval_all_branches = false;
+    let mut observe_path: Option<String> = None;
+    let mut obs_level = ObsLevel::Nodes;
+    let mut seed: Option<u64> = None;
     let mut threads: usize = 1;
     let mut verify = false;
     let mut print_model = false;
@@ -58,8 +71,10 @@ fn main() {
     let mut compile_fast = false;
     let mut use_legacy_scheduler = false;
     let mut leaf_limit: usize = 12;
+    let mut fl_fss_reach: Option<f64> = Some(DEFAULT_FL_FSS_REACH);
     let mut trace_depth: Option<usize> = None;
     let mut ladder: Option<LadderSpec> = None;
+    let mut ladder_raw: Option<String> = None;
     let mut split_rule = SplitRule::default();
 
     let mut i = 1usize;
@@ -93,6 +108,62 @@ fn main() {
                 reconstruct_paths = Some((args[i + 1].clone(), args[i + 2].clone()));
                 i += 2;
             }
+            "--replay" => {
+                if i + 2 >= args.len() {
+                    eprintln!("Usage: --replay <orig.cnf> <trace.jsonl>");
+                    process::exit(2);
+                }
+                replay_paths = Some((args[i + 1].clone(), args[i + 2].clone()));
+                i += 2;
+            }
+            "--at-node" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Missing argument for --at-node");
+                    process::exit(2);
+                }
+                at_node = args[i].clone();
+            }
+            "--counterfactual" => counterfactual = true,
+            "--pilot" => pilot_mode = true,
+            "--json" => json_mode = true,
+            "--eval-all" => eval_all_branches = true,
+            "--observe" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Missing argument for --observe");
+                    process::exit(2);
+                }
+                observe_path = Some(args[i].clone());
+            }
+            "--obs-level" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Missing argument for --obs-level");
+                    process::exit(2);
+                }
+                match ObsLevel::parse(&args[i]) {
+                    Ok(lvl) => obs_level = lvl,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        process::exit(2);
+                    }
+                }
+            }
+            "--seed" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Missing argument for --seed");
+                    process::exit(2);
+                }
+                match args[i].parse::<u64>() {
+                    Ok(s) => seed = Some(s),
+                    Err(e) => {
+                        eprintln!("Invalid --seed '{}': {e}", args[i]);
+                        process::exit(2);
+                    }
+                }
+            }
             "--verify" => verify = true,
             "--model" => print_model = true,
             "--meter" => meter = true,
@@ -111,6 +182,25 @@ fn main() {
                     leaf_limit = args[i].parse().unwrap_or(12);
                 }
             }
+            "--fl-reach" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Missing argument for --fl-reach");
+                    process::exit(2);
+                }
+                let raw = args[i].trim().to_ascii_lowercase();
+                if raw == "off" || raw == "none" || raw == "inf" {
+                    fl_fss_reach = None;
+                } else {
+                    match raw.parse::<f64>() {
+                        Ok(v) if v.is_finite() && v >= 0.0 => fl_fss_reach = Some(v),
+                        _ => {
+                            eprintln!("Invalid --fl-reach value: {} (expected non-negative number or 'off')", args[i]);
+                            process::exit(2);
+                        }
+                    }
+                }
+            }
             "--trace-depth" => {
                 i += 1;
                 if i < args.len() {
@@ -124,7 +214,10 @@ fn main() {
                     process::exit(2);
                 }
                 match LadderSpec::parse(&args[i]) {
-                    Ok(spec) => ladder = Some(spec),
+                    Ok(spec) => {
+                        ladder = Some(spec);
+                        ladder_raw = Some(args[i].clone());
+                    }
                     Err(e) => {
                         eprintln!("Invalid --ladder spec: {e}");
                         process::exit(2);
@@ -152,6 +245,147 @@ fn main() {
             }
         }
         i += 1;
+    }
+
+    // Standalone observatory replay & counterfactual analysis mode.
+    if let Some((orig_cnf_path, trace_path)) = replay_paths {
+        let cnf_text = fs::read_to_string(&orig_cnf_path).unwrap_or_else(|e| {
+            eprintln!("Failed to read {orig_cnf_path}: {e}");
+            process::exit(2);
+        });
+        let orig_formula = Formula::parse_dimacs(&cnf_text).unwrap_or_else(|e| {
+            eprintln!("DIMACS parse error in {orig_cnf_path}: {e}");
+            process::exit(2);
+        });
+        let trace_text = fs::read_to_string(&trace_path).unwrap_or_else(|e| {
+            eprintln!("Failed to read trace {trace_path}: {e}");
+            process::exit(2);
+        });
+        let trace = ParsedTrace::parse_jsonl(&trace_text).unwrap_or_else(|e| {
+            eprintln!("Observatory trace parse error in {trace_path}: {e}");
+            process::exit(2);
+        });
+        let replayed = replay_to_node(&orig_formula, &trace, &at_node).unwrap_or_else(|e| {
+            eprintln!("Replay error for node '{at_node}': {e}");
+            process::exit(1);
+        });
+        let snap = FormulaSnap::of(&replayed.formula);
+        if pilot_mode && json_mode {
+            println!(
+                "{{\"event\":\"replay_ok\",\"node_path\":\"{}\",\"depth\":{},\"verified_hops\":{},\"hash\":\"{}\",\"vars\":{},\"clauses\":{},\"lits\":{},\"bins\":{}}}",
+                replayed.node_path,
+                replayed.depth,
+                replayed.verified_hops,
+                replayed.formula_hash,
+                snap.vars,
+                snap.clauses,
+                snap.lits,
+                snap.bins
+            );
+        } else {
+            println!(
+                "c replay ok node={} depth={} verified_hops={} hash={} vars={} clauses={} lits={} bins={}",
+                replayed.node_path,
+                replayed.depth,
+                replayed.verified_hops,
+                replayed.formula_hash,
+                snap.vars,
+                snap.clauses,
+                snap.lits,
+                snap.bins
+            );
+        }
+        if let Some(op) = out_path {
+            fs::write(&op, replayed.formula.to_dimacs()).unwrap_or_else(|e| {
+                eprintln!("Failed to write replayed node CNF to {op}: {e}");
+                process::exit(2);
+            });
+            println!("c wrote replayed node CNF to {op}");
+        }
+        if pilot_mode {
+            pilot::run_pilot(
+                replayed.formula,
+                pilot::PilotConfig {
+                    leaf_limit,
+                    fl_fss_reach,
+                    json_mode,
+                    eval_all_branches,
+                    start_label: format!("replay:{}", replayed.node_path),
+                },
+            );
+            return;
+        }
+        if counterfactual {
+            alloc::reset_peak();
+            let t0 = Instant::now();
+            let obs: Option<Arc<Observatory>> = match &observe_path {
+                Some(p) => match Observatory::from_file(p, obs_level) {
+                    Ok(o) => {
+                        let arc = Arc::new(o);
+                        arc.emit_run_header(
+                            &replayed.formula_hash,
+                            snap,
+                            seed,
+                            split_rule.name(),
+                            ladder_raw.as_deref(),
+                            leaf_limit,
+                            threads,
+                            fl_fss_reach,
+                        );
+                        Some(arc)
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        process::exit(2);
+                    }
+                },
+                None => None,
+            };
+            let cfg = RfsConfig {
+                leaf_limit,
+                trace_depth,
+                ladder,
+                split_rule,
+                fl_fss_reach,
+            };
+            let (outcome, rfs_stats, _rstats) =
+                solve_rfs_parallel_obs(&replayed.formula, cfg, threads, obs.as_ref());
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let peak_bytes = alloc::peak_bytes();
+            let verdict = match &outcome {
+                SolveOutcome::Sat(model) => {
+                    if verify && !replayed.formula.verify_model(model) {
+                        eprintln!("FATAL: counterfactual model verification FAILED!");
+                        process::exit(1);
+                    }
+                    "sat"
+                }
+                SolveOutcome::Unsat => "unsat",
+                SolveOutcome::Interrupted => "unknown",
+            };
+            if let Some(o) = &obs {
+                o.emit_run_footer(
+                    verdict,
+                    &rfs_stats.work,
+                    rfs_stats.nodes,
+                    rfs_stats.splits,
+                    rfs_stats.space_closed,
+                    elapsed_ms,
+                    peak_bytes,
+                    rfs_stats.peak_os_threads,
+                );
+            }
+            println!(
+                "c counterfactual node={} split={} verdict={} time={:.2}ms {} {}",
+                replayed.node_path,
+                split_rule.name(),
+                verdict,
+                elapsed_ms,
+                rfs_stats.format_summary(),
+                rfs_stats.work.format_compact()
+            );
+        }
+        return;
     }
 
     // Standalone witness reconstruction mode: lift external solver model back to original variables.
@@ -222,13 +456,28 @@ fn main() {
     alloc::reset_peak();
     let t0 = Instant::now();
 
+    if pilot_mode {
+        pilot::run_pilot(
+            formula,
+            pilot::PilotConfig {
+                leaf_limit,
+                fl_fss_reach,
+                json_mode,
+                eval_all_branches,
+                start_label: "root".to_string(),
+            },
+        );
+        return;
+    }
+
     if reduce_only {
         let bb = Arc::new(GlobalBlackboard::new(formula.num_vars));
         let mut rcfg = if compile_fast {
             ReduceConfig::compiler_algebraic()
         } else {
             ReduceConfig::full()
-        };
+        }
+        .with_fl_fss_reach(fl_fss_reach);
         if let Some(l) = ladder {
             rcfg = rcfg.with_ladder(l);
         }
@@ -285,19 +534,65 @@ fn main() {
             bb_s,
             peak_kb
         );
+        println!("c work {}", rstats.work.format_compact());
         return;
     }
 
     if !use_legacy_scheduler {
+        let obs: Option<Arc<Observatory>> = match &observe_path {
+            Some(p) => match Observatory::from_file(p, obs_level) {
+                Ok(o) => {
+                    let arc = Arc::new(o);
+                    let root_hash = formula_fingerprint(&formula);
+                    let init_snap = FormulaSnap::of(&formula);
+                    arc.emit_run_header(
+                        &root_hash,
+                        init_snap,
+                        seed,
+                        split_rule.name(),
+                        ladder_raw.as_deref(),
+                        leaf_limit,
+                        threads,
+                        fl_fss_reach,
+                    );
+                    Some(arc)
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    process::exit(2);
+                }
+            },
+            None => None,
+        };
         let cfg = RfsConfig {
             leaf_limit,
             trace_depth,
             ladder,
             split_rule,
+            fl_fss_reach,
         };
-        let (outcome, rfs_stats, rstats) = solve_rfs_parallel(&formula, cfg, threads);
+        let (outcome, rfs_stats, rstats) =
+            solve_rfs_parallel_obs(&formula, cfg, threads, obs.as_ref());
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let peak_kb = alloc::peak_bytes() as f64 / 1024.0;
+        let peak_bytes = alloc::peak_bytes();
+        let peak_kb = peak_bytes as f64 / 1024.0;
+        let verdict = match &outcome {
+            SolveOutcome::Sat(_) => "sat",
+            SolveOutcome::Unsat => "unsat",
+            SolveOutcome::Interrupted => "unknown",
+        };
+        if let Some(o) = &obs {
+            o.emit_run_footer(
+                verdict,
+                &rfs_stats.work,
+                rfs_stats.nodes,
+                rfs_stats.splits,
+                rfs_stats.space_closed,
+                elapsed_ms,
+                peak_bytes,
+                rfs_stats.peak_os_threads,
+            );
+        }
         match outcome {
             SolveOutcome::Sat(model) => {
                 if verify && !formula.verify_model(&model) {
@@ -323,6 +618,7 @@ fn main() {
                 formula.input_lits(),
                 threads
             );
+            println!("c work {}", rfs_stats.work.format_compact());
         }
         return;
     }

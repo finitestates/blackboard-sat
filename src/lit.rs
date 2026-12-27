@@ -132,10 +132,21 @@ impl Formula {
         count
     }
 
+    #[inline]
+    pub fn approx_heap_bytes(&self) -> usize {
+        self.lit_slab.capacity() * std::mem::size_of::<Lit>()
+            + self.clause_offs.capacity() * std::mem::size_of::<u32>()
+            + self.unit_lits.capacity() * std::mem::size_of::<Lit>()
+    }
+
     pub fn to_dimacs(&self) -> String {
         let mut out = String::new();
-        let total_clauses = self.unit_lits.len() + self.num_clauses();
+        let empty_clause = usize::from(self.unsat_on_load);
+        let total_clauses = self.unit_lits.len() + self.num_clauses() + empty_clause;
         out.push_str(&format!("p cnf {} {}\n", self.num_vars, total_clauses));
+        if self.unsat_on_load {
+            out.push_str("0\n");
+        }
         for &u in &self.unit_lits {
             out.push_str(&format!("{} 0\n", lit_to_dimacs(u)));
         }

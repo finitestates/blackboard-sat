@@ -23,6 +23,8 @@ use crate::fl_probe::{
     FlProbeScratch,
 };
 use crate::vivify::{vivify_clauses, VivifyScratch};
+use crate::observatory::{FormulaSnap, ObsLevel, Observatory};
+use crate::work::Work;
 
 /// Exact equisatisfiable witness-lifting operations (chronological log, replayed in reverse).
 /// Grounded in `SchaeferCalculus.v` (`equisat_lift_sound`) and Kullmann's BVE/BCE theorems.
@@ -325,22 +327,49 @@ impl WitnessFile {
 /// - Raw whitespace-separated DIMACS signed integers (`1 -2 3 ... 0`)
 pub fn parse_solver_model(text: &str, num_vars: usize) -> Result<Vec<u8>, String> {
     let mut model = vec![0u8; num_vars + 1];
+    let mut seen_sign = vec![0i8; num_vars + 1];
     let mut saw_v_lines = false;
     let mut saw_any_lit = false;
 
+    let mut record_lit = |d: i32| -> Result<(), String> {
+        let v = d.unsigned_abs() as usize;
+        if v == 0 || v > num_vars {
+            return Err(format!(
+                "Literal {d} out of range 1..={num_vars} in solver model"
+            ));
+        }
+        let sign = if d > 0 { 1i8 } else { -1i8 };
+        if seen_sign[v] != 0 && seen_sign[v] != sign {
+            return Err(format!(
+                "Contradictory assignment for variable {v} in solver model"
+            ));
+        }
+        seen_sign[v] = sign;
+        model[v] = if d > 0 { 1 } else { 0 };
+        saw_any_lit = true;
+        Ok(())
+    };
+
+    // First pass: validate all status lines and parse standard DIMACS `v ...` lines.
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('c') {
             continue;
         }
-        if line.starts_with('s') {
-            if line.contains("UNSATISFIABLE") {
-                return Err("Solver output reports UNSATISFIABLE".to_string());
+        if let Some(rest) = line.strip_prefix('s') {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                let status = rest.trim();
+                if status == "SATISFIABLE" {
+                    continue;
+                }
+                if status.is_empty() {
+                    return Err("Malformed empty solver status line 's'".to_string());
+                }
+                return Err(format!("Solver output reports {status}"));
             }
-            continue;
         }
-        if line == "UNSAT" {
-            return Err("Solver output reports UNSAT".to_string());
+        if line == "UNSAT" || line == "UNKNOWN" || line == "INDETERMINATE" {
+            return Err(format!("Solver output reports {line}"));
         }
         if line == "SAT" {
             continue;
@@ -355,11 +384,7 @@ pub fn parse_solver_model(text: &str, num_vars: usize) -> Result<Vec<u8>, String
                     if d == 0 {
                         break;
                     }
-                    let v = d.unsigned_abs() as usize;
-                    if v < model.len() {
-                        model[v] = if d > 0 { 1 } else { 0 };
-                    }
-                    saw_any_lit = true;
+                    record_lit(d)?;
                 }
             }
         }
@@ -368,7 +393,11 @@ pub fn parse_solver_model(text: &str, num_vars: usize) -> Result<Vec<u8>, String
     if !saw_v_lines {
         for raw in text.lines() {
             let line = raw.trim();
-            if line.is_empty() || line.starts_with('c') || line.starts_with('s') || line == "SAT" {
+            if line.is_empty()
+                || line.starts_with('c')
+                || line.starts_with('s')
+                || line == "SAT"
+            {
                 continue;
             }
             for tok in line.split_whitespace() {
@@ -378,11 +407,7 @@ pub fn parse_solver_model(text: &str, num_vars: usize) -> Result<Vec<u8>, String
                 if d == 0 {
                     break;
                 }
-                let v = d.unsigned_abs() as usize;
-                if v < model.len() {
-                    model[v] = if d > 0 { 1 } else { 0 };
-                }
-                saw_any_lit = true;
+                record_lit(d)?;
             }
         }
     }
@@ -427,6 +452,29 @@ pub enum ReduceOutcome {
     Unsat,
 }
 
+/// Explicit reason why `reduce_with_config_scratch` stopped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReduceStopReason {
+    #[default]
+    Fixpoint,
+    LeafBailout,
+    RoundLimit,
+    TerminalSat,
+    TerminalUnsat,
+}
+
+impl ReduceStopReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fixpoint => "fixpoint",
+            Self::LeafBailout => "leaf_bailout",
+            Self::RoundLimit => "round_limit",
+            Self::TerminalSat => "terminal_sat",
+            Self::TerminalUnsat => "terminal_unsat",
+        }
+    }
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct ReduceStats {
     pub init_vars: usize,
@@ -436,6 +484,7 @@ pub struct ReduceStats {
     pub final_clauses: usize,
     pub final_lits: usize,
     pub rounds: usize,
+    pub stop_reason: ReduceStopReason,
     pub solved_by: Option<&'static str>,
 
     // Tier 0: UP + 2-SAT SCC + Physical Compaction (ELS) + One-Way Binary Implication (BIG)
@@ -488,13 +537,59 @@ pub struct ReduceStats {
     pub t4_horn_runs: usize,
     pub final_has_xor: bool,
     pub final_has_amo: bool,
+    /// Machine-independent computational work vector (`work-v1`).
+    pub work: Work,
 }
 
 impl ReduceStats {
+    /// Accumulates per-pass activity counters from another reduction (e.g., descendant RFS nodes).
+    pub fn merge_counts(&mut self, other: &Self) {
+        self.rounds += other.rounds;
+        self.t0_runs += other.t0_runs;
+        self.units_removed += other.units_removed;
+        self.equivs_substituted += other.equivs_substituted;
+        self.t0_oneway_units += other.t0_oneway_units;
+        self.t0_oneway_subsumed += other.t0_oneway_subsumed;
+        self.t0_oneway_strengthened += other.t0_oneway_strengthened;
+        self.t3_oneway_trd += other.t3_oneway_trd;
+        self.t1_xor_runs += other.t1_xor_runs;
+        self.t1_xor_fires += other.t1_xor_fires;
+        self.t1_amo_runs += other.t1_amo_runs;
+        self.t1_amo_fires += other.t1_amo_fires;
+        self.t1_amk_stabs += other.t1_amk_stabs;
+        self.t2_runs += other.t2_runs;
+        self.t2_eo_xors += other.t2_eo_xors;
+        self.t2_xor3_bins += other.t2_xor3_bins;
+        self.t2_amo_bin_units += other.t2_amo_bin_units;
+        self.t2_amo_bin_equivs += other.t2_amo_bin_equivs;
+        self.t2_amo_xor_units += other.t2_amo_xor_units;
+        self.t2_stab_derived += other.t2_stab_derived;
+        self.t3_ple_vars += other.t3_ple_vars;
+        self.t3_autarky_vars += other.t3_autarky_vars;
+        self.t3_gate_equivs += other.t3_gate_equivs;
+        self.t3_bve_vars += other.t3_bve_vars;
+        self.t3_gate_bve_vars += other.t3_gate_bve_vars;
+        self.t3_bce_clauses += other.t3_bce_clauses;
+        self.t3_fwd_subsumed += other.t3_fwd_subsumed;
+        self.t3_ssr_lits += other.t3_ssr_lits;
+        self.t3_vivify_at += other.t3_vivify_at;
+        self.t3_vivify_lits += other.t3_vivify_lits;
+        self.t3_fl_units += other.t3_fl_units;
+        self.t3_fl_equivs += other.t3_fl_equivs;
+        self.t3_fl_bins += other.t3_fl_bins;
+        self.t3_hbr_subsumed += other.t3_hbr_subsumed;
+        self.t3_probe_units += other.t3_probe_units;
+        self.t3_probe_equivs += other.t3_probe_equivs;
+        self.t3_probe_bins += other.t3_probe_bins;
+        self.t4_horn_runs += other.t4_horn_runs;
+        self.work += other.work;
+    }
+
     pub fn format_summary(&self) -> String {
         format!(
-            "rounds={} vars={}->{} cls={}->{} lits={}->{} solved_by={} t0=(runs:{},u_rem:{},eq_sub:{},ow_u:{},ow_sub:{},ow_str:{},trd:{}) t1=(xor:{}/{},amo:{}/{},amk:{}) t2=(runs:{},eo_xor:{},xor3_bin:{},amo_bin_u:{},amo_bin_eq:{},amo_xor_u:{},stab:{}) t3=(gate_eq:{},ple:{},aut:{},bve:{}(gate:{}),bce:{},sub:{},ssr:{},viv:({}/{}),fl:({}/{}/{}),hbr_sub:{},p_u:{},p_eq:{},p_bin:{})",
+            "rounds={} stop={} vars={}->{} cls={}->{} lits={}->{} solved_by={} t0=(runs:{},u_rem:{},eq_sub:{},ow_u:{},ow_sub:{},ow_str:{},trd:{}) t1=(xor:{}/{},amo:{}/{},amk:{}) t2=(runs:{},eo_xor:{},xor3_bin:{},amo_bin_u:{},amo_bin_eq:{},amo_xor_u:{},stab:{}) t3=(gate_eq:{},ple:{},aut:{},bve:{}(gate:{}),bce:{},sub:{},ssr:{},viv:({}/{}),fl:({}/{}/{}),hbr_sub:{},p_u:{},p_eq:{},p_bin:{}) t4=(horn:{}) ticks={}",
             self.rounds,
+            self.stop_reason.as_str(),
             self.init_vars,
             self.final_vars,
             self.init_clauses,
@@ -538,6 +633,8 @@ impl ReduceStats {
             self.t3_probe_units,
             self.t3_probe_equivs,
             self.t3_probe_bins,
+            self.t4_horn_runs,
+            self.work.cache_ticks(),
         )
     }
 }
@@ -844,6 +941,44 @@ impl LadderSpec {
     }
 }
 
+/// Critical depth-5 binary-clause density (`alpha_2 = m_2 / n_active`) for the bounded
+/// depth 1..6 wavefront failed-literal staircase.
+pub const FL_FSS_CRITICAL_ALPHA2: f64 = 0.85;
+
+/// Default finite-size-scaling (FSS) reach `R` for gating `PassId::Fl` in subcritical flat water:
+/// `fl` runs iff `FL_FSS_CRITICAL_ALPHA2 * n_active - m_2 <= R`
+/// (equivalently `alpha_2 >= 0.85 - R / n_active`).
+pub const DEFAULT_FL_FSS_REACH: f64 = 75.0;
+
+/// Finite-size-scaling (FSS) constant-reach gate for bounded depth 1..6 wavefront `fl`.
+///
+/// Returns `true` iff `reach` is `None` (gate disabled) or the formula's binary-clause
+/// deficit below the depth-5 staircase threshold (`0.85 * n_active - m_2`) is at most
+/// `reach` (default `75.0`). For small formulas where `0.85 * n_active <= reach`
+/// (`n_active <= 88` at `reach = 75.0`), the gate always passes because the entire
+/// formula sits within the reach of depth 1..6 `fl`.
+#[inline]
+pub fn fl_passes_fss_gate(f: &Formula, reach: Option<f64>) -> bool {
+    let Some(r) = reach else {
+        return true;
+    };
+    let n = f.active_vars();
+    if n == 0 {
+        return false;
+    }
+    let min_bins = FL_FSS_CRITICAL_ALPHA2 * (n as f64) - r;
+    if min_bins <= 0.0 {
+        return true;
+    }
+    let mut m2 = 0usize;
+    for cid in 0..f.num_clauses() {
+        if f.clause(cid).len() == 2 {
+            m2 += 1;
+        }
+    }
+    (m2 as f64) >= min_bins
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ReduceConfig {
     pub enable_oneway_bin: bool,
@@ -868,6 +1003,11 @@ pub struct ReduceConfig {
     /// Optional early-exit active-variable threshold checked right after Tier 0 settles
     /// (`0` disables; used by RFS to hand sub-leaf cores directly to `bit_leaf_solve`).
     pub leaf_bailout: usize,
+    /// Optional finite-size-scaling (FSS) reach `R` gating `PassId::Fl` via
+    /// `0.85 * n_active - m_2 <= R` (`None` disables the gate).
+    pub fl_fss_reach: Option<f64>,
+    /// Optional structured pass/stop trace context `(node_depth, profile_name)`.
+    pub trace_context: Option<(usize, &'static str)>,
 }
 
 impl ReduceConfig {
@@ -892,6 +1032,8 @@ impl ReduceConfig {
             max_rounds: 128,
             ladder: LadderSpec::default_ladder(),
             leaf_bailout: 0,
+            fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            trace_context: None,
         }
     }
 
@@ -922,6 +1064,8 @@ impl ReduceConfig {
             max_rounds: 16,
             ladder: LadderSpec::default_ladder(),
             leaf_bailout: 0,
+            fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            trace_context: None,
         }
     }
 
@@ -951,6 +1095,8 @@ impl ReduceConfig {
             max_rounds: 32,
             ladder: LadderSpec::default_ladder(),
             leaf_bailout: 0,
+            fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            trace_context: None,
         }
     }
 
@@ -963,6 +1109,18 @@ impl ReduceConfig {
     #[inline]
     pub fn with_leaf_bailout(mut self, limit: usize) -> Self {
         self.leaf_bailout = limit;
+        self
+    }
+
+    #[inline]
+    pub fn with_fl_fss_reach(mut self, reach: Option<f64>) -> Self {
+        self.fl_fss_reach = reach;
+        self
+    }
+
+    #[inline]
+    pub fn with_trace_context(mut self, depth: usize, profile: &'static str) -> Self {
+        self.trace_context = Some((depth, profile));
         self
     }
 }
@@ -1367,7 +1525,7 @@ fn pass_tier2_cross_algebra(ctx: &mut ReduceCtx<'_>) -> RuleStep {
 }
 
 fn pass_tier3_fl_probe(ctx: &mut ReduceCtx<'_>) -> RuleStep {
-    if !ctx.cfg.enable_fl_probe {
+    if !ctx.cfg.enable_fl_probe || !fl_passes_fss_gate(&ctx.cur, ctx.cfg.fl_fss_reach) {
         return RuleStep::NoChange;
     }
     let ep_before = ctx.bb.epoch();
@@ -1662,11 +1820,102 @@ fn pass_tier4_schaefer_horn(ctx: &mut ReduceCtx<'_>) -> RuleStep {
     }
 }
 
+#[inline]
+fn finalize_reduce_stats(
+    stats: &mut ReduceStats,
+    cur: &Formula,
+    reason: ReduceStopReason,
+    trace_context: Option<(usize, &'static str)>,
+) {
+    stats.stop_reason = reason;
+    stats.final_vars = cur.active_vars();
+    stats.final_clauses = cur.num_clauses() + cur.unit_lits.len();
+    stats.final_lits = cur.input_lits();
+    if let Some((depth, profile)) = trace_context {
+        eprintln!(
+            "[reduce d={depth} prof={profile} stop={} rounds={} vars={}->{} cls={}->{} solved_by={}]",
+            stats.stop_reason.as_str(),
+            stats.rounds,
+            stats.init_vars,
+            stats.final_vars,
+            stats.init_clauses,
+            stats.final_clauses,
+            stats.solved_by.unwrap_or("none"),
+        );
+    }
+}
+
+/// Returns whether `pid` is active under the current `ReduceConfig` and dynamic state.
+/// Disabled passes short-circuit in O(1) before work accounting or `pass_end` emission so
+/// inactive passes never incur spurious fallback clause-scan ticks.
+#[inline]
+fn is_pass_active(pid: PassId, ctx: &mut ReduceCtx<'_>) -> bool {
+    match pid {
+        PassId::T0 | PassId::Ple => true,
+        PassId::OnewayFl => ctx.cfg.enable_oneway_bin || ctx.cfg.enable_fl_probe,
+        PassId::Xor => {
+            if !ctx.cfg.enable_xor {
+                ctx.xor = None;
+                ctx.stats.final_has_xor = false;
+                false
+            } else {
+                true
+            }
+        }
+        PassId::Amo => {
+            if !ctx.cfg.enable_amo {
+                ctx.amo = None;
+                ctx.stats.final_has_amo = false;
+                false
+            } else {
+                true
+            }
+        }
+        PassId::Amk => {
+            ctx.cfg.enable_amk && ctx.cfg.enable_tier2 && ctx.bb.stats_summary().4 < BB_STAB_CAP
+        }
+        PassId::Tier2 => {
+            ctx.cfg.enable_tier2
+                && (ctx.xor.is_some() || ctx.amo.is_some() || ctx.bb.stats_summary().4 > 0)
+        }
+        PassId::OnewayBin => ctx.cfg.enable_oneway_bin,
+        PassId::Ssr => ctx.cfg.enable_ssr,
+        PassId::GateHash => ctx.cfg.enable_gate_hash,
+        PassId::Fl => {
+            ctx.cfg.enable_fl_probe && fl_passes_fss_gate(&ctx.cur, ctx.cfg.fl_fss_reach)
+        }
+        PassId::Fl1 | PassId::Dl => ctx.cfg.enable_fl_probe,
+        PassId::Vivify => ctx.cfg.enable_vivify,
+        PassId::HbrSub => ctx.cfg.enable_hbr_sub,
+        PassId::ProbeHbr => ctx.cfg.enable_probe_hbr,
+        PassId::Autarky => ctx.cfg.enable_autarky,
+        PassId::Bve => ctx.cfg.enable_bve,
+        PassId::Bce => ctx.cfg.enable_bce,
+        PassId::Cpr => ctx.cfg.enable_cpr,
+        PassId::Horn => ctx.cfg.enable_horn,
+    }
+}
+
 pub fn reduce_with_config_scratch(
     original: &Formula,
     bb: &Arc<GlobalBlackboard>,
     cfg: ReduceConfig,
     scratch: &mut ReduceScratch,
+) -> (ReduceOutcome, ReduceStats) {
+    reduce_with_config_scratch_obs(original, bb, cfg, scratch, None, "", 0, "full", Work::default())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_with_config_scratch_obs(
+    original: &Formula,
+    bb: &Arc<GlobalBlackboard>,
+    cfg: ReduceConfig,
+    scratch: &mut ReduceScratch,
+    obs: Option<&Arc<Observatory>>,
+    node_path: &str,
+    node_depth: usize,
+    profile: &'static str,
+    base_cum_work: Work,
 ) -> (ReduceOutcome, ReduceStats) {
     let mut stats = ReduceStats {
         init_vars: original.active_vars(),
@@ -1678,12 +1927,14 @@ pub fn reduce_with_config_scratch(
     if original.unsat_on_load || bb.is_unsat() {
         bb.mark_unsat();
         stats.solved_by = Some("parse_unsat");
+        finalize_reduce_stats(&mut stats, original, ReduceStopReason::TerminalUnsat, cfg.trace_context);
         return (ReduceOutcome::Unsat, stats);
     }
 
     for &u in &original.unit_lits {
         if bb.publish_unit(u) == PublishRes::GlobalUnsat {
             stats.solved_by = Some("init_unit_unsat");
+            finalize_reduce_stats(&mut stats, original, ReduceStopReason::TerminalUnsat, cfg.trace_context);
             return (ReduceOutcome::Unsat, stats);
         }
     }
@@ -1693,6 +1944,7 @@ pub fn reduce_with_config_scratch(
     scratch.eliminated_var[..=original.num_vars].fill(false);
     scratch.fl_probe.clear_cache();
 
+    stats.work.bytes_copied += original.approx_heap_bytes() as u64;
     let mut ctx = ReduceCtx {
         cur: original.clone(),
         orig_vars: original.num_vars,
@@ -1711,6 +1963,7 @@ pub fn reduce_with_config_scratch(
     let passes = ladder.as_slice();
     let num_passes = passes.len();
     let mut pending = [DELTA_ALL; MAX_LADDER_LEN];
+    let mut stop_reason = ReduceStopReason::RoundLimit;
 
     'fixpoint: for _ in 0..cfg.max_rounds {
         ctx.stats.rounds += 1;
@@ -1718,9 +1971,97 @@ pub fn reduce_with_config_scratch(
             let entry = pid.entry();
             if (pending[idx] & entry.triggers) != 0 {
                 pending[idx] = 0;
-                match (entry.run)(&mut ctx) {
+                if !is_pass_active(pid, &mut ctx) {
+                    continue;
+                }
+                let emit_pass = obs.is_some_and(|o| o.level() == ObsLevel::Passes);
+                let before_snap = if emit_pass || cfg.trace_context.is_some() {
+                    Some(FormulaSnap::of(&ctx.cur))
+                } else {
+                    None
+                };
+                let pre_clauses = ctx.cur.num_clauses() as u64;
+                let pre_lits = ctx.cur.input_lits() as u64;
+                let fl_work_before = ctx.scratch.fl_probe.work;
+                let xor_wops_before = ctx.xor.as_ref().map_or(0, |x| x.rref_word_ops);
+                let work_before = ctx.stats.work;
+                let ded_before = (ctx.stats.units_removed
+                    + ctx.stats.equivs_substituted
+                    + ctx.stats.t0_oneway_units
+                    + ctx.stats.t3_fl_units
+                    + ctx.stats.t3_fl_equivs
+                    + ctx.stats.t3_probe_units
+                    + ctx.stats.t3_probe_equivs) as u64;
+
+                let step_res = (entry.run)(&mut ctx);
+
+                // Fold exact fine-grained work from FL probing and XOR RREF, plus batched
+                // clause-scan work for formula-scanning passes without double-counting.
+                let fl_delta = ctx.scratch.fl_probe.work.delta(&fl_work_before);
+                ctx.stats.work += fl_delta;
+                let xor_wops_after = ctx.xor.as_ref().map_or(0, |x| x.rref_word_ops);
+                ctx.stats.work.word_ops += xor_wops_after.saturating_sub(xor_wops_before);
+                if fl_delta.is_zero() {
+                    let post_lits = ctx.cur.input_lits() as u64;
+                    ctx.stats.work.clause_visits += pre_clauses;
+                    ctx.stats.work.literal_reads += pre_lits;
+                    if post_lits != pre_lits || matches!(step_res, RuleStep::Progress(_)) {
+                        ctx.stats.work.literal_writes += post_lits;
+                    }
+                }
+
+                if emit_pass {
+                    let obs_ref = obs.unwrap();
+                    let work_delta = ctx.stats.work.delta(&work_before);
+                    let mut cum_work = base_cum_work;
+                    cum_work += ctx.stats.work;
+                    let after_snap = FormulaSnap::of(&ctx.cur);
+                    let ded_after = (ctx.stats.units_removed
+                        + ctx.stats.equivs_substituted
+                        + ctx.stats.t0_oneway_units
+                        + ctx.stats.t3_fl_units
+                        + ctx.stats.t3_fl_equivs
+                        + ctx.stats.t3_probe_units
+                        + ctx.stats.t3_probe_equivs) as u64;
+                    let (out_str, dmask) = match &step_res {
+                        RuleStep::NoChange => ("no_change", 0u8),
+                        RuleStep::Progress(d) => ("progress", *d),
+                        RuleStep::Sat(_) => ("sat", 0u8),
+                        RuleStep::Unsat => ("unsat", 0u8),
+                    };
+                    obs_ref.emit_pass_end(
+                        node_path,
+                        node_depth,
+                        profile,
+                        ctx.stats.rounds,
+                        pid.name(),
+                        dmask,
+                        out_str,
+                        &work_delta,
+                        &cum_work,
+                        before_snap.unwrap(),
+                        after_snap,
+                        ded_after.saturating_sub(ded_before),
+                    );
+                }
+
+                match step_res {
                     RuleStep::NoChange => {}
                     RuleStep::Progress(delta) => {
+                        if let (Some((depth, prof)), Some(bs)) = (cfg.trace_context, before_snap) {
+                            let v1 = ctx.cur.active_vars();
+                            let c1 = ctx.cur.num_clauses() + ctx.cur.unit_lits.len();
+                            eprintln!(
+                                "[reduce d={depth} prof={prof} r={} pass={} delta={} vars={}->{} cls={}->{}]",
+                                ctx.stats.rounds,
+                                pid.name(),
+                                delta,
+                                bs.vars,
+                                v1,
+                                bs.clauses,
+                                c1
+                            );
+                        }
                         if idx == 0 {
                             // Tier 0 already iterated to its own fixpoint; notify downstream passes
                             // and continue down the ladder without re-entering Tier 0.
@@ -1734,16 +2075,34 @@ pub fn reduce_with_config_scratch(
                             continue 'fixpoint;
                         }
                     }
-                    RuleStep::Sat(m) => return (ReduceOutcome::Sat(m), ctx.stats),
-                    RuleStep::Unsat => return (ReduceOutcome::Unsat, ctx.stats),
+                    RuleStep::Sat(m) => {
+                        finalize_reduce_stats(
+                            &mut ctx.stats,
+                            &ctx.cur,
+                            ReduceStopReason::TerminalSat,
+                            cfg.trace_context,
+                        );
+                        return (ReduceOutcome::Sat(m), ctx.stats);
+                    }
+                    RuleStep::Unsat => {
+                        finalize_reduce_stats(
+                            &mut ctx.stats,
+                            &ctx.cur,
+                            ReduceStopReason::TerminalUnsat,
+                            cfg.trace_context,
+                        );
+                        return (ReduceOutcome::Unsat, ctx.stats);
+                    }
                 }
             }
             // Early handoff to SWAR bit-parallel leaf solver once Tier 0 is clean:
             // never spend heavy DL/TL/Vivify/BVE budgets on sub-leaf cores.
             if idx == 0 && cfg.leaf_bailout > 0 && ctx.cur.active_vars() <= cfg.leaf_bailout {
+                stop_reason = ReduceStopReason::LeafBailout;
                 break 'fixpoint;
             }
         }
+        stop_reason = ReduceStopReason::Fixpoint;
         break;
     }
 
@@ -1751,15 +2110,29 @@ pub fn reduce_with_config_scratch(
     // only if `'fixpoint` exited via `max_rounds` with pending Tier 0 work.
     if (pending[0] & PassId::T0.entry().triggers) != 0 {
         match pass_tier0_up_scc(&mut ctx) {
-            RuleStep::Unsat => return (ReduceOutcome::Unsat, ctx.stats),
-            RuleStep::Sat(m) => return (ReduceOutcome::Sat(m), ctx.stats),
+            RuleStep::Unsat => {
+                finalize_reduce_stats(
+                    &mut ctx.stats,
+                    &ctx.cur,
+                    ReduceStopReason::TerminalUnsat,
+                    cfg.trace_context,
+                );
+                return (ReduceOutcome::Unsat, ctx.stats);
+            }
+            RuleStep::Sat(m) => {
+                finalize_reduce_stats(
+                    &mut ctx.stats,
+                    &ctx.cur,
+                    ReduceStopReason::TerminalSat,
+                    cfg.trace_context,
+                );
+                return (ReduceOutcome::Sat(m), ctx.stats);
+            }
             RuleStep::NoChange | RuleStep::Progress(_) => {}
         }
     }
 
-    ctx.stats.final_vars = ctx.cur.active_vars();
-    ctx.stats.final_clauses = ctx.cur.num_clauses() + ctx.cur.unit_lits.len();
-    ctx.stats.final_lits = ctx.cur.input_lits();
+    finalize_reduce_stats(&mut ctx.stats, &ctx.cur, stop_reason, cfg.trace_context);
     (ReduceOutcome::Reduced(ctx.cur, ctx.undo), ctx.stats)
 }
 
