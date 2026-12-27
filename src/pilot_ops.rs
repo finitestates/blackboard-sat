@@ -973,7 +973,7 @@ pub fn discover_bridges(f: &Formula, k: usize) -> Vec<BridgeCandidate> {
             .cmp(&(a.2 * a.3))
             .then_with(|| (a.0, a.1).cmp(&(b.0, b.1)))
     });
-    raw.truncate(k.max(1) * 4);
+    raw.truncate(128); // Rank a fixed shortlist regardless of output length.
 
     let mut out: Vec<BridgeCandidate> = Vec::with_capacity(raw.len());
     for (l1, l2, c_pos, c_neg) in raw {

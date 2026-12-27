@@ -1,6 +1,12 @@
-# `blackboard_sat` (v37-a)
+# `blackboard_sat` (v37-b)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
+
+## v37-b · Stable rankings and repeatable work counts
+
+- Wave and balanced wave rankings consider up to 32 high-degree variables. BVA and bridge rankings take a fixed shortlist of up to 128 pairs. Asking for a longer list preserves its prefix. Selectors still rerank after each formula change. Short previews can take more time than in v37-a.
+- Pilot rejects inactive variables in assumptions and probes, including inside macros and explanations. An inactive variable occurs in neither a unit nor a remaining clause. Apply related assumptions together before reduction if they must refer to the original frame. An error discards the entire pending macro.
+- Cardinality merge targets and overlapping subsumption candidates now use ordered traversal. Earlier scores can change. This change targets repeated single-thread work counts. Wall time and parallel scheduling can still vary.
 
 ## v37-a · Pilot fixes and collection runs
 

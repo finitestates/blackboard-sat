@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use crate::amk::extract_amk_counters;
@@ -3540,7 +3540,7 @@ fn binary_hyper_subsumption(
         }
     }
 
-    let mut by_rest: HashMap<Vec<Lit>, Vec<(Lit, usize)>> = HashMap::new();
+    let mut by_rest: BTreeMap<Vec<Lit>, Vec<(Lit, usize)>> = BTreeMap::new();
     for cid in 0..num_clauses {
         let cl = f.clause(cid);
         if cl.len() < 3 || cl.len() > 6 {
@@ -3562,6 +3562,7 @@ fn binary_hyper_subsumption(
     let mut new_clauses: Vec<Vec<Lit>> = Vec::new();
     let mut subsumed_cnt = 0usize;
 
+    // Overlapping pairs compete for clauses. Visit remainders in canonical order.
     for (rest, entries) in by_rest {
         if entries.len() < 2 {
             continue;

@@ -493,6 +493,21 @@ fn top_degree_vars(f: &Formula, k: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>
     (vars, deg, bdeg)
 }
 
+fn parse_assumptions(spec: &str, f: &Formula) -> Result<Vec<Lit>, String> {
+    let lits = parse_lits_in_range(spec, f.num_vars)?;
+    let mut active = vec![false; f.num_vars + 1];
+    for &l in f.unit_lits.iter().chain(&f.lit_slab) {
+        active[lit_var(l)] = true;
+    }
+    for &l in &lits {
+        let v = lit_var(l);
+        if !active[v] {
+            return Err(format!("Variable {v} is inactive in this formula. Undo or apply assumptions together before reduction."));
+        }
+    }
+    Ok(lits)
+}
+
 fn parse_lits_in_range(spec: &str, num_vars: usize) -> Result<Vec<Lit>, String> {
     let mut lits = Vec::new();
     for tok in spec.split_whitespace() {
@@ -1396,7 +1411,8 @@ fn discover_motifs(f: &Formula, k: usize) -> (Vec<PartialXor3>, usize, usize) {
 
 fn discover_wave(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric) -> Vec<WaveEntry> {
     let (sn0, _, _, def0, _, _) = formula_metrics(f, reach, metric);
-    let cand_vars = (k * 2).clamp(12, 32);
+    // Keep the candidate pool independent of the requested rank.
+    let cand_vars = 32;
     let (vars, _, _) = top_degree_vars(f, cand_vars);
     let mut entries = Vec::with_capacity(vars.len() * 2);
 
@@ -1465,7 +1481,8 @@ struct WaveVarEntry {
 
 fn discover_wave_vars(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric) -> Vec<WaveVarEntry> {
     let (_, _, _, def0, _, _) = formula_metrics(f, reach, metric);
-    let cand_vars = (k * 2).clamp(12, 32);
+    // Keep the candidate pool independent of the requested rank.
+    let cand_vars = 32;
     let (vars, _, _) = top_degree_vars(f, cand_vars);
     let mut entries = Vec::with_capacity(vars.len());
 
@@ -1639,7 +1656,7 @@ fn discover_bva_previews(
         .filter(|&(_, q)| q >= 2)
         .collect();
     top_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    top_pairs.truncate(k.max(1) * 4);
+    top_pairs.truncate(128); // Fixed shortlist for all preview sizes and selector ranks.
 
     let mut candidate_sets: Vec<Vec<Lit>> = Vec::new();
     let mut seen: BTreeSet<Vec<Lit>> = BTreeSet::new();
@@ -2029,7 +2046,7 @@ fn apply_seq_step(
             Ok(SeqStepOutcome::Next(nf, w, format!("del-clause({cid}:{})", rup.status.as_str())))
         }
         "assume" => {
-            let lits = parse_lits_in_range(rest, cur.num_vars)?;
+            let lits = parse_assumptions(rest, cur)?;
             match restrict_formula_lits(cur, &lits) {
                 None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), format!("assume{}:unsat", format_cube(&lits)))),
                 Some(nf) => {
@@ -3543,7 +3560,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             }
             "probe" => {
                 let f = &stack.last().unwrap().formula;
-                let lits = match parse_lits_in_range(rest, f.num_vars) {
+                let lits = match parse_assumptions(rest, f) {
                     Ok(v) => v,
                     Err(e) => {
                         emit_error(&mut out, cfg.json_mode, "probe", &e);
@@ -5885,7 +5902,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             }
             "assume" => {
                 let f = &stack.last().unwrap().formula;
-                let lits = match parse_lits_in_range(rest, f.num_vars) {
+                let lits = match parse_assumptions(rest, f) {
                     Ok(v) => v,
                     Err(e) => {
                         emit_error(&mut out, cfg.json_mode, "assume", &e);
@@ -5918,7 +5935,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             }
             "eval-assume" => {
                 let f = &stack.last().unwrap().formula;
-                let lits = match parse_lits_in_range(rest, f.num_vars) {
+                let lits = match parse_assumptions(rest, f) {
                     Ok(v) => v,
                     Err(e) => {
                         emit_error(&mut out, cfg.json_mode, "eval-assume", &e);
@@ -7119,7 +7136,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                             Ok(lits) if lits.len() == 2 => (format!("bridge{}", format_cube(&lits)), ExplainMove::Bridge(lits[0], lits[1])),
                             _ => { emit_error(&mut out, cfg.json_mode, "explain", "Usage: explain bridge <l1> <l2>"); break 'cmd; }
                         },
-                        "assume" => match parse_lits_in_range(op_rest, f.num_vars) {
+                        "assume" => match parse_assumptions(op_rest, f) {
                             Ok(lits) => (format!("assume{}", format_cube(&lits)), ExplainMove::Assume(lits)),
                             Err(e) => { emit_error(&mut out, cfg.json_mode, "explain", &e); break 'cmd; }
                         },

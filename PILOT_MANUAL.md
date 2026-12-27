@@ -1,8 +1,14 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-a)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-b)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
 
-### Reading a v37-a score
+## v37-b · Stable rankings and repeatable work counts
+
+- Wave and balanced wave rankings consider up to 32 high-degree variables. BVA and bridge rankings take a fixed shortlist of up to 128 pairs. Asking for a longer list preserves its prefix. Selectors still rerank after each formula change. Short previews can take more time than in v37-a.
+- Pilot rejects inactive variables in assumptions and probes, including inside macros and explanations. An inactive variable occurs in neither a unit nor a remaining clause. Apply related assumptions together before reduction if they must refer to the original frame. An error discards the entire pending macro.
+- Cardinality merge targets and overlapping subsumption candidates now use ordered traversal. Earlier scores can change. This change targets repeated single-thread work counts. Wall time and parallel scheduling can still vary.
+
+### Reading a v37-b score
 
 - `cache_ticks` measures modeled work. Pilot sums the raw counters before rounding. `move_ticks` includes the opening decision or rewrite, and `downstream_ticks` is the remainder. Compare scores within the same accounting version.
 - Every score (`autopilot`, `eval-*`, `sweep`, `sweep-ops`) reports its effective reduction `profile` (and `child_profile` for branching moves), so root (`full`) vs. in-tree (`tree`/`low`) differences are always explicit.
