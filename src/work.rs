@@ -1,4 +1,4 @@
-//! Machine-independent computational accounting (`work-v3`).
+//! Machine-independent computational accounting (`work-v4`).
 //!
 //! Collects modeled work counters locally per worker (zero atomics on the hot path)
 //! so offline analyzers can evaluate multiple abstract-machine cost models (`Uniform`, `CacheTicks`,
@@ -6,7 +6,7 @@
 
 use std::ops::AddAssign;
 
-pub const ACCOUNTING_VERSION: &str = "work-v3";
+pub const ACCOUNTING_VERSION: &str = "work-v4";
 
 /// Built-in abstract-machine cost models over the raw `Work` vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

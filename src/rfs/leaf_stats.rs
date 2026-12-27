@@ -71,9 +71,13 @@ pub fn measured_leaf(f: &Formula) -> (Option<Vec<u8>>, LeafStats) {
     if model.is_none() {
         s.sieved_blocks = s.possible_blocks - s.tested_blocks;
     }
-    // One work unit per partition predicate, packed clause test, mask union or intersection
-    // and set-bit extraction. Setup scans are accounted separately in the kernel.
-    s.work.word_ops += s.partition_checks + s.clause_checks + s.mask_unions + s.intersections
+    // `partition_checks` streams contiguous 8-byte `(u32, u32)` tuples out of L1 and is
+    // billed per 64-byte cache line via `bytes_copied` inside `partition_leaf_vars_greedy`.
+    // `clause_checks` tests packed 24-32B predicate structs (1 word_op per 4 checks);
+    // actual 128-bit `&=` intersections, u128 mask unions, and set-bit extractions bill 1:1.
+    // Early-exited / skipped blocks stop incrementing both counters naturally.
+    s.work.word_ops += (s.clause_checks + 3) / 4
+        + s.mask_unions + s.intersections
         + s.top_visited + s.tested_blocks.saturating_sub(s.tiers[0])
         + u64::from(model.is_some() && s.tested_blocks > 0);
     (model, s)

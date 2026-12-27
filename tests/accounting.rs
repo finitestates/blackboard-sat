@@ -396,3 +396,73 @@ fn pilot_path_siblings_and_ascend() {
     assert!(paths[0].contains("\"len\":3"));
     assert!(paths[1].contains("\"len\":3"));
 }
+
+#[test]
+fn tier0_up_scc_does_not_double_count_clause_scan() {
+    let f = parse("p cnf 4 3\n1 2 0\n2 3 0\n3 4 0\n");
+    let cfg = ReduceConfig::full().with_ladder(LadderSpec::parse("none").unwrap());
+    let (_, stats) = reduce_with_config(&f, &Arc::new(GlobalBlackboard::new(4)), cfg);
+    // Exactly one pass of `unit_and_equiv_reduce` over 3 binary clauses (6 lits)
+    // plus one Tarjan SCC pass — no extra fallback 1x (pre_clauses, pre_lits) scan.
+    assert_eq!(stats.t0_runs, 1);
+    assert_eq!(stats.work.clause_visits, 3);
+    assert_eq!(stats.work.literal_reads, 6);
+    assert_eq!(stats.work.scc_vertices, 8);
+    assert_eq!(stats.work.scc_edges, 6);
+}
+
+#[test]
+fn swar_leaf_early_exit_and_partition_checks_bill_fairly() {
+    use blackboard_sat::rfs::measured_leaf;
+    // 10-var Tier B core where the first variable pair is immediately UNSAT
+    // (`1`, `-1` inside pure clauses after unit-free 2-clauses) so it exits early.
+    let early = parse(
+        "p cnf 10 11\n\
+         1 2 0\n-1 2 0\n1 -2 0\n-1 -2 0\n\
+         3 4 5 0\n4 5 6 0\n5 6 7 0\n6 7 8 0\n7 8 9 0\n8 9 10 0\n9 10 3 0\n",
+    );
+    let (m, s) = measured_leaf(&early);
+    assert!(m.is_none());
+    assert!(s.partition_checks > 0);
+    // `partition_checks` streams 8-byte `(u32, u32)` tuples via `bytes_copied`,
+    // NOT 1:1 `word_ops`.
+    assert!(s.work.bytes_copied >= s.partition_checks * 8);
+    assert!(s.work.word_ops < s.partition_checks);
+    assert!(s.work.cache_ticks() < s.legacy.cache_ticks());
+    // Cold clause_visits should be billed only once (11 clauses), not 3x (33).
+    assert_eq!(s.work.clause_visits, 11);
+}
+
+#[test]
+fn oneway_bin_and_subsumption_charge_proportional_work() {
+    use blackboard_sat::oneway_bin::{oneway_binary_implication_reduce, OnewayBinScratch};
+    use blackboard_sat::subsumption::{forward_subsumption_and_ssr, SubsumptionScratch};
+
+    // Binary implication chain: -1->2->3->4->5 plus long clause (-1 v 5 v 6)
+    let f_ow = parse("p cnf 6 5\n1 2 0\n-2 3 0\n-3 4 0\n-4 5 0\n1 5 6 0\n");
+    let mut ow_scratch = OnewayBinScratch::new(6);
+    let ow_res =
+        oneway_binary_implication_reduce(&f_ow, &GlobalBlackboard::new(6), &mut ow_scratch)
+            .unwrap();
+    assert!(ow_res.subsumed + ow_res.strengthened > 0);
+    assert!(ow_scratch.work.binary_edges > 0);
+    assert!(ow_scratch.work.clause_visits >= f_ow.num_clauses() as u64);
+    assert!(ow_scratch.work.cache_ticks() > 0);
+
+    // Subsumption + SSR formula: (1 2) subsumes (1 2 3)
+    let f_sub = parse("p cnf 4 3\n1 2 0\n1 2 3 0\n-1 2 4 0\n");
+    let mut pos = vec![Vec::new(); 5];
+    let mut neg = vec![Vec::new(); 5];
+    let mut sub_scratch = SubsumptionScratch::new();
+    let sub_res = forward_subsumption_and_ssr(
+        &f_sub,
+        &GlobalBlackboard::new(4),
+        &mut pos,
+        &mut neg,
+        &mut sub_scratch,
+    );
+    assert_eq!(sub_res.subsumed, 1);
+    assert!(sub_scratch.work.word_ops > 0);
+    assert!(sub_scratch.work.clause_visits >= f_sub.num_clauses() as u64);
+    assert!(sub_scratch.work.cache_ticks() > 0);
+}

@@ -29,6 +29,7 @@ pub(super) struct Program {
     pub finish: Option<Finish>,
     pub selectors: std::time::Duration,
     pub stopped: bool,
+    pub stop_reason: Option<&'static str>,
     pub exploratory: bool,
     fuel: usize,
 }
@@ -56,7 +57,7 @@ impl Program {
             recurse: None, finish: None,
             formula: frame.formula.clone(), work: Work::default(),
             steps: vec![], expanded: vec![], terminal: None, branch: None,
-            selectors: Default::default(), stopped: false, exploratory: false, fuel: 4096,
+            selectors: Default::default(), stopped: false, stop_reason: None, exploratory: false, fuel: 4096,
         };
         let ctx = Context { frame, config, macros, limit, prior };
         state.execute(&ctx, text, 0)?;
@@ -99,9 +100,18 @@ impl Program {
             spent += self.work;
             if ctx.limit.is_some_and(|lim| spent.cache_ticks() >= lim) {
                 self.stopped = true;
+                self.stop_reason = Some("cutoff");
                 break;
             }
-            self.fuel = self.fuel.checked_sub(1).ok_or("Sequence exceeded 4096 instructions")?;
+            match self.fuel.checked_sub(1) {
+                Some(f) => self.fuel = f,
+                None if ctx.config.solo => {
+                    self.stopped = true;
+                    self.stop_reason = Some("fuel");
+                    break;
+                }
+                None => return Err("Sequence exceeded 4096 instructions".into()),
+            }
             if let Some(body) = ctx.macros.get(step) {
                 self.execute(ctx, body, depth + 1)?;
                 continue;
@@ -117,6 +127,8 @@ impl Program {
                             return Err(format!("solve-leaf accepts at most {MAX_LEAF_LIMIT} active variables"));
                         }
                         Finish::Leaf
+                    } else if ctx.config.solo {
+                        return Err("solve (autopilot) is disabled in solo mode".into());
                     } else { Finish::Native });
                     self.expanded.push(op.clone());
                     self.steps.push(op);

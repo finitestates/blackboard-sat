@@ -538,7 +538,7 @@ pub struct ReduceStats {
     pub t4_horn_runs: usize,
     pub final_has_xor: bool,
     pub final_has_amo: bool,
-    /// Machine-independent computational work vector (`work-v3`).
+    /// Machine-independent computational work vector (`work-v4`).
     pub work: Work,
 }
 
@@ -1761,18 +1761,22 @@ fn pass_tier3_probe_hbr(ctx: &mut ReduceCtx<'_>) -> RuleStep {
     }
     let ep_before = ctx.bb.epoch();
     let mut solver = Solver::new(&ctx.cur, Arc::clone(ctx.bb));
+    ctx.stats.work.bytes_copied += ctx.cur.payload_bytes();
     if solver.sync_blackboard().is_err() {
+        ctx.stats.work += solver.cnf.work;
         ctx.bb.mark_unsat();
         ctx.stats.solved_by = Some("t3_probe_sync_unsat");
         return RuleStep::Unsat;
     }
     match solver.propagate_cheap() {
         PropResult::Conflict => {
+            ctx.stats.work += solver.cnf.work;
             ctx.bb.mark_unsat();
             ctx.stats.solved_by = Some("t3_probe_prop_unsat");
             return RuleStep::Unsat;
         }
         PropResult::SatModel(mut m) => {
+            ctx.stats.work += solver.cnf.work;
             ctx.undo.reconstruct(ctx.bb, ctx.orig_vars, &mut m);
             ctx.stats.solved_by = Some("t3_probe_sat");
             return RuleStep::Sat(m);
@@ -1780,10 +1784,12 @@ fn pass_tier3_probe_hbr(ctx: &mut ReduceCtx<'_>) -> RuleStep {
         PropResult::NoChange | PropResult::Enqueued => {}
     }
     if probe_hbr_level0(&mut solver, &ctx.cur, ctx.bb, &mut ctx.stats).is_err() {
+        ctx.stats.work += solver.cnf.work;
         ctx.bb.mark_unsat();
         ctx.stats.solved_by = Some("t3_probe_unsat");
         return RuleStep::Unsat;
     }
+    ctx.stats.work += solver.cnf.work;
     if ctx.bb.epoch() != ep_before {
         return RuleStep::Progress(DELTA_MONOTONE);
     }
@@ -2055,6 +2061,9 @@ fn run_metered_pass(
     let pre_clauses = ctx.cur.num_clauses() as u64;
     let pre_lits = ctx.cur.input_lits() as u64;
     let fl_work_before = ctx.scratch.fl_probe.work;
+    let oneway_work_before = ctx.scratch.oneway.work;
+    let sub_work_before = ctx.scratch.subsumption.work;
+    let viv_work_before = ctx.scratch.vivify.work;
     let work_before = ctx.stats.work;
     let ded_before = (ctx.stats.units_removed
         + ctx.stats.equivs_substituted
@@ -2066,11 +2075,24 @@ fn run_metered_pass(
 
     let step_res = (pid.entry().run)(ctx);
 
-    // Fold exact fine-grained work from FL probing and XOR RREF, plus batched
-    // clause-scan work for formula-scanning passes without double-counting.
+    // Fold exact fine-grained work from instrumented engines (FL, oneway BIG,
+    // subsumption/SSR, vivify) and direct pass writers (T0, XOR, ProbeHbr) without
+    // double-counting against the 1x linear-scan fallback.
+    let direct_delta = ctx.stats.work.delta(&work_before);
     let fl_delta = ctx.scratch.fl_probe.work.delta(&fl_work_before);
+    let oneway_delta = ctx.scratch.oneway.work.delta(&oneway_work_before);
+    let sub_delta = ctx.scratch.subsumption.work.delta(&sub_work_before);
+    let viv_delta = ctx.scratch.vivify.work.delta(&viv_work_before);
     ctx.stats.work += fl_delta;
-    if fl_delta.is_zero() {
+    ctx.stats.work += oneway_delta;
+    ctx.stats.work += sub_delta;
+    ctx.stats.work += viv_delta;
+    let instrumented = !direct_delta.is_zero()
+        || !fl_delta.is_zero()
+        || !oneway_delta.is_zero()
+        || !sub_delta.is_zero()
+        || !viv_delta.is_zero();
+    if !instrumented {
         let post_lits = ctx.cur.input_lits() as u64;
         ctx.stats.work.clause_visits += pre_clauses;
         ctx.stats.work.literal_reads += pre_lits;
@@ -3658,9 +3680,12 @@ fn unit_and_equiv_reduce(
     let eliminated_var = &scratch.eliminated_var;
 
     for cid in 0..f.num_clauses() {
+        stats.work.clause_visits += 1;
+        let cl = f.clause(cid);
+        stats.work.literal_reads += cl.len() as u64;
         buf.clear();
         let mut sat = false;
-        for &raw_l in f.clause(cid) {
+        for &raw_l in cl {
             let rep = bb.find_equiv_rep(raw_l);
             if rep != raw_l {
                 stats.equivs_substituted += 1;
@@ -3711,11 +3736,13 @@ fn unit_and_equiv_reduce(
                     {
                         return Err(());
                     }
+                    stats.work.literal_writes += buf.len() as u64;
                     lit_slab.extend_from_slice(buf);
                     clause_offs.push(lit_slab.len() as u32);
                 }
             }
             _ => {
+                stats.work.literal_writes += buf.len() as u64;
                 lit_slab.extend_from_slice(buf);
                 clause_offs.push(lit_slab.len() as u32);
             }

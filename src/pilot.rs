@@ -115,6 +115,7 @@ pub struct PilotConfig {
     pub cutoff_ticks: Option<u64>,
     pub split_rule: SplitRule,
     pub ladder: Option<LadderSpec>,
+    pub solo: bool,
 }
 
 impl Default for PilotConfig {
@@ -133,6 +134,7 @@ impl Default for PilotConfig {
             cutoff_ticks: None,
             split_rule: SplitRule::SpCube4,
             ladder: None,
+            solo: false,
         }
     }
 }
@@ -554,6 +556,42 @@ fn run_t0_probe(f: &Formula, lits: &[Lit]) -> (String, Option<Formula>, u64) {
 
 type BranchRow = (String, String, u64, u64, u64);
 
+#[derive(Clone, Debug, Default)]
+struct ResidualSummary {
+    vars: usize,
+    clauses: usize,
+    lits: usize,
+    bins: usize,
+    max_len: usize,
+    depth: usize,
+    ticks: u64,
+}
+
+impl ResidualSummary {
+    fn of(f: &Formula, depth: usize, ticks: u64) -> Self {
+        let s = FormulaSnap::of(f);
+        let mut max_len = 0usize;
+        for cid in 0..f.num_clauses() {
+            max_len = max_len.max(f.clause(cid).len());
+        }
+        Self { vars: s.vars, clauses: s.clauses, lits: s.lits, bins: s.bins, max_len, depth, ticks }
+    }
+
+    fn json(&self) -> String {
+        format!(
+            r#"{{"vars":{},"clauses":{},"lits":{},"bins":{},"max_len":{},"depth":{},"ticks":{}}}"#,
+            self.vars, self.clauses, self.lits, self.bins, self.max_len, self.depth, self.ticks
+        )
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "residual vars={} clauses={} lits={} bins={} max_len={} depth={} ticks={}",
+            self.vars, self.clauses, self.lits, self.bins, self.max_len, self.depth, self.ticks
+        )
+    }
+}
+
 #[derive(Default)]
 struct Score {
     leaf: crate::rfs::LeafStats,
@@ -563,6 +601,10 @@ struct Score {
     downstream: Work,
     sat: bool,
     stopped: bool,
+    incomplete: bool,
+    stop_reason: Option<&'static str>,
+    open_branches: u64,
+    residual: Option<ResidualSummary>,
     partial_cover: bool,
     all_branches: bool,
     branches: Vec<BranchRow>,
@@ -576,8 +618,10 @@ impl Score {
     }
 
     fn verdict(&self) -> &'static str {
-        if self.stopped { "CUTOFF" }
-        else if self.sat { "SAT" }
+        if self.stopped {
+            if matches!(self.stop_reason, Some("max_depth" | "fuel")) { "STOPPED" } else { "CUTOFF" }
+        } else if self.sat { "SAT" }
+        else if self.incomplete { "INCOMPLETE" }
         else if self.partial_cover { "PARTIAL" }
         else { "UNSAT" }
     }
@@ -587,9 +631,21 @@ impl Score {
         // Assign the final partial cache-line carry to the downstream cost.
         let down = self.ticks().saturating_sub(mv);
         let logical = if self.sat { "SAT" }
-            else if self.stopped || self.partial_cover { "UNKNOWN" }
+            else if self.stopped || self.partial_cover || self.incomplete { "UNKNOWN" }
             else { "UNSAT" };
-        format!("\"move_ticks\":{mv},\"downstream_ticks\":{down},\"complete\":{},\"logical_verdict\":\"{logical}\"", !self.stopped) + &format!(r#","leaf":{},"accounting_version":"{}""#, self.leaf.json(), crate::work::ACCOUNTING_VERSION)
+        let complete = !self.stopped && !self.incomplete;
+        let mut out = format!("\"move_ticks\":{mv},\"downstream_ticks\":{down},\"complete\":{complete},\"logical_verdict\":\"{logical}\"");
+        if self.incomplete {
+            out.push_str(&format!(",\"incomplete\":true,\"open_branches\":{}", self.open_branches));
+        }
+        if let Some(reason) = self.stop_reason {
+            out.push_str(&format!(",\"stop_reason\":\"{}\"", json_escape(reason)));
+        }
+        if let Some(ref res) = self.residual {
+            out.push_str(&format!(",\"residual\":{}", res.json()));
+        }
+        out.push_str(&format!(r#","leaf":{},"accounting_version":"{}""#, self.leaf.json(), crate::work::ACCOUNTING_VERSION));
+        out
     }
 
     fn solve(&mut self, f: &Formula, mut cfg: RfsConfig) -> (&'static str, u64, u64) {
@@ -2440,6 +2496,7 @@ fn write_help<W: Write>(out: &mut W) {
          clausesplit <l1> [l2 ...]    Commit semantic clause cut (F /\\ (l1 v ... v lk) | F[~l1 ... ~lk])\n  \
          split LIT recurse NAME       End a policy with a recursive two-way split (inside eval-seq)\n  \
          solve-leaf | solve           Finish with the bit solver (up to 22 variables) or native solver\n  \
+         solo [on|off]                Disable native search and expose open branches\n  \
          macro NAME = STEPS | macros  Define or list session programs\n  \
          expand-seq STEPS             Preview concrete steps without committing or searching\n  \
          repeat N STEP                Commit up to N iterations, stopping on convergence\n  \
@@ -2575,12 +2632,25 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
         let cmd = parts.next().unwrap().to_ascii_lowercase();
         let rest = parts.next().unwrap_or("").trim();
 
+        // A standalone Solo decision uses exactly the same boundary as a macro.
+        let solo_var = cfg.solo && cmd == "eval-var";
+        let solo_body = solo_var.then(|| format!("eval-var {rest}"));
+        let (cmd, rest) = if let Some(body) = &solo_body {
+            (String::from("eval-seq"), body.as_str())
+        } else { (cmd, rest) };
+
         let cmd_start = Instant::now();
         'cmd: {
         let frame = stack.last().unwrap();
         let hash = formula_fingerprint(&frame.formula);
         let state_key = format!("{}:{:?}:{:?}", hash,
             active_in_tree_flags(frame, &cfg, false), active_in_tree_flags(frame, &cfg, true));
+        if cfg.solo && ((cmd.starts_with("eval-") && !matches!(cmd.as_str(), "eval-seq" | "eval-all"))
+            || matches!(cmd.as_str(), "sweep" | "sweep-ops" | "explain")) {
+            emit_error(&mut out, cfg.json_mode, &cmd,
+                "Native scoring is disabled in solo mode. Use eval-seq for partial evaluation.");
+            break 'cmd;
+        }
         let active_baseline_ticks = baselines.get(&state_key).copied();
         if matches!(
             cmd.as_str(),
@@ -2619,7 +2689,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         &mut out,
                         true,
                         "help",
-                        "commands: macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                 } else {
                     write_help(&mut out);
@@ -6325,7 +6395,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 if cmd == "eval-seq" {
                     let bprof = effective_profile_label(cur_frame, &cfg, false);
                     let mut stats = String::new();
-                    let score = if recursive {
+                    let score = if recursive || (cfg.solo && branch.is_some()) {
                         let run = match search::Search::evaluate(&result, cur_frame, &cfg, &macros, lim) {
                             Ok(run) => run,
                             Err(e) => { emit_error(&mut out, cfg.json_mode, &cmd, &e); break 'cmd; }
@@ -6340,7 +6410,13 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                             run.policy_nodes, run.policy_splits, run.leaf_calls, run.native_calls, run.max_depth);
                         run.score
                     } else if result.stopped || terminal.is_some() {
-                        Score { opening: acc_work, stopped: result.stopped,
+                        let stopped = result.stopped;
+                        let stop_reason = result.stop_reason.or(if stopped { Some("cutoff") } else { None });
+                        let residual = if stopped {
+                            Some(ResidualSummary::of(&result.formula, cur_frame.depth, acc_work.cache_ticks()))
+                        } else { None };
+                        Score { opening: acc_work, stopped, incomplete: stopped, stop_reason,
+                            open_branches: u64::from(stopped), residual,
                             sat: terminal == Some("SAT"), ..Default::default() }
                     } else if let Some(first) = branch {
                         let cur_f = &result.formula;
@@ -6349,9 +6425,25 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         });
                         eval_branches(cur_f, children, acc_work,
                             make_rfs_cfg(cur_frame, &cfg, true, lim), cfg.eval_all_branches)
+                    } else if cfg.solo {
+                        Score {
+                            opening: acc_work,
+                            nodes: 1,
+                            incomplete: true,
+                            stop_reason: Some("no_finish"),
+                            open_branches: 1,
+                            residual: Some(ResidualSummary::of(&result.formula, cur_frame.depth, acc_work.cache_ticks())),
+                            ..Default::default()
+                        }
                     } else {
                         eval_single_formula(&result.formula, make_rfs_cfg(cur_frame, &cfg, false, lim), acc_work)
                     };
+                    let event = if solo_var { "eval_var" } else { "eval_seq" };
+                    if solo_var {
+                        if let Some(lit) = branch {
+                            stats.push_str(&format!(r#","var":{}"#, lit_var(lit)));
+                        }
+                    }
                     let extra = if branch.is_some() {
                         format!(r#","child_profile":"{}","branches":{},"eval_all":{}"#,
                             effective_profile_label(cur_frame, &cfg, true),
@@ -6361,12 +6453,16 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     let details = score.details();
                     let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                     if cfg.json_mode {
-                        let _ = writeln!(out, r#"{{"event":"eval_seq","selector_ns":{selector_ns},"expanded":{expanded},"exploratory":{exploratory},"steps":{},"profile":"{bprof}","verdict":"{verdict}","nodes":{nodes},"splits":{splits},"cache_ticks":{ticks},{details},"wall_ms":{wall:.3}{extra}{stats}}}"#,
+                        let _ = writeln!(out, r#"{{"event":"{event}","selector_ns":{selector_ns},"expanded":{expanded},"exploratory":{exploratory},"steps":{},"profile":"{bprof}","verdict":"{verdict}","nodes":{nodes},"splits":{splits},"cache_ticks":{ticks},{details},"wall_ms":{wall:.3}{extra}{stats}}}"#,
                             json_str_slice(&step_labels));
                     } else {
                         let _ = writeln!(out, "eval-seq [{}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
                             step_labels.join(" ; "));
                         let _ = writeln!(out, "  {}", score.leaf.summary());
+                        if let Some(ref res) = score.residual {
+                            let reason = score.stop_reason.unwrap_or("incomplete");
+                            let _ = writeln!(out, "  incomplete reason={reason} open_branches={} {}", score.open_branches, res.summary());
+                        }
                         for (label, v, _, _, cost) in &score.branches {
                             let _ = writeln!(out, "  {label} -> {v} ({cost} ticks)");
                         }
@@ -7289,7 +7385,27 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     }
                 }
             }
+            "solo" => {
+                match rest.to_ascii_lowercase().as_str() {
+                    "" => {}
+                    "on" | "1" | "true" => cfg.solo = true,
+                    "off" | "0" | "false" => cfg.solo = false,
+                    _ => {
+                        emit_error(&mut out, cfg.json_mode, "solo", "Usage: solo [on|off]");
+                        break 'cmd;
+                    }
+                }
+                if cfg.json_mode {
+                    let _ = writeln!(out, r#"{{"event":"solo","solo":{}}}"#, cfg.solo);
+                } else {
+                    let _ = writeln!(out, "solo {}", if cfg.solo { "on" } else { "off" });
+                }
+            }
             "autopilot" | "auto" => {
+                if cfg.solo {
+                    emit_error(&mut out, cfg.json_mode, &cmd, "autopilot/auto is disabled in solo mode");
+                    break 'cmd;
+                }
                 let cur_frame = stack.last().unwrap();
                 let f = &cur_frame.formula;
                 let t0 = Instant::now();

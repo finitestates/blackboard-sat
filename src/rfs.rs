@@ -206,7 +206,7 @@ pub struct RfsStats {
     pub peak_queue_len: usize,
     /// Aggregated pass counters across all descendant (`depth > 0`) reductions.
     pub tree_reduce: ReduceStats,
-    /// Total machine-independent computational work vector (`work-v3`).
+    /// Total machine-independent computational work vector (`work-v4`).
     pub work: Work,
 }
 
@@ -559,7 +559,6 @@ fn partition_leaf_vars_greedy(
         for &l in cl {
             let ai = var_to_act[lit_var(l)] as usize;
             if ai < k {
-                stats.mask_unions += 1;
                 mask |= 1u32 << ai;
             }
         }
@@ -588,6 +587,7 @@ fn partition_leaf_vars_greedy(
             let mut completed = 0u32;
             let mut touched = 0u32;
             stats.partition_checks += cl_masks.len() as u64;
+            stats.work.bytes_copied += (cl_masks.len() as u64).saturating_mul(8);
             for &(cm, w) in &cl_masks {
                 if (cm & bit) != 0 {
                     if (cm & !cand_mask) == 0 {
@@ -604,7 +604,6 @@ fn partition_leaf_vars_greedy(
                 best_i = i;
             }
         }
-        stats.mask_unions += 1;
         picked_mask |= 1u32 << best_i;
         outer_order[step] = best_i;
     }
@@ -754,7 +753,6 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
         var_to_local[v] = ai as u8;
     }
     stats.work.literal_reads += formula.lit_slab.len() as u64;
-    stats.work.clause_visits += formula.num_clauses() as u64;
     partition_leaf_vars_greedy(formula, &active, &var_to_local, &mut local_to_var, stats);
     for idx in 0..k {
         var_to_local[local_to_var[idx]] = idx as u8;
@@ -801,7 +799,6 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
 
         let mut mixed: Vec<MidInnerClause> = Vec::with_capacity(formula.num_clauses());
         for cid in 0..formula.num_clauses() {
-            stats.work.clause_visits += 1;
             let mut has_mid = false;
             let mut has_inner = false;
             let mut pos_mid = 0u8;
@@ -822,10 +819,8 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
                     stats.mask_unions += 1;
                     mid_cmask |= if lit_is_neg(l) { !MASK128[mb] } else { MASK128[mb] };
                     if lit_is_neg(l) {
-                        stats.mask_unions += 1;
                         neg_mid |= 1u8 << mb;
                     } else {
-                        stats.mask_unions += 1;
                         pos_mid |= 1u8 << mb;
                     }
                 }
@@ -963,7 +958,6 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
     let mut mixed_clauses: Vec<MixedClause> = Vec::with_capacity(formula.num_clauses());
 
     for cid in 0..formula.num_clauses() {
-        stats.work.clause_visits += 1;
         let mut has_top = false;
         let mut has_mid = false;
         let mut has_inner = false;
@@ -989,20 +983,16 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
                 stats.mask_unions += 1;
                 mid_mask |= if lit_is_neg(l) { !MASK128[mb] } else { MASK128[mb] };
                 if lit_is_neg(l) {
-                    stats.mask_unions += 1;
                     neg_mid |= 1u8 << mb;
                 } else {
-                    stats.mask_unions += 1;
                     pos_mid |= 1u8 << mb;
                 }
             } else {
                 has_top = true;
                 let tb = idx - 14;
                 if lit_is_neg(l) {
-                    stats.mask_unions += 1;
                     neg_top |= 1u8 << tb;
                 } else {
-                    stats.mask_unions += 1;
                     pos_top |= 1u8 << tb;
                 }
                 if tb < 7 {
@@ -3752,6 +3742,8 @@ fn pick_split_sp_beam(
     })
 }
 
+/// Worst-case upper bound assuming no pre-sieving or early exit.
+/// Retained solely for diagnostic `legacy_ticks`; `work.cache_ticks()` uses `measured_leaf`.
 #[inline]
 fn estimate_leaf_work(f: &Formula, k: usize) -> Work {
     let k = k.min(MAX_LEAF_LIMIT);

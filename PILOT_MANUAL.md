@@ -1,6 +1,30 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-e)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-b)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
+
+## Solo flight in v37-b
+
+Launch with `blackboard_sat --pilot-solo problem.cnf --json` or use `solo on` in a Pilot session. The flag also works with replay. Enter `solo` to inspect the mode and `solo off` to restore native scoring. Solo lets you measure how far a policy gets before it needs help. It never hands an unfinished branch to native search.
+
+Try these commands on a CNF containing the single clause `1 2 3 0`.
+
+```text
+solo on
+eval-var 1
+eval-all on
+eval-seq eval-var 1
+eval-all off
+macro fly = pass t0 ; if n <= 14 then solve-leaf else split @top-var recurse fly
+eval-seq fly
+solo off
+```
+
+The first evaluation satisfies the clause on the positive branch and stops. The second keeps that SAT evidence and visits the negative branch, which leaves a two-variable clause open. The final evaluation permits explicit bit solving. An ordinary policy ending without a finish instruction leaves its residual open.
+
+- Standalone `eval-var` and terminal `eval-seq eval-var` both restrict the first literal and then its complement as needed. Each visited restriction costs ticks, including immediate contradictions and satisfied children. An empty satisfied child is SAT. A contradicted child is UNSAT. A nonterminal child is INCOMPLETE. Each branch row describes only that child.
+- `auto`, `autopilot`, explicit `solve`, `sweep`, `sweep-ops`, `explain` and other standalone native scoring commands are disabled. For example, use `eval-seq pass t0` in place of `eval-pass t0`. Inspection, manual transformations, named policies, `eval-all` and `solve-leaf` remain available.
+- Read `complete` and `logical_verdict` together. A model can establish SAT even when exhaustive evaluation is unfinished. An open child prevents an UNSAT conclusion. `open_branches` counts unfinished branches and `residual` describes one representative formula, with its depth and cumulative ticks at the boundary. It is a summary, not a resumable checkpoint.
+- Normal boundaries use `no_finish` or `eval_var_boundary`. A tick limit gives CUTOFF. Solo instruction or decision-depth exhaustion gives STOPPED. Use an absolute tick limit for a fresh Solo session because a relative cutoff needs a matching Autopilot baseline.
 
 ## v37-e · Leaf instrumentation and threshold experiments
 
@@ -20,7 +44,7 @@ Define named macros, preview concrete instructions with `expand-seq`, repeat ste
 - Pilot rejects inactive variables in assumptions and probes, including inside macros and explanations. An inactive variable occurs in neither a unit nor a remaining clause. Apply related assumptions together before reduction if they must refer to the original frame. An error discards the entire pending macro.
 - Cardinality merge targets and overlapping subsumption candidates now use ordered traversal. Earlier scores can change. This change targets repeated single-thread work counts. Wall time and parallel scheduling can still vary.
 
-### Reading a v37-e score
+### Reading a v37-b score
 
 - `cache_ticks` measures modeled work. Pilot sums the raw counters before rounding. `move_ticks` includes the opening decision or rewrite, and `downstream_ticks` is the remainder. Compare scores within the same accounting version.
 - Every score (`autopilot`, `eval-*`, `sweep`, `sweep-ops`) reports its effective reduction `profile` (and `child_profile` for branching moves), so root (`full`) vs. in-tree (`tree`/`low`) differences are always explicit.
@@ -464,7 +488,7 @@ The human output of `auto` and `eval-seq` includes a leaf summary. Their JSON re
 
 Check that `possible_blocks = tested_blocks + sieved_blocks + unvisited_blocks`. A SAT exit may leave valid blocks untouched. An UNSAT exit has no unvisited blocks.
 
-The accounting version is now `work-v3`. Input reads and clause visits are counted on executed scans. Word events include partition predicates, packed clause tests, mask unions and intersections, and extracted set bits. These are algorithmic counts. They do not measure CPU cycles, allocation overhead, sorting comparisons or every machine instruction. Pilot adds the measured vector once to total work. The legacy estimate is never charged. Compare run totals only within an accounting version. The Observatory analyzer reads both v2 and v3 traces and suppresses cross-version ratios.
+The current accounting version is `work-v4`. Partition checks stream eight-byte tuples and contribute to `bytes_copied` at one tick per 64 bytes. Each leaf call bills one word operation per four packed clause checks, rounded up. The counters still report the raw number of checks. T0 and instrumented reduction engines contribute their measured work directly. The fallback scan applies only when no instrumented writer contributed. These are modeled costs, not CPU cycles. The legacy leaf estimate is never charged. The analyzer validates work journals from v2 through v4 and suppresses ratios across accounting versions. Recompute older baselines before comparing them with v37-b.
 
 ### Experiment with adaptive limits
 
