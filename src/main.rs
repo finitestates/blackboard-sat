@@ -44,7 +44,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage:\n  blackboard_sat <file.cnf> [--threads N] [--verify] [--model] [--meter] [--stats] [--leaf-limit N] [--fl-reach <R|off>] [--ladder <csv|default|none>] [--split <sp-cube4|sp-tau4|beam2-tau4|up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--observe <trace.jsonl>] [--obs-level <nodes|passes>] [--seed N]\n  blackboard_sat <file.cnf> --compile|--compile-fast|--reduce-only [--out <compiled.cnf>] [--witness <file.undo>] [--verify] [--model] [--ladder <spec>]\n  blackboard_sat [orig.cnf] --reconstruct <file.undo> <solver_model.txt> [--verify] [--out <full_model.txt>]\n  blackboard_sat --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--out <node.cnf>] [--counterfactual] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--fl-reach <R|off>] [--threads N] [--observe <cf.jsonl>] [--obs-level <nodes|passes>] [--verify]\n  blackboard_sat --pilot <file.cnf> [--leaf-limit N] [--fl-reach <R|off>] [--json]\n  blackboard_sat --pilot --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--leaf-limit N] [--fl-reach <R|off>] [--json]"
+            "Usage:\n  blackboard_sat <file.cnf> [--threads N] [--verify] [--model] [--meter] [--stats] [--leaf-limit N] [--fl-reach <R|off>] [--ladder <csv|default|none>] [--split <sp-cube4|sp-tau4|beam2-tau4|up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--observe <trace.jsonl>] [--obs-level <nodes|passes>] [--seed N]\n  blackboard_sat <file.cnf> --compile|--compile-fast|--reduce-only [--out <compiled.cnf>] [--witness <file.undo>] [--verify] [--model] [--ladder <spec>]\n  blackboard_sat [orig.cnf] --reconstruct <file.undo> <solver_model.txt> [--verify] [--out <full_model.txt>]\n  blackboard_sat --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--out <node.cnf>] [--counterfactual] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--fl-reach <R|off>] [--threads N] [--observe <cf.jsonl>] [--obs-level <nodes|passes>] [--verify]\n  blackboard_sat --pilot <file.cnf> [--leaf-limit N] [--fl-reach <R|off>] [--json] [--eval-all]\n  blackboard_sat --pilot --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--leaf-limit N] [--fl-reach <R|off>] [--json] [--eval-all]"
         );
         process::exit(2);
     }
@@ -58,6 +58,7 @@ fn main() {
     let mut counterfactual = false;
     let mut pilot_mode = false;
     let mut json_mode = false;
+    let mut eval_all_branches = false;
     let mut observe_path: Option<String> = None;
     let mut obs_level = ObsLevel::Nodes;
     let mut seed: Option<u64> = None;
@@ -126,6 +127,7 @@ fn main() {
             "--counterfactual" => counterfactual = true,
             "--pilot" => pilot_mode = true,
             "--json" => json_mode = true,
+            "--eval-all" => eval_all_branches = true,
             "--observe" => {
                 i += 1;
                 if i >= args.len() {
@@ -268,17 +270,31 @@ fn main() {
             process::exit(1);
         });
         let snap = FormulaSnap::of(&replayed.formula);
-        println!(
-            "c replay ok node={} depth={} verified_hops={} hash={} vars={} clauses={} lits={} bins={}",
-            replayed.node_path,
-            replayed.depth,
-            replayed.verified_hops,
-            replayed.formula_hash,
-            snap.vars,
-            snap.clauses,
-            snap.lits,
-            snap.bins
-        );
+        if pilot_mode && json_mode {
+            println!(
+                "{{\"event\":\"replay_ok\",\"node_path\":\"{}\",\"depth\":{},\"verified_hops\":{},\"hash\":\"{}\",\"vars\":{},\"clauses\":{},\"lits\":{},\"bins\":{}}}",
+                replayed.node_path,
+                replayed.depth,
+                replayed.verified_hops,
+                replayed.formula_hash,
+                snap.vars,
+                snap.clauses,
+                snap.lits,
+                snap.bins
+            );
+        } else {
+            println!(
+                "c replay ok node={} depth={} verified_hops={} hash={} vars={} clauses={} lits={} bins={}",
+                replayed.node_path,
+                replayed.depth,
+                replayed.verified_hops,
+                replayed.formula_hash,
+                snap.vars,
+                snap.clauses,
+                snap.lits,
+                snap.bins
+            );
+        }
         if let Some(op) = out_path {
             fs::write(&op, replayed.formula.to_dimacs()).unwrap_or_else(|e| {
                 eprintln!("Failed to write replayed node CNF to {op}: {e}");
@@ -293,6 +309,7 @@ fn main() {
                     leaf_limit,
                     fl_fss_reach,
                     json_mode,
+                    eval_all_branches,
                     start_label: format!("replay:{}", replayed.node_path),
                 },
             );
@@ -446,6 +463,7 @@ fn main() {
                 leaf_limit,
                 fl_fss_reach,
                 json_mode,
+                eval_all_branches,
                 start_label: "root".to_string(),
             },
         );

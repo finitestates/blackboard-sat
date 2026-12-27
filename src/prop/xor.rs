@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::blackboard::GlobalBlackboard;
 use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, Formula, Lit, XorCut};
@@ -48,8 +48,8 @@ impl WatchedXor {
         let mut watches: Vec<Vec<u32>> = vec![Vec::new(); num_vars + 1];
 
         // Group length-3 and length-4 clauses by sorted variable tuple to detect full XOR blocks.
-        let mut groups3: HashMap<[u32; 3], Vec<(usize, u8)>> = HashMap::new();
-        let mut groups4: HashMap<[u32; 4], Vec<(usize, u8)>> = HashMap::new();
+        let mut groups3: BTreeMap<[u32; 3], Vec<(usize, u8)>> = BTreeMap::new();
+        let mut groups4: BTreeMap<[u32; 4], Vec<(usize, u8)>> = BTreeMap::new();
 
         for cid in 0..num_clauses {
             let cl = f.clause(cid);

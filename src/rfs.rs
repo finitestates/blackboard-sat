@@ -6122,3 +6122,441 @@ pub fn add_xor3_parity(
     Some(next)
 }
 
+
+/// Extended-Resolution / Tseitin OR definition: introduces fresh variable `z = num_vars + 1`
+/// with `z <-> (l1 \/ l2)` and rewrites every original clause containing both `l1` and `l2`
+/// by replacing `{l1, l2}` with `z`. Returns `(new_formula, z, rewritten_clauses)`.
+pub fn define_or(formula: &Formula, l1: Lit, l2: Lit) -> Option<(Formula, usize, usize)> {
+    if formula.unsat_on_load {
+        return None;
+    }
+    let v1 = lit_var(l1);
+    let v2 = lit_var(l2);
+    if v1 == 0 || v2 == 0 || v1 > formula.num_vars || v2 > formula.num_vars || v1 == v2 {
+        return None;
+    }
+    let z = formula.num_vars + 1;
+    let zp = lit_pos(z);
+    let zn = lit_neg(zp);
+
+    let mut unit_lits = formula.unit_lits.clone();
+    let mut z_unit_pos = false;
+    let mut lit_slab: Vec<Lit> = Vec::with_capacity(formula.lit_slab.len() + 7);
+    let mut clause_offs: Vec<u32> = Vec::with_capacity(formula.clause_offs.len() + 3);
+    clause_offs.push(0);
+    let mut rewritten = 0usize;
+    let mut buf: Vec<Lit> = Vec::new();
+
+    for cid in 0..formula.num_clauses() {
+        let cl = formula.clause(cid);
+        if cl.contains(&l1) && cl.contains(&l2) {
+            buf.clear();
+            buf.push(zp);
+            for &l in cl {
+                if l != l1 && l != l2 {
+                    buf.push(l);
+                }
+            }
+            rewritten += 1;
+            if buf.len() == 1 {
+                if !z_unit_pos {
+                    unit_lits.push(zp);
+                    z_unit_pos = true;
+                }
+            } else {
+                lit_slab.extend_from_slice(&buf);
+                clause_offs.push(lit_slab.len() as u32);
+            }
+        } else {
+            lit_slab.extend_from_slice(cl);
+            clause_offs.push(lit_slab.len() as u32);
+        }
+    }
+
+    // Tseitin clauses for z <-> (l1 \/ l2): (~l1 \/ z), (~l2 \/ z), (~z \/ l1 \/ l2)
+    let def_clauses: [&[Lit]; 3] = [&[lit_neg(l1), zp], &[lit_neg(l2), zp], &[zn, l1, l2]];
+    for dc in def_clauses {
+        lit_slab.extend_from_slice(dc);
+        clause_offs.push(lit_slab.len() as u32);
+    }
+
+    Some((
+        Formula {
+            num_vars: z,
+            lit_slab,
+            clause_offs,
+            unit_lits,
+            unsat_on_load: false,
+        },
+        z,
+        rewritten,
+    ))
+}
+
+/// Extended-Resolution / Tseitin AND definition: introduces fresh variable `z = num_vars + 1`
+/// with `z <-> (l1 /\ l2)` (so `~z <-> (~l1 \/ ~l2)`) and rewrites every original clause
+/// containing both `~l1` and `~l2` by replacing `{~l1, ~l2}` with `~z`.
+/// Returns `(new_formula, z, rewritten_clauses)`.
+pub fn define_and(formula: &Formula, l1: Lit, l2: Lit) -> Option<(Formula, usize, usize)> {
+    if formula.unsat_on_load {
+        return None;
+    }
+    let v1 = lit_var(l1);
+    let v2 = lit_var(l2);
+    if v1 == 0 || v2 == 0 || v1 > formula.num_vars || v2 > formula.num_vars || v1 == v2 {
+        return None;
+    }
+    let z = formula.num_vars + 1;
+    let zp = lit_pos(z);
+    let zn = lit_neg(zp);
+    let nl1 = lit_neg(l1);
+    let nl2 = lit_neg(l2);
+
+    let mut unit_lits = formula.unit_lits.clone();
+    let mut z_unit_neg = false;
+    let mut lit_slab: Vec<Lit> = Vec::with_capacity(formula.lit_slab.len() + 7);
+    let mut clause_offs: Vec<u32> = Vec::with_capacity(formula.clause_offs.len() + 3);
+    clause_offs.push(0);
+    let mut rewritten = 0usize;
+    let mut buf: Vec<Lit> = Vec::new();
+
+    for cid in 0..formula.num_clauses() {
+        let cl = formula.clause(cid);
+        if cl.contains(&nl1) && cl.contains(&nl2) {
+            buf.clear();
+            buf.push(zn);
+            for &l in cl {
+                if l != nl1 && l != nl2 {
+                    buf.push(l);
+                }
+            }
+            rewritten += 1;
+            if buf.len() == 1 {
+                if !z_unit_neg {
+                    unit_lits.push(zn);
+                    z_unit_neg = true;
+                }
+            } else {
+                lit_slab.extend_from_slice(&buf);
+                clause_offs.push(lit_slab.len() as u32);
+            }
+        } else {
+            lit_slab.extend_from_slice(cl);
+            clause_offs.push(lit_slab.len() as u32);
+        }
+    }
+
+    // Tseitin clauses for z <-> (l1 /\ l2): (~z \/ l1), (~z \/ l2), (z \/ ~l1 \/ ~l2)
+    let def_clauses: [&[Lit]; 3] = [&[zn, l1], &[zn, l2], &[zp, nl1, nl2]];
+    for dc in def_clauses {
+        lit_slab.extend_from_slice(dc);
+        clause_offs.push(lit_slab.len() as u32);
+    }
+
+    Some((
+        Formula {
+            num_vars: z,
+            lit_slab,
+            clause_offs,
+            unit_lits,
+            unsat_on_load: false,
+        },
+        z,
+        rewritten,
+    ))
+}
+
+/// Extended-Resolution / Tseitin 2-variable XOR definition: introduces fresh variable
+/// `z = num_vars + 1` with `z <-> (x_{v1} ^ x_{v2})` and compresses any matching XOR-pair
+/// clauses `(v1 \/ v2 \/ R) /\ (~v1 \/ ~v2 \/ R)` into `(z \/ R)` and
+/// `(v1 \/ ~v2 \/ R) /\ (~v1 \/ v2 \/ R)` into `(~z \/ R)`.
+/// Returns `None` if an immediate unit contradiction on `z` is derived; otherwise
+/// `Some((new_formula, z, compressed_pairs))`.
+pub fn define_xor2(formula: &Formula, v1: usize, v2: usize) -> Option<(Formula, usize, usize)> {
+    if formula.unsat_on_load {
+        return None;
+    }
+    if v1 == 0 || v2 == 0 || v1 > formula.num_vars || v2 > formula.num_vars || v1 == v2 {
+        return None;
+    }
+    let z = formula.num_vars + 1;
+    let zp = lit_pos(z);
+    let zn = lit_neg(zp);
+    let p1 = lit_pos(v1);
+    let n1 = lit_neg(p1);
+    let p2 = lit_pos(v2);
+    let n2 = lit_neg(p2);
+
+    // Group clauses containing both v1 and v2 by sorted remainder R and sign pattern:
+    // 0: (p1, p2), 1: (n1, n2), 2: (p1, n2), 3: (n1, p2).
+    let mut by_rem: std::collections::BTreeMap<Vec<Lit>, [Option<usize>; 4]> =
+        std::collections::BTreeMap::new();
+    for cid in 0..formula.num_clauses() {
+        let cl = formula.clause(cid);
+        let mut s1 = 0i8;
+        let mut s2 = 0i8;
+        for &l in cl {
+            if l == p1 {
+                s1 = 1;
+            } else if l == n1 {
+                s1 = -1;
+            } else if l == p2 {
+                s2 = 1;
+            } else if l == n2 {
+                s2 = -1;
+            }
+        }
+        if s1 != 0 && s2 != 0 {
+            let pat = match (s1, s2) {
+                (1, 1) => 0,
+                (-1, -1) => 1,
+                (1, -1) => 2,
+                (-1, 1) => 3,
+                _ => unreachable!(),
+            };
+            let mut rem: Vec<Lit> = cl
+                .iter()
+                .copied()
+                .filter(|&l| lit_var(l) != v1 && lit_var(l) != v2)
+                .collect();
+            rem.sort_unstable();
+            rem.dedup();
+            let entry = by_rem.entry(rem).or_insert([None; 4]);
+            if entry[pat].is_none() {
+                entry[pat] = Some(cid);
+            }
+        }
+    }
+
+    let mut consumed = vec![false; formula.num_clauses()];
+    let mut unit_lits = formula.unit_lits.clone();
+    let mut z_sign = 0i8;
+    let mut extra_clauses: Vec<Vec<Lit>> = Vec::new();
+    let mut compressed_pairs = 0usize;
+
+    for (rem, slots) in by_rem {
+        if let (Some(c0), Some(c1)) = (slots[0], slots[1]) {
+            consumed[c0] = true;
+            consumed[c1] = true;
+            compressed_pairs += 1;
+            if rem.is_empty() {
+                if z_sign == -1 {
+                    return None;
+                }
+                if z_sign == 0 {
+                    z_sign = 1;
+                    unit_lits.push(zp);
+                }
+            } else {
+                let mut ncl = Vec::with_capacity(rem.len() + 1);
+                ncl.push(zp);
+                ncl.extend_from_slice(&rem);
+                extra_clauses.push(ncl);
+            }
+        }
+        if let (Some(c2), Some(c3)) = (slots[2], slots[3]) {
+            consumed[c2] = true;
+            consumed[c3] = true;
+            compressed_pairs += 1;
+            if rem.is_empty() {
+                if z_sign == 1 {
+                    return None;
+                }
+                if z_sign == 0 {
+                    z_sign = -1;
+                    unit_lits.push(zn);
+                }
+            } else {
+                let mut ncl = Vec::with_capacity(rem.len() + 1);
+                ncl.push(zn);
+                ncl.extend_from_slice(&rem);
+                extra_clauses.push(ncl);
+            }
+        }
+    }
+
+    let mut lit_slab: Vec<Lit> = Vec::with_capacity(formula.lit_slab.len() + 12);
+    let mut clause_offs: Vec<u32> = Vec::with_capacity(formula.clause_offs.len() + 4);
+    clause_offs.push(0);
+
+    for cid in 0..formula.num_clauses() {
+        if !consumed[cid] {
+            lit_slab.extend_from_slice(formula.clause(cid));
+            clause_offs.push(lit_slab.len() as u32);
+        }
+    }
+    for cl in &extra_clauses {
+        lit_slab.extend_from_slice(cl);
+        clause_offs.push(lit_slab.len() as u32);
+    }
+
+    // Tseitin XOR3 clauses for v1 ^ v2 ^ z == 0 (i.e. z <-> v1 ^ v2)
+    let def_clauses: [[Lit; 3]; 4] = [
+        [p1, p2, zn],
+        [n1, n2, zn],
+        [p1, n2, zp],
+        [n1, p2, zp],
+    ];
+    for dc in &def_clauses {
+        lit_slab.extend_from_slice(dc);
+        clause_offs.push(lit_slab.len() as u32);
+    }
+
+    Some((
+        Formula {
+            num_vars: z,
+            lit_slab,
+            clause_offs,
+            unit_lits,
+            unsat_on_load: false,
+        },
+        z,
+        compressed_pairs,
+    ))
+}
+
+/// Manual single-variable Davis-Putnam / BVE resolution elimination of variable `v`
+/// (bypassing default clause-growth budgets, bounded by `max_resolvents` for safety).
+/// Returns `Ok(None)` on immediate UNSAT (empty resolvent or unit contradiction),
+/// `Ok(Some((new_formula, removed_clauses, added_resolvents)))`, or `Err` if the resolvent
+/// count exceeds `max_resolvents` or `v` is out of range.
+pub fn resolve_var(
+    formula: &Formula,
+    v: usize,
+    max_resolvents: usize,
+) -> Result<Option<(Formula, usize, usize)>, String> {
+    if formula.unsat_on_load {
+        return Ok(None);
+    }
+    if v == 0 || v > formula.num_vars {
+        return Err(format!("Variable {v} out of range 1..={}", formula.num_vars));
+    }
+    let pv = lit_pos(v);
+    let nv = lit_neg(pv);
+    for &u in &formula.unit_lits {
+        if lit_var(u) == v {
+            return Err(format!("Variable {v} is already a unit literal"));
+        }
+    }
+
+    let mut pos_cids = Vec::new();
+    let mut neg_cids = Vec::new();
+    let mut other_cids = Vec::new();
+
+    for cid in 0..formula.num_clauses() {
+        let cl = formula.clause(cid);
+        let has_p = cl.contains(&pv);
+        let has_n = cl.contains(&nv);
+        if has_p && has_n {
+            // Tautology, drop
+            continue;
+        } else if has_p {
+            pos_cids.push(cid);
+        } else if has_n {
+            neg_cids.push(cid);
+        } else {
+            other_cids.push(cid);
+        }
+    }
+
+    let removed = pos_cids.len() + neg_cids.len();
+    let mut unit_signs = vec![0i8; formula.num_vars + 1];
+    let mut unit_lits = Vec::with_capacity(formula.unit_lits.len());
+    let mut push_unit = |l: Lit| -> bool {
+        let var = lit_var(l);
+        let s = if lit_is_neg(l) { -1i8 } else { 1i8 };
+        if unit_signs[var] != 0 {
+            unit_signs[var] == s
+        } else {
+            unit_signs[var] = s;
+            unit_lits.push(l);
+            true
+        }
+    };
+    for &u in &formula.unit_lits {
+        if !push_unit(u) {
+            return Ok(None);
+        }
+    }
+
+    let mut lit_slab: Vec<Lit> = Vec::with_capacity(formula.lit_slab.len());
+    let mut clause_offs: Vec<u32> = Vec::with_capacity(other_cids.len() + 64);
+    clause_offs.push(0);
+    for &cid in &other_cids {
+        lit_slab.extend_from_slice(formula.clause(cid));
+        clause_offs.push(lit_slab.len() as u32);
+    }
+
+    let mut added = 0usize;
+    let mut res: Vec<Lit> = Vec::new();
+    for &pc in &pos_cids {
+        let pcl = formula.clause(pc);
+        for &nc in &neg_cids {
+            let ncl = formula.clause(nc);
+            res.clear();
+            let mut taut = false;
+            for &l in pcl {
+                if l == pv {
+                    continue;
+                }
+                if res.contains(&lit_neg(l)) {
+                    taut = true;
+                    break;
+                }
+                if !res.contains(&l) {
+                    res.push(l);
+                }
+            }
+            if !taut {
+                for &l in ncl {
+                    if l == nv {
+                        continue;
+                    }
+                    if res.contains(&lit_neg(l)) {
+                        taut = true;
+                        break;
+                    }
+                    if !res.contains(&l) {
+                        res.push(l);
+                    }
+                }
+            }
+            if taut {
+                continue;
+            }
+            match res.len() {
+                0 => return Ok(None),
+                1 => {
+                    if !push_unit(res[0]) {
+                        return Ok(None);
+                    }
+                    added += 1;
+                }
+                _ => {
+                    added += 1;
+                    if added > max_resolvents {
+                        return Err(format!(
+                            "resolve {v} exceeded max_resolvents={max_resolvents} ({} pos x {} neg)",
+                            pos_cids.len(),
+                            neg_cids.len()
+                        ));
+                    }
+                    lit_slab.extend_from_slice(&res);
+                    clause_offs.push(lit_slab.len() as u32);
+                }
+            }
+        }
+    }
+
+    Ok(Some((
+        Formula {
+            num_vars: formula.num_vars,
+            lit_slab,
+            clause_offs,
+            unit_lits,
+            unsat_on_load: false,
+        },
+        removed,
+        added,
+    )))
+}

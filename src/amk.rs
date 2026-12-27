@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::blackboard::{GlobalBlackboard, PublishRes};
 use crate::lit::{lit_neg, lit_var, pack_bin, CardStab, Formula, Lit};
@@ -55,7 +55,7 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
 
     // 1. Index binary clauses `(~u \/ v)` (`u -> v`) and ternary clauses `(~a \/ ~b \/ c)` (`a /\ b -> c`).
     let mut bin_set: HashSet<u64> = HashSet::new();
-    let mut impl_out: HashMap<Lit, Vec<Lit>> = HashMap::new();
+    let mut impl_out: BTreeMap<Lit, Vec<Lit>> = BTreeMap::new();
     let mut impl_in: HashMap<Lit, Vec<Lit>> = HashMap::new();
     let mut tern_out: HashMap<(Lit, Lit), Vec<Lit>> = HashMap::new();
 

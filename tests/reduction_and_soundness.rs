@@ -3584,6 +3584,7 @@ fn test_v35_pilot_io_cube_cover_and_parity_cut_soundness() {
             leaf_limit: 12,
             fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
             json_mode: false,
+            eval_all_branches: false,
             start_label: "test_root".to_string(),
         },
         Cursor::new(script.as_bytes()),
@@ -3655,6 +3656,7 @@ quit\n";
             leaf_limit: 12,
             fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
             json_mode: true,
+            eval_all_branches: false,
             start_label: "lbl\"with\\quote".to_string(),
         },
         Cursor::new(script.as_bytes()),
@@ -3796,6 +3798,7 @@ quit\n";
             leaf_limit: 12,
             fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
             json_mode: true,
+            eval_all_branches: false,
             start_label: "ndjson_root".to_string(),
         },
         Cursor::new(script.as_bytes()),
@@ -3833,3 +3836,232 @@ quit\n";
 }
 
 
+
+#[test]
+fn test_pilot_er_and_resolve_soundness() {
+    use blackboard_sat::lit::{lit_neg, lit_pos};
+    use blackboard_sat::rfs::{define_and, define_or, define_xor2, resolve_var, solve_rfs, RfsConfig};
+    use blackboard_sat::scheduler::SolveOutcome;
+
+    let cfg = RfsConfig::default();
+
+    // 1. SAT formula with partial XOR3 + shared literal pairs
+    let sat_cnf = "\
+p cnf 5 6
+1 2 3 0
+-1 -2 3 0
+1 -2 -3 0
+1 2 4 0
+-4 5 0
+-3 -5 0
+";
+    let f_sat = Formula::parse_dimacs(sat_cnf).unwrap();
+    assert!(matches!(solve_rfs(&f_sat, cfg).0, SolveOutcome::Sat(_)));
+
+    // define_or: z <-> (1 \/ 2) rewrites (1 2 3) and (1 2 4)
+    let (f_or, z_or, rew_or) = define_or(&f_sat, lit_pos(1), lit_pos(2)).unwrap();
+    assert_eq!(z_or, 6);
+    assert_eq!(rew_or, 2);
+    assert!(matches!(solve_rfs(&f_or, cfg).0, SolveOutcome::Sat(_)));
+
+    // define_and: z <-> (-1 /\ -2) -> ~z <-> (1 \/ 2), rewrites (1 2 3) and (1 2 4)
+    let (f_and, z_and, rew_and) = define_and(&f_sat, lit_neg(lit_pos(1)), lit_neg(lit_pos(2))).unwrap();
+    assert_eq!(z_and, 6);
+    assert_eq!(rew_and, 2);
+    assert!(matches!(solve_rfs(&f_and, cfg).0, SolveOutcome::Sat(_)));
+
+    // define_xor2: z <-> (1 ^ 2) compresses (1 2 3) & (-1 -2 3) into (z 3)
+    let (f_xor, z_xor, comp_xor) = define_xor2(&f_sat, 1, 2).unwrap();
+    assert_eq!(z_xor, 6);
+    assert_eq!(comp_xor, 1);
+    assert!(matches!(solve_rfs(&f_xor, cfg).0, SolveOutcome::Sat(_)));
+
+    // resolve_var: eliminate var 3
+    let (f_res, rem, add) = resolve_var(&f_sat, 3, 256).unwrap().unwrap();
+    assert!(rem >= 3 && add >= 1);
+    assert!(matches!(solve_rfs(&f_res, cfg).0, SolveOutcome::Sat(_)));
+
+    // 2. UNSAT formula (4-clause XOR3 parity contradiction + extra clause)
+    let unsat_cnf = "\
+p cnf 3 8
+1 2 3 0
+1 -2 -3 0
+-1 2 -3 0
+-1 -2 3 0
+-1 -2 -3 0
+-1 2 3 0
+1 -2 3 0
+1 2 -3 0
+";
+    let f_unsat = Formula::parse_dimacs(unsat_cnf).unwrap();
+    assert!(matches!(solve_rfs(&f_unsat, cfg).0, SolveOutcome::Unsat));
+    let (u_or, _, _) = define_or(&f_unsat, lit_pos(1), lit_pos(2)).unwrap();
+    assert!(matches!(solve_rfs(&u_or, cfg).0, SolveOutcome::Unsat));
+    let (u_and, _, _) = define_and(&f_unsat, lit_pos(1), lit_pos(2)).unwrap();
+    assert!(matches!(solve_rfs(&u_and, cfg).0, SolveOutcome::Unsat));
+    if let Some((u_xor, _, _)) = define_xor2(&f_unsat, 1, 2) {
+        assert!(matches!(solve_rfs(&u_xor, cfg).0, SolveOutcome::Unsat));
+    }
+    if let Ok(Some((u_res, _, _))) = resolve_var(&f_unsat, 3, 256) {
+        assert!(matches!(solve_rfs(&u_res, cfg).0, SolveOutcome::Unsat));
+    }
+}
+
+#[test]
+fn test_pilot_discovery_er_and_sweep_ops_ndjson() {
+    use blackboard_sat::pilot::{run_pilot_io, PilotConfig};
+    use blackboard_sat::reduce::DEFAULT_FL_FSS_REACH;
+    use std::io::Cursor;
+
+    let cnf = "\
+p cnf 6 10
+1 2 3 0
+-1 -2 3 0
+1 -2 -3 0
+-1 4 0
+-2 4 0
+-4 5 0
+-5 6 0
+1 2 6 0
+-3 5 6 0
+-1 -6 0
+";
+    let f = Formula::parse_dimacs(cnf).unwrap();
+    let script = "\
+pairs 4\n\
+motifs 4\n\
+wave 4\n\
+inspect 1\n\
+eval-all on\n\
+eval-pass fl\n\
+eval-def-or 1 2\n\
+eval-def-and 1 2\n\
+eval-def-xor 1 2\n\
+eval-resolve 3\n\
+def-or 1 2\n\
+undo\n\
+def-xor 1 2\n\
+undo\n\
+resolve 3\n\
+undo\n\
+sweep-ops 2\n\
+quit\n";
+    let mut out_buf = Vec::<u8>::new();
+    run_pilot_io(
+        f,
+        PilotConfig {
+            leaf_limit: 12,
+            fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            json_mode: true,
+            eval_all_branches: false,
+            start_label: "disc_root".to_string(),
+        },
+        Cursor::new(script.as_bytes()),
+        &mut out_buf,
+    );
+    let transcript = String::from_utf8(out_buf).unwrap();
+    for (idx, line) in transcript.lines().enumerate() {
+        assert!(
+            line.starts_with('{') && line.ends_with('}') && line.contains("\"event\":"),
+            "Line {idx} is not valid NDJSON: {line}"
+        );
+    }
+    for expected in [
+        "\"event\":\"pairs\"",
+        "\"event\":\"motifs\"",
+        "\"event\":\"wave\"",
+        "\"event\":\"inspect\"",
+        "\"event\":\"eval_all\"",
+        "\"event\":\"eval_pass\"",
+        "\"event\":\"eval_def_or\"",
+        "\"event\":\"eval_def_and\"",
+        "\"event\":\"eval_def_xor\"",
+        "\"event\":\"eval_resolve\"",
+        "\"event\":\"def_or\"",
+        "\"event\":\"def_xor\"",
+        "\"event\":\"resolve\"",
+        "\"event\":\"sweep_ops\"",
+    ] {
+        assert!(
+            transcript.contains(expected),
+            "Missing {expected} in NDJSON transcript:\n{transcript}"
+        );
+    }
+}
+
+#[test]
+fn test_xor_cache_ticks_determinism() {
+    use blackboard_sat::rfs::{solve_rfs_parallel_obs, RfsConfig};
+
+    let cnf = "\
+p cnf 6 12
+1 2 3 0
+1 -2 -3 0
+-1 2 -3 0
+-1 -2 3 0
+-3 4 5 0
+-3 -4 -5 0
+3 4 -5 0
+3 -4 5 0
+4 5 6 0
+4 -5 -6 0
+-4 5 -6 0
+-4 -5 6 0
+";
+    let f = Formula::parse_dimacs(cnf).unwrap();
+    let cfg = RfsConfig::default();
+    let (_, s1, _) = solve_rfs_parallel_obs(&f, cfg, 1, None);
+    let (_, s2, _) = solve_rfs_parallel_obs(&f, cfg, 1, None);
+    let (_, s3, _) = solve_rfs_parallel_obs(&f, cfg, 1, None);
+    assert_eq!(s1.work.cache_ticks(), s2.work.cache_ticks());
+    assert_eq!(s2.work.cache_ticks(), s3.work.cache_ticks());
+}
+
+#[test]
+fn test_pilot_ready_framing_bookmarks_and_k6_pairs() {
+    use blackboard_sat::pilot::{run_pilot_io, PilotConfig};
+    use blackboard_sat::reduce::DEFAULT_FL_FSS_REACH;
+    use std::io::Cursor;
+
+    // 4-clause-only formula so k=4..6 pairs must fire
+    let cnf = "\
+p cnf 6 4
+1 2 3 4 0
+1 2 5 6 0
+-1 -2 3 5 0
+-3 -4 -5 -6 0
+";
+    let f = Formula::parse_dimacs(cnf).unwrap();
+    let script = "\
+pairs 3\n\
+mark start\n\
+marks\n\
+def-or 1 2\n\
+def-or 3 4\n\
+undo 2\n\
+goto start\n\
+undo all\n\
+badcmd\n\
+quit\n";
+    let mut out_buf = Vec::<u8>::new();
+    run_pilot_io(
+        f,
+        PilotConfig {
+            leaf_limit: 12,
+            fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            json_mode: true,
+            eval_all_branches: false,
+            start_label: "k6_root".to_string(),
+        },
+        Cursor::new(script.as_bytes()),
+        &mut out_buf,
+    );
+    let transcript = String::from_utf8(out_buf).unwrap();
+    let ready_count = transcript.lines().filter(|l| l.contains("\"event\":\"ready\"")).count();
+    // 1 startup ready + 9 non-quit commands = 10 ready sentinels
+    assert_eq!(ready_count, 10, "Expected 10 ready sentinels, got {ready_count}:\n{transcript}");
+    assert!(transcript.contains("\"v1\":1,\"v2\":2"), "Expected (1,2) in 4-clause pairs:\n{transcript}");
+    assert!(transcript.contains("\"event\":\"mark\",\"name\":\"start\""));
+    assert!(transcript.contains("\"event\":\"marks\",\"names\":[\"start\"]"));
+    assert!(transcript.contains("goto:start(k6_root)"));
+}

@@ -162,3 +162,34 @@ Compare `CacheTicks` across `sweep`, `eval-split`, `eval-var`, `eval-branch`, `e
 - If `eval-var` (or `sweep`'s top variable) beats `autopilot` / `eval-split`, you have a **ranking/scoring blind spot** ("solver did X instead of Y because of Z").
 - If `eval-branch`, `eval-eq`, `eval-xor3`, or `eval-clause` beats every built-in rule and single-variable split, you have quantitative evidence for a **missing solver operator**.
 
+---
+
+## 6. Broad Discovery, Rewriting & Extended-Resolution Ops (Pilot+)
+
+### Structural Discovery (read-only)
+| Command | What it does |
+| :--- | :--- |
+| `pairs [K]` | List top-$K$ 3..6-clause co-occurring pairs (inverse-length weighted) (with dominant literal pair for `clausesplit`/`def-or`) and top-$K$ non-adjacent binary-bridge pairs ranked by shared binary neighbors (Zykov `eqsplit` targets). |
+| `motifs [K]` (`xors`) | Find 2/4 and 3/4 partial XOR3 triples (printing exact missing clauses for `clausesplit`/`xorsplit`) plus BIG triangle/diamond counts. |
+| `wave [K]` | Probe top candidate variables via `T0` and rank single literals by largest $\Delta\text{fss\_deficit}$ drop toward `fl=OPEN`. |
+| `inspect <var>` | Shows binary neighbors **and** actual long clauses touching `+<var>` and `-<var>` (full lists in `--json`). |
+
+### Rewriting, Extended-Resolution (ER) & Manual BVE
+| Command | What it does |
+| :--- | :--- |
+| `def-or <l1> <l2>` | Commit Tseitin ER definition $z \leftrightarrow (l_1 \lor l_2)$ and rewrite clauses containing $\{l_1, l_2\}$. |
+| `def-and <l1> <l2>` | Commit Tseitin ER definition $z \leftrightarrow (l_1 \land l_2)$ and rewrite clauses containing $\{\neg l_1, \neg l_2\}$ to $\neg z$. |
+| `def-xor <v1> <v2>` | Commit Tseitin ER definition $z \leftrightarrow (v_1 \oplus v_2)$ and compress matching XOR-pair clauses `(v1 v v2 v R) /\ (~v1 v ~v2 v R) -> (z v R)` (and odd pairs to `~z v R`). |
+| `resolve <v> [max_res]` | Commit manual single-variable Davis-Putnam / BVE elimination of `<v>` (default cap `2048` resolvents). |
+
+### Extended Counterfactuals & Broad Sweeps
+| Command | What it does |
+| :--- | :--- |
+| `eval-pass <name>` | Read-only counterfactual: apply `pass <name>` (bypassing FSS gate) + `autopilot`, reporting `pass_ticks + downstream_ticks`. |
+| `eval-def-or`, `eval-def-and`, `eval-def-xor`, `eval-resolve` | Read-only `CacheTicks` counterfactuals for each ER/rewriting operator above. |
+| `eval-all [on\|off]` | Toggle evaluating **all** branches on SAT formulas (disables short-circuit branch-order bias; also `--eval-all` CLI flag). |
+| `sweep-ops [K]` | Broad operator discovery sweep ranking `autopilot`, built-in splitters, top-$K$ vars, co-occurring & binary-bridge `eqsplit`/`clausesplit`, partial-XOR3 `xorsplit`/`clausesplit`, and `def-or`/`def-xor` by `CacheTicks`. |
+
+### Python / Agent Scripting Ergonomics (`--json`)
+- **Deterministic framing:** In `--json` mode, startup and **every** command (including errors and multi-line mutating commands) ends with `{"event":"ready","step":<depth>}`. A Python client simply reads lines until `ev["event"] == "ready"` with zero per-command special cases.
+- **Stack navigation & bookmarks:** Use `undo [N|all]` to pop multiple frames at once, and `mark <name>` / `goto <name>` / `marks` to snapshot and jump back to any formula state during multi-step tree search.
