@@ -6,8 +6,14 @@ use crate::blackboard::GlobalBlackboard;
 use crate::lit::{lit_from_dimacs, lit_is_neg, lit_neg, lit_pos, lit_to_dimacs, lit_var, Formula, Lit};
 use crate::observatory::{formula_fingerprint, json_escape, FormulaSnap, ObsLevel, Observatory};
 use crate::reduce::{
-    fl_passes_fss_gate, reduce_with_config, LadderSpec, ReduceConfig, ReduceOutcome,
-    DEFAULT_FL_FSS_REACH, FL_FSS_CRITICAL_ALPHA2,
+    effective_binary_count, fl_passes_fss_gate_with_metric, reduce_with_config, FlFssMetric,
+    LadderSpec, ReduceConfig, ReduceOutcome, DEFAULT_FL_FSS_REACH, FL_FSS_CRITICAL_ALPHA2,
+};
+use crate::pilot_ops::{
+    add_at_least_k, add_at_most_k, add_lemma_clause, add_xor_parity, analyze_components,
+    analyze_structural_cut, apply_bridge, apply_hbr_all, apply_hbr_pair, define_bva, define_ite,
+    define_or_onesided, delete_clause, discover_bridges, is_autarky, resolve_clause_pair,
+    BridgeResult, ComponentsReport,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -97,6 +103,7 @@ impl PilotCutoff {
 pub struct PilotConfig {
     pub leaf_limit: usize,
     pub fl_fss_reach: Option<f64>,
+    pub fl_fss_metric: FlFssMetric,
     pub json_mode: bool,
     pub eval_all_branches: bool,
     pub start_label: String,
@@ -113,6 +120,7 @@ impl Default for PilotConfig {
         Self {
             leaf_limit: 14,
             fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            fl_fss_metric: FlFssMetric::Raw,
             json_mode: false,
             eval_all_branches: false,
             start_label: "root".to_string(),
@@ -315,6 +323,7 @@ fn make_rfs_cfg(
         ladder: cfg.ladder.clone(),
         split_rule: cfg.split_rule,
         fl_fss_reach: cfg.fl_fss_reach,
+        fl_fss_metric: cfg.fl_fss_metric,
         start_in_tree: active_in_tree_flags(frame, cfg, is_child),
         max_cache_ticks,
     }
@@ -328,7 +337,9 @@ fn make_reduce_cfg(frame: &PilotFrame, cfg: &PilotConfig, pass_name: &str) -> Re
             .with_leaf_bailout(leaf_cap),
     };
     if pass_name == "full" {
-        let mut rcfg = base.with_fl_fss_reach(cfg.fl_fss_reach);
+        let mut rcfg = base
+            .with_fl_fss_reach(cfg.fl_fss_reach)
+            .with_fl_fss_metric(cfg.fl_fss_metric);
         if let Some(ref l) = cfg.ladder {
             rcfg = rcfg.with_ladder(l.clone());
         }
@@ -336,18 +347,23 @@ fn make_reduce_cfg(frame: &PilotFrame, cfg: &PilotConfig, pass_name: &str) -> Re
     } else {
         let ladder_str = if pass_name == "t0" { "none" } else { pass_name };
         let l = LadderSpec::parse(ladder_str).map_err(|e| format!("Invalid pass '{pass_name}': {e}"))?;
-        Ok(base.with_ladder(l).with_fl_fss_reach(None))
+        Ok(base.with_ladder(l).with_fl_fss_reach(None).with_fl_fss_metric(cfg.fl_fss_metric))
     }
 }
 
-fn formula_metrics(f: &Formula, reach: Option<f64>) -> (FormulaSnap, f64, f64, f64, bool) {
+fn formula_metrics(f: &Formula, reach: Option<f64>, metric: FlFssMetric) -> (FormulaSnap, f64, f64, f64, bool, f64) {
     let snap = FormulaSnap::of(f);
     let n = snap.vars.max(1) as f64;
     let a_tot = snap.clauses as f64 / n;
     let a2 = snap.bins as f64 / n;
-    let deficit = FL_FSS_CRITICAL_ALPHA2 * (snap.vars as f64) - (snap.bins as f64);
-    let fl_open = fl_passes_fss_gate(f, reach);
-    (snap, a_tot, a2, deficit, fl_open)
+    let m2_eff = effective_binary_count(f);
+    let eff_m2 = match metric {
+        FlFssMetric::Raw => snap.bins as f64,
+        FlFssMetric::Effective => m2_eff,
+    };
+    let deficit = FL_FSS_CRITICAL_ALPHA2 * (snap.vars as f64) - eff_m2;
+    let fl_open = fl_passes_fss_gate_with_metric(f, reach, metric);
+    (snap, a_tot, a2, deficit, fl_open, m2_eff)
 }
 
 fn format_cube(cube: &[Lit]) -> String {
@@ -622,10 +638,23 @@ enum ExplainMove {
     Var(usize),
     Eq(usize, usize),
     Xor3(usize, usize, usize),
+    XorK(Vec<usize>),
+    Card(Vec<Lit>, usize),
     Clause(Vec<Lit>),
     DefOr(Lit, Lit),
+    DefOr1(Lit, Lit),
     DefAnd(Lit, Lit),
     DefXor(usize, usize),
+    DefIte(Lit, Lit, Lit),
+    Bva(Vec<Lit>),
+    AddClause(Vec<Lit>, bool),
+    ResPair(usize, usize),
+    HbrPair(Lit, Lit),
+    HbrAll(usize),
+    Bridge(Lit, Lit),
+    DelClause(usize, bool),
+    Assume(Vec<Lit>),
+    Subst(usize, Lit),
     Resolve(usize, usize),
 }
 
@@ -786,6 +815,8 @@ fn explain_move_run(
             | ExplainMove::Var(_)
             | ExplainMove::Eq(..)
             | ExplainMove::Xor3(..)
+            | ExplainMove::XorK(_)
+            | ExplainMove::Card(..)
             | ExplainMove::Clause(_)
     );
     let eff_prof = effective_profile_label(frame, cfg, is_branching);
@@ -801,6 +832,11 @@ fn explain_move_run(
                 let ow = transform_work(f, res.as_ref());
                 (res, ow, Some("move:def_or"))
             }
+            ExplainMove::DefOr1(l1, l2) => {
+                let res = define_or_onesided(f, *l1, *l2).map(|(nf, _, _)| nf);
+                let ow = transform_work(f, res.as_ref());
+                (res, ow, Some("move:def_or1"))
+            }
             ExplainMove::DefAnd(l1, l2) => {
                 let res = define_and(f, *l1, *l2).map(|(nf, _, _)| nf);
                 let ow = transform_work(f, res.as_ref());
@@ -810,6 +846,59 @@ fn explain_move_run(
                 let res = define_xor2(f, *v1, *v2).map(|(nf, _, _)| nf);
                 let ow = transform_work(f, res.as_ref());
                 (res, ow, Some("move:def_xor"))
+            }
+            ExplainMove::DefIte(c, t, e) => {
+                let res = define_ite(f, *c, *t, *e).map(|(nf, _, _)| nf);
+                let ow = transform_work(f, res.as_ref());
+                (res, ow, Some("move:def_ite"))
+            }
+            ExplainMove::Bva(lits) => {
+                let res = define_bva(f, lits).map(|(nf, _, _, _)| nf);
+                let ow = transform_work(f, res.as_ref());
+                (res, ow, Some("move:bva"))
+            }
+            ExplainMove::AddClause(lits, req_rup) => {
+                let (res, _) = add_lemma_clause(f, lits, *req_rup)?;
+                let ow = transform_work(f, res.as_ref());
+                (res, ow, Some("move:add_clause"))
+            }
+            ExplainMove::ResPair(c1, c2) => {
+                let res = resolve_clause_pair(f, *c1, *c2)?.map(|(nf, _, _, _)| nf);
+                let ow = transform_work(f, res.as_ref());
+                (res, ow, Some("move:res_pair"))
+            }
+            ExplainMove::HbrPair(l1, l2) => {
+                let res = apply_hbr_pair(f, *l1, *l2)?.map(|(nf, _, _)| nf);
+                let ow = transform_work(f, res.as_ref());
+                (res, ow, Some("move:hbr"))
+            }
+            ExplainMove::HbrAll(max_add) => {
+                let res = apply_hbr_all(f, *max_add).map(|(nf, _, _)| nf);
+                let ow = transform_work(f, res.as_ref());
+                (res, ow, Some("move:hbr"))
+            }
+            ExplainMove::Bridge(l1, l2) => {
+                let res = apply_bridge(f, *l1, *l2)?.map(|br| match br {
+                    BridgeResult::Hbr { formula, .. }
+                    | BridgeResult::Factorized { formula, .. } => formula,
+                });
+                let ow = transform_work(f, res.as_ref());
+                (res, ow, Some("move:bridge"))
+            }
+            ExplainMove::DelClause(cid, req_rup) => {
+                let (nf, _, _) = delete_clause(f, *cid, *req_rup)?;
+                let ow = transform_work(f, Some(&nf));
+                (Some(nf), ow, Some("move:del_clause"))
+            }
+            ExplainMove::Assume(lits) => {
+                let res = restrict_formula_lits(f, lits);
+                let ow = transform_work(f, res.as_ref());
+                (res, ow, Some("move:assume"))
+            }
+            ExplainMove::Subst(v, lit) => {
+                let res = substitute_equiv(f, lit_var(*lit), *v, lit_is_neg(*lit));
+                let ow = transform_work(f, res.as_ref());
+                (res, ow, Some("move:subst"))
             }
             ExplainMove::Resolve(v, max_res) => {
                 let res = resolve_var(f, *v, *max_res)?.map(|(nf, _, _)| nf);
@@ -891,6 +980,23 @@ fn explain_move_run(
             (format!("({v1}^{v2}^{v3}==0)"), add_xor3_parity(f, *v1, *v2, *v3, false)),
             (format!("({v1}^{v2}^{v3}==1)"), add_xor3_parity(f, *v1, *v2, *v3, true)),
         ]),
+        ExplainMove::XorK(vars) => {
+            let vstr = vars.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("^");
+            let even = add_xor_parity(f, vars, false)?.map(|(nf, _, _)| nf);
+            let odd = add_xor_parity(f, vars, true)?.map(|(nf, _, _)| nf);
+            (Work::default(), vec![
+                (format!("({vstr}==0)"), even),
+                (format!("({vstr}==1)"), odd),
+            ])
+        }
+        ExplainMove::Card(lits, bound) => {
+            let le = add_at_most_k(f, lits, *bound)?.map(|(nf, _, _)| nf);
+            let ge = add_at_least_k(f, lits, bound + 1)?.map(|(nf, _, _)| nf);
+            (Work::default(), vec![
+                (format!("card<={bound}{}", format_cube(lits)), le),
+                (format!("card>={}{}", bound + 1, format_cube(lits)), ge),
+            ])
+        }
         ExplainMove::Clause(lits) => {
             let neg: Vec<Lit> = lits.iter().map(|&l| lit_neg(l)).collect();
             (Work::default(), vec![
@@ -1276,8 +1382,8 @@ fn discover_motifs(f: &Formula, k: usize) -> (Vec<PartialXor3>, usize, usize) {
     (partials, triangles, diamonds)
 }
 
-fn discover_wave(f: &Formula, k: usize, reach: Option<f64>) -> Vec<WaveEntry> {
-    let (sn0, _, _, def0, _) = formula_metrics(f, reach);
+fn discover_wave(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric) -> Vec<WaveEntry> {
+    let (sn0, _, _, def0, _, _) = formula_metrics(f, reach, metric);
     let cand_vars = (k * 2).clamp(12, 32);
     let (vars, _, _) = top_degree_vars(f, cand_vars);
     let mut entries = Vec::with_capacity(vars.len() * 2);
@@ -1288,7 +1394,7 @@ fn discover_wave(f: &Formula, k: usize, reach: Option<f64>) -> Vec<WaveEntry> {
             let dlit = lit_to_dimacs(l);
             match maybe_rf {
                 Some(rf) => {
-                    let (sn1, _, _, def1, fl_open) = formula_metrics(&rf, reach);
+                    let (sn1, _, _, def1, fl_open, _) = formula_metrics(&rf, reach, metric);
                     entries.push(WaveEntry {
                         lit: dlit,
                         status: "UNDECIDED".to_string(),
@@ -1345,8 +1451,8 @@ struct WaveVarEntry {
     ticks: u64,
 }
 
-fn discover_wave_vars(f: &Formula, k: usize, reach: Option<f64>) -> Vec<WaveVarEntry> {
-    let (_, _, _, def0, _) = formula_metrics(f, reach);
+fn discover_wave_vars(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric) -> Vec<WaveVarEntry> {
+    let (_, _, _, def0, _, _) = formula_metrics(f, reach, metric);
     let cand_vars = (k * 2).clamp(12, 32);
     let (vars, _, _) = top_degree_vars(f, cand_vars);
     let mut entries = Vec::with_capacity(vars.len());
@@ -1358,14 +1464,14 @@ fn discover_wave_vars(f: &Formula, k: usize, reach: Option<f64>) -> Vec<WaveVarE
         let (st_n, rf_n, tk_n) = run_t0_probe(f, &[ln]);
         let (pos_def, pos_open) = match rf_p {
             Some(rf) => {
-                let (_, _, _, d, op) = formula_metrics(&rf, reach);
+                let (_, _, _, d, op, _) = formula_metrics(&rf, reach, metric);
                 (d, op)
             }
             None => (-9999.0, true),
         };
         let (neg_def, neg_open) = match rf_n {
             Some(rf) => {
-                let (_, _, _, d, op) = formula_metrics(&rf, reach);
+                let (_, _, _, d, op, _) = formula_metrics(&rf, reach, metric);
                 (d, op)
             }
             None => (-9999.0, true),
@@ -1416,15 +1522,15 @@ struct ErPreviewEntry {
     fl_open: bool,
 }
 
-fn discover_er_previews(f: &Formula, k: usize, reach: Option<f64>) -> Vec<ErPreviewEntry> {
-    let (sn0, _, _, def0, _) = formula_metrics(f, reach);
+fn discover_er_previews(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric) -> Vec<ErPreviewEntry> {
+    let (sn0, _, _, def0, _, _) = formula_metrics(f, reach, metric);
     let (co_pairs, _) = discover_pairs(f, k);
     let mut out = Vec::new();
     for cp in co_pairs {
         let l1 = lit_from_dimacs(cp.dom_l1);
         let l2 = lit_from_dimacs(cp.dom_l2);
         if let Some((nf, _z, rew)) = define_or(f, l1, l2) {
-            let (sn1, _, _, def1, fl_open) = formula_metrics(&nf, reach);
+            let (sn1, _, _, def1, fl_open, _) = formula_metrics(&nf, reach, metric);
             out.push(ErPreviewEntry {
                 op: "def-or".to_string(),
                 args: format!("{} {}", cp.dom_l1, cp.dom_l2),
@@ -1437,7 +1543,7 @@ fn discover_er_previews(f: &Formula, k: usize, reach: Option<f64>) -> Vec<ErPrev
             });
         }
         if let Some((nf, _z, rew)) = define_xor2(f, cp.v1, cp.v2) {
-            let (sn1, _, _, def1, fl_open) = formula_metrics(&nf, reach);
+            let (sn1, _, _, def1, fl_open, _) = formula_metrics(&nf, reach, metric);
             out.push(ErPreviewEntry {
                 op: "def-xor".to_string(),
                 args: format!("{} {}", cp.v1, cp.v2),
@@ -1459,9 +1565,532 @@ fn discover_er_previews(f: &Formula, k: usize, reach: Option<f64>) -> Vec<ErPrev
     out
 }
 
+struct BvaPreviewEntry {
+    lits: Vec<Lit>,
+    matched_clauses: usize,
+    rem_count: usize,
+    net_clause_delta: isize,
+    dn: isize,
+    dm2: isize,
+    new_deficit: f64,
+    d_deficit: f64,
+    fl_open: bool,
+}
+
+fn discover_bva_previews(
+    f: &Formula,
+    k: usize,
+    reach: Option<f64>,
+    metric: FlFssMetric,
+) -> Vec<BvaPreviewEntry> {
+    let (base_snap, _, _, base_def, _, _) = formula_metrics(f, reach, metric);
+    let mut by_rem: BTreeMap<Vec<Lit>, Vec<Lit>> = BTreeMap::new();
+    for cid in 0..f.num_clauses() {
+        let cl = f.clause(cid);
+        if cl.len() < 2 || cl.len() > 6 {
+            continue;
+        }
+        for i in 0..cl.len() {
+            let l = cl[i];
+            let mut rem: Vec<Lit> = Vec::with_capacity(cl.len() - 1);
+            for (j, &x) in cl.iter().enumerate() {
+                if j != i {
+                    rem.push(x);
+                }
+            }
+            rem.sort_unstable();
+            rem.dedup();
+            let entry = by_rem.entry(rem).or_default();
+            if !entry.contains(&l) {
+                entry.push(l);
+            }
+        }
+    }
+    let mut pair_counts: BTreeMap<(Lit, Lit), usize> = BTreeMap::new();
+    for lits in by_rem.values() {
+        if lits.len() < 2 {
+            continue;
+        }
+        let mut sorted = lits.clone();
+        sorted.sort_unstable();
+        for i in 0..sorted.len() {
+            for j in (i + 1)..sorted.len() {
+                let (a, b) = (sorted[i], sorted[j]);
+                if lit_var(a) != lit_var(b) {
+                    *pair_counts.entry((a, b)).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let mut top_pairs: Vec<((Lit, Lit), usize)> = pair_counts
+        .into_iter()
+        .filter(|&(_, q)| q >= 2)
+        .collect();
+    top_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_pairs.truncate(k.max(1) * 4);
+
+    let mut candidate_sets: Vec<Vec<Lit>> = Vec::new();
+    let mut seen: BTreeSet<Vec<Lit>> = BTreeSet::new();
+    for ((a, b), _) in &top_pairs {
+        let v = vec![*a, *b];
+        if seen.insert(v.clone()) {
+            candidate_sets.push(v);
+        }
+        let mut ext_counts: BTreeMap<Lit, usize> = BTreeMap::new();
+        for lits in by_rem.values() {
+            if lits.contains(a) && lits.contains(b) {
+                for &c in lits {
+                    if lit_var(c) != lit_var(*a) && lit_var(c) != lit_var(*b) {
+                        *ext_counts.entry(c).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        if let Some((best_c, cnt)) = ext_counts.into_iter().max_by_key(|&(_, c)| c) {
+            if cnt >= 2 {
+                let mut v3 = vec![*a, *b, best_c];
+                v3.sort_unstable();
+                if seen.insert(v3.clone()) {
+                    candidate_sets.push(v3);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for lset in candidate_sets {
+        if let Some((nf, _z, matched, q)) = define_bva(f, &lset) {
+            let (ns, _, _, ndef, fl_open, _) = formula_metrics(&nf, reach, metric);
+            let p = lset.len();
+            let net_clause_delta = (p + q) as isize - matched as isize;
+            out.push(BvaPreviewEntry {
+                lits: lset,
+                matched_clauses: matched,
+                rem_count: q,
+                net_clause_delta,
+                dn: ns.vars as isize - base_snap.vars as isize,
+                dm2: ns.bins as isize - base_snap.bins as isize,
+                new_deficit: ndef,
+                d_deficit: ndef - base_def,
+                fl_open,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        a.net_clause_delta
+            .cmp(&b.net_clause_delta)
+            .then_with(|| b.matched_clauses.cmp(&a.matched_clauses))
+            .then_with(|| a.d_deficit.total_cmp(&b.d_deficit))
+    });
+    out.truncate(k.max(1));
+    out
+}
+
+fn parse_rup_flag(rest: &str) -> (bool, &str) {
+    let trimmed = rest.trim();
+    if let Some(after) = trimmed.strip_prefix("--rup") {
+        if after.is_empty() || after.starts_with(char::is_whitespace) {
+            return (true, after.trim());
+        }
+    }
+    (false, trimmed)
+}
+
+fn parse_card_spec(spec: &str, num_vars: usize) -> Result<(Vec<Lit>, usize), String> {
+    let idx = spec
+        .find("<=")
+        .ok_or_else(|| "Usage: <l1> <l2> ... <lk> <= <b>".to_string())?;
+    let lhs = spec[..idx].trim();
+    let rhs = spec[idx + 2..].trim();
+    let lits = parse_lits_in_range(lhs, num_vars)?;
+    if lits.len() < 2 {
+        return Err("Cardinality constraint requires at least 2 literals".to_string());
+    }
+    let mut vars = BTreeSet::new();
+    for &l in &lits {
+        if !vars.insert(lit_var(l)) {
+            return Err("Cardinality constraint requires distinct variables".to_string());
+        }
+    }
+    let bound: usize = rhs
+        .parse()
+        .map_err(|_| format!("Invalid cardinality bound '{rhs}'"))?;
+    if bound >= lits.len() {
+        return Err(format!(
+            "Cardinality bound {bound} must be strictly less than literal count {} for a nontrivial split",
+            lits.len()
+        ));
+    }
+    Ok((lits, bound))
+}
+
+fn format_components_json(rep: &ComponentsReport) -> String {
+    let items: Vec<String> = rep
+        .components
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"id\":{},\"vars\":{},\"clauses\":{},\"bins\":{},\"sample_vars\":{}}}",
+                c.id,
+                c.vars,
+                c.clauses,
+                c.bins,
+                json_usize_slice(&c.sample_vars)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"active_vars\":{},\"total_clauses\":{},\"num_components\":{},\"disconnected\":{},\"largest_var_frac\":{:.4},\"components\":[{}]}}",
+        rep.active_vars,
+        rep.total_clauses,
+        rep.num_components,
+        rep.disconnected,
+        rep.largest_var_frac,
+        items.join(",")
+    )
+}
+
+fn format_components_text(rep: &ComponentsReport) -> String {
+    let mut s = format!(
+        "components: {} (disconnected={}) | active_vars={} clauses={} largest_frac={:.3}",
+        rep.num_components, rep.disconnected, rep.active_vars, rep.total_clauses, rep.largest_var_frac
+    );
+    for c in rep.components.iter().take(12) {
+        s.push_str(&format!(
+            "\n  c{}: vars={} clauses={} bins={} sample={:?}",
+            c.id, c.vars, c.clauses, c.bins, c.sample_vars
+        ));
+    }
+    s
+}
+
+fn resolve_seq_selectors(
+    cur: &Formula,
+    cfg: &PilotConfig,
+    op: &str,
+    rest: &str,
+) -> Result<String, String> {
+    if !rest.contains('@') {
+        return Ok(rest.to_string());
+    }
+    let mut out_tokens: Vec<String> = Vec::new();
+    for tok in rest.split_whitespace() {
+        if !tok.starts_with('@') {
+            out_tokens.push(tok.to_string());
+            continue;
+        }
+        let (sel, rank): (&str, usize) = match tok.split_once('#') {
+            Some((name, rk)) => {
+                let n = rk
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid selector rank in '{tok}'"))?;
+                if n == 0 {
+                    return Err(format!("Selector rank is 1-based in '{tok}'"));
+                }
+                (name, n)
+            }
+            None => (tok, 1),
+        };
+        let idx = rank - 1;
+        match sel {
+            "@top-var" => {
+                let (vars, _, _) = top_degree_vars(cur, rank);
+                let v = vars
+                    .get(idx)
+                    .ok_or_else(|| format!("Selector '{tok}' found no candidate"))?;
+                out_tokens.push(v.to_string());
+            }
+            "@top-wave" => {
+                let entries = discover_wave(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric);
+                let e = entries
+                    .get(idx)
+                    .ok_or_else(|| format!("Selector '{tok}' found no candidate"))?;
+                out_tokens.push(e.lit.to_string());
+            }
+            "@top-wave-var" => {
+                let entries = discover_wave_vars(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric);
+                let e = entries
+                    .get(idx)
+                    .ok_or_else(|| format!("Selector '{tok}' found no candidate"))?;
+                out_tokens.push(e.var.to_string());
+            }
+            "@top-er" => {
+                let (co_pairs, _) = discover_pairs(cur, rank);
+                let cp = co_pairs
+                    .get(idx)
+                    .ok_or_else(|| format!("Selector '{tok}' found no candidate"))?;
+                if op == "def-xor" {
+                    out_tokens.push(cp.v1.to_string());
+                    out_tokens.push(cp.v2.to_string());
+                } else {
+                    out_tokens.push(cp.dom_l1.to_string());
+                    out_tokens.push(cp.dom_l2.to_string());
+                }
+            }
+            "@top-bva" => {
+                let entries =
+                    discover_bva_previews(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric);
+                let e = entries
+                    .get(idx)
+                    .ok_or_else(|| format!("Selector '{tok}' found no candidate"))?;
+                for &l in &e.lits {
+                    out_tokens.push(lit_to_dimacs(l).to_string());
+                }
+            }
+            "@top-bridge" => {
+                let entries = discover_bridges(cur, rank);
+                let e = entries
+                    .get(idx)
+                    .ok_or_else(|| format!("Selector '{tok}' found no candidate"))?;
+                out_tokens.push(lit_to_dimacs(e.l1).to_string());
+                out_tokens.push(lit_to_dimacs(e.l2).to_string());
+            }
+            other => {
+                return Err(format!(
+                    "Unknown selector '{other}' (supported: @top-var, @top-wave, @top-wave-var, @top-er, @top-bva, @top-bridge; append #k for 1-based rank)"
+                ));
+            }
+        }
+    }
+    Ok(out_tokens.join(" "))
+}
+
+enum SeqStepOutcome {
+    Next(Formula, Work, String),
+    Terminal(&'static str, Work, String),
+}
+
+fn apply_seq_step(
+    cur: &Formula,
+    frame: &PilotFrame,
+    cfg: &PilotConfig,
+    raw_step: &str,
+) -> Result<SeqStepOutcome, String> {
+    let step = raw_step.trim();
+    if step.is_empty() {
+        return Err("Empty step in sequence".to_string());
+    }
+    let mut parts = step.splitn(2, char::is_whitespace);
+    let op = parts.next().unwrap().to_ascii_lowercase();
+    let raw_rest = parts.next().unwrap_or("").trim();
+    let expanded = resolve_seq_selectors(cur, cfg, &op, raw_rest)?;
+    let rest = expanded.as_str();
+    match op.as_str() {
+        "def-or" | "def-and" | "def-or1" => {
+            let lits = parse_lits_in_range(rest, cur.num_vars)?;
+            if lits.len() != 2 || lit_var(lits[0]) == lit_var(lits[1]) {
+                return Err(format!("Usage in seq: {op} <l1> <l2> (two distinct vars)"));
+            }
+            let res = match op.as_str() {
+                "def-and" => define_and(cur, lits[0], lits[1]),
+                "def-or1" => define_or_onesided(cur, lits[0], lits[1]),
+                _ => define_or(cur, lits[0], lits[1]),
+            };
+            let (nf, z, rew) = res.ok_or_else(|| format!("{op} failed on current formula"))?;
+            let w = transform_work(cur, Some(&nf));
+            Ok(SeqStepOutcome::Next(nf, w, format!("{op}:z{z}(rew={rew})")))
+        }
+        "def-xor" => {
+            let toks: Vec<&str> = rest.split_whitespace().collect();
+            if toks.len() != 2 {
+                return Err("Usage in seq: def-xor <v1> <v2>".to_string());
+            }
+            let v1 = toks[0].parse::<usize>().map_err(|_| "Invalid var in def-xor".to_string())?;
+            let v2 = toks[1].parse::<usize>().map_err(|_| "Invalid var in def-xor".to_string())?;
+            if v1 == 0 || v2 == 0 || v1 > cur.num_vars || v2 > cur.num_vars || v1 == v2 {
+                return Err(format!("def-xor vars must be distinct in 1..={}", cur.num_vars));
+            }
+            match define_xor2(cur, v1, v2) {
+                None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), format!("def-xor({v1},{v2}):unsat"))),
+                Some((nf, z, pairs)) => {
+                    let w = transform_work(cur, Some(&nf));
+                    Ok(SeqStepOutcome::Next(nf, w, format!("def-xor:z{z}(pairs={pairs})")))
+                }
+            }
+        }
+        "def-ite" => {
+            let lits = parse_lits_in_range(rest, cur.num_vars)?;
+            if lits.len() != 3
+                || lit_var(lits[0]) == lit_var(lits[1])
+                || lit_var(lits[0]) == lit_var(lits[2])
+                || lit_var(lits[1]) == lit_var(lits[2])
+            {
+                return Err("Usage in seq: def-ite <c> <t> <e> (three distinct vars)".to_string());
+            }
+            match define_ite(cur, lits[0], lits[1], lits[2]) {
+                None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), "def-ite:unsat".to_string())),
+                Some((nf, z, pairs)) => {
+                    let w = transform_work(cur, Some(&nf));
+                    Ok(SeqStepOutcome::Next(nf, w, format!("def-ite:z{z}(pairs={pairs})")))
+                }
+            }
+        }
+        "bva" => {
+            let lits = parse_lits_in_range(rest, cur.num_vars)?;
+            if lits.len() < 2 {
+                return Err("Usage in seq: bva <l1> <l2> [l3 ...]".to_string());
+            }
+            let (nf, z, matched, q) = define_bva(cur, &lits)
+                .ok_or_else(|| "bva found no complete biclique (or duplicate vars)".to_string())?;
+            let w = transform_work(cur, Some(&nf));
+            Ok(SeqStepOutcome::Next(nf, w, format!("bva:z{z}({matched}->{})", lits.len() + q)))
+        }
+        "add-clause" => {
+            let (req_rup, lit_str) = parse_rup_flag(rest);
+            let lits = parse_lits_in_range(lit_str, cur.num_vars)?;
+            let (nf_opt, rup) = add_lemma_clause(cur, &lits, req_rup)?;
+            match nf_opt {
+                None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), format!("add-clause:{}:unsat", rup.status.as_str()))),
+                Some(nf) => {
+                    let w = transform_work(cur, Some(&nf));
+                    Ok(SeqStepOutcome::Next(nf, w, format!("add-clause{}({})", format_cube(&lits), rup.status.as_str())))
+                }
+            }
+        }
+        "res-pair" => {
+            let toks: Vec<&str> = rest.split_whitespace().collect();
+            if toks.len() != 2 {
+                return Err("Usage in seq: res-pair <cid1> <cid2>".to_string());
+            }
+            let c1 = toks[0].parse::<usize>().map_err(|_| "Invalid cid1 in res-pair".to_string())?;
+            let c2 = toks[1].parse::<usize>().map_err(|_| "Invalid cid2 in res-pair".to_string())?;
+            match resolve_clause_pair(cur, c1, c2)? {
+                None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), format!("res-pair({c1},{c2}):unsat"))),
+                Some((nf, pv, _, _)) => {
+                    let w = transform_work(cur, Some(&nf));
+                    Ok(SeqStepOutcome::Next(nf, w, format!("res-pair({c1},{c2}:v{pv})")))
+                }
+            }
+        }
+        "hbr" => {
+            let toks: Vec<&str> = rest.split_whitespace().collect();
+            if toks.is_empty() || toks[0].eq_ignore_ascii_case("all") {
+                let limit = toks.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(256);
+                match apply_hbr_all(cur, limit) {
+                    None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), "hbr:all:unsat".to_string())),
+                    Some((nf, ab, au)) => {
+                        let w = transform_work(cur, Some(&nf));
+                        Ok(SeqStepOutcome::Next(nf, w, format!("hbr:all(+{ab}b,+{au}u)")))
+                    }
+                }
+            } else {
+                let lits = parse_lits_in_range(rest, cur.num_vars)?;
+                if lits.len() != 2 {
+                    return Err("Usage in seq: hbr [<l1> <l2> | all [limit]]".to_string());
+                }
+                match apply_hbr_pair(cur, lits[0], lits[1])? {
+                    None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), "hbr:unsat".to_string())),
+                    Some((nf, ab, au)) => {
+                        let w = transform_work(cur, Some(&nf));
+                        Ok(SeqStepOutcome::Next(nf, w, format!("hbr(+{ab}b,+{au}u)")))
+                    }
+                }
+            }
+        }
+        "bridge" => {
+            let lits = parse_lits_in_range(rest, cur.num_vars)?;
+            if lits.len() != 2 {
+                return Err("Usage in seq: bridge <l1> <l2>".to_string());
+            }
+            match apply_bridge(cur, lits[0], lits[1])? {
+                None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), "bridge:unsat".to_string())),
+                Some(BridgeResult::Hbr { formula, added_bins, added_units, .. }) => {
+                    let w = transform_work(cur, Some(&formula));
+                    Ok(SeqStepOutcome::Next(formula, w, format!("bridge:hbr(+{added_bins}b,+{added_units}u)")))
+                }
+                Some(BridgeResult::Factorized { formula, z, rewritten, .. }) => {
+                    let w = transform_work(cur, Some(&formula));
+                    Ok(SeqStepOutcome::Next(formula, w, format!("bridge:z{z}(rew={rewritten})")))
+                }
+            }
+        }
+        "del-clause" => {
+            let (req_rup, cid_str) = parse_rup_flag(rest);
+            let cid = cid_str.parse::<usize>().map_err(|_| "Usage in seq: del-clause [--rup] <cid>".to_string())?;
+            let (nf, _, rup) = delete_clause(cur, cid, req_rup)?;
+            let w = transform_work(cur, Some(&nf));
+            Ok(SeqStepOutcome::Next(nf, w, format!("del-clause({cid}:{})", rup.status.as_str())))
+        }
+        "assume" => {
+            let lits = parse_lits_in_range(rest, cur.num_vars)?;
+            match restrict_formula_lits(cur, &lits) {
+                None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), format!("assume{}:unsat", format_cube(&lits)))),
+                Some(nf) => {
+                    let w = transform_work(cur, Some(&nf));
+                    Ok(SeqStepOutcome::Next(nf, w, format!("assume{}", format_cube(&lits))))
+                }
+            }
+        }
+        "subst" => {
+            let toks: Vec<&str> = rest.split_whitespace().collect();
+            if toks.len() != 2 {
+                return Err("Usage in seq: subst <v> <lit>".to_string());
+            }
+            let v = toks[0].parse::<usize>().map_err(|_| "Invalid var in subst".to_string())?;
+            let dlit = toks[1].parse::<i32>().map_err(|_| "Invalid lit in subst".to_string())?;
+            if dlit == 0 {
+                return Err("subst literal cannot be 0".to_string());
+            }
+            let lit = lit_from_dimacs(dlit);
+            if v == 0 || v > cur.num_vars || lit_var(lit) == 0 || lit_var(lit) > cur.num_vars {
+                return Err(format!("subst args out of range 1..={}", cur.num_vars));
+            }
+            if v == lit_var(lit) {
+                return Err("subst requires distinct variables".to_string());
+            }
+            match substitute_equiv(cur, lit_var(lit), v, lit_is_neg(lit)) {
+                None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), format!("subst({v}:={dlit}):unsat"))),
+                Some(nf) => {
+                    let w = transform_work(cur, Some(&nf));
+                    Ok(SeqStepOutcome::Next(nf, w, format!("subst({v}:={dlit})")))
+                }
+            }
+        }
+        "resolve" => {
+            let toks: Vec<&str> = rest.split_whitespace().collect();
+            if toks.is_empty() || toks.len() > 2 {
+                return Err("Usage in seq: resolve <v> [max_res]".to_string());
+            }
+            let v = toks[0].parse::<usize>().map_err(|_| "Invalid var in resolve".to_string())?;
+            let max_res = if toks.len() == 2 {
+                toks[1].parse::<usize>().map_err(|_| "Invalid max_res in resolve".to_string())?
+            } else {
+                2048
+            };
+            if v == 0 || v > cur.num_vars {
+                return Err(format!("resolve var must be in 1..={}", cur.num_vars));
+            }
+            match resolve_var(cur, v, max_res) {
+                Err(e) => Err(e),
+                Ok(None) => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), format!("resolve({v}):unsat"))),
+                Ok(Some((nf, res_cnt, _))) => {
+                    let w = transform_work(cur, Some(&nf));
+                    Ok(SeqStepOutcome::Next(nf, w, format!("resolve({v},res={res_cnt})")))
+                }
+            }
+        }
+        "pass" => {
+            let pass_name = rest.to_ascii_lowercase();
+            let rcfg = make_reduce_cfg(frame, cfg, &pass_name)?;
+            let bb = Arc::new(GlobalBlackboard::new(cur.num_vars));
+            let (out_res, rstats) = reduce_with_config(cur, &bb, rcfg);
+            let work = rstats.work;
+            match out_res {
+                ReduceOutcome::Sat(_) => Ok(SeqStepOutcome::Terminal("SAT", work, format!("pass:{pass_name}"))),
+                ReduceOutcome::Unsat => Ok(SeqStepOutcome::Terminal("UNSAT", work, format!("pass:{pass_name}"))),
+                ReduceOutcome::Reduced(nf, _) => Ok(SeqStepOutcome::Next(nf, work, format!("pass:{pass_name}"))),
+            }
+        }
+        other => Err(format!(
+            "Unsupported step '{other}' in seq (supported: def-or, def-or1, def-and, def-xor, def-ite, bva, add-clause, res-pair, hbr, bridge, del-clause, assume, subst, resolve, pass)"
+        )),
+    }
+}
+
 fn write_status<W: Write>(out: &mut W, frame: &PilotFrame, depth: usize, cfg: &PilotConfig) {
     let f = &frame.formula;
-    let (snap, a_tot, a2, deficit, fl_open) = formula_metrics(f, cfg.fl_fss_reach);
+    let (snap, a_tot, a2, deficit, fl_open, m2_eff) =
+        formula_metrics(f, cfg.fl_fss_reach, cfg.fl_fss_metric);
     let fh = formula_fingerprint(f);
     let m_long = f.num_clauses().saturating_sub(snap.bins);
     let p_ratio = if snap.clauses > 0 {
@@ -1473,7 +2102,7 @@ fn write_status<W: Write>(out: &mut W, frame: &PilotFrame, depth: usize, cfg: &P
     if cfg.json_mode {
         let _ = writeln!(
             out,
-            "{{\"event\":\"status\",\"step\":{},\"depth\":{},\"profile\":\"{}\",\"label\":\"{}\",\"hash\":\"{}\",\"n\":{},\"m\":{},\"m2\":{},\"m3\":{},\"lits\":{},\"a_tot\":{:.4},\"a2\":{:.4},\"p\":{:.4},\"fss_deficit\":{:.2},\"fl_gate\":\"{}\",\"cum_ticks\":{},\"siblings\":{}}}",
+            "{{\"event\":\"status\",\"step\":{},\"depth\":{},\"profile\":\"{}\",\"label\":\"{}\",\"hash\":\"{}\",\"n\":{},\"m\":{},\"m2\":{},\"m3\":{},\"lits\":{},\"a_tot\":{:.4},\"a2\":{:.4},\"p\":{:.4},\"fss_deficit\":{:.2},\"fl_gate\":\"{}\",\"cum_ticks\":{},\"siblings\":{},\"fl_metric\":\"{}\",\"m2_eff\":{:.2}}}",
             depth,
             frame.depth,
             prof,
@@ -1490,12 +2119,19 @@ fn write_status<W: Write>(out: &mut W, frame: &PilotFrame, depth: usize, cfg: &P
             deficit,
             if fl_open { "OPEN" } else { "CLOSED" },
             frame.work.cache_ticks(),
-            frame.siblings.len()
+            frame.siblings.len(),
+            cfg.fl_fss_metric.as_str(),
+            m2_eff
         );
     } else {
+        let eff_note = if cfg.fl_fss_metric == FlFssMetric::Effective {
+            format!(" m2_eff={m2_eff:.1}")
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "[step {} | {} | prof={} | hash={}] n={} m={} (m2={}, m3={}) | a_tot={:.3} a2={:.3} p={:.3} | fss_deficit={:.1} (fl={}) | cum_ticks={} | siblings={}",
+            "[step {} | {} | prof={} | hash={}] n={} m={} (m2={}, m3={}){} | a_tot={:.3} a2={:.3} p={:.3} | fss_deficit={:.1} (fl={}) | cum_ticks={} | siblings={}",
             depth,
             frame.label,
             prof,
@@ -1504,6 +2140,7 @@ fn write_status<W: Write>(out: &mut W, frame: &PilotFrame, depth: usize, cfg: &P
             snap.clauses,
             snap.bins,
             m_long,
+            eff_note,
             a_tot,
             a2,
             p_ratio,
@@ -1525,8 +2162,8 @@ struct DiffMetrics {
     fl_open: bool,
 }
 
-fn compute_diff_metrics(f: &Formula, reach: Option<f64>) -> DiffMetrics {
-    let (snap, _, _, fss_deficit, fl_open) = formula_metrics(f, reach);
+fn compute_diff_metrics(f: &Formula, reach: Option<f64>, metric: FlFssMetric) -> DiffMetrics {
+    let (snap, _, _, fss_deficit, fl_open, _) = formula_metrics(f, reach, metric);
     let m3 = snap.clauses.saturating_sub(snap.bins).saturating_sub(f.unit_lits.len());
     DiffMetrics { n: snap.vars, m: snap.clauses, m2: snap.bins, m3, fss_deficit, fl_open }
 }
@@ -1653,9 +2290,14 @@ fn is_strict_subset_sorted(small: &[i32], big: &[i32]) -> bool {
     small.iter().all(|x| big.binary_search(x).is_ok())
 }
 
-fn compute_formula_diff(base: &Formula, cur: &Formula, fl_reach: Option<f64>) -> FormulaDiff {
-    let m_base = compute_diff_metrics(base, fl_reach);
-    let m_cur = compute_diff_metrics(cur, fl_reach);
+fn compute_formula_diff(
+    base: &Formula,
+    cur: &Formula,
+    fl_reach: Option<f64>,
+    metric: FlFssMetric,
+) -> FormulaDiff {
+    let m_base = compute_diff_metrics(base, fl_reach, metric);
+    let m_cur = compute_diff_metrics(cur, fl_reach, metric);
     let v_base = formula_active_vars(base);
     let v_cur = formula_active_vars(cur);
     let eliminated_vars: Vec<usize> = v_base.difference(&v_cur).copied().collect();
@@ -1731,49 +2373,84 @@ fn write_help<W: Write>(out: &mut W) {
     let _ = writeln!(
         out,
         "Pilot commands:\n  \
-         status                       Show wavefront metrics (n, m, m2, a2, FSS deficit, fl gate)\n  \
+         status                       Show wavefront metrics (n, m, m2, m2_eff, a2, FSS deficit, fl gate)\n  \
          cands [K]                    Show built-in splitter choices + top-K vars with +/- T0 previews\n  \
-         inspect <var>                Show binary neighbors and long clauses touching +<var> / -<var>\n  \
+         inspect <var>                Show binary neighbors, clause IDs, and long clauses touching +<var> / -<var>\n  \
+         clauses [var|lit|--len L|--limit K] List clauses with cid indices for res-pair / del-clause\n  \
+         components                   Report connected components of the clause-variable primal graph\n  \
+         cut-check [--t0] <v|l ...>   Analyze whether removing vars (or restricting+T0) disconnects the graph\n  \
          pairs [K]                    Discover top-K 3-clause co-occurring pairs & binary-bridge (Zykov) pairs\n  \
          motifs [K]                   Discover partial XOR3 triples (with missing clauses) & BIG triangles/diamonds\n  \
          wave [--balanced] [K]        Rank top literals (or balanced vars with --balanced) by T0 fss_deficit drop\n  \
          wave-vars [K]                Balanced cliff-crosser ranking: min max(def(+v), def(-v)) + both_open\n  \
          preview-er [K]               Dry-run ER preview (def-or/def-xor): rewritten clauses, dm2, d_fss_deficit\n  \
+         preview-bva [K]              Dry-run one-sided BVA biclique preview: matched clauses, net clause delta\n  \
+         preview-bridge [K]           Dry-run bipolar bridge/HBR preview ranked by Delta m2_eff (alias: preview-hbr)\n  \
          probe <lit1> [lit2 ...]      Dry-run restricting by literals + T0 (no state change)\n  \
          pass <name>                  Apply one pass (t0|oneway_fl|fl|fl1|dl|vivify|ssr|bve|ple|autarky|xor|amo|horn|full)\n  \
+         add-clause [--rup] <l1 ...>  Commit single clause/lemma with automatic T0 RUP check\n  \
+         del-clause [--rup] <cid>     Delete clause cid with automatic RUP redundancy check\n  \
+         res-pair <cid1> <cid2>       Resolve two clauses on their unique complementary pivot\n  \
+         hbr [<l1> <l2>|all [limit]]  Apply targeted or global Hyper-Binary Resolution\n  \
+         bridge <l1> <l2>             Apply bipolar bridge compression (HBR if c+*c-<=c++c-, else factorized z)\n  \
+         assume <l1> [l2 ...]         Commit single-branch literal restriction (reports autarky=true/false)\n  \
+         subst <v> <lit>              Commit single-branch variable substitution x_v := lit\n  \
          def-or <l1> <l2>             Commit ER Tseitin def z <-> (l1 v l2) and rewrite clauses\n  \
+         def-or1 <l1> <l2>            Commit one-sided ER OR (omits redundant binaries so m2/fss_deficit is unspoofed)\n  \
          def-and <l1> <l2>            Commit ER Tseitin def z <-> (l1 /\\ l2) and rewrite (~l1 v ~l2) clauses\n  \
          def-xor <v1> <v2>            Commit ER Tseitin def z <-> (v1 ^ v2) and compress XOR-pair clauses\n  \
+         def-ite <c> <t> <e>          Commit 3-input ER ITE def z <-> ITE(c,t,e) and compress ITE-pair clauses\n  \
+         bva <l1> <l2> [l3 ...]       Commit one-sided Bounded Variable Addition on complete biclique L x R\n  \
          resolve <v> [max_res]        Commit manual single-variable Davis-Putnam / BVE elimination of <v>\n  \
          split <rule> [idx]           Commit a built-in SplitRule (sp-cube4|sp-tau4|up-big|big-ms|...) and enter branch idx\n  \
          branch <c1> | <c2> ...       Commit manual cubes (e.g. 'branch 12 17 | 12 -17 | -12')\n  \
          eqsplit <v1> <v2>            Commit manual equivalence/parity cut (v2 := +v1 | v2 := -v1)\n  \
-         xorsplit <v1> <v2> <v3>      Commit 3-var XOR parity partition (v1^v2^v3==0 | v1^v2^v3==1)\n  \
+         xorsplit <v1> <v2> [v3 ...]  Commit generalized k-XOR parity partition (even | odd; k>=2)\n  \
+         card-split <l1..lk> <= <b>   Commit cardinality partition (sum<=b | sum>=b+1)\n  \
          clausesplit <l1> [l2 ...]    Commit semantic clause cut (F /\\ (l1 v ... v lk) | F[~l1 ... ~lk])\n  \
+         seq <c1> ; <c2> [; ...]      Commit multi-step rewrite/pass macro (supports @top-* selectors)\n  \
          next                         Switch to next saved sibling branch on current frame\n  \
          ascend                       Walk up to nearest ancestor with remaining siblings and enter its next sibling\n  \
          path                         Show full ancestry stack from root to current frame\n  \
          siblings                     Show explored and remaining sibling branches on current frame\n  \
          diff [bookmark]              Structural diff vs bookmark (or previous step): bins, vars, equivs, shortened, XOR3\n  \
          eval-pass <name>             Counterfactual: pass <name> + autopilot (reports pass + downstream CacheTicks)\n  \
+         eval-add-clause [--rup] ...  Counterfactual: single clause/lemma + autopilot\n  \
+         eval-del-clause [--rup] cid  Counterfactual: clause deletion + autopilot\n  \
+         eval-res-pair <c1> <c2>      Counterfactual: single-pair resolution + autopilot\n  \
+         eval-hbr [<l1> <l2>|all [N]] Counterfactual: Hyper-Binary Resolution + autopilot\n  \
+         eval-bridge <l1> <l2>        Counterfactual: bipolar bridge compression + autopilot\n  \
+         eval-assume <l1> [l2 ...]    Counterfactual: single-branch restriction + autopilot\n  \
+         eval-subst <v> <lit>         Counterfactual: single-branch equivalence subst + autopilot\n  \
          eval-def-or <l1> <l2>        Counterfactual: ER Tseitin z <-> (l1 v l2) + autopilot\n  \
+         eval-def-or1 <l1> <l2>       Counterfactual: one-sided ER OR + autopilot\n  \
          eval-def-and <l1> <l2>       Counterfactual: ER Tseitin z <-> (l1 /\\ l2) + autopilot\n  \
          eval-def-xor <v1> <v2>       Counterfactual: ER Tseitin z <-> (v1 ^ v2) + autopilot\n  \
+         eval-def-ite <c> <t> <e>     Counterfactual: 3-input ER ITE + autopilot\n  \
+         eval-bva <l1> <l2> [l3 ...]  Counterfactual: one-sided BVA biclique + autopilot\n  \
+         eval-seq <c1> ; <c2> [; ..]  Counterfactual: multi-step macro (supports @top-* selectors) + autopilot\n  \
          eval-resolve <v> [max_res]   Counterfactual: manual BVE resolve <v> + autopilot\n  \
          eval-split <rule>            Counterfactual: autopilot branches of <rule> and report total CacheTicks\n  \
          eval-var <v>                 Counterfactual: autopilot 2-way split (+v | -v)\n  \
          eval-eq <v1> <v2>            Counterfactual: autopilot 2-var parity cut (v2 := +v1 | v2 := -v1)\n  \
          eval-xor3 <v1> <v2> <v3>     Counterfactual: autopilot 3-var XOR parity cut (even | odd)\n  \
+         eval-xor <v1> <v2> [v3 ...]  Counterfactual: autopilot generalized k-XOR parity cut (even | odd)\n  \
+         eval-card <l1..lk> <= <b>    Counterfactual: autopilot cardinality split (sum<=b | sum>=b+1)\n  \
          eval-clause <l1> [l2 ...]    Counterfactual: autopilot semantic clause cut (F /\\ C | F[~C])\n  \
          eval-branch <c1> | <c2>..    Counterfactual: autopilot manual disjoint cubes\n  \
          eval-all [on|off]            Toggle evaluating ALL branches on SAT (disables short-circuit bias)\n  \
          profile [auto|full|in-tree|low] Show/set reduction profile (auto=faithful root/in-tree)\n  \
+         set-split [rule]             Show/set active SplitRule (sp-cube4|up-big|sp-tau4|big-ms|...)\n  \
+         set-fl-reach [R|off|default] Show/set active FSS fl gate reach (default 75.0)\n  \
+         set-fl-metric [raw|effective] Show/set FSS fl gate metric (raw=m2 | effective=Molloy-Reed m2_eff)\n  \
+         set-ladder [spec|default]    Show/set active reduction ladder\n  \
+         set-leaf-limit [N]           Show/set active bit_leaf_solve limit (0..={MAX_LEAF_LIMIT})\n  \
          cutoff [off|<ticks>|<R>x]    Show/set CacheTicks cutoff for eval-*/sweep counterfactuals\n  \
          sweep [K]                    Batch counterfactual: rank autopilot, built-in splitters & top-K vars\n  \
          sweep-ops [K]                Broad operator discovery sweep: vars + eq/clause/xor3/def-or/def-xor\n  \
          explain [auto|<rank>|<op>]   Pass-cost & decisive-pass breakdown (compare sweep rank #<N> vs autopilot)\n  \
          apply <rank> [branch_idx]    Commit ranked move #<N> from last sweep/sweep-ops directly\n  \
-         autopilot                    Finish current formula with default v36 solver and report CacheTicks\n  \
+         autopilot                    Finish current formula with default v37 solver and report CacheTicks\n  \
          undo [N|all]                 Pop N frames (default 1, or all back to step 0)\n  \
          mark <name> | goto <name>    Save or restore a named formula snapshot (list with marks)\n  \
          save <path.cnf>              Write current formula to DIMACS file\n  \
@@ -1870,8 +2547,27 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             .map(|t| (cur_hash12.clone(), t))
             .or_else(|| last_baseline.clone());
         let active_baseline_ticks = active_baseline.as_ref().map(|(_, t)| *t);
-        if matches!(cmd.as_str(), "eval-pass" | "eval-resolve" | "eval-def-xor" | "eval-def-and" | "eval-def-or")
-            && cutoff.resolve(active_baseline_ticks) == Some(0)
+        if matches!(
+            cmd.as_str(),
+            "eval-pass"
+                | "eval-resolve"
+                | "eval-def-xor"
+                | "eval-def-and"
+                | "eval-def-or"
+                | "eval-def-or1"
+                | "eval-def-ite"
+                | "eval-bva"
+                | "eval-seq"
+                | "eval-add-clause"
+                | "eval-del-clause"
+                | "eval-res-pair"
+                | "eval-hbr"
+                | "eval-bridge"
+                | "eval-assume"
+                | "eval-subst"
+                | "eval-xor"
+                | "eval-card"
+        ) && cutoff.resolve(active_baseline_ticks) == Some(0)
         {
             if cfg.json_mode {
                 let event = cmd.replace('-', "_");
@@ -1889,7 +2585,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         &mut out,
                         true,
                         "help",
-                        "commands: status, cands, inspect, pairs, motifs, wave, wave-vars, preview-er, probe, pass, def-or, def-and, def-xor, resolve, split, branch, eqsplit, xorsplit, clausesplit, next, ascend, path, siblings, diff, eval-pass, eval-def-or, eval-def-and, eval-def-xor, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-clause, eval-branch, eval-all, profile, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                 } else {
                     write_help(&mut out);
@@ -2062,7 +2758,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     let mut arr = String::from("[");
                     for (i, fr) in stack.iter().enumerate() {
                         if i > 0 { arr.push(','); }
-                        let m = compute_diff_metrics(&fr.formula, cfg.fl_fss_reach);
+                        let m = compute_diff_metrics(&fr.formula, cfg.fl_fss_reach, cfg.fl_fss_metric);
                         let h = formula_fingerprint(&fr.formula);
                         let gate = if m.fl_open { "OPEN" } else { "CLOSED" };
                         arr.push_str(&format!(
@@ -2076,7 +2772,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 } else {
                     let _ = writeln!(out, "Ancestry path ({} frame{}):", stack.len(), if stack.len() == 1 { "" } else { "s" });
                     for (i, fr) in stack.iter().enumerate() {
-                        let m = compute_diff_metrics(&fr.formula, cfg.fl_fss_reach);
+                        let m = compute_diff_metrics(&fr.formula, cfg.fl_fss_reach, cfg.fl_fss_metric);
                         let h = formula_fingerprint(&fr.formula);
                         let gate = if m.fl_open { "OPEN" } else { "CLOSED" };
                         let marker = if i + 1 == stack.len() { "->" } else { "  " };
@@ -2130,7 +2826,12 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     (rest.to_string(), bm)
                 };
                 let cur_frame = stack.last().unwrap();
-                let d = compute_formula_diff(&base_frame.formula, &cur_frame.formula, cfg.fl_fss_reach);
+                let d = compute_formula_diff(
+                    &base_frame.formula,
+                    &cur_frame.formula,
+                    cfg.fl_fss_reach,
+                    cfg.fl_fss_metric,
+                );
                 let bh = formula_fingerprint(&base_frame.formula);
                 let ch = formula_fingerprint(&cur_frame.formula);
                 let g_base = if d.m_base.fl_open { "OPEN" } else { "CLOSED" };
@@ -2572,6 +3273,21 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                             }
                         }
                     }
+                    ExplainMove::DefOr1(..)
+                    | ExplainMove::DefIte(..)
+                    | ExplainMove::Bva(..)
+                    | ExplainMove::AddClause(..)
+                    | ExplainMove::ResPair(..)
+                    | ExplainMove::HbrPair(..)
+                    | ExplainMove::HbrAll(..)
+                    | ExplainMove::Bridge(..)
+                    | ExplainMove::DelClause(..)
+                    | ExplainMove::Assume(..)
+                    | ExplainMove::Subst(..)
+                    | ExplainMove::XorK(..)
+                    | ExplainMove::Card(..) => {
+                        emit_error(&mut out, cfg.json_mode, "apply", "Selected move variant is not produced by sweep; run its command directly.");
+                    }
                 }
             }
 
@@ -2620,8 +3336,12 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 }
                 let mut pos_bins = Vec::new();
                 let mut neg_bins = Vec::new();
+                let mut pos_bin_cids = Vec::new();
+                let mut neg_bin_cids = Vec::new();
                 let mut pos_long_cls: Vec<Vec<i32>> = Vec::new();
                 let mut neg_long_cls: Vec<Vec<i32>> = Vec::new();
+                let mut pos_long_cids: Vec<usize> = Vec::new();
+                let mut neg_long_cids: Vec<usize> = Vec::new();
                 for cid in 0..f.num_clauses() {
                     let cl = f.clause(cid);
                     for &l in cl {
@@ -2630,15 +3350,19 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                                 let other = if cl[0] == l { cl[1] } else { cl[0] };
                                 if lit_is_neg(l) {
                                     neg_bins.push(lit_to_dimacs(other));
+                                    neg_bin_cids.push(cid);
                                 } else {
                                     pos_bins.push(lit_to_dimacs(other));
+                                    pos_bin_cids.push(cid);
                                 }
                             } else {
                                 let dcl: Vec<i32> = cl.iter().map(|&x| lit_to_dimacs(x)).collect();
                                 if lit_is_neg(l) {
                                     neg_long_cls.push(dcl);
+                                    neg_long_cids.push(cid);
                                 } else {
                                     pos_long_cls.push(dcl);
+                                    pos_long_cids.push(cid);
                                 }
                             }
                             break;
@@ -2659,13 +3383,17 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     };
                     let _ = writeln!(
                         out,
-                        "{{\"event\":\"inspect\",\"var\":{},\"pos_bins\":{},\"pos_long\":{},\"pos_clauses\":{},\"neg_bins\":{},\"neg_long\":{},\"neg_clauses\":{}}}",
+                        "{{\"event\":\"inspect\",\"var\":{},\"pos_bins\":{},\"pos_bin_cids\":{},\"pos_long\":{},\"pos_long_cids\":{},\"pos_clauses\":{},\"neg_bins\":{},\"neg_bin_cids\":{},\"neg_long\":{},\"neg_long_cids\":{},\"neg_clauses\":{}}}",
                         v,
                         json_i32s(&pos_bins),
+                        json_usize_slice(&pos_bin_cids),
                         pos_long_cls.len(),
+                        json_usize_slice(&pos_long_cids),
                         fmt_cls(&pos_long_cls),
                         json_i32s(&neg_bins),
+                        json_usize_slice(&neg_bin_cids),
                         neg_long_cls.len(),
+                        json_usize_slice(&neg_long_cids),
                         fmt_cls(&neg_long_cls)
                     );
                 } else {
@@ -2681,11 +3409,17 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     );
                     if !pos_long_cls.is_empty() {
                         let show = pos_long_cls.len().min(16);
-                        let _ = writeln!(out, "  +{v} long ({}/{}): {:?}", show, pos_long_cls.len(), &pos_long_cls[..show]);
+                        let items: Vec<String> = (0..show)
+                            .map(|i| format!("[{}]{:?}", pos_long_cids[i], pos_long_cls[i]))
+                            .collect();
+                        let _ = writeln!(out, "  +{v} long ({}/{}): {}", show, pos_long_cls.len(), items.join(" "));
                     }
                     if !neg_long_cls.is_empty() {
                         let show = neg_long_cls.len().min(16);
-                        let _ = writeln!(out, "  -{v} long ({}/{}): {:?}", show, neg_long_cls.len(), &neg_long_cls[..show]);
+                        let items: Vec<String> = (0..show)
+                            .map(|i| format!("[{}]{:?}", neg_long_cids[i], neg_long_cls[i]))
+                            .collect();
+                        let _ = writeln!(out, "  -{v} long ({}/{}): {}", show, neg_long_cls.len(), items.join(" "));
                     }
                 }
             }
@@ -2727,7 +3461,8 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         let fmt_side = |status: &str, opt: Option<&Formula>| -> String {
                             match opt {
                                 Some(rf) => {
-                                    let (s, _, a2, def, fl_o) = formula_metrics(rf, cfg.fl_fss_reach);
+                                    let (s, _, a2, def, fl_o, _) =
+                                        formula_metrics(rf, cfg.fl_fss_reach, cfg.fl_fss_metric);
                                     format!(
                                         "{{\"status\":\"OPEN\",\"n\":{},\"m2\":{},\"a2\":{:.4},\"fss_deficit\":{:.2},\"fl_gate\":\"{}\"}}",
                                         s.vars,
@@ -2771,14 +3506,16 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         let (sn, fn_, _) = run_t0_probe(f, &[ln]);
                         let p_desc = match fp {
                             Some(ref rf) => {
-                                let (sn_p, _, a2_p, def_p, _) = formula_metrics(rf, cfg.fl_fss_reach);
+                                let (sn_p, _, a2_p, def_p, _, _) =
+                                    formula_metrics(rf, cfg.fl_fss_reach, cfg.fl_fss_metric);
                                 format!("n={} m2={} a2={:.3} def={:.1}", sn_p.vars, sn_p.bins, a2_p, def_p)
                             }
                             None => sp,
                         };
                         let n_desc = match fn_ {
                             Some(ref rf) => {
-                                let (sn_n, _, a2_n, def_n, _) = formula_metrics(rf, cfg.fl_fss_reach);
+                                let (sn_n, _, a2_n, def_n, _, _) =
+                                    formula_metrics(rf, cfg.fl_fss_reach, cfg.fl_fss_metric);
                                 format!("n={} m2={} a2={:.3} def={:.1}", sn_n.vars, sn_n.bins, a2_n, def_n)
                             }
                             None => sn,
@@ -2800,11 +3537,13 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         break 'cmd;
                     }
                 };
-                let (sn0, _, a2_0, _, _) = formula_metrics(f, cfg.fl_fss_reach);
+                let (sn0, _, a2_0, _, _, _) =
+                    formula_metrics(f, cfg.fl_fss_reach, cfg.fl_fss_metric);
                 let (status, maybe_rf, ticks) = run_t0_probe(f, &lits);
                 match maybe_rf {
                     Some(rf) => {
-                        let (sn1, _, a2_1, def1, fl_open) = formula_metrics(&rf, cfg.fl_fss_reach);
+                        let (sn1, _, a2_1, def1, fl_open, _) =
+                            formula_metrics(&rf, cfg.fl_fss_reach, cfg.fl_fss_metric);
                         let dn = sn1.vars as isize - sn0.vars as isize;
                         let dm2 = sn1.bins as isize - sn0.bins as isize;
                         let da2 = a2_1 - a2_0;
@@ -2867,7 +3606,8 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 }
                 let cur_frame = stack.last().unwrap();
                 let f = &cur_frame.formula;
-                let (sn0, _, a2_0, _, _) = formula_metrics(f, cfg.fl_fss_reach);
+                let (sn0, _, a2_0, _, _, _) =
+                    formula_metrics(f, cfg.fl_fss_reach, cfg.fl_fss_metric);
                 let bb = Arc::new(GlobalBlackboard::new(f.num_vars));
                 let rcfg = match make_reduce_cfg(cur_frame, &cfg, rest) {
                     Ok(rc) => rc,
@@ -2919,7 +3659,8 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         }
                     }
                     ReduceOutcome::Reduced(rf, _) => {
-                        let (sn1, _, a2_1, _, _) = formula_metrics(&rf, cfg.fl_fss_reach);
+                        let (sn1, _, a2_1, _, _, _) =
+                            formula_metrics(&rf, cfg.fl_fss_reach, cfg.fl_fss_metric);
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
@@ -3176,44 +3917,92 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             }
             "xorsplit" => {
                 let toks: Vec<&str> = rest.split_whitespace().collect();
-                if toks.len() != 3 {
-                    emit_error(&mut out, cfg.json_mode, "xorsplit", "Usage: xorsplit <v1> <v2> <v3>");
+                if toks.len() < 2 {
+                    emit_error(&mut out, cfg.json_mode, "xorsplit", "Usage: xorsplit <v1> <v2> [v3 ...]");
                     break 'cmd;
                 }
-                let (Ok(v1), Ok(v2), Ok(v3)) = (
-                    toks[0].parse::<usize>(),
-                    toks[1].parse::<usize>(),
-                    toks[2].parse::<usize>(),
-                ) else {
-                    emit_error(&mut out, cfg.json_mode, "xorsplit", "Usage: xorsplit <v1> <v2> <v3>");
-                    break 'cmd;
-                };
+                let mut vars: Vec<usize> = Vec::with_capacity(toks.len());
+                for t in &toks {
+                    match t.parse::<usize>() {
+                        Ok(v) => vars.push(v),
+                        Err(_) => {
+                            emit_error(&mut out, cfg.json_mode, "xorsplit", "Usage: xorsplit <v1> <v2> [v3 ...]");
+                            break 'cmd;
+                        }
+                    }
+                }
                 let f = &stack.last().unwrap().formula;
-                if v1 == 0 || v2 == 0 || v3 == 0 || v1 > f.num_vars || v2 > f.num_vars || v3 > f.num_vars {
-                    emit_error(
-                        &mut out,
-                        cfg.json_mode,
-                        "xorsplit",
-                        &format!("Variables ({v1}, {v2}, {v3}) out of range 1..={}", f.num_vars),
-                    );
-                    break 'cmd;
+                let mut seen: BTreeSet<usize> = BTreeSet::new();
+                for &v in &vars {
+                    if v == 0 || v > f.num_vars {
+                        emit_error(
+                            &mut out,
+                            cfg.json_mode,
+                            "xorsplit",
+                            &format!("Variable {v} out of range 1..={}", f.num_vars),
+                        );
+                        break 'cmd;
+                    }
+                    if !seen.insert(v) {
+                        emit_error(
+                            &mut out,
+                            cfg.json_mode,
+                            "xorsplit",
+                            &format!("xorsplit requires distinct variables (duplicate {v})"),
+                        );
+                        break 'cmd;
+                    }
                 }
-                if v1 == v2 || v1 == v3 || v2 == v3 {
-                    emit_error(
-                        &mut out,
-                        cfg.json_mode,
-                        "xorsplit",
-                        &format!("xorsplit requires three distinct variables (got {v1}, {v2}, {v3})"),
-                    );
-                    break 'cmd;
+                let (lbl_even, lbl_odd, f_even, f_odd, aux_count) = if vars.len() == 3 {
+                    let (v1, v2, v3) = (vars[0], vars[1], vars[2]);
+                    (
+                        format!("xor3({v1}^{v2}^{v3}==0)"),
+                        format!("xor3({v1}^{v2}^{v3}==1)"),
+                        add_xor3_parity(f, v1, v2, v3, false),
+                        add_xor3_parity(f, v1, v2, v3, true),
+                        0usize,
+                    )
+                } else {
+                    let vstr = vars.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("^");
+                    let e = match add_xor_parity(f, &vars, false) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            emit_error(&mut out, cfg.json_mode, "xorsplit", &e);
+                            break 'cmd;
+                        }
+                    };
+                    let o = match add_xor_parity(f, &vars, true) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            emit_error(&mut out, cfg.json_mode, "xorsplit", &e);
+                            break 'cmd;
+                        }
+                    };
+                    let ac = e.as_ref().map(|(_, av, _)| av.len()).unwrap_or(0);
+                    (
+                        format!("xor({vstr}==0)"),
+                        format!("xor({vstr}==1)"),
+                        e.map(|(nf, _, _)| nf),
+                        o.map(|(nf, _, _)| nf),
+                        ac,
+                    )
+                };
+                if vars.len() != 3 {
+                    if cfg.json_mode {
+                        let _ = writeln!(
+                            out,
+                            "{{\"event\":\"xorsplit\",\"vars\":{},\"aux_vars\":{aux_count}}}",
+                            json_usize_slice(&vars)
+                        );
+                    } else {
+                        let _ = writeln!(out, "xorsplit k={} ({lbl_even} | {lbl_odd}) aux_vars={aux_count}", vars.len());
+                    }
                 }
-                let f_even = add_xor3_parity(f, v1, v2, v3, false);
-                let f_odd = add_xor3_parity(f, v1, v2, v3, true);
                 let mut sibs = Vec::new();
                 if let Some(sf) = f_odd {
                     let mut sib_work = stack.last().unwrap().work;
                     sib_work += transform_work(f, Some(&sf));
-                    sibs.push((format!("xor3({v1}^{v2}^{v3}==1)"), sf, sib_work));
+                    sibs.push((lbl_odd.clone(), sf, sib_work));
                 }
                 match f_even {
                     None => {
@@ -3221,21 +4010,20 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                             &mut out,
                             cfg.json_mode,
                             "xorsplit",
-                            &format!("Branch xor3({v1}^{v2}^{v3}==0) immediately UNSAT!"),
+                            &format!("Branch {lbl_even} immediately UNSAT!"),
                         );
                     }
                     Some(cf) => {
                         let mut work = stack.last().unwrap().work;
                         work += transform_work(f, Some(&cf));
-                        let lbl = format!("xor3({v1}^{v2}^{v3}==0)");
                         stack.push(PilotFrame {
                             formula: cf,
-                            label: lbl.clone(),
+                            label: lbl_even.clone(),
                             depth: stack.last().unwrap().depth + 1,
                             subtree_flags: stack.last().unwrap().subtree_flags,
                             work,
                             siblings: Siblings::Ready(sibs),
-                            explored_siblings: vec![lbl],
+                            explored_siblings: vec![lbl_even],
                         });
                         write_status(&mut out, stack.last().unwrap(), stack.len() - 1, &cfg);
                     }
@@ -3813,7 +4601,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     .unwrap_or(10)
                     .clamp(1, 30);
                 let f = &stack.last().unwrap().formula;
-                let entries = discover_wave_vars(f, k, cfg.fl_fss_reach);
+                let entries = discover_wave_vars(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric);
                 if cfg.json_mode {
                     let mut arr = String::from("[");
                     for (i, e) in entries.iter().enumerate() {
@@ -3844,7 +4632,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             "wave-vars" => {
                 let k: usize = rest.parse().unwrap_or(10).clamp(1, 30);
                 let f = &stack.last().unwrap().formula;
-                let entries = discover_wave_vars(f, k, cfg.fl_fss_reach);
+                let entries = discover_wave_vars(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric);
                 if cfg.json_mode {
                     let mut arr = String::from("[");
                     for (i, e) in entries.iter().enumerate() {
@@ -3875,7 +4663,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             "preview-er" => {
                 let k: usize = rest.parse().unwrap_or(6).clamp(1, 20);
                 let f = &stack.last().unwrap().formula;
-                let entries = discover_er_previews(f, k, cfg.fl_fss_reach);
+                let entries = discover_er_previews(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric);
                 if cfg.json_mode {
                     let mut arr = String::from("[");
                     for (i, e) in entries.iter().enumerate() {
@@ -3894,6 +4682,1725 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                             out,
                             "  {:7} {:10} -> rewritten={:3} dn={:+2} dm2={:+3} def={:6.1} ({:+6.1}) fl={}",
                             e.op, e.args, e.rewritten, e.dn, e.dm2, e.new_deficit, e.d_deficit, if e.fl_open { "OPEN" } else { "CLOSED" }
+                        );
+                    }
+                }
+            }
+            "preview-bva" => {
+                let k = rest.parse::<usize>().unwrap_or(6).clamp(1, 32);
+                let f = &stack.last().unwrap().formula;
+                let entries = discover_bva_previews(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric);
+                if cfg.json_mode {
+                    let items: Vec<String> = entries
+                        .iter()
+                        .map(|e| {
+                            format!(
+                                "{{\"lits\":{},\"matched_clauses\":{},\"rem_count\":{},\"net_clause_delta\":{},\"dn\":{},\"dm2\":{},\"fss_deficit\":{:.2},\"d_deficit\":{:.2},\"fl_gate\":\"{}\"}}",
+                                json_lits(&e.lits),
+                                e.matched_clauses,
+                                e.rem_count,
+                                e.net_clause_delta,
+                                e.dn,
+                                e.dm2,
+                                e.new_deficit,
+                                e.d_deficit,
+                                if e.fl_open { "OPEN" } else { "CLOSED" }
+                            )
+                        })
+                        .collect();
+                    let _ = writeln!(out, "{{\"event\":\"preview_bva\",\"k\":{k},\"candidates\":[{}]}}", items.join(","));
+                } else if entries.is_empty() {
+                    let _ = writeln!(out, "preview-bva: no complete bicliques (q >= 2) found in 2..6-clauses.");
+                } else {
+                    let _ = writeln!(out, "Top-{} one-sided BVA bicliques:", entries.len());
+                    for e in &entries {
+                        let lstr: Vec<String> = e.lits.iter().map(|&l| lit_to_dimacs(l).to_string()).collect();
+                        let _ = writeln!(
+                            out,
+                            "  bva {:14} -> matched={:3} (q={:2}) d_cl={:+3} dn={:+2} dm2={:+3} def={:6.1} ({:+6.1}) fl={}",
+                            lstr.join(" "),
+                            e.matched_clauses,
+                            e.rem_count,
+                            e.net_clause_delta,
+                            e.dn,
+                            e.dm2,
+                            e.new_deficit,
+                            e.d_deficit,
+                            if e.fl_open { "OPEN" } else { "CLOSED" }
+                        );
+                    }
+                }
+            }
+            "preview-bridge" | "preview-hbr" => {
+                let k = rest.parse::<usize>().unwrap_or(6).clamp(1, 32);
+                let f = &stack.last().unwrap().formula;
+                let entries = discover_bridges(f, k);
+                let event = if cmd == "preview-hbr" { "preview_hbr" } else { "preview_bridge" };
+                if cfg.json_mode {
+                    let items: Vec<String> = entries
+                        .iter()
+                        .map(|e| {
+                            format!(
+                                "{{\"lits\":[{},{}],\"c_pos\":{},\"c_neg\":{},\"mode\":\"{}\",\"hbr_pairs\":{},\"factor_bins\":{},\"d_m2_eff\":{:.3}}}",
+                                lit_to_dimacs(e.l1),
+                                lit_to_dimacs(e.l2),
+                                e.c_pos,
+                                e.c_neg,
+                                if e.use_factorize { "factorize" } else { "hbr" },
+                                e.hbr_pairs,
+                                e.factor_bins,
+                                e.d_m2_eff
+                            )
+                        })
+                        .collect();
+                    let _ = writeln!(out, "{{\"event\":\"{event}\",\"k\":{k},\"candidates\":[{}]}}", items.join(","));
+                } else if entries.is_empty() {
+                    let _ = writeln!(out, "{cmd}: no bipolar bridges (c_+ >= 1 && c_- >= 1) found.");
+                } else {
+                    let _ = writeln!(out, "Top-{} bipolar bridges (ranked by Delta m2_eff):", entries.len());
+                    for e in &entries {
+                        let mode = if e.use_factorize { "factorize" } else { "hbr" };
+                        let _ = writeln!(
+                            out,
+                            "  ({:4},{:4}) c+={:2} c-={:2} mode={:9} hbr={:3} fac={:2} d_m2_eff={:+.3}",
+                            lit_to_dimacs(e.l1),
+                            lit_to_dimacs(e.l2),
+                            e.c_pos,
+                            e.c_neg,
+                            mode,
+                            e.hbr_pairs,
+                            e.factor_bins,
+                            e.d_m2_eff
+                        );
+                    }
+                }
+            }
+            "clauses" => {
+                let f = &stack.last().unwrap().formula;
+                let mut filter_lit: Option<Lit> = None;
+                let mut filter_var: Option<usize> = None;
+                let mut filter_len: Option<usize> = None;
+                let mut limit: usize = 32;
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                let mut idx = 0usize;
+                while idx < toks.len() {
+                    match toks[idx] {
+                        "--len" => {
+                            idx += 1;
+                            if let Some(Ok(l)) = toks.get(idx).map(|s| s.parse::<usize>()) {
+                                filter_len = Some(l);
+                            } else {
+                                emit_error(&mut out, cfg.json_mode, "clauses", "Usage: clauses [var|lit|--len L|--limit K]");
+                                break 'cmd;
+                            }
+                        }
+                        "--limit" => {
+                            idx += 1;
+                            if let Some(Ok(l)) = toks.get(idx).map(|s| s.parse::<usize>()) {
+                                limit = l.clamp(1, 2000);
+                            } else {
+                                emit_error(&mut out, cfg.json_mode, "clauses", "Usage: clauses [var|lit|--len L|--limit K]");
+                                break 'cmd;
+                            }
+                        }
+                        tok => {
+                            if let Ok(d) = tok.parse::<i32>() {
+                                if d == 0 {
+                                    emit_error(&mut out, cfg.json_mode, "clauses", "Variable/literal filter cannot be 0");
+                                    break 'cmd;
+                                }
+                                if tok.starts_with('-') || tok.starts_with('+') {
+                                    filter_lit = Some(lit_from_dimacs(d));
+                                } else {
+                                    filter_var = Some(d.unsigned_abs() as usize);
+                                }
+                            } else {
+                                emit_error(&mut out, cfg.json_mode, "clauses", "Usage: clauses [var|lit|--len L|--limit K]");
+                                break 'cmd;
+                            }
+                        }
+                    }
+                    idx += 1;
+                }
+                let mut rows: Vec<(usize, Vec<i32>)> = Vec::new();
+                let mut total_matched = 0usize;
+                for cid in 0..f.num_clauses() {
+                    let cl = f.clause(cid);
+                    if let Some(fl) = filter_len {
+                        if cl.len() != fl { continue; }
+                    }
+                    if let Some(lit) = filter_lit {
+                        if !cl.contains(&lit) { continue; }
+                    }
+                    if let Some(v) = filter_var {
+                        if !cl.iter().any(|&l| lit_var(l) == v) { continue; }
+                    }
+                    total_matched += 1;
+                    if rows.len() < limit {
+                        rows.push((cid, cl.iter().map(|&l| lit_to_dimacs(l)).collect()));
+                    }
+                }
+                if cfg.json_mode {
+                    let items: Vec<String> = rows
+                        .iter()
+                        .map(|(cid, lits)| format!("{{\"cid\":{cid},\"lits\":{}}}", json_i32s(lits)))
+                        .collect();
+                    let _ = writeln!(
+                        out,
+                        "{{\"event\":\"clauses\",\"total\":{total_matched},\"shown\":{},\"clauses\":[{}]}}",
+                        rows.len(),
+                        items.join(",")
+                    );
+                } else {
+                    let _ = writeln!(out, "clauses (showing {}/{total_matched}):", rows.len());
+                    for (cid, lits) in &rows {
+                        let _ = writeln!(out, "  [{cid:4}] {:?}", lits);
+                    }
+                }
+            }
+            "components" => {
+                let f = &stack.last().unwrap().formula;
+                let rep = analyze_components(f);
+                if cfg.json_mode {
+                    let _ = writeln!(out, "{{\"event\":\"components\",\"graph\":{}}}", format_components_json(&rep));
+                } else {
+                    let _ = writeln!(out, "{}", format_components_text(&rep));
+                }
+            }
+            "cut-check" => {
+                let f = &stack.last().unwrap().formula;
+                let trimmed = rest.trim();
+                let (use_t0, arg_str) = if let Some(after) = trimmed.strip_prefix("--t0") {
+                    if after.is_empty() || after.starts_with(char::is_whitespace) {
+                        (true, after.trim())
+                    } else {
+                        (false, trimmed)
+                    }
+                } else {
+                    (false, trimmed)
+                };
+                if use_t0 {
+                    let lits = match parse_lits_in_range(arg_str, f.num_vars) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            emit_error(&mut out, cfg.json_mode, "cut-check", &e);
+                            break 'cmd;
+                        }
+                    };
+                    let before = analyze_components(f);
+                    let (status, maybe_rf, ticks) = run_t0_probe(f, &lits);
+                    match maybe_rf {
+                        None => {
+                            if cfg.json_mode {
+                                let _ = writeln!(
+                                    out,
+                                    "{{\"event\":\"cut_check\",\"mode\":\"t0\",\"lits\":{},\"status\":\"{}\",\"before_components\":{},\"after_components\":0,\"splits_graph\":true,\"ticks\":{ticks}}}",
+                                    json_lits(&lits), json_escape(&status), before.num_components
+                                );
+                            } else {
+                                let _ = writeln!(out, "cut-check --t0 {} -> {status} (ticks={ticks})", format_cube(&lits));
+                            }
+                        }
+                        Some(rf) => {
+                            let after = analyze_components(&rf);
+                            let splits = after.num_components > before.num_components;
+                            let sizes: Vec<usize> = after.components.iter().map(|c| c.vars).collect();
+                            if cfg.json_mode {
+                                let _ = writeln!(
+                                    out,
+                                    "{{\"event\":\"cut_check\",\"mode\":\"t0\",\"lits\":{},\"status\":\"UNDECIDED\",\"before_components\":{},\"after_components\":{},\"splits_graph\":{splits},\"largest_var_frac_before\":{:.4},\"largest_var_frac_after\":{:.4},\"component_sizes\":{},\"ticks\":{ticks}}}",
+                                    json_lits(&lits), before.num_components, after.num_components,
+                                    before.largest_var_frac, after.largest_var_frac, json_usize_slice(&sizes)
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "cut-check --t0 {} -> components {}->{} (splits={splits}) | largest_frac {:.3}->{:.3} | sizes={:?} | ticks={ticks}",
+                                    format_cube(&lits), before.num_components, after.num_components,
+                                    before.largest_var_frac, after.largest_var_frac, sizes
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    let lits = match parse_lits_in_range(arg_str, f.num_vars) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            emit_error(&mut out, cfg.json_mode, "cut-check", &e);
+                            break 'cmd;
+                        }
+                    };
+                    let cut_vars: Vec<usize> = lits.iter().map(|&l| lit_var(l)).collect();
+                    let (before, after) = analyze_structural_cut(f, &cut_vars);
+                    let splits = after.num_components > before.num_components;
+                    let sizes: Vec<usize> = after.components.iter().map(|c| c.vars).collect();
+                    if cfg.json_mode {
+                        let _ = writeln!(
+                            out,
+                            "{{\"event\":\"cut_check\",\"mode\":\"structural\",\"cut_vars\":{},\"before_components\":{},\"after_components\":{},\"splits_graph\":{splits},\"largest_var_frac_before\":{:.4},\"largest_var_frac_after\":{:.4},\"component_sizes\":{}}}",
+                            json_usize_slice(&cut_vars), before.num_components, after.num_components,
+                            before.largest_var_frac, after.largest_var_frac, json_usize_slice(&sizes)
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "cut-check {:?} -> components {}->{} (splits={splits}) | largest_frac {:.3}->{:.3} | sizes={:?}",
+                            cut_vars, before.num_components, after.num_components,
+                            before.largest_var_frac, after.largest_var_frac, sizes
+                        );
+                    }
+                }
+            }
+            "set-split" => {
+                if !rest.is_empty() {
+                    match SplitRule::parse(rest) {
+                        Ok(r) => {
+                            if r != cfg.split_rule {
+                                cfg.split_rule = r;
+                                baselines.clear();
+                                last_baseline = None;
+                            }
+                        }
+                        Err(e) => {
+                            emit_error(&mut out, cfg.json_mode, "set-split", &e);
+                            break 'cmd;
+                        }
+                    }
+                }
+                if cfg.json_mode {
+                    let _ = writeln!(out, "{{\"event\":\"set_split\",\"split\":\"{}\"}}", json_escape(cfg.split_rule.name()));
+                } else {
+                    let _ = writeln!(out, "split_rule={}", cfg.split_rule.name());
+                }
+            }
+            "set-fl-reach" => {
+                if !rest.is_empty() {
+                    let low = rest.to_ascii_lowercase();
+                    let new_reach = if low == "off" || low == "none" {
+                        None
+                    } else if low == "default" {
+                        Some(DEFAULT_FL_FSS_REACH)
+                    } else {
+                        match rest.parse::<f64>() {
+                            Ok(v) if v.is_finite() && v >= 0.0 => Some(v),
+                            _ => {
+                                emit_error(&mut out, cfg.json_mode, "set-fl-reach", "Usage: set-fl-reach [R>=0 | off | default]");
+                                break 'cmd;
+                            }
+                        }
+                    };
+                    if new_reach != cfg.fl_fss_reach {
+                        cfg.fl_fss_reach = new_reach;
+                        baselines.clear();
+                        last_baseline = None;
+                    }
+                }
+                let (_, _, _, cur_def, fl_open, _) =
+                    formula_metrics(&stack.last().unwrap().formula, cfg.fl_fss_reach, cfg.fl_fss_metric);
+                if cfg.json_mode {
+                    let r_json = match cfg.fl_fss_reach {
+                        Some(v) => format!("{:.2}", v),
+                        None => "null".to_string(),
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{{\"event\":\"set_fl_reach\",\"fl_reach\":{r_json},\"fl_metric\":\"{}\",\"fss_deficit\":{:.2},\"fl_gate\":\"{}\"}}",
+                        cfg.fl_fss_metric.as_str(),
+                        cur_def,
+                        if fl_open { "OPEN" } else { "CLOSED" }
+                    );
+                } else {
+                    let r_str = match cfg.fl_fss_reach {
+                        Some(v) => format!("{:.2}", v),
+                        None => "off".to_string(),
+                    };
+                    let _ = writeln!(
+                        out,
+                        "fl_reach={r_str} metric={} (current fss_deficit={:.2}, fl={})",
+                        cfg.fl_fss_metric.as_str(),
+                        cur_def,
+                        if fl_open { "OPEN" } else { "CLOSED" }
+                    );
+                }
+            }
+            "set-fl-metric" => {
+                if !rest.is_empty() {
+                    match FlFssMetric::parse(rest) {
+                        Ok(fm) => {
+                            if fm != cfg.fl_fss_metric {
+                                cfg.fl_fss_metric = fm;
+                                baselines.clear();
+                                last_baseline = None;
+                            }
+                        }
+                        Err(e) => {
+                            emit_error(&mut out, cfg.json_mode, "set-fl-metric", &e);
+                            break 'cmd;
+                        }
+                    }
+                }
+                let f = &stack.last().unwrap().formula;
+                let (snap, _, _, raw_def, _, m2_eff) =
+                    formula_metrics(f, cfg.fl_fss_reach, FlFssMetric::Raw);
+                let eff_def = FL_FSS_CRITICAL_ALPHA2 * (snap.vars as f64) - m2_eff;
+                let fl_open = fl_passes_fss_gate_with_metric(f, cfg.fl_fss_reach, cfg.fl_fss_metric);
+                if cfg.json_mode {
+                    let _ = writeln!(
+                        out,
+                        "{{\"event\":\"set_fl_metric\",\"fl_metric\":\"{}\",\"m2\":{},\"m2_eff\":{:.2},\"fss_deficit\":{:.2},\"eff_fss_deficit\":{:.2},\"fl_gate\":\"{}\"}}",
+                        cfg.fl_fss_metric.as_str(),
+                        snap.bins,
+                        m2_eff,
+                        raw_def,
+                        eff_def,
+                        if fl_open { "OPEN" } else { "CLOSED" }
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "fl_metric={} | m2={} m2_eff={:.2} | raw_def={:.2} eff_def={:.2} | fl={}",
+                        cfg.fl_fss_metric.as_str(),
+                        snap.bins,
+                        m2_eff,
+                        raw_def,
+                        eff_def,
+                        if fl_open { "OPEN" } else { "CLOSED" }
+                    );
+                }
+            }
+            "set-ladder" => {
+                if !rest.is_empty() {
+                    match LadderSpec::parse(rest) {
+                        Ok(spec) => {
+                            let new_ladder = if spec == LadderSpec::default_ladder() {
+                                None
+                            } else {
+                                Some(spec)
+                            };
+                            if new_ladder != cfg.ladder {
+                                cfg.ladder = new_ladder;
+                                baselines.clear();
+                                last_baseline = None;
+                            }
+                        }
+                        Err(e) => {
+                            emit_error(&mut out, cfg.json_mode, "set-ladder", &e);
+                            break 'cmd;
+                        }
+                    }
+                }
+                let spec_str = cfg
+                    .ladder
+                    .as_ref()
+                    .map(|l| l.to_spec_string())
+                    .unwrap_or_else(|| "default".to_string());
+                if cfg.json_mode {
+                    let _ = writeln!(out, "{{\"event\":\"set_ladder\",\"ladder\":\"{}\"}}", json_escape(&spec_str));
+                } else {
+                    let _ = writeln!(out, "ladder={spec_str}");
+                }
+            }
+            "set-leaf-limit" => {
+                if !rest.is_empty() {
+                    match rest.parse::<usize>() {
+                        Ok(n) if n <= MAX_LEAF_LIMIT => {
+                            if n != cfg.leaf_limit {
+                                cfg.leaf_limit = n;
+                                baselines.clear();
+                                last_baseline = None;
+                            }
+                        }
+                        _ => {
+                            emit_error(
+                                &mut out,
+                                cfg.json_mode,
+                                "set-leaf-limit",
+                                &format!("Usage: set-leaf-limit [0..={MAX_LEAF_LIMIT}]"),
+                            );
+                            break 'cmd;
+                        }
+                    }
+                }
+                if cfg.json_mode {
+                    let _ = writeln!(out, "{{\"event\":\"set_leaf_limit\",\"leaf_limit\":{}}}", cfg.leaf_limit);
+                } else {
+                    let _ = writeln!(out, "leaf_limit={}", cfg.leaf_limit);
+                }
+            }
+            "def-or1" => {
+                let f = &stack.last().unwrap().formula;
+                let lits = match parse_lits_in_range(rest, f.num_vars) {
+                    Ok(v) if v.len() == 2 && lit_var(v[0]) != lit_var(v[1]) => v,
+                    Ok(_) => {
+                        emit_error(&mut out, cfg.json_mode, "def-or1", "Usage: def-or1 <l1> <l2> (two distinct vars)");
+                        break 'cmd;
+                    }
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "def-or1", &e);
+                        break 'cmd;
+                    }
+                };
+                match define_or_onesided(f, lits[0], lits[1]) {
+                    None => emit_error(&mut out, cfg.json_mode, "def-or1", "Formula already UNSAT or invalid literals"),
+                    Some((nf, z, rew)) => {
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"def_or1\",\"lits\":{},\"new_var\":{},\"rewritten\":{}}}",
+                                json_lits(&lits), z, rew
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "def-or1 z={z} => ({} \\/ {}) [one-sided] | rewrote {rew} clauses",
+                                lit_to_dimacs(lits[0]), lit_to_dimacs(lits[1])
+                            );
+                        }
+                        let mut work = stack.last().unwrap().work;
+                        work += transform_work(f, Some(&nf));
+                        stack.push(PilotFrame {
+                            formula: nf,
+                            label: format!("def-or1:z{z}"),
+                            depth: stack.last().unwrap().depth,
+                            subtree_flags: stack.last().unwrap().subtree_flags,
+                            work,
+                            siblings: Siblings::Empty,
+                            explored_siblings: Vec::new(),
+                        });
+                        write_status(&mut out, stack.last().unwrap(), stack.len() - 1, &cfg);
+                    }
+                }
+            }
+            "eval-def-or1" => {
+                let f = &stack.last().unwrap().formula;
+                let lits = match parse_lits_in_range(rest, f.num_vars) {
+                    Ok(v) if v.len() == 2 && lit_var(v[0]) != lit_var(v[1]) => v,
+                    Ok(_) => {
+                        emit_error(&mut out, cfg.json_mode, "eval-def-or1", "Usage: eval-def-or1 <l1> <l2> (two distinct vars)");
+                        break 'cmd;
+                    }
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "eval-def-or1", &e);
+                        break 'cmd;
+                    }
+                };
+                match define_or_onesided(f, lits[0], lits[1]) {
+                    None => emit_error(&mut out, cfg.json_mode, "eval-def-or1", "Formula already UNSAT or invalid literals"),
+                    Some((nf, z, rew)) => {
+                        let score = eval_single_formula(
+                            &nf,
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            transform_work(f, Some(&nf)),
+                        );
+                        let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
+                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let details = score.details();
+                        let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"eval_def_or1\",\"lits\":{},\"new_var\":{},\"rewritten\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
+                                json_lits(&lits), z, rew
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "eval-def-or1 ({},{}) z={z} (rew={rew}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                                lit_to_dimacs(lits[0]), lit_to_dimacs(lits[1])
+                            );
+                        }
+                    }
+                }
+            }
+            "bva" => {
+                let f = &stack.last().unwrap().formula;
+                let lits = match parse_lits_in_range(rest, f.num_vars) {
+                    Ok(v) if v.len() >= 2 => v,
+                    Ok(_) => {
+                        emit_error(&mut out, cfg.json_mode, "bva", "Usage: bva <l1> <l2> [l3 ...] (at least 2 distinct vars)");
+                        break 'cmd;
+                    }
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "bva", &e);
+                        break 'cmd;
+                    }
+                };
+                match define_bva(f, &lits) {
+                    None => emit_error(&mut out, cfg.json_mode, "bva", "No complete biclique matched (or duplicate variables / UNSAT)"),
+                    Some((nf, z, matched, q)) => {
+                        let added = lits.len() + q;
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"bva\",\"lits\":{},\"new_var\":{},\"matched_clauses\":{},\"rem_count\":{},\"added_clauses\":{}}}",
+                                json_lits(&lits), z, matched, q, added
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "bva z={z} on {} | replaced {matched} clauses with {added} (q={q} remainders)",
+                                format_cube(&lits)
+                            );
+                        }
+                        let mut work = stack.last().unwrap().work;
+                        work += transform_work(f, Some(&nf));
+                        stack.push(PilotFrame {
+                            formula: nf,
+                            label: format!("bva:z{z}"),
+                            depth: stack.last().unwrap().depth,
+                            subtree_flags: stack.last().unwrap().subtree_flags,
+                            work,
+                            siblings: Siblings::Empty,
+                            explored_siblings: Vec::new(),
+                        });
+                        write_status(&mut out, stack.last().unwrap(), stack.len() - 1, &cfg);
+                    }
+                }
+            }
+            "eval-bva" => {
+                let f = &stack.last().unwrap().formula;
+                let lits = match parse_lits_in_range(rest, f.num_vars) {
+                    Ok(v) if v.len() >= 2 => v,
+                    Ok(_) => {
+                        emit_error(&mut out, cfg.json_mode, "eval-bva", "Usage: eval-bva <l1> <l2> [l3 ...] (at least 2 distinct vars)");
+                        break 'cmd;
+                    }
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "eval-bva", &e);
+                        break 'cmd;
+                    }
+                };
+                match define_bva(f, &lits) {
+                    None => emit_error(&mut out, cfg.json_mode, "eval-bva", "No complete biclique matched (or duplicate variables / UNSAT)"),
+                    Some((nf, z, matched, q)) => {
+                        let score = eval_single_formula(
+                            &nf,
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            transform_work(f, Some(&nf)),
+                        );
+                        let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
+                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let details = score.details();
+                        let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"eval_bva\",\"lits\":{},\"new_var\":{},\"matched_clauses\":{},\"rem_count\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
+                                json_lits(&lits), z, matched, q
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "eval-bva [{}] z={z} ({matched}->{}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                                format_cube(&lits), lits.len() + q
+                            );
+                        }
+                    }
+                }
+            }
+            "def-ite" => {
+                let f = &stack.last().unwrap().formula;
+                let lits = match parse_lits_in_range(rest, f.num_vars) {
+                    Ok(v) if v.len() == 3
+                        && lit_var(v[0]) != lit_var(v[1])
+                        && lit_var(v[0]) != lit_var(v[2])
+                        && lit_var(v[1]) != lit_var(v[2]) => v,
+                    Ok(_) => {
+                        emit_error(&mut out, cfg.json_mode, "def-ite", "Usage: def-ite <c> <t> <e> (three distinct vars)");
+                        break 'cmd;
+                    }
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "def-ite", &e);
+                        break 'cmd;
+                    }
+                };
+                match define_ite(f, lits[0], lits[1], lits[2]) {
+                    None => emit_info(&mut out, cfg.json_mode, "def_ite", "def-ite -> immediately UNSAT!"),
+                    Some((nf, z, pairs)) => {
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"def_ite\",\"lits\":{},\"new_var\":{},\"compressed_pairs\":{}}}",
+                                json_lits(&lits), z, pairs
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "def-ite z={z} <-> ITE({}, {}, {}) | compressed {pairs} pairs",
+                                lit_to_dimacs(lits[0]), lit_to_dimacs(lits[1]), lit_to_dimacs(lits[2])
+                            );
+                        }
+                        let mut work = stack.last().unwrap().work;
+                        work += transform_work(f, Some(&nf));
+                        stack.push(PilotFrame {
+                            formula: nf,
+                            label: format!("def-ite:z{z}"),
+                            depth: stack.last().unwrap().depth,
+                            subtree_flags: stack.last().unwrap().subtree_flags,
+                            work,
+                            siblings: Siblings::Empty,
+                            explored_siblings: Vec::new(),
+                        });
+                        write_status(&mut out, stack.last().unwrap(), stack.len() - 1, &cfg);
+                    }
+                }
+            }
+            "eval-def-ite" => {
+                let f = &stack.last().unwrap().formula;
+                let lits = match parse_lits_in_range(rest, f.num_vars) {
+                    Ok(v) if v.len() == 3
+                        && lit_var(v[0]) != lit_var(v[1])
+                        && lit_var(v[0]) != lit_var(v[2])
+                        && lit_var(v[1]) != lit_var(v[2]) => v,
+                    Ok(_) => {
+                        emit_error(&mut out, cfg.json_mode, "eval-def-ite", "Usage: eval-def-ite <c> <t> <e> (three distinct vars)");
+                        break 'cmd;
+                    }
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "eval-def-ite", &e);
+                        break 'cmd;
+                    }
+                };
+                match define_ite(f, lits[0], lits[1], lits[2]) {
+                    None => {
+                        let ow = transform_work(f, None);
+                        let tk = ow.cache_ticks();
+                        let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"eval_def_ite\",\"lits\":{},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
+                                json_lits(&lits)
+                            );
+                        } else {
+                            let _ = writeln!(out, "eval-def-ite ({},{},{}) -> UNSAT (immediate) | CacheTicks={tk:11} Wall={wall:.1}ms", lit_to_dimacs(lits[0]), lit_to_dimacs(lits[1]), lit_to_dimacs(lits[2]));
+                        }
+                    }
+                    Some((nf, z, pairs)) => {
+                        let score = eval_single_formula(
+                            &nf,
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            transform_work(f, Some(&nf)),
+                        );
+                        let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
+                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let details = score.details();
+                        let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"eval_def_ite\",\"lits\":{},\"new_var\":{},\"compressed_pairs\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
+                                json_lits(&lits), z, pairs
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "eval-def-ite ({},{},{}) z={z} (pairs={pairs}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                                lit_to_dimacs(lits[0]), lit_to_dimacs(lits[1]), lit_to_dimacs(lits[2])
+                            );
+                        }
+                    }
+                }
+            }
+            "add-clause" => {
+                let f = &stack.last().unwrap().formula;
+                let (req_rup, lit_str) = parse_rup_flag(rest);
+                let lits = match parse_lits_in_range(lit_str, f.num_vars) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "add-clause", &e);
+                        break 'cmd;
+                    }
+                };
+                match add_lemma_clause(f, &lits, req_rup) {
+                    Err(e) => emit_error(&mut out, cfg.json_mode, "add-clause", &e),
+                    Ok((None, rup)) => {
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"add_clause\",\"clause\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_ticks\":{},\"outcome\":\"UNSAT\"}}",
+                                json_lits(&lits), rup.status.as_str(), json_escape(&rup.probe_status), rup.ticks
+                            );
+                        } else {
+                            let _ = writeln!(out, "add-clause {} [proof={}] -> immediately UNSAT!", format_cube(&lits), rup.status.as_str());
+                        }
+                    }
+                    Ok((Some(nf), rup)) => {
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"add_clause\",\"clause\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_ticks\":{}}}",
+                                json_lits(&lits), rup.status.as_str(), json_escape(&rup.probe_status), rup.ticks
+                            );
+                        } else {
+                            let _ = writeln!(out, "add-clause {} | proof={} ({}, rup_ticks={})", format_cube(&lits), rup.status.as_str(), rup.probe_status, rup.ticks);
+                        }
+                        let mut work = stack.last().unwrap().work;
+                        work += transform_work(f, Some(&nf));
+                        stack.push(PilotFrame {
+                            formula: nf,
+                            label: format!("add-clause:{}", rup.status.as_str()),
+                            depth: stack.last().unwrap().depth,
+                            subtree_flags: stack.last().unwrap().subtree_flags,
+                            work,
+                            siblings: Siblings::Empty,
+                            explored_siblings: Vec::new(),
+                        });
+                        write_status(&mut out, stack.last().unwrap(), stack.len() - 1, &cfg);
+                    }
+                }
+            }
+            "eval-add-clause" => {
+                let f = &stack.last().unwrap().formula;
+                let (req_rup, lit_str) = parse_rup_flag(rest);
+                let lits = match parse_lits_in_range(lit_str, f.num_vars) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "eval-add-clause", &e);
+                        break 'cmd;
+                    }
+                };
+                match add_lemma_clause(f, &lits, req_rup) {
+                    Err(e) => emit_error(&mut out, cfg.json_mode, "eval-add-clause", &e),
+                    Ok((None, rup)) => {
+                        let ow = transform_work(f, None);
+                        let tk = ow.cache_ticks();
+                        let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"eval_add_clause\",\"clause\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_ticks\":{},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
+                                json_lits(&lits), rup.status.as_str(), json_escape(&rup.probe_status), rup.ticks
+                            );
+                        } else {
+                            let _ = writeln!(out, "eval-add-clause {} [proof={}] -> UNSAT(imm) | CacheTicks={tk}", format_cube(&lits), rup.status.as_str());
+                        }
+                    }
+                    Ok((Some(nf), rup)) => {
+                        let score = eval_single_formula(
+                            &nf,
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            transform_work(f, Some(&nf)),
+                        );
+                        let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
+                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let details = score.details();
+                        let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"eval_add_clause\",\"clause\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_ticks\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
+                                json_lits(&lits), rup.status.as_str(), json_escape(&rup.probe_status), rup.ticks
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "eval-add-clause {} [proof={}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                                format_cube(&lits), rup.status.as_str()
+                            );
+                        }
+                    }
+                }
+            }
+            "res-pair" => {
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                if toks.len() != 2 {
+                    emit_error(&mut out, cfg.json_mode, "res-pair", "Usage: res-pair <cid1> <cid2>");
+                    break 'cmd;
+                }
+                let (Ok(c1), Ok(c2)) = (toks[0].parse::<usize>(), toks[1].parse::<usize>()) else {
+                    emit_error(&mut out, cfg.json_mode, "res-pair", "Usage: res-pair <cid1> <cid2>");
+                    break 'cmd;
+                };
+                let f = &stack.last().unwrap().formula;
+                match resolve_clause_pair(f, c1, c2) {
+                    Err(e) => emit_error(&mut out, cfg.json_mode, "res-pair", &e),
+                    Ok(None) => emit_info(&mut out, cfg.json_mode, "res_pair", &format!("res-pair ({c1},{c2}) -> immediately UNSAT!")),
+                    Ok(Some((nf, pv, res_cl, already))) => {
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"res_pair\",\"cid1\":{c1},\"cid2\":{c2},\"pivot_var\":{pv},\"resolvent\":{},\"already_present\":{already}}}",
+                                json_lits(&res_cl)
+                            );
+                        } else {
+                            let _ = writeln!(out, "res-pair ({c1},{c2}) pivot={pv} -> {} (already={already})", format_cube(&res_cl));
+                        }
+                        let mut work = stack.last().unwrap().work;
+                        work += transform_work(f, Some(&nf));
+                        stack.push(PilotFrame {
+                            formula: nf,
+                            label: format!("res-pair:{c1},{c2}"),
+                            depth: stack.last().unwrap().depth,
+                            subtree_flags: stack.last().unwrap().subtree_flags,
+                            work,
+                            siblings: Siblings::Empty,
+                            explored_siblings: Vec::new(),
+                        });
+                        write_status(&mut out, stack.last().unwrap(), stack.len() - 1, &cfg);
+                    }
+                }
+            }
+            "eval-res-pair" => {
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                if toks.len() != 2 {
+                    emit_error(&mut out, cfg.json_mode, "eval-res-pair", "Usage: eval-res-pair <cid1> <cid2>");
+                    break 'cmd;
+                }
+                let (Ok(c1), Ok(c2)) = (toks[0].parse::<usize>(), toks[1].parse::<usize>()) else {
+                    emit_error(&mut out, cfg.json_mode, "eval-res-pair", "Usage: eval-res-pair <cid1> <cid2>");
+                    break 'cmd;
+                };
+                let f = &stack.last().unwrap().formula;
+                match resolve_clause_pair(f, c1, c2) {
+                    Err(e) => emit_error(&mut out, cfg.json_mode, "eval-res-pair", &e),
+                    Ok(None) => {
+                        let tk = transform_work(f, None).cache_ticks();
+                        let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"eval_res_pair\",\"cid1\":{c1},\"cid2\":{c2},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}"
+                            );
+                        } else {
+                            let _ = writeln!(out, "eval-res-pair ({c1},{c2}) -> UNSAT(imm) | CacheTicks={tk}");
+                        }
+                    }
+                    Ok(Some((nf, pv, res_cl, already))) => {
+                        let score = eval_single_formula(
+                            &nf,
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            transform_work(f, Some(&nf)),
+                        );
+                        let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
+                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let details = score.details();
+                        let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"eval_res_pair\",\"cid1\":{c1},\"cid2\":{c2},\"pivot_var\":{pv},\"resolvent\":{},\"already_present\":{already},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
+                                json_lits(&res_cl)
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "eval-res-pair ({c1},{c2}) pivot={pv} -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms"
+                            );
+                        }
+                    }
+                }
+            }
+            "hbr" => {
+                let f = &stack.last().unwrap().formula;
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                let res = if toks.is_empty() || toks[0].eq_ignore_ascii_case("all") {
+                    let limit = toks.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(256);
+                    Ok(apply_hbr_all(f, limit))
+                } else {
+                    match parse_lits_in_range(rest, f.num_vars) {
+                        Ok(v) if v.len() == 2 => apply_hbr_pair(f, v[0], v[1]),
+                        Ok(_) => Err("Usage: hbr [<l1> <l2> | all [limit]]".to_string()),
+                        Err(e) => Err(e),
+                    }
+                };
+                match res {
+                    Err(e) => emit_error(&mut out, cfg.json_mode, "hbr", &e),
+                    Ok(None) => emit_info(&mut out, cfg.json_mode, "hbr", "hbr -> immediately UNSAT!"),
+                    Ok(Some((nf, ab, au))) => {
+                        if cfg.json_mode {
+                            let _ = writeln!(out, "{{\"event\":\"hbr\",\"added_bins\":{ab},\"added_units\":{au}}}");
+                        } else {
+                            let _ = writeln!(out, "hbr | added {ab} binaries, {au} units");
+                        }
+                        let mut work = stack.last().unwrap().work;
+                        work += transform_work(f, Some(&nf));
+                        stack.push(PilotFrame {
+                            formula: nf,
+                            label: format!("hbr:+{ab}b+{au}u"),
+                            depth: stack.last().unwrap().depth,
+                            subtree_flags: stack.last().unwrap().subtree_flags,
+                            work,
+                            siblings: Siblings::Empty,
+                            explored_siblings: Vec::new(),
+                        });
+                        write_status(&mut out, stack.last().unwrap(), stack.len() - 1, &cfg);
+                    }
+                }
+            }
+            "eval-hbr" => {
+                let f = &stack.last().unwrap().formula;
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                let res = if toks.is_empty() || toks[0].eq_ignore_ascii_case("all") {
+                    let limit = toks.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(256);
+                    Ok(apply_hbr_all(f, limit))
+                } else {
+                    match parse_lits_in_range(rest, f.num_vars) {
+                        Ok(v) if v.len() == 2 => apply_hbr_pair(f, v[0], v[1]),
+                        Ok(_) => Err("Usage: eval-hbr [<l1> <l2> | all [limit]]".to_string()),
+                        Err(e) => Err(e),
+                    }
+                };
+                match res {
+                    Err(e) => emit_error(&mut out, cfg.json_mode, "eval-hbr", &e),
+                    Ok(None) => {
+                        let tk = transform_work(f, None).cache_ticks();
+                        let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                        if cfg.json_mode {
+                            let _ = writeln!(out, "{{\"event\":\"eval_hbr\",\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}");
+                        } else {
+                            let _ = writeln!(out, "eval-hbr -> UNSAT(imm) | CacheTicks={tk}");
+                        }
+                    }
+                    Ok(Some((nf, ab, au))) => {
+                        let score = eval_single_formula(
+                            &nf,
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            transform_work(f, Some(&nf)),
+                        );
+                        let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
+                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let details = score.details();
+                        let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"eval_hbr\",\"added_bins\":{ab},\"added_units\":{au},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "eval-hbr (+{ab}b,+{au}u) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms"
+                            );
+                        }
+                    }
+                }
+            }
+            "bridge" => {
+                let f = &stack.last().unwrap().formula;
+                let lits = match parse_lits_in_range(rest, f.num_vars) {
+                    Ok(v) if v.len() == 2 && lit_var(v[0]) != lit_var(v[1]) => v,
+                    Ok(_) => {
+                        emit_error(&mut out, cfg.json_mode, "bridge", "Usage: bridge <l1> <l2> (two distinct vars)");
+                        break 'cmd;
+                    }
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "bridge", &e);
+                        break 'cmd;
+                    }
+                };
+                match apply_bridge(f, lits[0], lits[1]) {
+                    Err(e) => emit_error(&mut out, cfg.json_mode, "bridge", &e),
+                    Ok(None) => emit_info(&mut out, cfg.json_mode, "bridge", "bridge -> immediately UNSAT!"),
+                    Ok(Some(BridgeResult::Hbr { formula: nf, added_bins, added_units, c_pos, c_neg })) => {
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"bridge\",\"lits\":{},\"mode\":\"hbr\",\"c_pos\":{c_pos},\"c_neg\":{c_neg},\"added_bins\":{added_bins},\"added_units\":{added_units}}}",
+                                json_lits(&lits)
+                            );
+                        } else {
+                            let _ = writeln!(out, "bridge {} [hbr c+={c_pos} c-={c_neg}] | +{added_bins}b +{added_units}u", format_cube(&lits));
+                        }
+                        let mut work = stack.last().unwrap().work;
+                        work += transform_work(f, Some(&nf));
+                        stack.push(PilotFrame {
+                            formula: nf,
+                            label: "bridge:hbr".to_string(),
+                            depth: stack.last().unwrap().depth,
+                            subtree_flags: stack.last().unwrap().subtree_flags,
+                            work,
+                            siblings: Siblings::Empty,
+                            explored_siblings: Vec::new(),
+                        });
+                        write_status(&mut out, stack.last().unwrap(), stack.len() - 1, &cfg);
+                    }
+                    Ok(Some(BridgeResult::Factorized { formula: nf, z, rewritten, c_pos, c_neg })) => {
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"bridge\",\"lits\":{},\"mode\":\"factorize\",\"c_pos\":{c_pos},\"c_neg\":{c_neg},\"new_var\":{z},\"rewritten\":{rewritten}}}",
+                                json_lits(&lits)
+                            );
+                        } else {
+                            let _ = writeln!(out, "bridge {} [factorize z={z} c+={c_pos} c-={c_neg}] | rewrote {rewritten} clauses", format_cube(&lits));
+                        }
+                        let mut work = stack.last().unwrap().work;
+                        work += transform_work(f, Some(&nf));
+                        stack.push(PilotFrame {
+                            formula: nf,
+                            label: format!("bridge:z{z}"),
+                            depth: stack.last().unwrap().depth,
+                            subtree_flags: stack.last().unwrap().subtree_flags,
+                            work,
+                            siblings: Siblings::Empty,
+                            explored_siblings: Vec::new(),
+                        });
+                        write_status(&mut out, stack.last().unwrap(), stack.len() - 1, &cfg);
+                    }
+                }
+            }
+            "eval-bridge" => {
+                let f = &stack.last().unwrap().formula;
+                let lits = match parse_lits_in_range(rest, f.num_vars) {
+                    Ok(v) if v.len() == 2 && lit_var(v[0]) != lit_var(v[1]) => v,
+                    Ok(_) => {
+                        emit_error(&mut out, cfg.json_mode, "eval-bridge", "Usage: eval-bridge <l1> <l2> (two distinct vars)");
+                        break 'cmd;
+                    }
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "eval-bridge", &e);
+                        break 'cmd;
+                    }
+                };
+                match apply_bridge(f, lits[0], lits[1]) {
+                    Err(e) => emit_error(&mut out, cfg.json_mode, "eval-bridge", &e),
+                    Ok(None) => {
+                        let tk = transform_work(f, None).cache_ticks();
+                        let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                        if cfg.json_mode {
+                            let _ = writeln!(out, "{{\"event\":\"eval_bridge\",\"lits\":{},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}", json_lits(&lits));
+                        } else {
+                            let _ = writeln!(out, "eval-bridge {} -> UNSAT(imm) | CacheTicks={tk}", format_cube(&lits));
+                        }
+                    }
+                    Ok(Some(br)) => {
+                        let (nf, extra_json, mode_lbl) = match br {
+                            BridgeResult::Hbr { formula, added_bins, added_units, c_pos, c_neg } => (
+                                formula,
+                                format!("\"mode\":\"hbr\",\"c_pos\":{c_pos},\"c_neg\":{c_neg},\"added_bins\":{added_bins},\"added_units\":{added_units}"),
+                                "hbr",
+                            ),
+                            BridgeResult::Factorized { formula, z, rewritten, c_pos, c_neg } => (
+                                formula,
+                                format!("\"mode\":\"factorize\",\"c_pos\":{c_pos},\"c_neg\":{c_neg},\"new_var\":{z},\"rewritten\":{rewritten}"),
+                                "factorize",
+                            ),
+                        };
+                        let score = eval_single_formula(
+                            &nf,
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            transform_work(f, Some(&nf)),
+                        );
+                        let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
+                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let details = score.details();
+                        let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"eval_bridge\",\"lits\":{},{extra_json},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
+                                json_lits(&lits)
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "eval-bridge {} [{mode_lbl}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                                format_cube(&lits)
+                            );
+                        }
+                    }
+                }
+            }
+            "del-clause" => {
+                let f = &stack.last().unwrap().formula;
+                let (req_rup, cid_str) = parse_rup_flag(rest);
+                let Ok(cid) = cid_str.parse::<usize>() else {
+                    emit_error(&mut out, cfg.json_mode, "del-clause", "Usage: del-clause [--rup] <cid>");
+                    break 'cmd;
+                };
+                match delete_clause(f, cid, req_rup) {
+                    Err(e) => emit_error(&mut out, cfg.json_mode, "del-clause", &e),
+                    Ok((nf, removed, rup)) => {
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"del_clause\",\"cid\":{cid},\"removed\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_ticks\":{}}}",
+                                json_lits(&removed), rup.status.as_str(), json_escape(&rup.probe_status), rup.ticks
+                            );
+                        } else {
+                            let _ = writeln!(out, "del-clause [{cid}] {} | proof={} ({})", format_cube(&removed), rup.status.as_str(), rup.probe_status);
+                        }
+                        let mut work = stack.last().unwrap().work;
+                        work += transform_work(f, Some(&nf));
+                        stack.push(PilotFrame {
+                            formula: nf,
+                            label: format!("del-clause:{cid}"),
+                            depth: stack.last().unwrap().depth,
+                            subtree_flags: stack.last().unwrap().subtree_flags,
+                            work,
+                            siblings: Siblings::Empty,
+                            explored_siblings: Vec::new(),
+                        });
+                        write_status(&mut out, stack.last().unwrap(), stack.len() - 1, &cfg);
+                    }
+                }
+            }
+            "eval-del-clause" => {
+                let f = &stack.last().unwrap().formula;
+                let (req_rup, cid_str) = parse_rup_flag(rest);
+                let Ok(cid) = cid_str.parse::<usize>() else {
+                    emit_error(&mut out, cfg.json_mode, "eval-del-clause", "Usage: eval-del-clause [--rup] <cid>");
+                    break 'cmd;
+                };
+                match delete_clause(f, cid, req_rup) {
+                    Err(e) => emit_error(&mut out, cfg.json_mode, "eval-del-clause", &e),
+                    Ok((nf, removed, rup)) => {
+                        let score = eval_single_formula(
+                            &nf,
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            transform_work(f, Some(&nf)),
+                        );
+                        let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
+                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let details = score.details();
+                        let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"eval_del_clause\",\"cid\":{cid},\"removed\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_ticks\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
+                                json_lits(&removed), rup.status.as_str(), json_escape(&rup.probe_status), rup.ticks
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "eval-del-clause [{cid}] [proof={}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                                rup.status.as_str()
+                            );
+                        }
+                    }
+                }
+            }
+            "assume" => {
+                let f = &stack.last().unwrap().formula;
+                let lits = match parse_lits_in_range(rest, f.num_vars) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "assume", &e);
+                        break 'cmd;
+                    }
+                };
+                let autarky = is_autarky(f, &lits);
+                match restrict_formula_lits(f, &lits) {
+                    None => emit_info(&mut out, cfg.json_mode, "assume", &format!("assume {} -> immediately UNSAT!", format_cube(&lits))),
+                    Some(nf) => {
+                        if cfg.json_mode {
+                            let _ = writeln!(out, "{{\"event\":\"assume\",\"lits\":{},\"autarky\":{autarky}}}", json_lits(&lits));
+                        } else {
+                            let _ = writeln!(out, "assume {} | autarky={autarky}", format_cube(&lits));
+                        }
+                        let mut work = stack.last().unwrap().work;
+                        work += transform_work(f, Some(&nf));
+                        stack.push(PilotFrame {
+                            formula: nf,
+                            label: format!("assume{}", format_cube(&lits)),
+                            depth: stack.last().unwrap().depth,
+                            subtree_flags: stack.last().unwrap().subtree_flags,
+                            work,
+                            siblings: Siblings::Empty,
+                            explored_siblings: Vec::new(),
+                        });
+                        write_status(&mut out, stack.last().unwrap(), stack.len() - 1, &cfg);
+                    }
+                }
+            }
+            "eval-assume" => {
+                let f = &stack.last().unwrap().formula;
+                let lits = match parse_lits_in_range(rest, f.num_vars) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "eval-assume", &e);
+                        break 'cmd;
+                    }
+                };
+                let autarky = is_autarky(f, &lits);
+                match restrict_formula_lits(f, &lits) {
+                    None => {
+                        let tk = transform_work(f, None).cache_ticks();
+                        let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"eval_assume\",\"lits\":{},\"autarky\":{autarky},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
+                                json_lits(&lits)
+                            );
+                        } else {
+                            let _ = writeln!(out, "eval-assume {} -> UNSAT(imm) | CacheTicks={tk}", format_cube(&lits));
+                        }
+                    }
+                    Some(nf) => {
+                        let score = eval_single_formula(
+                            &nf,
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            transform_work(f, Some(&nf)),
+                        );
+                        let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
+                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let details = score.details();
+                        let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"eval_assume\",\"lits\":{},\"autarky\":{autarky},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
+                                json_lits(&lits)
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "eval-assume {} (autarky={autarky}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                                format_cube(&lits)
+                            );
+                        }
+                    }
+                }
+            }
+            "subst" => {
+                let f = &stack.last().unwrap().formula;
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                if toks.len() != 2 {
+                    emit_error(&mut out, cfg.json_mode, "subst", "Usage: subst <var> <lit>");
+                    break 'cmd;
+                }
+                let (Ok(v), Ok(dlit)) = (toks[0].parse::<usize>(), toks[1].parse::<i32>()) else {
+                    emit_error(&mut out, cfg.json_mode, "subst", "Usage: subst <var> <lit>");
+                    break 'cmd;
+                };
+                if dlit == 0 {
+                    emit_error(&mut out, cfg.json_mode, "subst", "Literal cannot be 0");
+                    break 'cmd;
+                }
+                let lit = lit_from_dimacs(dlit);
+                if v == 0 || v > f.num_vars || lit_var(lit) == 0 || lit_var(lit) > f.num_vars || v == lit_var(lit) {
+                    emit_error(&mut out, cfg.json_mode, "subst", &format!("Requires distinct valid vars in 1..={}", f.num_vars));
+                    break 'cmd;
+                }
+                match substitute_equiv(f, lit_var(lit), v, lit_is_neg(lit)) {
+                    None => emit_info(&mut out, cfg.json_mode, "subst", &format!("subst {v}:={dlit} -> immediately UNSAT!")),
+                    Some(nf) => {
+                        if cfg.json_mode {
+                            let _ = writeln!(out, "{{\"event\":\"subst\",\"var\":{v},\"lit\":{dlit}}}");
+                        } else {
+                            let _ = writeln!(out, "subst x_{v} := {dlit}");
+                        }
+                        let mut work = stack.last().unwrap().work;
+                        work += transform_work(f, Some(&nf));
+                        stack.push(PilotFrame {
+                            formula: nf,
+                            label: format!("subst:{v}:={dlit}"),
+                            depth: stack.last().unwrap().depth,
+                            subtree_flags: stack.last().unwrap().subtree_flags,
+                            work,
+                            siblings: Siblings::Empty,
+                            explored_siblings: Vec::new(),
+                        });
+                        write_status(&mut out, stack.last().unwrap(), stack.len() - 1, &cfg);
+                    }
+                }
+            }
+            "eval-subst" => {
+                let f = &stack.last().unwrap().formula;
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                if toks.len() != 2 {
+                    emit_error(&mut out, cfg.json_mode, "eval-subst", "Usage: eval-subst <var> <lit>");
+                    break 'cmd;
+                }
+                let (Ok(v), Ok(dlit)) = (toks[0].parse::<usize>(), toks[1].parse::<i32>()) else {
+                    emit_error(&mut out, cfg.json_mode, "eval-subst", "Usage: eval-subst <var> <lit>");
+                    break 'cmd;
+                };
+                if dlit == 0 {
+                    emit_error(&mut out, cfg.json_mode, "eval-subst", "Literal cannot be 0");
+                    break 'cmd;
+                }
+                let lit = lit_from_dimacs(dlit);
+                if v == 0 || v > f.num_vars || lit_var(lit) == 0 || lit_var(lit) > f.num_vars || v == lit_var(lit) {
+                    emit_error(&mut out, cfg.json_mode, "eval-subst", &format!("Requires distinct valid vars in 1..={}", f.num_vars));
+                    break 'cmd;
+                }
+                match substitute_equiv(f, lit_var(lit), v, lit_is_neg(lit)) {
+                    None => {
+                        let tk = transform_work(f, None).cache_ticks();
+                        let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                        if cfg.json_mode {
+                            let _ = writeln!(out, "{{\"event\":\"eval_subst\",\"var\":{v},\"lit\":{dlit},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}");
+                        } else {
+                            let _ = writeln!(out, "eval-subst {v}:={dlit} -> UNSAT(imm) | CacheTicks={tk}");
+                        }
+                    }
+                    Some(nf) => {
+                        let score = eval_single_formula(
+                            &nf,
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            transform_work(f, Some(&nf)),
+                        );
+                        let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
+                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let details = score.details();
+                        let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"eval_subst\",\"var\":{v},\"lit\":{dlit},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "eval-subst x_{v}:={dlit} -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms"
+                            );
+                        }
+                    }
+                }
+            }
+            "eval-xor" => {
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                if toks.len() < 2 {
+                    emit_error(&mut out, cfg.json_mode, "eval-xor", "Usage: eval-xor <v1> <v2> [v3 ...]");
+                    break 'cmd;
+                }
+                let mut vars: Vec<usize> = Vec::with_capacity(toks.len());
+                for t in &toks {
+                    match t.parse::<usize>() {
+                        Ok(v) => vars.push(v),
+                        Err(_) => {
+                            emit_error(&mut out, cfg.json_mode, "eval-xor", "Usage: eval-xor <v1> <v2> [v3 ...]");
+                            break 'cmd;
+                        }
+                    }
+                }
+                let f = &stack.last().unwrap().formula;
+                let even_res = match add_xor_parity(f, &vars, false) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "eval-xor", &e);
+                        break 'cmd;
+                    }
+                };
+                let odd_res = match add_xor_parity(f, &vars, true) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "eval-xor", &e);
+                        break 'cmd;
+                    }
+                };
+                let aux_count = even_res.as_ref().map(|(_, av, _)| av.len()).unwrap_or(0);
+                let vstr = vars.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("^");
+                let branches = [
+                    (format!("({vstr}==0)"), even_res.map(|(nf, _, _)| nf)),
+                    (format!("({vstr}==1)"), odd_res.map(|(nf, _, _)| nf)),
+                ];
+                let score = eval_branches(
+                    f,
+                    branches,
+                    Work::default(),
+                    make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_ticks)),
+                    cfg.eval_all_branches,
+                );
+                let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
+                let cprof = effective_profile_label(stack.last().unwrap(), &cfg, true);
+                let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                let details = score.details();
+                let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                let per = score.branches;
+                if cfg.json_mode {
+                    let _ = writeln!(
+                        out,
+                        "{{\"event\":\"eval_xor\",\"vars\":{},\"aux_vars\":{aux_count},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3},\"branches\":{}}}",
+                        json_usize_slice(&vars),
+                        json_branches(&per)
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "eval-xor ({vstr}) aux={aux_count} -> {verdict} | prof={bprof} child={cprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms"
+                    );
+                    for (bl, bv, bn, bs, bt) in per {
+                        let _ = writeln!(out, "    {:20} -> {:6} Nodes={:4} Splits={:4} CacheTicks={:11}", bl, bv, bn, bs, bt);
+                    }
+                }
+            }
+            "card-split" => {
+                let f = &stack.last().unwrap().formula;
+                let (lits, bound) = match parse_card_spec(rest, f.num_vars) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "card-split", &e);
+                        break 'cmd;
+                    }
+                };
+                let le_res = match add_at_most_k(f, &lits, bound) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "card-split", &e);
+                        break 'cmd;
+                    }
+                };
+                let ge_res = match add_at_least_k(f, &lits, bound + 1) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "card-split", &e);
+                        break 'cmd;
+                    }
+                };
+                let lbl_le = format!("card<={bound}{}", format_cube(&lits));
+                let lbl_ge = format!("card>={}{}", bound + 1, format_cube(&lits));
+                let mut sibs = Vec::new();
+                if let Some((sf, _, _)) = ge_res {
+                    let mut sib_work = stack.last().unwrap().work;
+                    sib_work += transform_work(f, Some(&sf));
+                    sibs.push((lbl_ge.clone(), sf, sib_work));
+                }
+                match le_res {
+                    None => emit_info(&mut out, cfg.json_mode, "card_split", &format!("Branch {lbl_le} immediately UNSAT!")),
+                    Some((cf, aux, _)) => {
+                        if cfg.json_mode {
+                            let _ = writeln!(
+                                out,
+                                "{{\"event\":\"card_split\",\"lits\":{},\"bound\":{bound},\"aux_vars\":{}}}",
+                                json_lits(&lits), aux.len()
+                            );
+                        } else {
+                            let _ = writeln!(out, "card-split ({lbl_le} | {lbl_ge}) aux_vars={}", aux.len());
+                        }
+                        let mut work = stack.last().unwrap().work;
+                        work += transform_work(f, Some(&cf));
+                        stack.push(PilotFrame {
+                            formula: cf,
+                            label: lbl_le.clone(),
+                            depth: stack.last().unwrap().depth + 1,
+                            subtree_flags: stack.last().unwrap().subtree_flags,
+                            work,
+                            siblings: Siblings::Ready(sibs),
+                            explored_siblings: vec![lbl_le],
+                        });
+                        write_status(&mut out, stack.last().unwrap(), stack.len() - 1, &cfg);
+                    }
+                }
+            }
+            "eval-card" => {
+                let f = &stack.last().unwrap().formula;
+                let (lits, bound) = match parse_card_spec(rest, f.num_vars) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "eval-card", &e);
+                        break 'cmd;
+                    }
+                };
+                let le_res = match add_at_most_k(f, &lits, bound) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "eval-card", &e);
+                        break 'cmd;
+                    }
+                };
+                let ge_res = match add_at_least_k(f, &lits, bound + 1) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "eval-card", &e);
+                        break 'cmd;
+                    }
+                };
+                let lbl_le = format!("card<={bound}");
+                let lbl_ge = format!("card>={}", bound + 1);
+                let branches = [
+                    (lbl_le, le_res.map(|(nf, _, _)| nf)),
+                    (lbl_ge, ge_res.map(|(nf, _, _)| nf)),
+                ];
+                let score = eval_branches(
+                    f,
+                    branches,
+                    Work::default(),
+                    make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_ticks)),
+                    cfg.eval_all_branches,
+                );
+                let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
+                let cprof = effective_profile_label(stack.last().unwrap(), &cfg, true);
+                let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                let details = score.details();
+                let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                let per = score.branches;
+                if cfg.json_mode {
+                    let _ = writeln!(
+                        out,
+                        "{{\"event\":\"eval_card\",\"lits\":{},\"bound\":{bound},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3},\"branches\":{}}}",
+                        json_lits(&lits),
+                        json_branches(&per)
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "eval-card {} <= {bound} -> {verdict} | prof={bprof} child={cprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                        format_cube(&lits)
+                    );
+                    for (bl, bv, bn, bs, bt) in per {
+                        let _ = writeln!(out, "    {:20} -> {:6} Nodes={:4} Splits={:4} CacheTicks={:11}", bl, bv, bn, bs, bt);
+                    }
+                }
+            }
+            "seq" => {
+                let raw_steps: Vec<&str> = rest.split(';').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                if raw_steps.is_empty() {
+                    emit_error(&mut out, cfg.json_mode, "seq", "Usage: seq <cmd1> ; <cmd2> [; ...]");
+                    break 'cmd;
+                }
+                let cur_frame = stack.last().unwrap().clone();
+                let mut cur_f = cur_frame.formula.clone();
+                let mut acc_work = Work::default();
+                let mut step_labels: Vec<String> = Vec::with_capacity(raw_steps.len());
+                let mut terminal: Option<&'static str> = None;
+                for s in &raw_steps {
+                    match apply_seq_step(&cur_f, &cur_frame, &cfg, s) {
+                        Err(e) => {
+                            emit_error(&mut out, cfg.json_mode, "seq", &e);
+                            break 'cmd;
+                        }
+                        Ok(SeqStepOutcome::Next(nf, w, lbl)) => {
+                            acc_work += w;
+                            step_labels.push(lbl);
+                            cur_f = nf;
+                        }
+                        Ok(SeqStepOutcome::Terminal(v, w, lbl)) => {
+                            acc_work += w;
+                            step_labels.push(lbl);
+                            terminal = Some(v);
+                            break;
+                        }
+                    }
+                }
+                let mut total_work = cur_frame.work;
+                total_work += acc_work;
+                if let Some(v) = terminal {
+                    if cfg.json_mode {
+                        let _ = writeln!(
+                            out,
+                            "{{\"event\":\"seq\",\"steps\":{},\"outcome\":\"{v}\",\"ticks\":{},\"cum_ticks\":{}}}",
+                            json_str_slice(&step_labels),
+                            acc_work.cache_ticks(),
+                            total_work.cache_ticks()
+                        );
+                    } else {
+                        let _ = writeln!(out, "seq [{}] -> {v}! (ticks={})", step_labels.join(" ; "), acc_work.cache_ticks());
+                    }
+                    stack.push(PilotFrame {
+                        formula: cur_f,
+                        label: format!("seq:{v}"),
+                        depth: cur_frame.depth,
+                        subtree_flags: cur_frame.subtree_flags,
+                        work: total_work,
+                        siblings: Siblings::Empty,
+                        explored_siblings: Vec::new(),
+                    });
+                } else {
+                    if cfg.json_mode {
+                        let _ = writeln!(
+                            out,
+                            "{{\"event\":\"seq\",\"steps\":{},\"ticks\":{},\"cum_ticks\":{}}}",
+                            json_str_slice(&step_labels),
+                            acc_work.cache_ticks(),
+                            total_work.cache_ticks()
+                        );
+                    } else {
+                        let _ = writeln!(out, "seq [{}] | ticks={}", step_labels.join(" ; "), acc_work.cache_ticks());
+                    }
+                    stack.push(PilotFrame {
+                        formula: cur_f,
+                        label: format!("seq:{}steps", step_labels.len()),
+                        depth: cur_frame.depth,
+                        subtree_flags: cur_frame.subtree_flags,
+                        work: total_work,
+                        siblings: Siblings::Empty,
+                        explored_siblings: Vec::new(),
+                    });
+                    write_status(&mut out, stack.last().unwrap(), stack.len() - 1, &cfg);
+                }
+            }
+            "eval-seq" => {
+                let raw_steps: Vec<&str> = rest.split(';').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                if raw_steps.is_empty() {
+                    emit_error(&mut out, cfg.json_mode, "eval-seq", "Usage: eval-seq <cmd1> ; <cmd2> [; ...]");
+                    break 'cmd;
+                }
+                let cur_frame = stack.last().unwrap();
+                let mut cur_f = cur_frame.formula.clone();
+                let mut acc_work = Work::default();
+                let mut step_labels: Vec<String> = Vec::with_capacity(raw_steps.len());
+                let mut terminal: Option<&'static str> = None;
+                let lim = cutoff.resolve(active_baseline_ticks);
+                let mut hit_cutoff = false;
+                for s in &raw_steps {
+                    if lim.is_some_and(|l| acc_work.cache_ticks() >= l) {
+                        hit_cutoff = true;
+                        break;
+                    }
+                    match apply_seq_step(&cur_f, cur_frame, &cfg, s) {
+                        Err(e) => {
+                            emit_error(&mut out, cfg.json_mode, "eval-seq", &e);
+                            break 'cmd;
+                        }
+                        Ok(SeqStepOutcome::Next(nf, w, lbl)) => {
+                            acc_work += w;
+                            step_labels.push(lbl);
+                            cur_f = nf;
+                        }
+                        Ok(SeqStepOutcome::Terminal(v, w, lbl)) => {
+                            acc_work += w;
+                            step_labels.push(lbl);
+                            terminal = Some(v);
+                            break;
+                        }
+                    }
+                }
+                let bprof = effective_profile_label(cur_frame, &cfg, false);
+                let wall_now = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                if hit_cutoff {
+                    let tk = acc_work.cache_ticks();
+                    if cfg.json_mode {
+                        let _ = writeln!(
+                            out,
+                            "{{\"event\":\"eval_seq\",\"steps\":{},\"profile\":\"{bprof}\",\"verdict\":\"CUTOFF\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":false,\"logical_verdict\":\"UNKNOWN\",\"wall_ms\":{wall_now:.3}}}",
+                            json_str_slice(&step_labels)
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "eval-seq [{}] -> CUTOFF | prof={bprof} | CacheTicks={tk:11} Wall={wall_now:.1}ms",
+                            step_labels.join(" ; ")
+                        );
+                    }
+                } else if let Some(v) = terminal {
+                    let tk = acc_work.cache_ticks();
+                    if cfg.json_mode {
+                        let _ = writeln!(
+                            out,
+                            "{{\"event\":\"eval_seq\",\"steps\":{},\"profile\":\"{bprof}\",\"verdict\":\"{v}\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"{v}\",\"wall_ms\":{wall_now:.3}}}",
+                            json_str_slice(&step_labels)
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "eval-seq [{}] -> {v} (resolved during sequence) | prof={bprof} | CacheTicks={tk:11} Wall={wall_now:.1}ms",
+                            step_labels.join(" ; ")
+                        );
+                    }
+                } else {
+                    let score = eval_single_formula(
+                        &cur_f,
+                        make_rfs_cfg(cur_frame, &cfg, false, lim),
+                        acc_work,
+                    );
+                    let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                    let details = score.details();
+                    let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                    if cfg.json_mode {
+                        let _ = writeln!(
+                            out,
+                            "{{\"event\":\"eval_seq\",\"steps\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
+                            json_str_slice(&step_labels)
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "eval-seq [{}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                            step_labels.join(" ; ")
                         );
                     }
                 }
@@ -3976,7 +6483,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             "wave" => {
                 let k: usize = rest.parse().unwrap_or(10).clamp(1, 30);
                 let f = &stack.last().unwrap().formula;
-                let entries = discover_wave(f, k, cfg.fl_fss_reach);
+                let entries = discover_wave(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric);
                 if cfg.json_mode {
                     let mut arr = String::from("[");
                     for (i, e) in entries.iter().enumerate() {
@@ -4537,12 +7044,86 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                                 _ => { emit_error(&mut out, cfg.json_mode, "explain", "Usage: explain xor3 <v1> <v2> <v3>"); break 'cmd; }
                             }
                         }
-                        "def-or" | "def-and" => match parse_lits_in_range(op_rest, f.num_vars) {
+                        "def-or" | "def-or1" | "def-and" => match parse_lits_in_range(op_rest, f.num_vars) {
                             Ok(lits) if lits.len() == 2 => {
-                                let mv = if op == "def-and" { ExplainMove::DefAnd(lits[0], lits[1]) } else { ExplainMove::DefOr(lits[0], lits[1]) };
+                                let mv = match op.as_str() {
+                                    "def-and" => ExplainMove::DefAnd(lits[0], lits[1]),
+                                    "def-or1" => ExplainMove::DefOr1(lits[0], lits[1]),
+                                    _ => ExplainMove::DefOr(lits[0], lits[1]),
+                                };
                                 (format!("{op}{}", format_cube(&lits)), mv)
                             }
-                            _ => { emit_error(&mut out, cfg.json_mode, "explain", "Usage: explain def-or|def-and <l1> <l2>"); break 'cmd; }
+                            _ => { emit_error(&mut out, cfg.json_mode, "explain", "Usage: explain def-or|def-or1|def-and <l1> <l2>"); break 'cmd; }
+                        },
+                        "def-ite" => match parse_lits_in_range(op_rest, f.num_vars) {
+                            Ok(lits) if lits.len() == 3 => (format!("def-ite{}", format_cube(&lits)), ExplainMove::DefIte(lits[0], lits[1], lits[2])),
+                            _ => { emit_error(&mut out, cfg.json_mode, "explain", "Usage: explain def-ite <c> <t> <e>"); break 'cmd; }
+                        },
+                        "bva" => match parse_lits_in_range(op_rest, f.num_vars) {
+                            Ok(lits) if lits.len() >= 2 => (format!("bva{}", format_cube(&lits)), ExplainMove::Bva(lits)),
+                            _ => { emit_error(&mut out, cfg.json_mode, "explain", "Usage: explain bva <l1> <l2> [l3 ...]"); break 'cmd; }
+                        },
+                        "add-clause" => {
+                            let (req_rup, ls) = parse_rup_flag(op_rest);
+                            match parse_lits_in_range(ls, f.num_vars) {
+                                Ok(lits) => (format!("add-clause{}", format_cube(&lits)), ExplainMove::AddClause(lits, req_rup)),
+                                Err(e) => { emit_error(&mut out, cfg.json_mode, "explain", &e); break 'cmd; }
+                            }
+                        }
+                        "del-clause" => {
+                            let (req_rup, cs) = parse_rup_flag(op_rest);
+                            match cs.parse::<usize>() {
+                                Ok(cid) => (format!("del-clause:{cid}"), ExplainMove::DelClause(cid, req_rup)),
+                                Err(_) => { emit_error(&mut out, cfg.json_mode, "explain", "Usage: explain del-clause [--rup] <cid>"); break 'cmd; }
+                            }
+                        }
+                        "res-pair" => {
+                            let ts: Vec<&str> = op_rest.split_whitespace().collect();
+                            match (ts.len(), ts.first().and_then(|s| s.parse::<usize>().ok()), ts.get(1).and_then(|s| s.parse::<usize>().ok())) {
+                                (2, Some(c1), Some(c2)) => (format!("res-pair:({c1},{c2})"), ExplainMove::ResPair(c1, c2)),
+                                _ => { emit_error(&mut out, cfg.json_mode, "explain", "Usage: explain res-pair <cid1> <cid2>"); break 'cmd; }
+                            }
+                        }
+                        "hbr" => {
+                            let ts: Vec<&str> = op_rest.split_whitespace().collect();
+                            if ts.is_empty() || ts[0].eq_ignore_ascii_case("all") {
+                                let lim_n = ts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(256);
+                                (format!("hbr:all({lim_n})"), ExplainMove::HbrAll(lim_n))
+                            } else {
+                                match parse_lits_in_range(op_rest, f.num_vars) {
+                                    Ok(lits) if lits.len() == 2 => (format!("hbr{}", format_cube(&lits)), ExplainMove::HbrPair(lits[0], lits[1])),
+                                    _ => { emit_error(&mut out, cfg.json_mode, "explain", "Usage: explain hbr [<l1> <l2>|all [N]]"); break 'cmd; }
+                                }
+                            }
+                        }
+                        "bridge" => match parse_lits_in_range(op_rest, f.num_vars) {
+                            Ok(lits) if lits.len() == 2 => (format!("bridge{}", format_cube(&lits)), ExplainMove::Bridge(lits[0], lits[1])),
+                            _ => { emit_error(&mut out, cfg.json_mode, "explain", "Usage: explain bridge <l1> <l2>"); break 'cmd; }
+                        },
+                        "assume" => match parse_lits_in_range(op_rest, f.num_vars) {
+                            Ok(lits) => (format!("assume{}", format_cube(&lits)), ExplainMove::Assume(lits)),
+                            Err(e) => { emit_error(&mut out, cfg.json_mode, "explain", &e); break 'cmd; }
+                        },
+                        "subst" => {
+                            let ts: Vec<&str> = op_rest.split_whitespace().collect();
+                            match (ts.len(), ts.first().and_then(|s| s.parse::<usize>().ok()), ts.get(1).and_then(|s| s.parse::<i32>().ok())) {
+                                (2, Some(v), Some(dl)) if dl != 0 && v >= 1 && v <= f.num_vars && lit_var(lit_from_dimacs(dl)) <= f.num_vars && v != lit_var(lit_from_dimacs(dl)) => {
+                                    (format!("subst:({v}:={dl})"), ExplainMove::Subst(v, lit_from_dimacs(dl)))
+                                }
+                                _ => { emit_error(&mut out, cfg.json_mode, "explain", "Usage: explain subst <var> <lit>"); break 'cmd; }
+                            }
+                        }
+                        "xor" => {
+                            let ts: Vec<&str> = op_rest.split_whitespace().collect();
+                            let vs: Result<Vec<usize>, _> = ts.iter().map(|s| s.parse::<usize>()).collect();
+                            match vs {
+                                Ok(v) if v.len() >= 2 => (format!("xor:{}", v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("^")), ExplainMove::XorK(v)),
+                                _ => { emit_error(&mut out, cfg.json_mode, "explain", "Usage: explain xor <v1> <v2> [v3 ...]"); break 'cmd; }
+                            }
+                        }
+                        "card" => match parse_card_spec(op_rest, f.num_vars) {
+                            Ok((lits, b)) => (format!("card{}<={b}", format_cube(&lits)), ExplainMove::Card(lits, b)),
+                            Err(e) => { emit_error(&mut out, cfg.json_mode, "explain", &e); break 'cmd; }
                         },
                         "def-xor" => {
                             let ts: Vec<&str> = op_rest.split_whitespace().collect();
@@ -4561,7 +7142,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                             }
                         }
                         _ => {
-                            emit_error(&mut out, cfg.json_mode, "explain", "Usage: explain [auto|<rank>|clause|var|split|eq|xor3|def-or|def-and|def-xor|resolve ...]");
+                            emit_error(&mut out, cfg.json_mode, "explain", "Usage: explain [auto|<rank>|clause|var|split|eq|xor3|xor|card|add-clause|del-clause|res-pair|hbr|bridge|assume|subst|def-or|def-or1|def-and|def-xor|def-ite|bva|resolve ...]");
                             break 'cmd;
                         }
                     }

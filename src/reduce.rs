@@ -940,6 +940,20 @@ impl LadderSpec {
     pub fn as_slice(&self) -> &[PassId] {
         &self.passes[..self.len]
     }
+
+    pub fn to_spec_string(&self) -> String {
+        if *self == Self::default_ladder() {
+            return "default".to_string();
+        }
+        if self.len <= 1 {
+            return "none".to_string();
+        }
+        self.passes[1..self.len]
+            .iter()
+            .map(|p| p.name())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
 /// Critical depth-5 binary-clause density (`alpha_2 = m_2 / n_active`) for the bounded
@@ -958,8 +972,72 @@ pub const DEFAULT_FL_FSS_REACH: f64 = 75.0;
 /// `reach` (default `75.0`). For small formulas where `0.85 * n_active <= reach`
 /// (`n_active <= 88` at `reach = 75.0`), the gate always passes because the entire
 /// formula sits within the reach of depth 1..6 `fl`.
-#[inline]
-pub fn fl_passes_fss_gate(f: &Formula, reach: Option<f64>) -> bool {
+/// Metric used by the FSS constant-reach `fl` gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FlFssMetric {
+    /// Raw binary-clause count `m2` (`0.85 * n - m2 <= R`).
+    #[default]
+    Raw,
+    /// Directed Molloy-Reed effective binary count `m2_eff = n * sum_v(pos_bin[v] * neg_bin[v]) / m2`,
+    /// which is invariant to one-polarity Tseitin/ER stub binaries (`def-or`).
+    Effective,
+}
+
+impl FlFssMetric {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "raw" | "m2" => Ok(Self::Raw),
+            "effective" | "eff" | "m2_eff" | "m2-eff" => Ok(Self::Effective),
+            other => Err(format!("Invalid fl-metric '{other}'. Expected raw|effective")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Effective => "effective",
+        }
+    }
+}
+
+/// Directed Molloy-Reed effective binary count `m2_eff = n * sum_v(pos_bin[v] * neg_bin[v]) / m2`.
+/// On uniform organic (2+p)-SAT, E[m2_eff] == m2; under one-polarity Tseitin definitions (`def-or`),
+/// auxiliary stubs have `pos_bin[z] * neg_bin[z] == 0` so `m2_eff` resists artificial FSS deflation.
+pub fn effective_binary_count(f: &Formula) -> f64 {
+    let n = f.active_vars();
+    if n == 0 {
+        return 0.0;
+    }
+    let mut m2 = 0usize;
+    let mut pos_bin = vec![0u32; f.num_vars + 1];
+    let mut neg_bin = vec![0u32; f.num_vars + 1];
+    for cid in 0..f.num_clauses() {
+        let cl = f.clause(cid);
+        if cl.len() == 2 && lit_var(cl[0]) != lit_var(cl[1]) {
+            m2 += 1;
+            for &l in cl {
+                let v = lit_var(l);
+                if v <= f.num_vars {
+                    if lit_is_neg(l) {
+                        neg_bin[v] += 1;
+                    } else {
+                        pos_bin[v] += 1;
+                    }
+                }
+            }
+        }
+    }
+    if m2 == 0 {
+        return 0.0;
+    }
+    let mut cross: u64 = 0;
+    for v in 1..=f.num_vars {
+        cross += (pos_bin[v] as u64) * (neg_bin[v] as u64);
+    }
+    (n as f64) * (cross as f64) / (m2 as f64)
+}
+
+pub fn fl_passes_fss_gate_with_metric(f: &Formula, reach: Option<f64>, metric: FlFssMetric) -> bool {
     let Some(r) = reach else {
         return true;
     };
@@ -971,13 +1049,24 @@ pub fn fl_passes_fss_gate(f: &Formula, reach: Option<f64>) -> bool {
     if min_bins <= 0.0 {
         return true;
     }
-    let mut m2 = 0usize;
-    for cid in 0..f.num_clauses() {
-        if f.clause(cid).len() == 2 {
-            m2 += 1;
+    match metric {
+        FlFssMetric::Raw => {
+            let mut m2 = 0usize;
+            for cid in 0..f.num_clauses() {
+                if f.clause(cid).len() == 2 {
+                    m2 += 1;
+                }
+            }
+            (m2 as f64) >= min_bins
         }
+        FlFssMetric::Effective => effective_binary_count(f) >= min_bins,
     }
-    (m2 as f64) >= min_bins
+}
+
+#[allow(dead_code)]
+#[inline]
+pub fn fl_passes_fss_gate(f: &Formula, reach: Option<f64>) -> bool {
+    fl_passes_fss_gate_with_metric(f, reach, FlFssMetric::Raw)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1007,6 +1096,7 @@ pub struct ReduceConfig {
     /// Optional finite-size-scaling (FSS) reach `R` gating `PassId::Fl` via
     /// `0.85 * n_active - m_2 <= R` (`None` disables the gate).
     pub fl_fss_reach: Option<f64>,
+    pub fl_fss_metric: FlFssMetric,
     /// Optional structured pass/stop trace context `(node_depth, profile_name)`.
     pub trace_context: Option<(usize, &'static str)>,
 }
@@ -1034,6 +1124,7 @@ impl ReduceConfig {
             ladder: LadderSpec::default_ladder(),
             leaf_bailout: 0,
             fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            fl_fss_metric: FlFssMetric::Raw,
             trace_context: None,
         }
     }
@@ -1066,6 +1157,7 @@ impl ReduceConfig {
             ladder: LadderSpec::default_ladder(),
             leaf_bailout: 0,
             fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            fl_fss_metric: FlFssMetric::Raw,
             trace_context: None,
         }
     }
@@ -1097,6 +1189,7 @@ impl ReduceConfig {
             ladder: LadderSpec::default_ladder(),
             leaf_bailout: 0,
             fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            fl_fss_metric: FlFssMetric::Raw,
             trace_context: None,
         }
     }
@@ -1116,6 +1209,12 @@ impl ReduceConfig {
     #[inline]
     pub fn with_fl_fss_reach(mut self, reach: Option<f64>) -> Self {
         self.fl_fss_reach = reach;
+        self
+    }
+
+    #[inline]
+    pub fn with_fl_fss_metric(mut self, metric: FlFssMetric) -> Self {
+        self.fl_fss_metric = metric;
         self
     }
 
@@ -1529,7 +1628,9 @@ fn pass_tier2_cross_algebra(ctx: &mut ReduceCtx<'_>) -> RuleStep {
 }
 
 fn pass_tier3_fl_probe(ctx: &mut ReduceCtx<'_>) -> RuleStep {
-    if !ctx.cfg.enable_fl_probe || !fl_passes_fss_gate(&ctx.cur, ctx.cfg.fl_fss_reach) {
+    if !ctx.cfg.enable_fl_probe
+        || !fl_passes_fss_gate_with_metric(&ctx.cur, ctx.cfg.fl_fss_reach, ctx.cfg.fl_fss_metric)
+    {
         return RuleStep::NoChange;
     }
     let ep_before = ctx.bb.epoch();
@@ -1887,7 +1988,12 @@ fn is_pass_active(pid: PassId, ctx: &mut ReduceCtx<'_>) -> bool {
         PassId::Ssr => ctx.cfg.enable_ssr,
         PassId::GateHash => ctx.cfg.enable_gate_hash,
         PassId::Fl => {
-            ctx.cfg.enable_fl_probe && fl_passes_fss_gate(&ctx.cur, ctx.cfg.fl_fss_reach)
+            ctx.cfg.enable_fl_probe
+                && fl_passes_fss_gate_with_metric(
+                    &ctx.cur,
+                    ctx.cfg.fl_fss_reach,
+                    ctx.cfg.fl_fss_metric,
+                )
         }
         PassId::Fl1 | PassId::Dl => ctx.cfg.enable_fl_probe,
         PassId::Vivify => ctx.cfg.enable_vivify,

@@ -10,8 +10,8 @@ use crate::observatory::{
     PathHop,
 };
 use crate::reduce::{
-    reduce_with_config_scratch, reduce_with_config_scratch_obs, LadderSpec, ReduceConfig,
-    ReduceOutcome, ReduceScratch, ReduceStats, UndoStack, DEFAULT_FL_FSS_REACH,
+    reduce_with_config_scratch, reduce_with_config_scratch_obs, FlFssMetric, LadderSpec,
+    ReduceConfig, ReduceOutcome, ReduceScratch, ReduceStats, UndoStack, DEFAULT_FL_FSS_REACH,
 };
 use crate::work::Work;
 use crate::scheduler::SolveOutcome;
@@ -132,6 +132,7 @@ pub struct RfsConfig {
     /// Optional finite-size-scaling (FSS) reach `R` gating `PassId::Fl` via
     /// `0.85 * n_active - m_2 <= R` (`None` disables the gate).
     pub fl_fss_reach: Option<f64>,
+    pub fl_fss_metric: FlFssMetric,
     /// When `Some(flags)`, start solving in the mid-search in-tree profile (`depth = 1`) with
     /// the given `SubtreeFlags` instead of running root-only passes (`ReduceConfig::full()`).
     /// Used by `--replay --counterfactual` and `--pilot` at mid-search nodes.
@@ -148,6 +149,7 @@ impl Default for RfsConfig {
             ladder: None,
             split_rule: SplitRule::default(),
             fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            fl_fss_metric: FlFssMetric::Raw,
             start_in_tree: None,
             max_cache_ticks: None,
         }
@@ -3871,7 +3873,9 @@ fn solve_rfs_node(
         )
         .with_leaf_bailout(leaf_cap)
     };
-    rcfg = rcfg.with_fl_fss_reach(cfg.fl_fss_reach);
+    rcfg = rcfg
+        .with_fl_fss_reach(cfg.fl_fss_reach)
+        .with_fl_fss_metric(cfg.fl_fss_metric);
     if let Some(l) = cfg.ladder {
         rcfg = rcfg.with_ladder(l);
     }
@@ -4712,7 +4716,9 @@ fn solve_rfs_parallel_inner(
             .with_leaf_bailout(leaf_cap),
         None => ReduceConfig::full(),
     };
-    rcfg = rcfg.with_fl_fss_reach(cfg.fl_fss_reach);
+    rcfg = rcfg
+        .with_fl_fss_reach(cfg.fl_fss_reach)
+        .with_fl_fss_metric(cfg.fl_fss_metric);
     if let Some(l) = cfg.ladder {
         rcfg = rcfg.with_ladder(l);
     }
@@ -5483,7 +5489,9 @@ fn solve_rfs_node_par(
         )
         .with_leaf_bailout(leaf_cap)
     };
-    rcfg = rcfg.with_fl_fss_reach(cfg.fl_fss_reach);
+    rcfg = rcfg
+        .with_fl_fss_reach(cfg.fl_fss_reach)
+        .with_fl_fss_metric(cfg.fl_fss_metric);
     if let Some(l) = cfg.ladder {
         rcfg = rcfg.with_ladder(l);
     }
@@ -6690,6 +6698,9 @@ pub fn define_xor2(formula: &Formula, v1: usize, v2: usize) -> Option<(Formula, 
         compressed_pairs,
     ))
 }
+
+#[allow(unused_imports)]
+pub use crate::pilot_ops::{define_bva, define_ite, define_or_onesided};
 
 /// Manual single-variable Davis-Putnam / BVE resolution elimination of variable `v`
 /// (bypassing default clause-growth budgets, bounded by `max_resolvents` for safety).
