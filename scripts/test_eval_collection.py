@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standard-library integration tests. Run with --binary pointing at the v37-b build."""
+"""Standard-library integration tests. Run with --binary pointing at the v37-c build."""
 import argparse
 import itertools
 import json
@@ -70,7 +70,7 @@ class CollectionTests(unittest.TestCase):
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
         self.assertEqual(trace["header"]["accounting_version"], "work-v4")
-        self.assertEqual(trace["header"]["solver_version"], "v37-b")
+        self.assertEqual(trace["header"]["solver_version"], "v37-c")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
         self.assertEqual(len(leaves), 1)
@@ -169,13 +169,14 @@ class CollectionTests(unittest.TestCase):
         self.assertIsNone(bad["summary"]["win_rate"])
 
     def test_summary_excludes_incomplete_and_orders_regressions(self):
-        rows = [dict(cnf=str(i), ratio=r, status="compared", policy={"selector_ns": 3})
+        rows = [dict(cnf=str(i), ratio=r, status="compared", policy={"selector_ns": 3, "selector_ticks": 7})
                 for i, r in enumerate((0.25, 1, 2, 4))]
         summary = runner.summarize(rows + [{"status": "cutoff", "ratio": None}])
         self.assertAlmostEqual(summary["geomean_ratio"], 2 ** 0.25)
         self.assertEqual(summary["win_rate"], 0.25)
         self.assertEqual(summary["ties"], 1)
         self.assertEqual(summary["compared_selector_ns"], 12)
+        self.assertEqual(summary["compared_selector_ticks"], 28)
         self.assertEqual([r["ratio"] for r in summary["worst_regressions"]], [4, 2])
 
     def test_policy_cannot_send_another_interactive_command(self):

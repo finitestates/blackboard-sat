@@ -1,4 +1,4 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-b)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-c)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
 
@@ -23,8 +23,59 @@ The first evaluation satisfies the clause on the positive branch and stops. The 
 
 - Standalone `eval-var` and terminal `eval-seq eval-var` both restrict the first literal and then its complement as needed. Each visited restriction costs ticks, including immediate contradictions and satisfied children. An empty satisfied child is SAT. A contradicted child is UNSAT. A nonterminal child is INCOMPLETE. Each branch row describes only that child.
 - `auto`, `autopilot`, explicit `solve`, `sweep`, `sweep-ops`, `explain` and other standalone native scoring commands are disabled. For example, use `eval-seq pass t0` in place of `eval-pass t0`. Inspection, manual transformations, named policies, `eval-all` and `solve-leaf` remain available.
-- Read `complete` and `logical_verdict` together. A model can establish SAT even when exhaustive evaluation is unfinished. An open child prevents an UNSAT conclusion. `open_branches` counts unfinished branches and `residual` describes one representative formula, with its depth and cumulative ticks at the boundary. It is a summary, not a resumable checkpoint.
+- Read `complete` and `logical_verdict` together. A model can establish SAT even when exhaustive evaluation is unfinished. An open child prevents an UNSAT conclusion. `open_branches` counts unfinished branches and `residual` describes one representative formula, with its depth and cumulative ticks at the boundary. Use the separate `checkpoint` command after a Solo tick cutoff.
 - Normal boundaries use `no_finish` or `eval_var_boundary`. A tick limit gives CUTOFF. Solo instruction or decision-depth exhaustion gives STOPPED. Use an absolute tick limit for a fresh Solo session because a relative cutoff needs a matching Autopilot baseline.
+
+## v37-c · Finishing and resuming a Solo flight
+
+Start with `blackboard_sat --pilot-solo --json problem.cnf`. This policy tries the negative branch first. It uses the bit solver when at most 14 active variables remain.
+
+```text
+macro fly = pass t0 ; if n <= 14 then solve-leaf else split -@top-var recurse fly
+cutoff 100000
+eval-seq --model fly
+```
+
+### Get a solution
+
+After SAT, run `model` to print the assignment, `verify-model` to check it again, or `save-model solution.txt` to write a DIMACS `v` line with a terminating zero. Saving replaces an existing file. JSON `model` events contain a signed integer array without the zero. The optional `--model` on `eval-seq` includes the array in the score itself. Without it, check `model_available`. Model access also works after a resumed search and when exhaustive search has found a witness but consumed its budget.
+
+Pilot reverses decision literals, reduction undo records, assumptions, substitutions and variable elimination. It removes auxiliary variables introduced during evaluation and checks the result against **the frame where evaluation started**. At the initial frame this is the loaded CNF. After manual moves or replay it is the current subproblem. An exploratory move can yield SAT locally without a valid input witness. Pilot withholds such a model. A new evaluation replaces the previous result. Model commands reject a different formula.
+
+### Continue after CUTOFF
+
+If the score above says CUTOFF, use the following commands in the same session.
+
+```text
+checkpoint morning
+resume morning 100000000
+```
+
+The positive integer adds solver ticks to the **actual ticks spent** at the checkpoint. The session cutoff stays unchanged. A JSON `resume` event reports cumulative work and branch results. Its wall time measures just the resume command. Return to the same formula, depth and subtree flags before resuming. A checkpoint keeps the original macros, profile, Solo setting, branch coverage mode, witness, completed work and pending siblings. Editing a macro later leaves the saved search unchanged.
+
+Each name refers to an in-memory snapshot. Resuming leaves it available for another trial. After another cutoff, use `checkpoint morning` again to advance that name. Each distinct snapshot can retain substantial memory until Pilot exits. If interrupted inside a macro, Pilot reruns that node from its restricted input, counting the interrupted prefix once in the final logical work. A cutoff during the opening can rerun the opening. Completed subtrees are never searched again. Only Solo tick cutoffs are resumable. An unfinished policy, fuel exhaustion or the decision-depth guard needs a policy change.
+
+### Control polarity and measure discovery
+
+A leading minus flips the selected literal **after** ranking. For example, `split -@top-var#2 recurse fly` tries the negative of the second-ranked variable first. `-@top-wave-var` selects a negative variable and `-@top-wave` reverses the signed recommendation. This also works with `eval-var`. Pair and multi-literal selectors reject a leading minus.
+
+`selector_ticks` models one clause and literal scan per selector, plus the work of every wave restriction and T0 probe or BVA candidate transform, including discarded candidates. It omits sorting, allocation and other bookkeeping. Literal arguments cost zero selector ticks. Compare this estimate with elapsed `selector_ns` when deciding whether a more expensive ranking helps. Both are separate from `cache_ticks`, cutoff enforcement and the `work-v4` solver score. The collection summary totals selector work over comparable runs in `compared_selector_ticks`.
+
+### Read the depth profile
+
+Each `by_depth` row uses depth relative to this evaluation. Depth zero is the opening. A restriction can end a child before the policy runs there.
+
+| Field | Meaning |
+| --- | --- |
+| `policy_nodes`, `splits` | Policy executions and two-way decisions at this depth |
+| `immediate_conflicts` | Child restrictions that immediately contradict the formula |
+| `terminal_sat`, `terminal_unsat` | Policy instructions that end the node before a solver call |
+| `t0_sat`, `t0_unsat` | Terminal results specifically from `pass t0` |
+| `pass_lits_removed` | Sum of literal-count decreases across passes, counting a terminal pass as clearing its input |
+| `leaf_sizes` | Histogram mapping active variable counts to explicit `solve-leaf` calls |
+| `sibling_pairs`, `sibling_lit_gap_sum` | Pairs with both restrictions visited and the sum of absolute differences in remaining literal counts, with conflicts counted as zero literals |
+
+Divide the gap sum by the pair count for average sibling imbalance. A zero pair count means there was no comparison at that depth.
 
 ## v37-e · Leaf instrumentation and threshold experiments
 
@@ -488,7 +539,7 @@ The human output of `auto` and `eval-seq` includes a leaf summary. Their JSON re
 
 Check that `possible_blocks = tested_blocks + sieved_blocks + unvisited_blocks`. A SAT exit may leave valid blocks untouched. An UNSAT exit has no unvisited blocks.
 
-The current accounting version is `work-v4`. Partition checks stream eight-byte tuples and contribute to `bytes_copied` at one tick per 64 bytes. Each leaf call bills one word operation per four packed clause checks, rounded up. The counters still report the raw number of checks. T0 and instrumented reduction engines contribute their measured work directly. The fallback scan applies only when no instrumented writer contributed. These are modeled costs, not CPU cycles. The legacy leaf estimate is never charged. The analyzer validates work journals from v2 through v4 and suppresses ratios across accounting versions. Recompute older baselines before comparing them with v37-b.
+The current accounting version is `work-v4`. Partition checks stream eight-byte tuples and contribute to `bytes_copied` at one tick per 64 bytes. Each leaf call bills one word operation per four packed clause checks, rounded up. The counters still report the raw number of checks. T0 and instrumented reduction engines contribute their measured work directly. The fallback scan applies only when no instrumented writer contributed. These are modeled costs, not CPU cycles. The legacy leaf estimate is never charged. The analyzer validates work journals from v2 through v4 and suppresses ratios across accounting versions. Recompute older baselines before comparing them with v37-c.
 
 ### Experiment with adaptive limits
 

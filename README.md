@@ -1,4 +1,4 @@
-# `blackboard_sat` (v37-b)
+# `blackboard_sat` (v37-c)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `CacheTicks` (`work-v4`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
@@ -209,11 +209,18 @@ python3 scripts/audit_v36.py --trials 100
 python3 scripts/test_eval_collection.py -v
 ```
 
-Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_primitives.rs`, `pilot_solo.rs`, `pilot_v37a.rs`, `pilot_v37b.rs`, `pilot_v37c.rs`, `pilot_v37d.rs`, `reduction_and_soundness.rs`.
+Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_primitives.rs`, `pilot_solo.rs`, `pilot_flight.rs`, `pilot_v37a.rs`, `pilot_v37b.rs`, `pilot_v37c.rs`, `pilot_v37d.rs`, `reduction_and_soundness.rs`.
 
 ## Changelog
 
-### v37-b · `CacheTicks` Accounting Fixes & `--pilot-solo` Mode (current branch)
+### v37-c · Solo search results and checkpoints (current branch)
+
+- Evaluate a policy with `eval-seq --model`, then inspect, verify or save its assignment.
+- Save the Solo frontier at a tick cutoff with `checkpoint NAME` and continue with `resume NAME EXTRA_TICKS`.
+- Reverse ranked literal polarity with `-@top-var`, `-@top-wave-var` or `-@top-wave`.
+- Compare `selector_ticks` separately from solver work and inspect the `by_depth` profile. See the [Pilot manual](PILOT_MANUAL.md#v37-c--finishing-and-resuming-a-solo-flight) for examples and limitations.
+
+### v37-b · `CacheTicks` Accounting Fixes & `--pilot-solo` Mode
 - **`CacheTicks` (`work-v4`) P0 fixes (`src/rfs.rs`, `src/rfs/leaf_stats.rs`, `src/reduce.rs`, `src/oneway_bin.rs`, `src/subsumption.rs`, `src/vivify.rs`, `src/prop/cnf_2wl.rs`, `src/prop/xor.rs`):**
   - Fixed SWAR leaf over-counting: `partition_leaf_vars_greedy` now bills contiguous 8-byte `(u32, u32)` tuple streaming per 64-byte cache line via `bytes_copied` instead of 1 `word_ops` per `(step, candidate, clause)` tuple (**8×** reduction); `bit_leaf_inner` drops 2 redundant cold `clause_visits` charges and duplicate scalar `u8` shift `mask_unions`; `measured_leaf` bills `clause_checks` at `(clause_checks + 3) / 4`. Documented `estimate_leaf_work` (`legacy_ticks`) as a worst-case no-sieve upper bound.
   - Eliminated double-counting in `run_metered_pass`: `unit_and_equiv_reduce` meters `clause_visits`/`literal_reads`/`literal_writes` directly, and the 1× fallback clause scan runs only when no direct pass writer (`T0`, `XOR`, `ProbeHbr`) or engine scratch delta (`fl_probe`, `oneway`, `subsumption`, `vivify`) fired.

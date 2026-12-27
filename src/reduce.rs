@@ -48,6 +48,7 @@ pub struct UndoStack {
 }
 
 impl UndoStack {
+    pub(crate) fn append(&mut self, other: Self) { self.ops.extend(other.ops); }
     pub fn push(&mut self, op: UndoOp) {
         self.ops.push(op);
     }

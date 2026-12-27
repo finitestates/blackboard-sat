@@ -100,6 +100,7 @@ impl PilotCutoff {
     }
 }
 
+#[derive(Clone)]
 pub struct PilotConfig {
     pub leaf_limit: usize,
     /// Opt in to the pre-reduction bit solver at depth zero.
@@ -592,8 +593,9 @@ impl ResidualSummary {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Score {
+    model: Option<Vec<u8>>,
     leaf: crate::rfs::LeafStats,
     nodes: u64,
     splits: u64,
@@ -658,7 +660,8 @@ impl Score {
         self.downstream += stats.work;
         self.leaf.merge(&stats.leaf_stats);
         let verdict = match out {
-            SolveOutcome::Sat(_) => {
+            SolveOutcome::Sat(m) => {
+                self.model = Some(m);
                 self.sat = true;
                 "SAT"
             }
@@ -1471,7 +1474,7 @@ fn discover_motifs(f: &Formula, k: usize) -> (Vec<PartialXor3>, usize, usize) {
     (partials, triangles, diamonds)
 }
 
-fn discover_wave(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric) -> Vec<WaveEntry> {
+fn discover_wave(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric, cost: &mut u64) -> Vec<WaveEntry> {
     let (sn0, _, _, def0, _, _) = formula_metrics(f, reach, metric);
     // Keep the candidate pool independent of the requested rank.
     let cand_vars = 32;
@@ -1481,6 +1484,7 @@ fn discover_wave(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric)
     for v in vars {
         for &l in &[lit_pos(v), lit_neg(lit_pos(v))] {
             let (status, maybe_rf, ticks) = run_t0_probe(f, &[l]);
+            *cost += ticks;
             let dlit = lit_to_dimacs(l);
             match maybe_rf {
                 Some(rf) => {
@@ -1541,7 +1545,7 @@ struct WaveVarEntry {
     ticks: u64,
 }
 
-fn discover_wave_vars(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric) -> Vec<WaveVarEntry> {
+fn discover_wave_vars(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric, cost: &mut u64) -> Vec<WaveVarEntry> {
     let (_, _, _, def0, _, _) = formula_metrics(f, reach, metric);
     // Keep the candidate pool independent of the requested rank.
     let cand_vars = 32;
@@ -1553,6 +1557,7 @@ fn discover_wave_vars(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMe
         let ln = lit_neg(lp);
         let (st_p, rf_p, tk_p) = run_t0_probe(f, &[lp]);
         let (st_n, rf_n, tk_n) = run_t0_probe(f, &[ln]);
+        *cost += tk_p + tk_n;
         let (pos_def, pos_open) = match rf_p {
             Some(rf) => {
                 let (_, _, _, d, op, _) = formula_metrics(&rf, reach, metric);
@@ -1673,6 +1678,7 @@ fn discover_bva_previews(
     k: usize,
     reach: Option<f64>,
     metric: FlFssMetric,
+    ticks: &mut u64,
 ) -> Vec<BvaPreviewEntry> {
     let (base_snap, _, _, base_def, _, _) = formula_metrics(f, reach, metric);
     let mut by_rem: BTreeMap<Vec<Lit>, Vec<Lit>> = BTreeMap::new();
@@ -1750,7 +1756,9 @@ fn discover_bva_previews(
 
     let mut out = Vec::new();
     for lset in candidate_sets {
-        if let Some((nf, _z, matched, q)) = define_bva(f, &lset) {
+        let preview = define_bva(f, &lset);
+        *ticks += transform_work(f, preview.as_ref().map(|entry| &entry.0)).cache_ticks();
+        if let Some((nf, _z, matched, q)) = preview {
             let (ns, _, _, ndef, fl_open, _) = formula_metrics(&nf, reach, metric);
             let p = lset.len();
             let net_clause_delta = (p + q) as isize - matched as isize;
@@ -1860,12 +1868,15 @@ fn resolve_seq_selectors(
     cfg: &PilotConfig,
     op: &str,
     rest: &str,
+    ticks: &mut u64,
 ) -> Result<String, String> {
     if !rest.contains('@') {
         return Ok(rest.to_string());
     }
     let mut out_tokens: Vec<String> = Vec::new();
     for tok in rest.split_whitespace() {
+        let negate = tok.starts_with("-@");
+        let tok = if negate { &tok[1..] } else { tok };
         if !tok.starts_with('@') {
             out_tokens.push(tok.to_string());
             continue;
@@ -1882,6 +1893,10 @@ fn resolve_seq_selectors(
             }
             None => (tok, 1),
         };
+        if negate && !matches!(sel, "@top-var" | "@top-wave" | "@top-wave-var") {
+            return Err("Only single-literal selectors accept a minus sign".into());
+        }
+        *ticks += transform_work(cur, None).cache_ticks();
         let idx = rank - 1;
         match sel {
             "@top-var" => {
@@ -1892,14 +1907,14 @@ fn resolve_seq_selectors(
                 out_tokens.push(v.to_string());
             }
             "@top-wave" => {
-                let entries = discover_wave(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric);
+                let entries = discover_wave(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, ticks);
                 let e = entries
                     .get(idx)
                     .ok_or_else(|| format!("Selector '{tok}' found no candidate"))?;
                 out_tokens.push(e.lit.to_string());
             }
             "@top-wave-var" => {
-                let entries = discover_wave_vars(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric);
+                let entries = discover_wave_vars(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, ticks);
                 let e = entries
                     .get(idx)
                     .ok_or_else(|| format!("Selector '{tok}' found no candidate"))?;
@@ -1920,7 +1935,7 @@ fn resolve_seq_selectors(
             }
             "@top-bva" => {
                 let entries =
-                    discover_bva_previews(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric);
+                    discover_bva_previews(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, ticks);
                 let e = entries
                     .get(idx)
                     .ok_or_else(|| format!("Selector '{tok}' found no candidate"))?;
@@ -1942,6 +1957,10 @@ fn resolve_seq_selectors(
                 ));
             }
         }
+        if negate {
+            let last = out_tokens.last_mut().unwrap();
+            *last = (-last.parse::<i64>().map_err(|_| "Invalid selector literal")?).to_string();
+        }
     }
     Ok(out_tokens.join(" "))
 }
@@ -1960,6 +1979,8 @@ fn apply_seq_step(
     cfg: &PilotConfig,
     op: &str,
     rest: &str,
+    undo: &mut crate::reduce::UndoStack,
+    model: &mut Option<Vec<u8>>,
 ) -> Result<SeqStepOutcome, String> {
     match op {
         "def-or" | "def-and" | "def-or1" => {
@@ -2099,6 +2120,7 @@ fn apply_seq_step(
         }
         "assume" => {
             let lits = parse_assumptions(rest, cur)?;
+            for &l in &lits { undo.push(crate::reduce::UndoOp::SetLit(l)); }
             match restrict_formula_lits(cur, &lits) {
                 None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), format!("assume{}:unsat", format_cube(&lits)))),
                 Some(nf) => {
@@ -2124,6 +2146,7 @@ fn apply_seq_step(
             if v == lit_var(lit) {
                 return Err("subst requires distinct variables".to_string());
             }
+            undo.push(crate::reduce::UndoOp::CopyEquiv { var: v, rep: lit });
             match substitute_equiv(cur, lit_var(lit), v, lit_is_neg(lit)) {
                 None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), format!("subst({v}:={dlit}):unsat"))),
                 Some(nf) => {
@@ -2151,6 +2174,10 @@ fn apply_seq_step(
                 Ok(None) => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), format!("resolve({v}):unsat"))),
                 Ok(Some((nf, res_cnt, _))) => {
                     let w = transform_work(cur, Some(&nf));
+                    let pos_clauses = (0..cur.num_clauses()).map(|i| cur.clause(i))
+                        .filter(|c| c.contains(&lit_pos(v)))
+                        .map(|c| c.iter().copied().filter(|&l| l != lit_pos(v)).collect()).collect();
+                    undo.push(crate::reduce::UndoOp::ElimVar { var: v, pos_clauses });
                     Ok(SeqStepOutcome::Next(nf, w, format!("resolve({v},res={res_cnt})")))
                 }
             }
@@ -2162,9 +2189,9 @@ fn apply_seq_step(
             let (out_res, rstats) = reduce_with_config(cur, &bb, rcfg);
             let work = rstats.work;
             match out_res {
-                ReduceOutcome::Sat(_) => Ok(SeqStepOutcome::Terminal("SAT", work, format!("pass:{pass_name}"))),
+                ReduceOutcome::Sat(m) => { *model = Some(m); Ok(SeqStepOutcome::Terminal("SAT", work, format!("pass:{pass_name}"))) },
                 ReduceOutcome::Unsat => Ok(SeqStepOutcome::Terminal("UNSAT", work, format!("pass:{pass_name}"))),
-                ReduceOutcome::Reduced(nf, _) => Ok(SeqStepOutcome::Next(nf, work, format!("pass:{pass_name}"))),
+                ReduceOutcome::Reduced(nf, u) => { undo.append(u); Ok(SeqStepOutcome::Next(nf, work, format!("pass:{pass_name}"))) },
             }
         }
         other => Err(format!(
@@ -2521,6 +2548,8 @@ fn write_help<W: Write>(out: &mut W) {
          eval-def-xor <v1> <v2>       Counterfactual: ER Tseitin z <-> (v1 ^ v2) + autopilot\n  \
          eval-def-ite <c> <t> <e>     Counterfactual: 3-input ER ITE + autopilot\n  \
          eval-bva <l1> <l2> [l3 ...]  Counterfactual: one-sided BVA biclique + autopilot\n  \
+         model / verify-model / save-model FILE   Inspect the last verified policy witness\n  \
+         checkpoint NAME / resume NAME TICKS      Save or continue a Solo cutoff\n  \
          eval-seq <c1> ; <c2> [; ..]  Counterfactual: multi-step macro (supports @top-* selectors) + autopilot\n  \
          eval-resolve <v> [max_res]   Counterfactual: manual BVE resolve <v> + autopilot\n  \
          eval-split <rule>            Counterfactual: autopilot branches of <rule> and report total CacheTicks\n  \
@@ -2608,6 +2637,24 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
     let mut baselines: BTreeMap<String, u64> = BTreeMap::new();
     let mut last_sweep: Option<(String, Vec<(String, ExplainMove)>)> = None;
 
+    #[derive(Clone)]
+    struct Checkpoint {
+        hash: String,
+        depth: usize,
+        flags: SubtreeFlags,
+        config: PilotConfig,
+        macros: program::Macros,
+        body: String,
+        root: Option<program::Program>,
+        frontier: Option<Box<search::Search>>,
+        ticks: u64,
+    }
+    let mut pending: Option<Arc<Checkpoint>> = None;
+    let mut checkpoints = BTreeMap::<String, Arc<Checkpoint>>::new();
+    let mut witness: Option<(String, Vec<u8>)> = None;
+    let signed_model = |m: &[u8]| -> Vec<i64> {
+        (1..m.len()).map(|v| if m[v] == 0 { -(v as i64) } else { v as i64 }).collect()
+    };
     let mut macros = program::Macros::new();
     let mut bookmarks: BTreeMap<String, PilotFrame> = BTreeMap::new();
 
@@ -2689,7 +2736,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         &mut out,
                         true,
                         "help",
-                        "commands: solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                 } else {
                     write_help(&mut out);
@@ -4231,7 +4278,8 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 }
             }
             "eval-var" => {
-                let expanded = match resolve_seq_selectors(&frame.formula, &cfg, "eval-var", rest) {
+                let mut selector_ticks = 0;
+                let expanded = match resolve_seq_selectors(&frame.formula, &cfg, "eval-var", rest, &mut selector_ticks) {
                     Ok(s) => s,
                     Err(e) => { emit_error(&mut out, cfg.json_mode, "eval-var", &e); break 'cmd; }
                 };
@@ -4264,7 +4312,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 if cfg.json_mode {
                     let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_var\",\"var\":{},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{},{details},\"wall_ms\":{:.3},\"branches\":{}}}",
+                        "{{\"event\":\"eval_var\",\"var\":{},\"selector_ticks\":{selector_ticks},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{},{details},\"wall_ms\":{:.3},\"branches\":{}}}",
                         v,
                         verdict,
                         nodes,
@@ -4704,7 +4752,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     .unwrap_or(10)
                     .clamp(1, 30);
                 let f = &stack.last().unwrap().formula;
-                let entries = discover_wave_vars(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric);
+                let entries = discover_wave_vars(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut 0);
                 if cfg.json_mode {
                     let mut arr = String::from("[");
                     for (i, e) in entries.iter().enumerate() {
@@ -4735,7 +4783,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             "wave-vars" => {
                 let k: usize = rest.parse().unwrap_or(10).clamp(1, 30);
                 let f = &stack.last().unwrap().formula;
-                let entries = discover_wave_vars(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric);
+                let entries = discover_wave_vars(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut 0);
                 if cfg.json_mode {
                     let mut arr = String::from("[");
                     for (i, e) in entries.iter().enumerate() {
@@ -4792,7 +4840,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             "preview-bva" => {
                 let k = rest.parse::<usize>().unwrap_or(6).clamp(1, 32);
                 let f = &stack.last().unwrap().formula;
-                let entries = discover_bva_previews(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric);
+                let entries = discover_bva_previews(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut 0);
                 if cfg.json_mode {
                     let items: Vec<String> = entries
                         .iter()
@@ -6363,11 +6411,67 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     let _ = writeln!(out, "{}", defs.join("\n"));
                 }
             }
-            "seq" | "repeat" | "expand-seq" | "eval-seq" => {
+            "model" | "verify-model" | "save-model" => {
+                let Some((_, m)) = witness.as_ref().filter(|(key, _)| key == &hash) else {
+                    emit_error(&mut out, cfg.json_mode, &cmd, "No verified model for this formula");
+                    break 'cmd;
+                };
+                if !frame.formula.verify_model(m) {
+                    emit_error(&mut out, cfg.json_mode, &cmd, "Invalid model");
+                    break 'cmd;
+                }
+                let lits = signed_model(m);
+                let line = format!("v {} 0", lits.iter().map(ToString::to_string).collect::<Vec<_>>().join(" "));
+                match cmd.as_str() {
+                    "save-model" => match std::fs::write(rest, format!("{line}\n")) {
+                        Ok(()) => emit_info(&mut out, cfg.json_mode, "save_model", rest),
+                        Err(e) => emit_error(&mut out, cfg.json_mode, &cmd, &e.to_string()),
+                    },
+                    "verify-model" => emit_info(&mut out, cfg.json_mode, "verify_model", "verified"),
+                    _ if cfg.json_mode => { let _ = writeln!(out, r#"{{"event":"model","model":{lits:?},"verified":true}}"#); }
+                    _ => { let _ = writeln!(out, "{line}"); }
+                }
+            }
+            "checkpoint" => {
+                if rest.split_whitespace().count() != 1 {
+                    emit_error(&mut out, cfg.json_mode, &cmd, "Expected checkpoint NAME");
+                } else if let Some(cp) = pending.as_ref().filter(|cp| cp.hash == hash && cp.depth == frame.depth) {
+                    checkpoints.insert(rest.into(), cp.clone());
+                    emit_info(&mut out, cfg.json_mode, "checkpoint", rest);
+                } else {
+                    emit_error(&mut out, cfg.json_mode, &cmd, "No Solo cutoff for this frame");
+                }
+            }
+            "seq" | "repeat" | "expand-seq" | "eval-seq" | "resume" => {
                 let cur_frame = stack.last().unwrap();
-                let lim = if cmd == "eval-seq" { cutoff.resolve(active_baseline_ticks) } else { None };
+                let mut lim = if cmd == "eval-seq" { cutoff.resolve(active_baseline_ticks) } else { None };
+                let mut saved = None;
+                if cmd == "resume" {
+                    let mut args = rest.split_whitespace();
+                    let entry = args.next().and_then(|k| checkpoints.get(k));
+                    let extra = args.next().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0);
+                    let (Some(cp), Some(n), None) = (entry, extra, args.next()) else {
+                        emit_error(&mut out, cfg.json_mode, &cmd, "Expected resume KNOWN_NAME POSITIVE_TICKS");
+                        break 'cmd;
+                    };
+                    if cp.hash != hash || cp.depth != frame.depth || cp.flags != frame.subtree_flags {
+                        emit_error(&mut out, cfg.json_mode, &cmd, "Return to the checkpoint frame before resuming");
+                        break 'cmd;
+                    }
+                    lim = Some(cp.ticks.saturating_add(n));
+                    saved = Some(cp);
+                }
+                let cfg = saved.as_ref().map_or_else(|| cfg.clone(), |cp| cp.config.clone());
+                let macros = saved.as_ref().map_or(&macros, |cp| &cp.macros);
+                let eval = cmd == "eval-seq" || cmd == "resume";
+                if eval { witness = None; pending = None; }
                 let body = if cmd == "repeat" { line } else { rest };
-                let result = match program::Program::run(cur_frame, &cfg, &macros, body, lim) {
+                let body = if cmd == "eval-seq" { body.strip_prefix("--model ").unwrap_or(body).trim() } else { body };
+                let body = saved.as_ref().map_or(body, |cp| cp.body.as_str());
+                let root = saved.and_then(|cp| cp.root.as_ref());
+                let result = match root.cloned().map_or_else(
+                    || program::Program::run(cur_frame, &cfg, macros, body, lim), Ok,
+                ) {
                     Ok(p) => p,
                     Err(e) => {
                         emit_error(&mut out, cfg.json_mode, &cmd, &e);
@@ -6379,66 +6483,56 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 let acc_work = result.work;
                 let step_labels = &result.steps;
                 let terminal = result.terminal;
-                let mut selector_ns = result.selectors.as_nanos();
+                let selector_ns = result.selectors.as_nanos();
+                let selector_ticks = result.selector_ticks;
                 let expanded = json_str_slice(&result.expanded);
                 let exploratory = result.exploratory;
                 if cmd == "expand-seq" {
                     let outcome = terminal.unwrap_or("OPEN");
                     if cfg.json_mode {
-                        let _ = writeln!(out, r#"{{"event":"expand_seq","expanded":{expanded},"steps":{},"outcome":"{outcome}","selector_ns":{selector_ns},"exploratory":{exploratory},"move_ticks":{}}}"#,
+                        let _ = writeln!(out, r#"{{"event":"expand_seq","expanded":{expanded},"steps":{},"outcome":"{outcome}","selector_ns":{selector_ns},"selector_ticks":{selector_ticks},"exploratory":{exploratory},"move_ticks":{}}}"#,
                             json_str_slice(&step_labels), acc_work.cache_ticks());
                     } else {
                         let _ = writeln!(out, "expand-seq [{}] -> {outcome}", result.expanded.join(" ; "));
                     }
                     break 'cmd;
                 }
-                if cmd == "eval-seq" {
+                if eval {
                     let bprof = effective_profile_label(cur_frame, &cfg, false);
-                    let mut stats = String::new();
-                    let score = if recursive || (cfg.solo && branch.is_some()) {
-                        let run = match search::Search::evaluate(&result, cur_frame, &cfg, &macros, lim) {
-                            Ok(run) => run,
-                            Err(e) => { emit_error(&mut out, cfg.json_mode, &cmd, &e); break 'cmd; }
-                        };
-                        if !cfg.json_mode {
-                            let _ = writeln!(out,
-                                "  policy nodes={} splits={} max_depth={} leaf_calls={} native_calls={}",
-                                run.policy_nodes, run.policy_splits, run.max_depth, run.leaf_calls, run.native_calls);
-                        }
-                        selector_ns = run.selector_ns;
-                        stats = format!(r#","policy_nodes":{},"policy_splits":{},"leaf_calls":{},"native_calls":{},"max_policy_depth":{}"#,
-                            run.policy_nodes, run.policy_splits, run.leaf_calls, run.native_calls, run.max_depth);
-                        run.score
-                    } else if result.stopped || terminal.is_some() {
-                        let stopped = result.stopped;
-                        let stop_reason = result.stop_reason.or(if stopped { Some("cutoff") } else { None });
-                        let residual = if stopped {
-                            Some(ResidualSummary::of(&result.formula, cur_frame.depth, acc_work.cache_ticks()))
-                        } else { None };
-                        Score { opening: acc_work, stopped, incomplete: stopped, stop_reason,
-                            open_branches: u64::from(stopped), residual,
-                            sat: terminal == Some("SAT"), ..Default::default() }
-                    } else if let Some(first) = branch {
-                        let cur_f = &result.formula;
-                        let children = [first, lit_neg(first)].into_iter().map(|lit| {
-                            (format!("[{:+}]", lit_to_dimacs(lit)), restrict_formula_lits(cur_f, &[lit]))
-                        });
-                        eval_branches(cur_f, children, acc_work,
-                            make_rfs_cfg(cur_frame, &cfg, true, lim), cfg.eval_all_branches)
-                    } else if cfg.solo {
-                        Score {
-                            opening: acc_work,
-                            nodes: 1,
-                            incomplete: true,
-                            stop_reason: Some("no_finish"),
-                            open_branches: 1,
-                            residual: Some(ResidualSummary::of(&result.formula, cur_frame.depth, acc_work.cache_ticks())),
-                            ..Default::default()
-                        }
-                    } else {
-                        eval_single_formula(&result.formula, make_rfs_cfg(cur_frame, &cfg, false, lim), acc_work)
+                    let frontier = saved.and_then(|cp| cp.frontier.as_deref().cloned());
+                    let run = match search::Search::evaluate(&result, cur_frame, &cfg, macros, lim, frontier) {
+                        Ok(run) => run,
+                        Err(e) => { emit_error(&mut out, cfg.json_mode, &cmd, &e); break 'cmd; }
                     };
-                    let event = if solo_var { "eval_var" } else { "eval_seq" };
+                    if !cfg.json_mode {
+                        let _ = writeln!(out,
+                            "  policy nodes={} splits={} max_depth={} leaf_calls={} native_calls={}",
+                            run.policy_nodes, run.policy_splits, run.max_depth, run.leaf_calls, run.native_calls);
+                    }
+                    let selector_ns = run.selector_ns;
+                    let selector_ticks = run.selector_ticks;
+                    let telemetry = run.telemetry();
+                    if cfg.solo && run.score.stop_reason == Some("cutoff") {
+                        pending = Some(Arc::new(Checkpoint {
+                            hash: hash.clone(), depth: frame.depth, flags: frame.subtree_flags,
+                            config: cfg.clone(), macros: macros.clone(), body: body.into(),
+                            root: run.paused.as_ref().map(|_| result.clone()),
+                            frontier: run.paused, ticks: run.score.ticks(),
+                        }));
+                    }
+                    witness = run.witness.map(|m| (hash.clone(), m));
+                    let mut stats = format!(r#","policy_nodes":{},"policy_splits":{},"leaf_calls":{},"native_calls":{},"max_policy_depth":{}"#,
+                        run.policy_nodes, run.policy_splits, run.leaf_calls, run.native_calls, run.max_depth);
+                    let score = run.score;
+                    stats.push_str(&format!(r#","selector_ticks":{selector_ticks},"by_depth":{telemetry},"model_available":{}"#,witness.is_some()));
+                    if rest.starts_with("--model ") {
+                        if let Some((_,m)) = &witness {
+                            let lits = signed_model(m);
+                            stats.push_str(&format!(r#","model":{lits:?}"#));
+                            if !cfg.json_mode { let _ = writeln!(out, "model {lits:?}"); }
+                        }
+                    }
+                    let event = if solo_var { "eval_var" } else if cmd == "resume" { "resume" } else { "eval_seq" };
                     if solo_var {
                         if let Some(lit) = branch {
                             stats.push_str(&format!(r#","var":{}"#, lit_var(lit)));
@@ -6458,6 +6552,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     } else {
                         let _ = writeln!(out, "eval-seq [{}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
                             step_labels.join(" ; "));
+                        let _ = writeln!(out, "  SelectorTicks={selector_ticks} by_depth={telemetry}");
                         let _ = writeln!(out, "  {}", score.leaf.summary());
                         if let Some(ref res) = score.residual {
                             let reason = score.stop_reason.unwrap_or("incomplete");
@@ -6606,7 +6701,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             "wave" => {
                 let k: usize = rest.parse().unwrap_or(10).clamp(1, 30);
                 let f = &stack.last().unwrap().formula;
-                let entries = discover_wave(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric);
+                let entries = discover_wave(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut 0);
                 if cfg.json_mode {
                     let mut arr = String::from("[");
                     for (i, e) in entries.iter().enumerate() {

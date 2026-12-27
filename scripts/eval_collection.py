@@ -107,6 +107,7 @@ def summarize(rows):
             {key: row[key] for key in ("cnf", "trace", "node", "ratio") if key in row}
             for row in worst
         ],
+        "compared_selector_ticks": sum(row["policy"].get("selector_ticks", 0) for row in valid),
         "compared_selector_ns": sum(row["policy"]["selector_ns"] for row in valid),
     }
 

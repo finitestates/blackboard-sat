@@ -8,9 +8,25 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
     let name = name.trim();
     let body = body.trim();
     if !name.starts_with(|c: char| c.is_ascii_alphabetic())
-        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        || matches!(name, "repeat" | "if" | "else" | "then" | "eval-var" | "pass" | "split" | "solve-leaf" | "solve" | "recurse")
-        || body.trim_matches(|c: char| c == ';' || c.is_whitespace()).is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        || matches!(
+            name,
+            "repeat"
+                | "if"
+                | "else"
+                | "then"
+                | "eval-var"
+                | "pass"
+                | "split"
+                | "solve-leaf"
+                | "solve"
+                | "recurse"
+        )
+        || body
+            .trim_matches(|c: char| c == ';' || c.is_whitespace())
+            .is_empty()
     {
         return Err("Expected a non-reserved macro name and a nonempty body".into());
     }
@@ -18,7 +34,12 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
     Ok(format!("{name} = {body}"))
 }
 
+#[derive(Clone)]
 pub(super) struct Program {
+    pub undo: crate::reduce::UndoStack,
+    pub model: Option<Vec<u8>>,
+    pub selector_ticks: u64,
+    pub removed: usize,
     pub formula: Formula,
     pub work: Work,
     pub steps: Vec<String>,
@@ -35,7 +56,10 @@ pub(super) struct Program {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Finish { Leaf, Native }
+pub(super) enum Finish {
+    Leaf,
+    Native,
+}
 
 struct Context<'a> {
     prior: Work,
@@ -46,56 +70,109 @@ struct Context<'a> {
 }
 
 impl Program {
-    pub fn run(frame: &PilotFrame, config: &PilotConfig, macros: &Macros,
-               text: &str, limit: Option<u64>) -> Result<Self, String> {
+    pub fn run(
+        frame: &PilotFrame,
+        config: &PilotConfig,
+        macros: &Macros,
+        text: &str,
+        limit: Option<u64>,
+    ) -> Result<Self, String> {
         Self::run_with_prior(frame, config, macros, text, limit, Work::default())
     }
 
-    pub fn run_with_prior(frame: &PilotFrame, config: &PilotConfig, macros: &Macros,
-                          text: &str, limit: Option<u64>, prior: Work) -> Result<Self, String> {
+    pub fn run_with_prior(
+        frame: &PilotFrame,
+        config: &PilotConfig,
+        macros: &Macros,
+        text: &str,
+        limit: Option<u64>,
+        prior: Work,
+    ) -> Result<Self, String> {
         let mut state = Self {
-            recurse: None, finish: None,
-            formula: frame.formula.clone(), work: Work::default(),
-            steps: vec![], expanded: vec![], terminal: None, branch: None,
-            selectors: Default::default(), stopped: false, stop_reason: None, exploratory: false, fuel: 4096,
+            undo: Default::default(),
+            model: None,
+            selector_ticks: 0,
+            removed: 0,
+            recurse: None,
+            finish: None,
+            formula: frame.formula.clone(),
+            work: Work::default(),
+            steps: vec![],
+            expanded: vec![],
+            terminal: None,
+            branch: None,
+            selectors: Default::default(),
+            stopped: false,
+            stop_reason: None,
+            exploratory: false,
+            fuel: 4096,
         };
-        let ctx = Context { frame, config, macros, limit, prior };
+        let ctx = Context {
+            frame,
+            config,
+            macros,
+            limit,
+            prior,
+        };
         state.execute(&ctx, text, 0)?;
         Ok(state)
     }
 
     fn condition(&self, ctx: &Context, metric: &str, op: &str, rhs: &str) -> Result<bool, String> {
-        let (s, density, a2, deficit, open, effective) =
-            formula_metrics(&self.formula, ctx.config.fl_fss_reach, ctx.config.fl_fss_metric);
+        let (s, density, a2, deficit, open, effective) = formula_metrics(
+            &self.formula,
+            ctx.config.fl_fss_reach,
+            ctx.config.fl_fss_metric,
+        );
         let value = match metric {
             "depth" => ctx.frame.depth as f64,
-            "n" => s.vars as f64, "m" => s.clauses as f64, "m2" => s.bins as f64,
+            "n" => s.vars as f64,
+            "m" => s.clauses as f64,
+            "m2" => s.bins as f64,
             "m3" => (self.formula.num_clauses() - s.bins) as f64,
-            "a_tot" => density, "a2" => a2, "fss_deficit" => deficit,
-            "m2_eff" => effective, "fl_gate" => u8::from(open) as f64,
+            "a_tot" => density,
+            "a2" => a2,
+            "fss_deficit" => deficit,
+            "m2_eff" => effective,
+            "fl_gate" => u8::from(open) as f64,
             _ => return Err(format!("Unknown Pilot metric '{metric}'")),
         };
         let threshold = match (metric, rhs) {
             ("fl_gate", "OPEN") => 1.0,
             ("fl_gate", "CLOSED") => 0.0,
-            _ => rhs.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or("Invalid threshold")?,
+            _ => rhs
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or("Invalid threshold")?,
         };
         Ok(match op {
-            "<" => value < threshold, ">" => value > threshold,
-            "<=" => value <= threshold, ">=" => value >= threshold,
-            "==" => value == threshold, "!=" => value != threshold,
+            "<" => value < threshold,
+            ">" => value > threshold,
+            "<=" => value <= threshold,
+            ">=" => value >= threshold,
+            "==" => value == threshold,
+            "!=" => value != threshold,
             _ => return Err(format!("Unknown comparison '{op}'")),
         })
     }
 
     fn execute(&mut self, ctx: &Context, text: &str, depth: usize) -> Result<(), String> {
-        if depth > 24 { return Err("Macro recursion or nesting exceeds 24 levels".into()); }
+        if depth > 24 {
+            return Err("Macro recursion or nesting exceeds 24 levels".into());
+        }
         let mut any = false;
         for step in text.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             any = true;
-            if self.stopped || self.terminal.is_some() { break; }
-            if self.branch.is_some() { return Err("A split or eval-var must be the last step".into()); }
-            if self.finish.is_some() { return Err("A solve instruction must be last".into()); }
+            if self.stopped || self.terminal.is_some() {
+                break;
+            }
+            if self.branch.is_some() {
+                return Err("A split or eval-var must be the last step".into());
+            }
+            if self.finish.is_some() {
+                return Err("A solve instruction must be last".into());
+            }
             let mut spent = ctx.prior;
             spent += self.work;
             if ctx.limit.is_some_and(|lim| spent.cache_ticks() >= lim) {
@@ -121,15 +198,21 @@ impl Program {
             let op = op.to_ascii_lowercase();
             match op.as_str() {
                 "solve" | "solve-leaf" => {
-                    if !args.is_empty() { return Err(format!("{op} takes no arguments")); }
+                    if !args.is_empty() {
+                        return Err(format!("{op} takes no arguments"));
+                    }
                     self.finish = Some(if op == "solve-leaf" {
                         if self.formula.active_vars() > MAX_LEAF_LIMIT {
-                            return Err(format!("solve-leaf accepts at most {MAX_LEAF_LIMIT} active variables"));
+                            return Err(format!(
+                                "solve-leaf accepts at most {MAX_LEAF_LIMIT} active variables"
+                            ));
                         }
                         Finish::Leaf
                     } else if ctx.config.solo {
                         return Err("solve (autopilot) is disabled in solo mode".into());
-                    } else { Finish::Native });
+                    } else {
+                        Finish::Native
+                    });
                     self.expanded.push(op.clone());
                     self.steps.push(op);
                 }
@@ -142,14 +225,28 @@ impl Program {
                         return Err(format!("Unknown recursive policy '{name}'"));
                     }
                     if self.formula.unsat_on_load || self.formula.input_lits() == 0 {
-                        self.terminal = Some(if self.formula.unsat_on_load { "UNSAT" } else { "SAT" });
+                        self.terminal = Some(if self.formula.unsat_on_load {
+                            "UNSAT"
+                        } else {
+                            "SAT"
+                        });
                         continue;
                     }
                     let start = Instant::now();
-                    let arg = resolve_seq_selectors(&self.formula, ctx.config, &op, selector)?;
-                    if selector.contains('@') { self.selectors += start.elapsed(); }
+                    let arg = resolve_seq_selectors(
+                        &self.formula,
+                        ctx.config,
+                        &op,
+                        selector,
+                        &mut self.selector_ticks,
+                    )?;
+                    if selector.contains('@') {
+                        self.selectors += start.elapsed();
+                    }
                     let lits = parse_assumptions(&arg, &self.formula)?;
-                    if lits.len() != 1 { return Err("Expected one split literal".into()); }
+                    if lits.len() != 1 {
+                        return Err("Expected one split literal".into());
+                    }
                     self.branch = Some(lits[0]);
                     self.recurse = Some(name.to_string());
                     let line = format!("split {arg} recurse {name}");
@@ -157,16 +254,26 @@ impl Program {
                     self.expanded.push(line);
                 }
                 "repeat" => {
-                    let (count, body) = args.split_once(char::is_whitespace)
+                    let (count, body) = args
+                        .split_once(char::is_whitespace)
                         .ok_or("Expected repeat COUNT STEP")?;
-                    let count = count.parse::<usize>().ok().filter(|n| (1..=256).contains(n))
+                    let count = count
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| (1..=256).contains(n))
                         .ok_or("Repeat count must be 1..=256")?;
                     for _ in 0..count {
                         let before = formula_fingerprint(&self.formula);
                         self.execute(ctx, body, depth + 1)?;
-                        if self.branch.is_some() || self.finish.is_some() { return Err("Put search instructions after repeat".into()); }
-                        if self.stopped || self.terminal.is_some()
-                            || formula_fingerprint(&self.formula) == before { break; }
+                        if self.branch.is_some() || self.finish.is_some() {
+                            return Err("Put search instructions after repeat".into());
+                        }
+                        if self.stopped
+                            || self.terminal.is_some()
+                            || formula_fingerprint(&self.formula) == before
+                        {
+                            break;
+                        }
                     }
                 }
                 "if" => {
@@ -177,24 +284,42 @@ impl Program {
                     let mut arms = words[4..].split(|w| *w == "else");
                     let yes = arms.next().unwrap();
                     let no = arms.next();
-                    if yes.is_empty() || no.is_some_and(|a| a.is_empty()) || arms.next().is_some()
-                        || yes[0] == "if" || no.is_some_and(|a| a[0] == "if") {
+                    if yes.is_empty()
+                        || no.is_some_and(|a| a.is_empty())
+                        || arms.next().is_some()
+                        || yes[0] == "if"
+                        || no.is_some_and(|a| a[0] == "if")
+                    {
                         return Err("Use named macros for nested conditionals".into());
                     }
                     let arm = if self.condition(ctx, words[0], words[1], words[2])? {
                         Some(yes)
-                    } else { no };
-                    if let Some(arm) = arm { self.execute(ctx, &arm.join(" "), depth + 1)?; }
+                    } else {
+                        no
+                    };
+                    if let Some(arm) = arm {
+                        self.execute(ctx, &arm.join(" "), depth + 1)?;
+                    }
                 }
                 _ => {
                     let start = Instant::now();
-                    let expanded = resolve_seq_selectors(&self.formula, ctx.config, &op, args)?;
-                    if args.contains('@') { self.selectors += start.elapsed(); }
+                    let expanded = resolve_seq_selectors(
+                        &self.formula,
+                        ctx.config,
+                        &op,
+                        args,
+                        &mut self.selector_ticks,
+                    )?;
+                    if args.contains('@') {
+                        self.selectors += start.elapsed();
+                    }
                     let line = format!("{op} {expanded}").trim_end().to_string();
                     self.expanded.push(line.clone());
                     if op == "eval-var" {
                         let lits = parse_assumptions(&expanded, &self.formula)?;
-                        if lits.len() != 1 { return Err("Expected eval-var LITERAL".into()); }
+                        if lits.len() != 1 {
+                            return Err("Expected eval-var LITERAL".into());
+                        }
                         self.branch = Some(lits[0]);
                         self.steps.push(line);
                         continue;
@@ -202,13 +327,28 @@ impl Program {
                     self.exploratory |= matches!(op.as_str(), "assume" | "subst")
                         || (matches!(op.as_str(), "add-clause" | "del-clause")
                             && expanded.split_whitespace().next() != Some("--rup"));
-                    match apply_seq_step(&self.formula, ctx.frame, ctx.config, &op, &expanded)? {
+                    match apply_seq_step(
+                        &self.formula,
+                        ctx.frame,
+                        ctx.config,
+                        &op,
+                        &expanded,
+                        &mut self.undo,
+                        &mut self.model,
+                    )? {
                         SeqStepOutcome::Next(f, w, label) => {
+                            if op == "pass" {
+                                self.removed +=
+                                    self.formula.input_lits().saturating_sub(f.input_lits());
+                            }
                             self.formula = f;
                             self.work += w;
                             self.steps.push(label);
                         }
                         SeqStepOutcome::Terminal(v, w, label) => {
+                            if op == "pass" {
+                                self.removed += self.formula.input_lits();
+                            }
                             self.terminal = Some(v);
                             self.work += w;
                             self.steps.push(label);
@@ -217,7 +357,9 @@ impl Program {
                 }
             }
         }
-        if !any { return Err("Expected at least one sequence step".into()); }
+        if !any {
+            return Err("Expected at least one sequence step".into());
+        }
         Ok(())
     }
 }
