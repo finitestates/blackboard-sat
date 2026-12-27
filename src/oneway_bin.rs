@@ -164,8 +164,8 @@ pub fn oneway_big_failed_literals(
 
         scratch.epoch = scratch.epoch.wrapping_add(1);
         if scratch.epoch == 0 {
-            scratch.visited[..num_lits].fill(0);
-            scratch.indirect[..num_lits].fill(0);
+            scratch.visited.fill(0);
+            scratch.indirect.fill(0);
             scratch.epoch = 1;
         }
         let ep = scratch.epoch;
@@ -368,8 +368,8 @@ pub fn oneway_binary_implication_reduce(
 
         scratch.epoch = scratch.epoch.wrapping_add(1);
         if scratch.epoch == 0 {
-            scratch.visited[..num_lits].fill(0);
-            scratch.indirect[..num_lits].fill(0);
+            scratch.visited.fill(0);
+            scratch.indirect.fill(0);
             scratch.epoch = 1;
         }
         let ep = scratch.epoch;

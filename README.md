@@ -1,6 +1,15 @@
-# `blackboard_sat` (v36)
+# `blackboard_sat` (v36.1)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
+
+## v36.1 accounting and correctness changes
+
+- Probe and search scratch buffers clear all retained epoch marks on wrap, including entries outside a smaller active formula.
+- Pilot can visit every branch even when the displayed preview is truncated. A missing split plan produces an error. An unsuccessful manual search over an unproven cover returns `PARTIAL`. See [PILOT_MANUAL.md](PILOT_MANUAL.md) for scoring and navigation.
+- `work-v2` charges logical payload lengths, branch restrictions, final T0 passes, SCC traversals and terminal XOR work. CacheTicks are a reproducible cost model with estimates for some operations. Add the raw counters before evaluating ticks to avoid rounding each delta separately. The benchmark tables below are historical. Collect fresh baselines before comparing costs with v36.1.
+- `--cutoff N` uses one worker even with `--threads N` so all work draws on the same budget. Zero stops before dispatch. A positive cutoff is cooperative and a running operation can finish over budget. Omit the cutoff for parallel solving.
+- Satisfied AND components preserve the union of their refuted space. A worker that finishes locally with outstanding offloads reports `delegated`. Cancellation reports `interrupted`. Use the footer for the run verdict. The `sat_rod` event distinguishes DFS visits and failed-literal attempts from RFS nodes.
+- Observatory steps, exclusive `work_delta` counters and cumulative work share one append order. The analyzer checks the journal against the footer, labels pass and whole-run shares separately, and suppresses ratios for incomplete or incompatible traces. Count `work_delta` once even if a legacy alias such as `split_work` is present.
 
 ## Core Program Blueprint (`T0 + L + S`)
 
@@ -28,7 +37,7 @@ Solve_{L, S}(F):
 
 - **The irreducible core is just `T0 + S` (`--ladder none`).** Every pass in `L` is an independent, pluggable accelerator that can be reordered or ablated at runtime via `--ladder`, and any pure-`&Formula` partitioning policy can be swapped in via `--split`.
 - **What Tier 0 (`T0`) guarantees:** `run_tier0_to_fixpoint` + `unit_and_equiv_reduce` is an idempotent normal-form canonicalizer that runs physical unit/equivalence compaction (ELS), materializes `GlobalBlackboard` binaries into `F` with 1-step binary resolution (`(a \/ b) /\ (a \/ ~b) => a`, `(a \/ b) /\ (~a \/ ~b) => a <-> ~b`), runs level-0 2WL+BIG unit propagation, and collapses 2-SAT Tarjan SCCs. Whenever `T0` returns `Continue`, `F` is guaranteed to be **unit-free, equivalence-collapsed, tautology-free, binary-deduplicated, and 2-SAT-SCC-closed**.
-- **Why statelessness unlocks multi-core scaling:** Because every RFS node is a pure function of an immutable `&Formula` with zero shared mutable clause DB or trail, sibling OR-branches and disconnected AND-components run concurrently across threads with zero lock contention on the hot path, zero parallel tree bloat, exact `space_closed == 1.0` conservation, and `~1 MB/thread` memory on 200–250 variable 3-SAT.
+- **Parallel execution** shares immutable formulas and schedules sibling branches and disconnected components across workers. A SAT hit can cancel work, so the set of visited nodes can depend on scheduling.
 
 ## Key Components
 
@@ -71,14 +80,14 @@ Solve_{L, S}(F):
   - `--reconstruct <file.undo> <solver.out> [--verify]` parses SAT-Competition `v ... 0`, MiniSat `SAT\n...`, or raw literal outputs from any external solver and lifts them back to a verified model of the original variables.
 
 - **Regime IV — Machine-Independent Computational Accounting & Observatory (`src/work.rs`, `src/observatory.rs`, `scripts/analyze_observatory.py`)**
-  - **Orthogonal `Work` vector (`work-v1`)**: Collects 11 non-overlapping primitive counters locally per worker with zero atomics on the hot path (`literal_reads`, `literal_writes`, `binary_edges`, `watch_visits`, `clause_visits`, `scc_vertices`, `scc_edges`, `trail_pushes`, `trail_pops`, `word_ops`, `bytes_copied`), decoupled from internal `fl_probe` budgets. Supports retrospective evaluation across multiple abstract-machine cost models (`CostModel::Uniform`, `CostModel::CacheTicks`, `CostModel::MemTraffic`).
-  - **Zero-dependency JSONL Observatory (`obs-v1`)**: Streams self-contained JSONL events (`run_header`, `node_enter`, `pass_end`, `factor_split`, `branch_split`, `leaf_solve`, `node_exit`, `run_footer`) keyed by pure-Rust SHA-256 `formula_fingerprint` and deterministic structural `node_path` IDs (`"0"`, `"0.b1"`, `"0.b1.c0"`) so single- and multi-threaded runs align node-for-node. Non-deterministic host measurements (`wall_ms`, `peak_live_bytes`, `peak_os_threads`) are isolated inside `host_telemetry` on `run_footer`.
-  - **Deterministic Replay & Counterfactuals (`--replay`, `--at-node`, `--counterfactual`)**: Reconstructs the exact `Formula` at any `node_path` from `<orig.cnf>` + `<trace.jsonl>`, verifying `formula_fingerprint` at every hop, optionally dumping the node CNF (`--out`) or running a counterfactual solve with an alternative `--split`, `--ladder`, or `--leaf-limit`.
+  - **Raw `Work` vector (`work-v2`)**: Collects 11 cost counters locally per worker with zero atomics on the hot path (`literal_reads`, `literal_writes`, `binary_edges`, `watch_visits`, `clause_visits`, `scc_vertices`, `scc_edges`, `trail_pushes`, `trail_pops`, `word_ops`, `bytes_copied`), decoupled from internal `fl_probe` budgets. Supports retrospective evaluation across multiple abstract-machine cost models (`CostModel::Uniform`, `CostModel::CacheTicks`, `CostModel::MemTraffic`).
+  - **Zero-dependency JSONL Observatory (`obs-v1`)**: Streams self-contained JSONL events (`run_header`, `node_enter`, `pass_end`, `factor_split`, `branch_split`, `leaf_solve`, `node_exit`, `run_footer`) keyed by pure-Rust SHA-256 `formula_fingerprint` and deterministic structural `node_path` IDs (`"0"`, `"0.b1"`, `"0.b1.c0"`) so matching nodes can be compared across schedules. Non-deterministic host measurements (`wall_ms`, `peak_live_bytes`, `peak_os_threads`) are isolated inside `host_telemetry` on `run_footer`.
+  - **Deterministic Replay & Counterfactuals (`--replay`, `--at-node`, `--counterfactual`)**: Reconstructs the exact `Formula` at any `node_path` from `<orig.cnf>` + `<trace.jsonl>`, checking every available hash and distinguishing `reconstructed` from `fully_verified=true`. Use `--strict-replay` to require a recorded hash at every hop, optionally dumping the node CNF (`--out`) or running a counterfactual solve with an alternative `--split`, `--ladder`, or `--leaf-limit`.
   - **Offline Analyzer (`scripts/analyze_observatory.py`)**: Zero-dependency Python 3 stdlib analyzer reporting multi-machine work models, per-pass computational expenditure vs. mathematical yield & speculative retention rate, mathematical-clock percolation-cliff metrics (`active_vars` vs. cumulative `CacheTicks`), and `--compare <traceA.jsonl> <traceB.jsonl>` side-by-side diffs.
 
 - **Formal Verification (`spec/BlackboardSpec.v`)**
   - `spec/BlackboardSpec.v` verified cleanly with `coqc`: **`186 Qed.`, `0 Admitted.`, `0 Axiom`** (Sections 1–26, covering Tier-0/1/2/3 entailment, BVE/BCE/Autarky equisatisfiability, DL v2, Monien–Speckenmeyer exact partitions, Depth-3 Triple Lookahead, Supercritical Wavefront Dilemmas Depths 4–6, Surviving-Wave 2-SAT / Renamable-Horn SAT Captures, Concrete BIG Bicycle/Pigeonhole-SCC/Closed-Core Collapse Bounds, Directed Percolation Energy `Lambda_BIG = E_perc / m_2`, Parameter-Bounded Recursion Complexity, the Supercritical Ratchet Collapse Theorem, 2-Ply 4-Way / Asymmetric-3 Disjoint Cube-Jumping Partitions, and SAT-Seeking Lightning-Rod Sniper Gentle-Polarity Clause-Density Drop, Basin-Capture Completeness & Parallel/Ballistic Race Soundness).
-  - Unit tests and brute-force / multi-threaded / compiler-roundtrip / observatory-replay differential fuzzing in `tests/reduction_and_soundness.rs` (**`57` tests, 0 warnings**).
+  - Rust regressions live in `tests/reduction_and_soundness.rs`, `tests/accounting.rs` and `src/fl_probe.rs`. The CLI and trace checks live in `scripts/audit_v36.py`.
 
 ## Benchmarks (v31)
 
@@ -193,9 +202,15 @@ Drop into the root of any CNF—or teleport to any mid-search `node_path` from a
 # Verify Rocq/Coq specification (186 Qed., 0 Admitted., 0 Axiom)
 coqc spec/BlackboardSpec.v
 
-# Run full test suite (57 tests: unit, differential fuzz, multi-core, compiler roundtrip, v32 structural checks, v33 observatory & replay, v34 FSS gate, v35 pilot+, v36 sp-cube4)
+# Run the Rust tests and the CLI and trace regressions
+cargo test
 cargo test --release
 cargo build --release --bin blackboard_sat
+python3 scripts/audit_v36.py --trials 100
+
+# Compare 4,000 traces with the extracted oracle (requires ocamlopt)
+(cd spec && ocamlopt -o /tmp/bb_oracle blackboard_oracle.mli blackboard_oracle.ml oracle_driver.ml)
+python3 spec/diff_fuzz.py
 
 # Default stateless RFS solver (sp-cube4 splitter, single-core or multi-core)
 ./target/release/blackboard_sat problem.cnf --leaf-limit 14 --verify --stats
@@ -227,7 +242,7 @@ python3 scripts/analyze_observatory.py trace.jsonl
 python3 scripts/analyze_observatory.py --compare trace_sp.jsonl trace_ms.jsonl
 
 # Replay to a mid-search node (verifying SHA-256 formula_hash at every hop) and run a counterfactual split
-./target/release/blackboard_sat --replay problem.cnf trace.jsonl --at-node 0.b0 --out node_0b0.cnf --counterfactual --split vanilla-ms --verify
+./target/release/blackboard_sat --replay problem.cnf trace.jsonl --at-node 0.b0 --strict-replay --out node_0b0.cnf --counterfactual --split vanilla-ms --verify
 
 # Interactive Pilot from root or teleported mid-search node (see PILOT_MANUAL.md)
 ./target/release/blackboard_sat --pilot problem.cnf --leaf-limit 14

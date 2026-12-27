@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Blackboard-SAT v35 Observatory Analyzer (`obs-v1` / `work-v1`).
+Blackboard-SAT v36 Observatory Analyzer (`obs-v1` / `work-v2`).
 Zero-dependency Python 3 (stdlib only) offline analyzer for JSONL traces emitted by
 `blackboard_sat --observe <trace.jsonl> [--obs-level nodes|passes]`.
 
@@ -130,6 +130,19 @@ def load_trace(path: str) -> Dict[str, Any]:
                 footer = rec
     if header is None:
         raise SystemExit(f"Trace {path} is missing a run_header record.")
+    if header.get("accounting_version") == "work-v2":
+        # Include worker, reduction, restriction and rod work in append order.
+        running = zero_work()
+        for index, event in enumerate(events):
+            if event.get("step") != index:
+                raise SystemExit(f"Nonconsecutive journal step in {path} at event {index}")
+            add_work(running, event.get("work_delta", {}))
+            for key in ("cum_work", "total_work"):
+                if key in event:
+                    vector = event[key]
+                    if (any(vector.get(k) != running[k] for k in WORK_KEYS)
+                            or vector.get("ticks") != eval_cost(running, "CacheTicks")):
+                        raise SystemExit(f"Work mismatch in {path} at step {index} ({key})")
     return {"path": path, "header": header, "footer": footer, "events": events}
 
 
@@ -195,12 +208,11 @@ def extract_clock_series(trace: Dict[str, Any]) -> List[Tuple[int, int, int, int
             "init",
         )
     ]
-    last_ticks = 0
     for ev in trace["events"]:
         et = ev.get("type")
         if et == "pass_end":
             cw = ev.get("cum_work", {})
-            ticks = max(last_ticks, eval_cost(cw, "CacheTicks"))
+            ticks = eval_cost(cw, "CacheTicks")
             after = ev.get("after", {})
             points.append(
                 (
@@ -213,10 +225,9 @@ def extract_clock_series(trace: Dict[str, Any]) -> List[Tuple[int, int, int, int
                     str(ev.get("pass", "pass")),
                 )
             )
-            last_ticks = ticks
         elif et == "node_exit":
             cw = ev.get("cum_work", {})
-            ticks = max(last_ticks, eval_cost(cw, "CacheTicks"))
+            ticks = eval_cost(cw, "CacheTicks")
             st = ev.get("state", {})
             points.append(
                 (
@@ -229,7 +240,12 @@ def extract_clock_series(trace: Dict[str, Any]) -> List[Tuple[int, int, int, int
                     f"exit:{ev.get('outcome', '')}",
                 )
             )
-            last_ticks = ticks
+    # Rod hits can end without a subsequent node snapshot.
+    footer = trace["footer"]
+    if footer and header.get("accounting_version") == "work-v2":
+        ticks = eval_cost(footer["total_work"], "CacheTicks")
+        if ticks > points[-1][0]:
+            points.append((ticks, *points[-1][1:6], "end (last snapshot)"))
     return points
 
 
@@ -314,7 +330,10 @@ def print_single_report(trace: Dict[str, Any], max_clock_rows: int = 12) -> None
     ftr = trace["footer"] or {}
     cfg = hdr.get("config", {})
     init = hdr.get("init", {})
-    total_work = ftr.get("total_work", zero_work())
+    if "total_work" not in ftr:
+        print("INCOMPLETE trace. Run totals and ratios are unavailable.")
+        return
+    total_work = ftr["total_work"]
     host = ftr.get("host_telemetry", {})
 
     init_atot, init_a2, init_p = density_metrics(
@@ -360,19 +379,24 @@ def print_single_report(trace: Dict[str, Any], max_clock_rows: int = 12) -> None
     pass_rows = summarize_passes(trace["events"])
     if pass_rows:
         tot_pass_ticks = sum(r["ticks"] for r in pass_rows) or 1
+        run_ticks = eval_cost(total_work, "CacheTicks")
         print("\n--- Per-Pass Expenditure vs. Mathematical Yield ---")
         print(
-            f"{'Pass':<18} {'Calls':>6} {'Ticks':>12} {'%Work':>6} "
+            f"{'Pass':<18} {'Calls':>6} {'Ticks':>12} {'%Pass':>6} {'%Run':>6} "
             f"{'LitsElim':>9} {'LitYield':>9} {'PermDed':>8} {'RetRate':>8}"
         )
         for r in pass_rows:
             pct = 100.0 * r["ticks"] / tot_pass_ticks
+            run_share = f"{100 * r['ticks'] / run_ticks:5.1f}%" if run_ticks else "n/a"
             ret_s = f"{r['retention']:.3f}" if r["retention"] is not None else "n/a"
             print(
-                f"{r['pass']:<18} {r['calls']:>6} {r['ticks']:>12,} {pct:>5.1f}% "
+                f"{r['pass']:<18} {r['calls']:>6} {r['ticks']:>12,} {pct:>5.1f}% {run_share:>6} "
                 f"{r['lits_elim']:>9,} {r['lit_yield']:>9.4f} {r['perm_deductions']:>8,} {ret_s:>8}"
             )
 
+    if hdr.get("accounting_version") != "work-v2":
+        print("Legacy worker-local clocks cannot establish a run-wide collapse window.")
+        return
     points = extract_clock_series(trace)
     cliff = characterize_cliff(points)
     print("\n--- Mathematical Clock (Active Vars & Effective (2+p)-SAT Densities vs. CacheTicks) ---")
@@ -433,7 +457,10 @@ def print_single_report(trace: Dict[str, Any], max_clock_rows: int = 12) -> None
 def print_comparison(trace_a: Dict[str, Any], trace_b: Dict[str, Any]) -> None:
     ha, fa = trace_a["header"], trace_a["footer"] or {}
     hb, fb = trace_b["header"], trace_b["footer"] or {}
-    wa, wb = fa.get("total_work", zero_work()), fb.get("total_work", zero_work())
+    if "total_work" not in fa or "total_work" not in fb:
+        print("INCOMPLETE trace. Comparison suppressed.")
+        return
+    wa, wb = fa["total_work"], fb["total_work"]
     same_formula = ha.get("formula_hash") == hb.get("formula_hash")
 
     print("=== Blackboard-SAT Observatory Side-by-Side Comparison ===")
@@ -446,6 +473,15 @@ def print_comparison(trace_a: Dict[str, Any], trace_b: Dict[str, Any]) -> None:
     print(
         f"  Verdict: A={fa.get('verdict', 'n/a').upper()} vs B={fb.get('verdict', 'n/a').upper()}"
     )
+
+    if (not same_formula or not ha.get("formula_hash")
+            or fa.get("verdict") not in ("sat", "unsat")
+            or fa.get("verdict") != fb.get("verdict")
+            or not ha.get("accounting_version")
+            or ha.get("accounting_version") != hb.get("accounting_version")
+            or ha.get("schema_version") != hb.get("schema_version")):
+        print("Ratios suppressed for incomplete or incompatible runs.")
+        return
 
     print(f"\n{'Metric':<22} {'Trace A':>14} {'Trace B':>14} {'B / A':>10}")
     def row(label: str, a_val: float, b_val: float, is_int: bool = True) -> None:
@@ -467,7 +503,7 @@ def print_comparison(trace_a: Dict[str, Any], trace_b: Dict[str, Any]) -> None:
 
     host_a = fa.get("host_telemetry", {})
     host_b = fb.get("host_telemetry", {})
-    if host_a or host_b:
+    if host_a and host_b:
         print("\n--- Host Telemetry (Machine-Specific) ---")
         row("Wall time (ms)", float(host_a.get("wall_ms", 0.0)), float(host_b.get("wall_ms", 0.0)), is_int=False)
         row("Peak live (KB)", float(host_a.get("peak_live_bytes", 0)) / 1024.0, float(host_b.get("peak_live_bytes", 0)) / 1024.0, is_int=False)
@@ -475,7 +511,7 @@ def print_comparison(trace_a: Dict[str, Any], trace_b: Dict[str, Any]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Analyze Blackboard-SAT v35 obs-v1 JSONL observatory traces."
+        description="Analyze Blackboard-SAT v36 obs-v1 JSONL observatory traces."
     )
     parser.add_argument("trace", nargs="?", help="Path to a single obs-v1 JSONL trace file.")
     parser.add_argument(

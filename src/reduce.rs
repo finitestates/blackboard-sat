@@ -483,6 +483,7 @@ pub struct ReduceStats {
     pub final_vars: usize,
     pub final_clauses: usize,
     pub final_lits: usize,
+    pub final_bins: usize,
     pub rounds: usize,
     pub stop_reason: ReduceStopReason,
     pub solved_by: Option<&'static str>,
@@ -537,7 +538,7 @@ pub struct ReduceStats {
     pub t4_horn_runs: usize,
     pub final_has_xor: bool,
     pub final_has_amo: bool,
-    /// Machine-independent computational work vector (`work-v1`).
+    /// Machine-independent computational work vector (`work-v2`).
     pub work: Work,
 }
 
@@ -1383,7 +1384,10 @@ fn pass_tier1_xor(ctx: &mut ReduceCtx<'_>) -> RuleStep {
         }
         PropResult::NoChange | PropResult::Enqueued => {}
     }
-    match xor.run_gauss_exit(&mut trail, &ctx.cur.lit_slab, &ctx.cur.clause_offs, ctx.bb) {
+    let result = xor.run_gauss_exit(&mut trail, &ctx.cur.lit_slab, &ctx.cur.clause_offs, ctx.bb);
+    // Each pass constructs a new matrix. Account for it before any early return.
+    ctx.stats.work.word_ops += xor.rref_word_ops;
+    match result {
         PropResult::Conflict => {
             ctx.bb.mark_unsat();
             ctx.stats.solved_by = Some("t1_xor_gauss");
@@ -1828,6 +1832,7 @@ fn finalize_reduce_stats(
     trace_context: Option<(usize, &'static str)>,
 ) {
     stats.stop_reason = reason;
+    stats.final_bins = (0..cur.num_clauses()).filter(|&i| cur.clause(i).len() == 2).count();
     stats.final_vars = cur.active_vars();
     stats.final_clauses = cur.num_clauses() + cur.unit_lits.len();
     stats.final_lits = cur.input_lits();
@@ -1896,6 +1901,88 @@ fn is_pass_active(pid: PassId, ctx: &mut ReduceCtx<'_>) -> bool {
     }
 }
 
+// The last T0 flush and normal rounds must have identical accounting semantics.
+fn run_metered_pass(
+    ctx: &mut ReduceCtx<'_>,
+    pid: PassId,
+    obs: Option<&Arc<Observatory>>,
+    node_path: &str,
+    node_depth: usize,
+    profile: &'static str,
+    base_cum_work: Work,
+) -> (RuleStep, Option<FormulaSnap>) {
+    let emit_pass = obs.is_some_and(|o| o.level() == ObsLevel::Passes);
+    let before_snap = if emit_pass || ctx.cfg.trace_context.is_some() {
+        Some(FormulaSnap::of(&ctx.cur))
+    } else {
+        None
+    };
+    let pre_clauses = ctx.cur.num_clauses() as u64;
+    let pre_lits = ctx.cur.input_lits() as u64;
+    let fl_work_before = ctx.scratch.fl_probe.work;
+    let work_before = ctx.stats.work;
+    let ded_before = (ctx.stats.units_removed
+        + ctx.stats.equivs_substituted
+        + ctx.stats.t0_oneway_units
+        + ctx.stats.t3_fl_units
+        + ctx.stats.t3_fl_equivs
+        + ctx.stats.t3_probe_units
+        + ctx.stats.t3_probe_equivs) as u64;
+
+    let step_res = (pid.entry().run)(ctx);
+
+    // Fold exact fine-grained work from FL probing and XOR RREF, plus batched
+    // clause-scan work for formula-scanning passes without double-counting.
+    let fl_delta = ctx.scratch.fl_probe.work.delta(&fl_work_before);
+    ctx.stats.work += fl_delta;
+    if fl_delta.is_zero() {
+        let post_lits = ctx.cur.input_lits() as u64;
+        ctx.stats.work.clause_visits += pre_clauses;
+        ctx.stats.work.literal_reads += pre_lits;
+        if post_lits != pre_lits || matches!(step_res, RuleStep::Progress(_)) {
+            ctx.stats.work.literal_writes += post_lits;
+        }
+    }
+
+    if emit_pass {
+        let obs_ref = obs.unwrap();
+        let work_delta = ctx.stats.work.delta(&work_before);
+        let mut cum_work = base_cum_work;
+        cum_work += ctx.stats.work;
+        let after_snap = FormulaSnap::of(&ctx.cur);
+        let ded_after = (ctx.stats.units_removed
+            + ctx.stats.equivs_substituted
+            + ctx.stats.t0_oneway_units
+            + ctx.stats.t3_fl_units
+            + ctx.stats.t3_fl_equivs
+            + ctx.stats.t3_probe_units
+            + ctx.stats.t3_probe_equivs) as u64;
+        let (out_str, dmask) = match &step_res {
+            RuleStep::NoChange => ("no_change", 0u8),
+            RuleStep::Progress(d) => ("progress", *d),
+            RuleStep::Sat(_) => ("sat", 0u8),
+            RuleStep::Unsat => ("unsat", 0u8),
+        };
+        obs_ref.emit_pass_end(
+            node_path,
+            node_depth,
+            profile,
+            ctx.stats.rounds,
+            pid.name(),
+            dmask,
+            out_str,
+            &work_delta,
+            &cum_work,
+            before_snap.unwrap(),
+            after_snap,
+            ded_after.saturating_sub(ded_before),
+        );
+    } else if let Some(o) = obs {
+        o.emit_work(node_path, pid.name(), &ctx.stats.work.delta(&work_before));
+    }
+    (step_res, before_snap)
+}
+
 pub fn reduce_with_config_scratch(
     original: &Formula,
     bb: &Arc<GlobalBlackboard>,
@@ -1944,7 +2031,10 @@ pub fn reduce_with_config_scratch_obs(
     scratch.eliminated_var[..=original.num_vars].fill(false);
     scratch.fl_probe.clear_cache();
 
-    stats.work.bytes_copied += original.approx_heap_bytes() as u64;
+    stats.work.bytes_copied += original.payload_bytes();
+    if let Some(o) = obs {
+        o.emit_work(node_path, "clone", &stats.work);
+    }
     let mut ctx = ReduceCtx {
         cur: original.clone(),
         orig_vars: original.num_vars,
@@ -1974,76 +2064,9 @@ pub fn reduce_with_config_scratch_obs(
                 if !is_pass_active(pid, &mut ctx) {
                     continue;
                 }
-                let emit_pass = obs.is_some_and(|o| o.level() == ObsLevel::Passes);
-                let before_snap = if emit_pass || cfg.trace_context.is_some() {
-                    Some(FormulaSnap::of(&ctx.cur))
-                } else {
-                    None
-                };
-                let pre_clauses = ctx.cur.num_clauses() as u64;
-                let pre_lits = ctx.cur.input_lits() as u64;
-                let fl_work_before = ctx.scratch.fl_probe.work;
-                let xor_wops_before = ctx.xor.as_ref().map_or(0, |x| x.rref_word_ops);
-                let work_before = ctx.stats.work;
-                let ded_before = (ctx.stats.units_removed
-                    + ctx.stats.equivs_substituted
-                    + ctx.stats.t0_oneway_units
-                    + ctx.stats.t3_fl_units
-                    + ctx.stats.t3_fl_equivs
-                    + ctx.stats.t3_probe_units
-                    + ctx.stats.t3_probe_equivs) as u64;
-
-                let step_res = (entry.run)(&mut ctx);
-
-                // Fold exact fine-grained work from FL probing and XOR RREF, plus batched
-                // clause-scan work for formula-scanning passes without double-counting.
-                let fl_delta = ctx.scratch.fl_probe.work.delta(&fl_work_before);
-                ctx.stats.work += fl_delta;
-                let xor_wops_after = ctx.xor.as_ref().map_or(0, |x| x.rref_word_ops);
-                ctx.stats.work.word_ops += xor_wops_after.saturating_sub(xor_wops_before);
-                if fl_delta.is_zero() {
-                    let post_lits = ctx.cur.input_lits() as u64;
-                    ctx.stats.work.clause_visits += pre_clauses;
-                    ctx.stats.work.literal_reads += pre_lits;
-                    if post_lits != pre_lits || matches!(step_res, RuleStep::Progress(_)) {
-                        ctx.stats.work.literal_writes += post_lits;
-                    }
-                }
-
-                if emit_pass {
-                    let obs_ref = obs.unwrap();
-                    let work_delta = ctx.stats.work.delta(&work_before);
-                    let mut cum_work = base_cum_work;
-                    cum_work += ctx.stats.work;
-                    let after_snap = FormulaSnap::of(&ctx.cur);
-                    let ded_after = (ctx.stats.units_removed
-                        + ctx.stats.equivs_substituted
-                        + ctx.stats.t0_oneway_units
-                        + ctx.stats.t3_fl_units
-                        + ctx.stats.t3_fl_equivs
-                        + ctx.stats.t3_probe_units
-                        + ctx.stats.t3_probe_equivs) as u64;
-                    let (out_str, dmask) = match &step_res {
-                        RuleStep::NoChange => ("no_change", 0u8),
-                        RuleStep::Progress(d) => ("progress", *d),
-                        RuleStep::Sat(_) => ("sat", 0u8),
-                        RuleStep::Unsat => ("unsat", 0u8),
-                    };
-                    obs_ref.emit_pass_end(
-                        node_path,
-                        node_depth,
-                        profile,
-                        ctx.stats.rounds,
-                        pid.name(),
-                        dmask,
-                        out_str,
-                        &work_delta,
-                        &cum_work,
-                        before_snap.unwrap(),
-                        after_snap,
-                        ded_after.saturating_sub(ded_before),
-                    );
-                }
+                let (step_res, before_snap) = run_metered_pass(
+                    &mut ctx, pid, obs, node_path, node_depth, profile, base_cum_work,
+                );
 
                 match step_res {
                     RuleStep::NoChange => {}
@@ -2109,7 +2132,10 @@ pub fn reduce_with_config_scratch_obs(
     // Flush any final-round blackboard publications onto `ctx.cur` and `ctx.undo`
     // only if `'fixpoint` exited via `max_rounds` with pending Tier 0 work.
     if (pending[0] & PassId::T0.entry().triggers) != 0 {
-        match pass_tier0_up_scc(&mut ctx) {
+        let (step, _) = run_metered_pass(
+            &mut ctx, PassId::T0, obs, node_path, node_depth, profile, base_cum_work,
+        );
+        match step {
             RuleStep::Unsat => {
                 finalize_reduce_stats(
                     &mut ctx.stats,
@@ -2655,7 +2681,10 @@ fn run_tier0_to_fixpoint(
             scratch.trail.lits.clear();
         }
         let mut bin = BinaryGraph::from_formula(cur);
-        match bin.run_scc_exit(&mut scratch.trail, &cur.lit_slab, &cur.clause_offs, bb) {
+        let result = bin.run_scc_exit(&mut scratch.trail, &cur.lit_slab, &cur.clause_offs, bb);
+        stats.work.scc_vertices += bin.scc_vertices;
+        stats.work.scc_edges += bin.scc_edges;
+        match result {
             PropResult::Conflict => {
                 bb.mark_unsat();
                 stats.solved_by = Some("t0_2sat_unsat");

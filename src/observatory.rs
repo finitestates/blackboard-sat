@@ -6,7 +6,7 @@
 //! - `node_path`: deterministic structural RFS tree path (`"0"`, `"0.b1"`, `"0.b1.c0"`, ...)
 //!   so single-threaded and multi-threaded traces align node-for-node.
 //! - `formula_hash`: canonical SHA-256 prefix of the node's `Formula` state.
-//! - `work` / `work_delta`: orthogonal machine-independent `Work` vector (`work-v1`).
+//! - `work` / `work_delta`: orthogonal machine-independent `Work` vector (`work-v2`).
 //!
 //! Non-deterministic hardware/wall-clock metrics (`wall_ms`, `peak_live_bytes`,
 //! `peak_os_threads`) are isolated inside `host_telemetry` on `run_footer` only.
@@ -14,14 +14,13 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::lit::{lit_from_dimacs, lit_to_dimacs, Formula, Lit};
 use crate::work::{Work, ACCOUNTING_VERSION};
 
 pub const SCHEMA_VERSION: &str = "obs-v1";
-pub const SOLVER_VERSION: &str = "v36";
+pub const SOLVER_VERSION: &str = "v36.1";
 
 /// Granularity of JSONL observatory output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,8 +255,27 @@ pub(crate) fn json_escape(s: &str) -> String {
 /// Thread-safe JSONL event journal emitter.
 pub struct Observatory {
     level: ObsLevel,
-    step: AtomicU64,
-    writer: Mutex<Box<dyn Write + Send>>,
+    journal: Mutex<Journal>,
+}
+
+// The sequence number, run clock and append share a single linearization point.
+struct Journal {
+    step: u64,
+    work: Work,
+    writer: Box<dyn Write + Send>,
+}
+
+impl Journal {
+    fn advance(&mut self, delta: Work) -> u64 {
+        self.work += delta;
+        let step = self.step;
+        self.step += 1;
+        step
+    }
+
+    fn write_line(&mut self, line: &str) {
+        let _ = writeln!(self.writer, "{line}");
+    }
 }
 
 impl Observatory {
@@ -270,8 +288,7 @@ impl Observatory {
     pub fn from_writer(writer: Box<dyn Write + Send>, level: ObsLevel) -> Self {
         Self {
             level,
-            step: AtomicU64::new(0),
-            writer: Mutex::new(writer),
+            journal: Mutex::new(Journal { step: 0, work: Work::default(), writer }),
         }
     }
 
@@ -280,22 +297,29 @@ impl Observatory {
         self.level
     }
 
-    #[inline]
-    fn next_step(&self) -> u64 {
-        self.step.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn write_line(&self, line: &str) {
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(line.as_bytes());
-            let _ = w.write_all(b"\n");
-        }
-    }
-
     pub fn flush(&self) {
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.flush();
-        }
+        let _ = self.journal.lock().unwrap().writer.flush();
+    }
+
+    pub(crate) fn emit_work(&self, path: &str, op: &str, delta: &Work) {
+        if delta.is_zero() { return; }
+        let mut journal = self.journal.lock().unwrap();
+        let step = journal.advance(*delta);
+        let line = format!(
+            "{{\"type\":\"work\",\"step\":{step},\"node_path\":\"{}\",\"op\":\"{}\",\"work_delta\":{},\"cum_work\":{}}}",
+            json_escape(path), json_escape(op), delta.to_json_object(), journal.work.to_json_object(),
+        );
+        journal.write_line(&line);
+    }
+
+    pub(crate) fn emit_rod(&self, mode: &str, parallel: bool, hit: bool, visits: usize, fl: usize, delta: Work) {
+        let mut journal = self.journal.lock().unwrap();
+        let step = journal.advance(delta);
+        let line = format!(
+            "{{\"type\":\"sat_rod\",\"step\":{step},\"mode\":\"{}\",\"parallel\":{parallel},\"hit\":{hit},\"dfs_visits\":{visits},\"fl_attempts\":{fl},\"work_delta\":{},\"cum_work\":{}}}",
+            json_escape(mode), delta.to_json_object(), journal.work.to_json_object(),
+        );
+        journal.write_line(&line);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -310,7 +334,8 @@ impl Observatory {
         threads: usize,
         fl_reach: Option<f64>,
     ) {
-        let step = self.next_step();
+        let mut journal = self.journal.lock().unwrap();
+        let step = journal.advance(Work::default());
         let seed_json = match seed {
             Some(s) => s.to_string(),
             None => "null".to_string(),
@@ -339,7 +364,7 @@ impl Observatory {
             threads,
             fl_reach_json,
         );
-        self.write_line(&line);
+        journal.write_line(&line);
     }
 
     pub fn emit_node_enter(
@@ -351,7 +376,8 @@ impl Observatory {
         snap: FormulaSnap,
         profile: &str,
     ) {
-        let step = self.next_step();
+        let mut journal = self.journal.lock().unwrap();
+        let step = journal.advance(Work::default());
         let line = format!(
             "{{\"type\":\"node_enter\",\"step\":{},\"node_path\":\"{}\",\"depth\":{},\"weight\":{:.12},\"formula_hash\":\"{}\",\"profile\":\"{}\",\"state\":{}}}",
             step,
@@ -362,7 +388,7 @@ impl Observatory {
             json_escape(profile),
             snap.to_json_object(),
         );
-        self.write_line(&line);
+        journal.write_line(&line);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -376,7 +402,7 @@ impl Observatory {
         delta_mask: u8,
         outcome: &str,
         work_delta: &Work,
-        cum_work: &Work,
+        _worker_work: &Work,
         before: FormulaSnap,
         after: FormulaSnap,
         perm_deductions: u64,
@@ -384,7 +410,8 @@ impl Observatory {
         if self.level != ObsLevel::Passes {
             return;
         }
-        let step = self.next_step();
+        let mut journal = self.journal.lock().unwrap();
+        let step = journal.advance(*work_delta);
         let line = format!(
             "{{\"type\":\"pass_end\",\"step\":{},\"node_path\":\"{}\",\"depth\":{},\"profile\":\"{}\",\"round\":{},\"pass\":\"{}\",\"delta_mask\":{},\"outcome\":\"{}\",\"perm_deductions\":{},\"work_delta\":{},\"cum_work\":{},\"before\":{},\"after\":{}}}",
             step,
@@ -397,11 +424,11 @@ impl Observatory {
             json_escape(outcome),
             perm_deductions,
             work_delta.to_json_object(),
-            cum_work.to_json_object(),
+            journal.work.to_json_object(),
             before.to_json_object(),
             after.to_json_object(),
         );
-        self.write_line(&line);
+        journal.write_line(&line);
     }
 
     pub fn emit_factor_split(
@@ -410,7 +437,8 @@ impl Observatory {
         depth: usize,
         comp_sizes: &[(usize, usize)],
     ) {
-        let step = self.next_step();
+        let mut journal = self.journal.lock().unwrap();
+        let step = journal.advance(Work::default());
         let mut arr = String::from("[");
         for (i, &(v, c)) in comp_sizes.iter().enumerate() {
             if i > 0 {
@@ -426,7 +454,7 @@ impl Observatory {
             depth,
             arr,
         );
-        self.write_line(&line);
+        journal.write_line(&line);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -442,7 +470,8 @@ impl Observatory {
         pruned_mass: f64,
         split_work: &Work,
     ) {
-        let step = self.next_step();
+        let mut journal = self.journal.lock().unwrap();
+        let step = journal.advance(*split_work);
         let mut cubes_json = String::from("[");
         for (i, cube) in cubes_dimacs.iter().enumerate() {
             if i > 0 {
@@ -459,7 +488,7 @@ impl Observatory {
         }
         cubes_json.push(']');
         let line = format!(
-            "{{\"type\":\"branch_split\",\"step\":{},\"node_path\":\"{}\",\"depth\":{},\"rule\":\"{}\",\"is_cut\":{},\"clause_len\":{},\"num_branches\":{},\"pruned_mass\":{:.12},\"cubes\":{},\"split_work\":{}}}",
+            "{{\"type\":\"branch_split\",\"step\":{},\"node_path\":\"{}\",\"depth\":{},\"rule\":\"{}\",\"is_cut\":{},\"clause_len\":{},\"num_branches\":{},\"pruned_mass\":{:.12},\"cubes\":{},\"split_work\":{},\"work_delta\":{},\"cum_work\":{}}}",
             step,
             json_escape(node_path),
             depth,
@@ -470,8 +499,10 @@ impl Observatory {
             pruned_mass,
             cubes_json,
             split_work.to_json_object(),
+            split_work.to_json_object(),
+            journal.work.to_json_object(),
         );
-        self.write_line(&line);
+        journal.write_line(&line);
     }
 
     pub fn emit_leaf_solve(
@@ -482,17 +513,19 @@ impl Observatory {
         outcome: &str,
         work_delta: &Work,
     ) {
-        let step = self.next_step();
+        let mut journal = self.journal.lock().unwrap();
+        let step = journal.advance(*work_delta);
         let line = format!(
-            "{{\"type\":\"leaf_solve\",\"step\":{},\"node_path\":\"{}\",\"depth\":{},\"vars\":{},\"outcome\":\"{}\",\"work_delta\":{}}}",
+            "{{\"type\":\"leaf_solve\",\"step\":{},\"node_path\":\"{}\",\"depth\":{},\"vars\":{},\"outcome\":\"{}\",\"work_delta\":{},\"cum_work\":{}}}",
             step,
             json_escape(node_path),
             depth,
             vars,
             json_escape(outcome),
             work_delta.to_json_object(),
+            journal.work.to_json_object(),
         );
-        self.write_line(&line);
+        journal.write_line(&line);
     }
 
     pub fn emit_node_exit(
@@ -501,10 +534,11 @@ impl Observatory {
         depth: usize,
         outcome: &str,
         stop_reason: &str,
-        cum_work: &Work,
+        _worker_work: &Work,
         final_snap: FormulaSnap,
     ) {
-        let step = self.next_step();
+        let mut journal = self.journal.lock().unwrap();
+        let step = journal.advance(Work::default());
         let line = format!(
             "{{\"type\":\"node_exit\",\"step\":{},\"node_path\":\"{}\",\"depth\":{},\"outcome\":\"{}\",\"stop_reason\":\"{}\",\"cum_work\":{},\"state\":{}}}",
             step,
@@ -512,10 +546,10 @@ impl Observatory {
             depth,
             json_escape(outcome),
             json_escape(stop_reason),
-            cum_work.to_json_object(),
+            journal.work.to_json_object(),
             final_snap.to_json_object(),
         );
-        self.write_line(&line);
+        journal.write_line(&line);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -530,7 +564,8 @@ impl Observatory {
         peak_live_bytes: usize,
         peak_os_threads: usize,
     ) {
-        let step = self.next_step();
+        let mut journal = self.journal.lock().unwrap();
+        let step = journal.advance(Work::default());
         let line = format!(
             "{{\"type\":\"run_footer\",\"step\":{},\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"space_closed\":{:.6},\"total_work\":{},\"host_telemetry\":{{\"wall_ms\":{:.3},\"peak_live_bytes\":{},\"peak_os_threads\":{}}}}}",
             step,
@@ -543,7 +578,8 @@ impl Observatory {
             peak_live_bytes,
             peak_os_threads.max(1),
         );
-        self.write_line(&line);
+        journal.write_line(&line);
+        drop(journal);
         self.flush();
     }
 }

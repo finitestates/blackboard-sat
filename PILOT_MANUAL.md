@@ -1,6 +1,14 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v35)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v36.1)
 
-Because `blackboard_sat` is stateless, the **entire solver state** at any node $y$ is just the compacted CNF `Formula`. Interactive Pilot (`--pilot`) drops you (or an AI/script over stdin) directly into that formula so you can inspect the wavefront, test alternative moves, invent manual operators not yet in the solver, and score every counterfactual in exact machine-independent **`CacheTicks`**.
+Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
+
+### Reading a v36.1 score
+
+- `cache_ticks` measures modeled work. Pilot sums the raw counters before rounding. `move_ticks` includes the opening decision or rewrite, and `downstream_ticks` is the remainder. Compare scores within the same accounting version.
+- Every score (`autopilot`, `eval-*`, `sweep`, `sweep-ops`) reports its effective reduction `profile` (and `child_profile` for branching moves), so root (`full`) vs. in-tree (`tree`/`low`) differences are always explicit.
+- A preview can show only a prefix. Evaluation uses the full plan and normally stops on the first model. Use `eval-all on` to measure every branch. A missing plan is an error. An unsuccessful search of a manual partition with unproven coverage reports `PARTIAL`.
+- `complete` describes whether the requested evaluation finished. If an all-branch evaluation finds a model and then hits the budget, it reports `verdict=CUTOFF`, `complete=false`, and `logical_verdict=SAT`. Use `cutoff 0` for a zero budget and `cutoff off` to remove it.
+- Sweeps separate `ranked`, `incomplete` and exhaustive SAT `all_branch_scores`. A null ratio means the score has no comparable baseline. Use `--strict-replay` when a replay needs a recorded hash at every hop.
 
 ---
 
@@ -8,7 +16,7 @@ Because `blackboard_sat` is stateless, the **entire solver state** at any node $
 
 ### From the root of a CNF
 ```bash
-./target/release/blackboard_sat --pilot problem.cnf --leaf-limit 14
+./target/release/blackboard_sat --pilot problem.cnf --leaf-limit 14 [--split <rule>] [--ladder <spec>]
 ```
 
 ### Teleporting to any mid-search node from an Observatory trace
@@ -44,7 +52,7 @@ Every step prints a 1-line status bar:
 | `status` (`s`) | Reprint the current wavefront dashboard. |
 | `cands [K]` | Show what `sp-cube4`, `sp-tau4`, `up-big`, and `big-ms` propose right now, plus the top-$K$ degree variables (default 8) with 1-step `T0` previews for both `+v` and `-v`. |
 | `inspect <var>` | List binary neighbors and long-clause counts for `+<var>` and `-<var>`. |
-| `probe <l1> [l2 ...]` | Dry-run assuming literals `l1, l2, ...` followed by `T0` (UP + 2-SAT SCC + ELS) **without** changing state; prints `Δn`, `Δm2`, `Δa2`, new `fss_deficit`, and `fl=OPEN/CLOSED`. |
+| `probe <l1> [l2 ...]` | Dry-run assuming literals `l1, l2, ...` followed by `T0` (UP + 2-SAT SCC + ELS) **without** changing state; prints `UNDECIDED`/`SAT`/`UNSAT`, `Δn`, `Δm2`, `Δa2`, new `fss_deficit`, and `fl=OPEN/CLOSED`. |
 
 ### Step Forward / Rewind
 | Command | What it does |
@@ -56,14 +64,18 @@ Every step prints a 1-line status bar:
 | `xorsplit <v1> <v2> <v3>` | Commit a 3-variable XOR parity cut `(v1 ^ v2 ^ v3 == 0) \| (v1 ^ v2 ^ v3 == 1)`. |
 | `clausesplit <l1> [l2 ...]` | Commit a semantic clause cut `(F /\ (l1 v ... v lk)) \| F[~l1, ..., ~lk]`. |
 | `next` | Pop and enter the next saved sibling branch on the current frame. |
+| `ascend` | Walk up the stack to the nearest ancestor frame with remaining siblings and enter its next sibling (preserving `undo`). |
+| `path` | Show the full ancestry stack from step 0 to the current frame (`depth`, `label`, `hash`, `n/m/m2`, `fl_gate`, `siblings`). |
+| `siblings` | Show explored and remaining sibling branches (with assumption labels) on the current frame. |
+| `diff [bookmark]` | Structural diff against `<bookmark>` (or the previous step when omitted): metric deltas, eliminated/new vars, added/removed binaries, new 2-clause equivalences, shortened clauses, BIG triangles/diamonds, and new XOR3 blocks. |
 | `undo` (`u`) | Pop back to the previous formula state. |
 | `save <path.cnf>` | Export the current formula to a DIMACS file. |
 
-### Counterfactual Scoring (read-only, exact `CacheTicks`)
+### Counterfactual Scoring (read-only, modeled `CacheTicks`)
 | Command | What it does |
 | :--- | :--- |
-| `autopilot` (`auto`) | Solve the current formula to completion with the default v35 solver and report `Nodes`, `Splits`, `CacheTicks`, and wall time. |
-| `eval-split <rule>` | Solve **every** branch of `<rule>` with autopilot and print total + per-branch `CacheTicks`. |
+| `autopilot` (`auto`) | Solve the current formula to completion with the configured solver and report `Nodes`, `Splits`, `CacheTicks`, and wall time. |
+| `eval-split <rule>` | Evaluate `<rule>` until SAT, exhaustion or cutoff. Use `eval-all on` to keep going after SAT. |
 | `eval-var <v>` | Counterfactual 2-way split `[+v] \| [-v]`. |
 | `eval-eq <v1> <v2>` | Counterfactual 2-variable equivalence/parity cut `(v1 == v2) \| (v1 != v2)`. |
 | `eval-xor3 <v1> <v2> <v3>` | Counterfactual 3-variable XOR parity cut `(v1 ^ v2 ^ v3 == 0) \| (v1 ^ v2 ^ v3 == 1)`. |
@@ -171,7 +183,9 @@ Compare `CacheTicks` across `sweep`, `eval-split`, `eval-var`, `eval-branch`, `e
 | :--- | :--- |
 | `pairs [K]` | List top-$K$ 3..6-clause co-occurring pairs (inverse-length weighted) (with dominant literal pair for `clausesplit`/`def-or`) and top-$K$ non-adjacent binary-bridge pairs ranked by shared binary neighbors (Zykov `eqsplit` targets). |
 | `motifs [K]` (`xors`) | Find 2/4 and 3/4 partial XOR3 triples (printing exact missing clauses for `clausesplit`/`xorsplit`) plus BIG triangle/diamond counts. |
-| `wave [K]` | Probe top candidate variables via `T0` and rank single literals by largest $\Delta\text{fss\_deficit}$ drop toward `fl=OPEN`. |
+| `wave [--balanced] [K]` | Probe top candidate variables via `T0` and rank single literals (or balanced variables with `--balanced`) by $\Delta\text{fss\_deficit}$ drop toward `fl=OPEN`. |
+| `wave-vars [K]` | Balanced cliff-crosser ranking: probes both `+v` and `-v` via `T0`, ranking variables by `(both_open, worst_deficit = max(def(+v), def(-v)))`. |
+| `preview-er [K]` | Cheap read-only ER dry-run on top-$K$ co-occurring pairs (`def-or`/`def-xor`), reporting `rewritten_clauses`, `dn`, `dm2`, `d_fss_deficit`, and `fl_gate` without solving. |
 | `inspect <var>` | Shows binary neighbors **and** actual long clauses touching `+<var>` and `-<var>` (full lists in `--json`). |
 
 ### Rewriting, Extended-Resolution (ER) & Manual BVE
@@ -188,7 +202,11 @@ Compare `CacheTicks` across `sweep`, `eval-split`, `eval-var`, `eval-branch`, `e
 | `eval-pass <name>` | Read-only counterfactual: apply `pass <name>` (bypassing FSS gate) + `autopilot`, reporting `pass_ticks + downstream_ticks`. |
 | `eval-def-or`, `eval-def-and`, `eval-def-xor`, `eval-resolve` | Read-only `CacheTicks` counterfactuals for each ER/rewriting operator above. |
 | `eval-all [on\|off]` | Toggle evaluating **all** branches on SAT formulas (disables short-circuit branch-order bias; also `--eval-all` CLI flag). |
+| `profile [auto\|full\|in-tree\|low]` | Show or override the reduction profile (`auto` uses `full` at root `depth=0` and exact `in-tree` `SubtreeFlags` at replayed mid-search nodes and child branches; also `--profile` CLI flag). |
+| `cutoff [off\|<ticks>\|<R>x]` | Set a cooperative `CacheTicks` cutoff (absolute ticks or multiplier of the current formula hash's `autopilot` baseline, falling back to the last baseline, e.g. `cutoff 1.5x`) to abort losing `eval-*`/`sweep` counterfactuals early with `verdict=CUTOFF` (also `--cutoff <ticks>` CLI flag). |
 | `sweep-ops [K]` | Broad operator discovery sweep ranking `autopilot`, built-in splitters, top-$K$ vars, co-occurring & binary-bridge `eqsplit`/`clausesplit`, partial-XOR3 `xorsplit`/`clausesplit`, and `def-or`/`def-xor` by `CacheTicks`. |
+| `explain [auto\|<rank>\|<op> ...]` | Pass-level attribution and decisive-pass breakdown (`fl:unsat`, `t0:unsat`, `leaf:unsat`, etc.) using an in-memory Observatory trace. Use `explain` / `explain auto` for the baseline, `explain <rank>` (1-based) to diff a ranked move from the last `sweep`/`sweep-ops` against `autopilot`, or `explain clause\|var\|split\|eq\|xor3\|def-or\|def-and\|def-xor\|resolve ...` directly. |
+| `apply <rank> [branch_idx]` | Commit ranked move `#<rank>` (1-based) from the last `sweep`/`sweep-ops` directly on the current formula state (entering `branch_idx`, default `0`, for branching moves). |
 
 ### Python / Agent Scripting Ergonomics (`--json`)
 - **Deterministic framing:** In `--json` mode, startup and **every** command (including errors and multi-line mutating commands) ends with `{"event":"ready","step":<depth>}`. A Python client simply reads lines until `ev["event"] == "ready"` with zero per-command special cases.

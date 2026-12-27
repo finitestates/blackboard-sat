@@ -132,6 +132,12 @@ pub struct RfsConfig {
     /// Optional finite-size-scaling (FSS) reach `R` gating `PassId::Fl` via
     /// `0.85 * n_active - m_2 <= R` (`None` disables the gate).
     pub fl_fss_reach: Option<f64>,
+    /// When `Some(flags)`, start solving in the mid-search in-tree profile (`depth = 1`) with
+    /// the given `SubtreeFlags` instead of running root-only passes (`ReduceConfig::full()`).
+    /// Used by `--replay --counterfactual` and `--pilot` at mid-search nodes.
+    pub start_in_tree: Option<SubtreeFlags>,
+    /// Optional cooperative `CacheTicks` cutoff budget (returns `SolveOutcome::Interrupted` once reached).
+    pub max_cache_ticks: Option<u64>,
 }
 
 impl Default for RfsConfig {
@@ -142,16 +148,28 @@ impl Default for RfsConfig {
             ladder: None,
             split_rule: SplitRule::default(),
             fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            start_in_tree: None,
+            max_cache_ticks: None,
         }
     }
 }
 
 /// Monotonic per-subtree flags tracking algebraic structure and low-structure expander mode.
-#[derive(Clone, Copy, Debug)]
-struct SubtreeFlags {
-    has_xor: bool,
-    has_amo: bool,
-    low_structure: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubtreeFlags {
+    pub has_xor: bool,
+    pub has_amo: bool,
+    pub low_structure: bool,
+}
+
+impl Default for SubtreeFlags {
+    fn default() -> Self {
+        Self {
+            has_xor: true,
+            has_amo: true,
+            low_structure: false,
+        }
+    }
 }
 
 /// Default memory budget for queued sibling formulas inside `ParOrPool` (32 MiB).
@@ -164,6 +182,8 @@ pub struct RfsStats {
     pub clause_splits: u64,
     pub cut_splits: u64,
     pub comp_splits: u64,
+    /// Child jobs handed to another worker. Also distinguishes local completion from proof.
+    pub delegated_jobs: u64,
     pub leaf_calls: u64,
     pub leaf_sat: u64,
     pub leaf_unsat: u64,
@@ -177,7 +197,7 @@ pub struct RfsStats {
     pub peak_queue_len: usize,
     /// Aggregated pass counters across all descendant (`depth > 0`) reductions.
     pub tree_reduce: ReduceStats,
-    /// Total machine-independent computational work vector (`work-v1`).
+    /// Total machine-independent computational work vector (`work-v2`).
     pub work: Work,
 }
 
@@ -190,6 +210,7 @@ impl RfsStats {
         self.clause_splits += other.clause_splits;
         self.cut_splits += other.cut_splits;
         self.comp_splits += other.comp_splits;
+        self.delegated_jobs += other.delegated_jobs;
         self.leaf_calls += other.leaf_calls;
         self.leaf_sat += other.leaf_sat;
         self.leaf_unsat += other.leaf_unsat;
@@ -332,9 +353,9 @@ impl SplitScratch {
     }
 
     #[inline]
-    fn next_ep(&mut self, num_lits: usize) -> u32 {
+    fn next_ep(&mut self, _num_lits: usize) -> u32 {
         if self.vis_ep == u32::MAX {
-            self.vis[..num_lits].fill(0);
+            self.vis.fill(0);
             self.vis_ep = 0;
         }
         self.vis_ep += 1;
@@ -347,7 +368,7 @@ impl SplitScratch {
             self.cid_mark.resize(m, 0);
         }
         if self.cid_ep == u32::MAX {
-            self.cid_mark[..m].fill(0);
+            self.cid_mark.fill(0);
             self.cid_ep = 0;
         }
         self.cid_ep += 1;
@@ -360,7 +381,7 @@ impl SplitScratch {
             self.cid_mark2.resize(m, 0);
         }
         if self.cid_ep2 == u32::MAX {
-            self.cid_mark2[..m].fill(0);
+            self.cid_mark2.fill(0);
             self.cid_ep2 = 0;
         }
         self.cid_ep2 += 1;
@@ -1082,6 +1103,39 @@ fn compact_active_vars(formula: &Formula, scratch: &mut GraphScratch) -> Option<
 }
 
 /// Pure O(L) formula restriction `F[lits = true]` reusing `scratch.vals` and `scratch.tmp_clause`.
+/// One input scan plus the logical payload of the materialized child.
+/// An immediate conflict still incurs the input scan.
+pub(crate) fn transform_work(parent: &Formula, child: Option<&Formula>) -> Work {
+    Work {
+        clause_visits: (parent.num_clauses() + parent.unit_lits.len()) as u64,
+        literal_reads: parent.input_lits() as u64,
+        literal_writes: child.map_or(0, |f| f.input_lits() as u64),
+        bytes_copied: child.map_or(0, Formula::payload_bytes),
+        ..Work::default()
+    }
+}
+
+fn charge_remap(f: &Formula, work: &mut Work, obs: Option<&Arc<Observatory>>, path: &str) {
+    let delta = Work {
+        bytes_copied: f.payload_bytes(),
+        literal_writes: f.input_lits() as u64,
+        ..Work::default()
+    };
+    *work += delta;
+    if let Some(o) = obs { o.emit_work(path, "remap", &delta); }
+}
+
+fn restrict_metered(
+    formula: &Formula, cube: &[Lit], graph: &mut GraphScratch, work: &mut Work,
+    obs: Option<&Arc<Observatory>>, path: &str,
+) -> Option<Formula> {
+    let child = restrict_lits(formula, cube, graph);
+    let delta = transform_work(formula, child.as_ref());
+    *work += delta;
+    if let Some(o) = obs { o.emit_work(path, "restrict", &delta); }
+    child
+}
+
 fn restrict_lits(formula: &Formula, lits: &[Lit], scratch: &mut GraphScratch) -> Option<Formula> {
     if formula.unsat_on_load {
         return None;
@@ -1227,6 +1281,7 @@ impl SplitPlan {
 }
 
 /// Lazy O(k)-space cursor over a `SplitPlan`'s disjoint branch cubes.
+#[derive(Clone)]
 enum SplitBranchCursor {
     Explicit {
         iter: std::vec::IntoIter<(Vec<Lit>, f64)>,
@@ -3613,7 +3668,7 @@ fn estimate_leaf_work(f: &Formula) -> Work {
 }
 
 #[inline]
-fn estimate_split_work(f: &Formula, rule: SplitRule) -> Work {
+pub(crate) fn estimate_split_work(f: &Formula, rule: SplitRule) -> Work {
     let m = f.num_clauses() as u64;
     let l = f.input_lits() as u64;
     let bins = (0..f.num_clauses())
@@ -3683,19 +3738,27 @@ pub fn solve_rfs_obs(
     cfg: RfsConfig,
     obs: Option<&Arc<Observatory>>,
 ) -> (SolveOutcome, RfsStats, ReduceStats) {
+    solve_serial_at_depth(formula, cfg, obs, usize::from(cfg.start_in_tree.is_some()))
+}
+
+fn solve_serial_at_depth(
+    formula: &Formula, cfg: RfsConfig, obs: Option<&Arc<Observatory>>, depth: usize,
+) -> (SolveOutcome, RfsStats, ReduceStats) {
     let mut stats = RfsStats {
         peak_os_threads: 1,
         ..RfsStats::default()
     };
     let mut scratch = NodeScratch::new(formula.num_vars);
-    let root_flags = SubtreeFlags {
-        has_xor: true,
-        has_amo: true,
-        low_structure: false,
+    let (start_depth, root_flags) = match cfg.start_in_tree {
+        Some(flags) => {
+            stats.low_structure = flags.low_structure;
+            (depth.max(1), flags)
+        }
+        None => (0usize, SubtreeFlags::default()),
     };
     let (outcome, root_rstats) = solve_rfs_node(
         formula,
-        0,
+        start_depth,
         1.0,
         root_flags,
         cfg,
@@ -3740,6 +3803,9 @@ fn solve_rfs_node(
     obs: Option<&Arc<Observatory>>,
     node_path: &str,
 ) -> (SolveOutcome, Option<ReduceStats>) {
+    if cfg.max_cache_ticks.is_some_and(|lim| stats.work.cache_ticks() >= lim) {
+        return (SolveOutcome::Interrupted, None);
+    }
     stats.nodes += 1;
     if depth > stats.max_depth {
         stats.max_depth = depth;
@@ -3755,8 +3821,7 @@ fn solve_rfs_node(
     let (work_owned, remap): (Option<Formula>, Option<Vec<usize>>) =
         match compact_active_vars(input, &mut scratch.graph) {
             Some((c, map)) => {
-                stats.work.bytes_copied += c.approx_heap_bytes() as u64;
-                stats.work.literal_writes += c.input_lits() as u64;
+                charge_remap(&c, &mut stats.work, obs, node_path);
                 (Some(c), Some(map))
             }
             None => (None, None),
@@ -3842,7 +3907,7 @@ fn solve_rfs_node(
                         vars: rs.final_vars,
                         clauses: rs.final_clauses,
                         lits: rs.final_lits,
-                        bins: 0,
+                        bins: rs.final_bins,
                     },
                 );
             }
@@ -3871,7 +3936,7 @@ fn solve_rfs_node(
                         vars: rs.final_vars,
                         clauses: rs.final_clauses,
                         lits: rs.final_lits,
-                        bins: 0,
+                        bins: rs.final_bins,
                     },
                 );
             }
@@ -3889,6 +3954,12 @@ fn solve_rfs_node(
             stats.work += rs.work;
             if depth > 0 {
                 stats.tree_reduce.merge_counts(&rs);
+            }
+            if cfg.max_cache_ticks.is_some_and(|lim| stats.work.cache_ticks() >= lim) {
+                if let Some(o) = obs {
+                    o.emit_node_exit(node_path, depth, "interrupted", "tick_cutoff", &stats.work, FormulaSnap::of(&rf));
+                }
+                return (SolveOutcome::Interrupted, if depth == 0 { Some(rs) } else { None });
             }
             (rf, u, rs)
         }
@@ -3981,7 +4052,18 @@ fn solve_rfs_node(
             let mut combined = vec![0u8; work_num_vars + 1];
             let mut prod_open = 1.0_f64;
             for (ci, (sub_f, local_to_global)) in components.into_iter().enumerate() {
+                if cfg.max_cache_ticks.is_some_and(|lim| stats.work.cache_ticks() >= lim) {
+                    stats.space_closed += weight * (1.0 - prod_open);
+                    if let Some(o) = obs {
+                        o.emit_node_exit(node_path, depth, "interrupted", "tick_cutoff", &stats.work, cur_snap.unwrap());
+                    }
+                    return (SolveOutcome::Interrupted, root_rs);
+                }
                 let mut comp_stats = RfsStats::default();
+                let mut comp_cfg = cfg;
+                if let Some(lim) = cfg.max_cache_ticks {
+                    comp_cfg.max_cache_ticks = Some(lim.saturating_sub(stats.work.cache_ticks()));
+                }
                 let child_path = if obs.is_some() {
                     format!("{node_path}.c{ci}")
                 } else {
@@ -3992,7 +4074,7 @@ fn solve_rfs_node(
                     depth,
                     1.0,
                     next_flags,
-                    cfg,
+                    comp_cfg,
                     scratch,
                     &mut comp_stats,
                     obs,
@@ -4022,6 +4104,7 @@ fn solve_rfs_node(
                     }
                 }
             }
+            stats.space_closed += weight * (1.0 - prod_open);
             if let Some(o) = obs {
                 o.emit_node_exit(node_path, depth, "sat", "factor_sat", &stats.work, cur_snap.unwrap());
             }
@@ -4110,16 +4193,12 @@ fn solve_rfs_node(
                 let child_weight = weight * frac;
                 let sub_opt = {
                     let c_ref = cur_opt.as_ref().unwrap();
-                    stats.work.clause_visits += c_ref.num_clauses() as u64;
-                    stats.work.literal_reads += c_ref.input_lits() as u64;
-                    restrict_lits(c_ref, cube_ref, &mut scratch.graph)
+                    restrict_metered(c_ref, cube_ref, &mut scratch.graph, &mut stats.work, obs, node_path)
                 };
                 if is_last {
                     cur_opt = None;
                 }
                 if let Some(sub_f) = sub_opt {
-                    stats.work.bytes_copied += sub_f.approx_heap_bytes() as u64;
-                    stats.work.literal_writes += sub_f.input_lits() as u64;
                     let child_path = if obs.is_some() {
                         format!("{node_path}.b{bi}")
                     } else {
@@ -4136,15 +4215,24 @@ fn solve_rfs_node(
                         obs,
                         &child_path,
                     );
-                    if let SolveOutcome::Sat(mut m) = out {
-                        for &l in cube_ref {
-                            m[lit_var(l)] = if lit_is_neg(l) { 0 } else { 1 };
+                    match out {
+                        SolveOutcome::Sat(mut m) => {
+                            for &l in cube_ref {
+                                m[lit_var(l)] = if lit_is_neg(l) { 0 } else { 1 };
+                            }
+                            if let Some(o) = obs {
+                                o.emit_node_exit(node_path, depth, "sat", "branch_sat", &stats.work, cur_snap.unwrap());
+                            }
+                            let lifted = lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
+                            return (SolveOutcome::Sat(lifted), root_rs);
                         }
-                        if let Some(o) = obs {
-                            o.emit_node_exit(node_path, depth, "sat", "branch_sat", &stats.work, cur_snap.unwrap());
+                        SolveOutcome::Interrupted => {
+                            if let Some(o) = obs {
+                                o.emit_node_exit(node_path, depth, "interrupted", "tick_cutoff", &stats.work, cur_snap.unwrap());
+                            }
+                            return (SolveOutcome::Interrupted, root_rs);
                         }
-                        let lifted = lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
-                        return (SolveOutcome::Sat(lifted), root_rs);
+                        SolveOutcome::Unsat => {}
                     }
                 } else {
                     stats.space_closed += child_weight;
@@ -4157,16 +4245,12 @@ fn solve_rfs_node(
         let child_weight = weight * frac;
         let sub_opt = {
             let c_ref = cur_opt.as_ref().unwrap();
-            stats.work.clause_visits += c_ref.num_clauses() as u64;
-            stats.work.literal_reads += c_ref.input_lits() as u64;
-            restrict_lits(c_ref, &cube_owned, &mut scratch.graph)
+            restrict_metered(c_ref, &cube_owned, &mut scratch.graph, &mut stats.work, obs, node_path)
         };
         if is_last {
             cur_opt = None;
         }
         if let Some(sub_f) = sub_opt {
-            stats.work.bytes_copied += sub_f.approx_heap_bytes() as u64;
-            stats.work.literal_writes += sub_f.input_lits() as u64;
             let child_path = if obs.is_some() {
                 format!("{node_path}.b{bi}")
             } else {
@@ -4183,15 +4267,24 @@ fn solve_rfs_node(
                 obs,
                 &child_path,
             );
-            if let SolveOutcome::Sat(mut m) = out {
-                for &l in &cube_owned {
-                    m[lit_var(l)] = if lit_is_neg(l) { 0 } else { 1 };
+            match out {
+                SolveOutcome::Sat(mut m) => {
+                    for &l in &cube_owned {
+                        m[lit_var(l)] = if lit_is_neg(l) { 0 } else { 1 };
+                    }
+                    if let Some(o) = obs {
+                        o.emit_node_exit(node_path, depth, "sat", "branch_sat", &stats.work, cur_snap.unwrap());
+                    }
+                    let lifted = lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
+                    return (SolveOutcome::Sat(lifted), root_rs);
                 }
-                if let Some(o) = obs {
-                    o.emit_node_exit(node_path, depth, "sat", "branch_sat", &stats.work, cur_snap.unwrap());
+                SolveOutcome::Interrupted => {
+                    if let Some(o) = obs {
+                        o.emit_node_exit(node_path, depth, "interrupted", "tick_cutoff", &stats.work, cur_snap.unwrap());
+                    }
+                    return (SolveOutcome::Interrupted, root_rs);
                 }
-                let lifted = lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
-                return (SolveOutcome::Sat(lifted), root_rs);
+                SolveOutcome::Unsat => {}
             }
         } else {
             stats.space_closed += child_weight;
@@ -4518,12 +4611,20 @@ pub fn solve_rfs_parallel_obs(
     threads: usize,
     obs: Option<&Arc<Observatory>>,
 ) -> (SolveOutcome, RfsStats, ReduceStats) {
-    if threads <= 1 {
-        return solve_rfs_obs(formula, cfg, obs);
+    solve_rfs_parallel_obs_at_depth(formula, cfg, threads, obs, usize::from(cfg.start_in_tree.is_some()))
+}
+
+pub fn solve_rfs_parallel_obs_at_depth(
+    formula: &Formula, cfg: RfsConfig, threads: usize, obs: Option<&Arc<Observatory>>, depth: usize,
+) -> (SolveOutcome, RfsStats, ReduceStats) {
+    // A shared cooperative limit needs one ordered ledger. Use serial dispatch for bounded runs.
+    let depth = if cfg.start_in_tree.is_some() { depth.max(1) } else { 0 };
+    if threads <= 1 || cfg.max_cache_ticks.is_some() {
+        return solve_serial_at_depth(formula, cfg, obs, depth);
     }
     let budget = ThreadBudget::new(threads);
     let (out, mut stats, rstats) =
-        solve_rfs_parallel_inner(formula, cfg, threads, &budget, None, obs, "0", SatRodMode::Off, None);
+        solve_rfs_parallel_inner(formula, cfg, threads, &budget, None, obs, "0", depth, SatRodMode::Off, None);
     stats.peak_os_threads = stats.peak_os_threads.max(budget.peak());
     (out, stats, rstats)
 }
@@ -4537,6 +4638,7 @@ fn solve_rfs_parallel_inner(
     ext_stop: Option<&AtomicBool>,
     obs: Option<&Arc<Observatory>>,
     node_path: &str,
+    start_depth: usize,
     root_rod_mode: SatRodMode,
     rod_out: Option<&Mutex<Option<SatRodReport>>>,
 ) -> (SolveOutcome, RfsStats, ReduceStats) {
@@ -4545,20 +4647,30 @@ fn solve_rfs_parallel_inner(
         return (SolveOutcome::Interrupted, stats, ReduceStats::default());
     }
 
+    let start_prof = match cfg.start_in_tree {
+        Some(f) => profile_name(1, f.low_structure),
+        None => "full",
+    };
     if let Some(o) = obs {
         let fh = formula_fingerprint(input);
-        o.emit_node_enter(node_path, 0, 1.0, &fh, FormulaSnap::of(input), "full");
+        o.emit_node_enter(node_path, start_depth, 1.0, &fh, FormulaSnap::of(input), start_prof);
     }
 
     let mut scratch = NodeScratch::new(input.num_vars);
     stats.nodes += 1;
+    stats.max_depth = start_depth;
 
     // Step 1: Compact root variables in-place.
+    let cancelled = |work: &Work| {
+        if let Some(o) = obs {
+            // Cancellation may occur after the local formula has been released.
+            o.emit_node_exit(node_path, start_depth, "interrupted", "cancelled", work, FormulaSnap::of(input));
+        }
+    };
     let (work_owned, remap): (Option<Formula>, Option<Vec<usize>>) =
         match compact_active_vars(input, &mut scratch.graph) {
             Some((c, map)) => {
-                stats.work.bytes_copied += c.approx_heap_bytes() as u64;
-                stats.work.literal_writes += c.input_lits() as u64;
+                charge_remap(&c, &mut stats.work, obs, node_path);
                 (Some(c), Some(map))
             }
             None => (None, None),
@@ -4566,16 +4678,46 @@ fn solve_rfs_parallel_inner(
     let work: &Formula = work_owned.as_ref().unwrap_or(input);
     let leaf_cap = cfg.leaf_limit.min(MAX_LEAF_LIMIT);
 
-    // Step 3 (root): Full reduction to fixpoint on calling thread.
+    // Step 2: Fast pre-reduction leaf shortcut when starting in-tree on a tiny node.
+    if start_depth > 0 && leaf_cap > 0 && work.active_vars() <= leaf_cap {
+        stats.leaf_calls += 1;
+        let lw = estimate_leaf_work(work);
+        stats.work += lw;
+        return match bit_leaf_solve(work) {
+            Some(m) => {
+                stats.leaf_sat += 1;
+                if let Some(o) = obs {
+                    o.emit_leaf_solve(node_path, start_depth, work.active_vars(), "sat", &lw);
+                    o.emit_node_exit(node_path, start_depth, "sat", "pre_leaf", &stats.work, FormulaSnap::of(work));
+                }
+                (SolveOutcome::Sat(lift_model(m, None, remap.as_deref(), input.num_vars)), stats, ReduceStats::default())
+            }
+            None => {
+                stats.leaf_unsat += 1;
+                stats.space_closed += 1.0;
+                if let Some(o) = obs {
+                    o.emit_leaf_solve(node_path, start_depth, work.active_vars(), "unsat", &lw);
+                    o.emit_node_exit(node_path, start_depth, "unsat", "pre_leaf", &stats.work, FormulaSnap::of(work));
+                }
+                (SolveOutcome::Unsat, stats, ReduceStats::default())
+            }
+        };
+    }
+
+    // Step 3: Reduce to fixpoint on calling thread (honoring `cfg.start_in_tree`).
     scratch.reduce.ensure_vars(work.num_vars);
     scratch.reduce.bb.reset(work.num_vars);
-    let mut rcfg = ReduceConfig::full();
+    let mut rcfg = match cfg.start_in_tree {
+        Some(flags) => ReduceConfig::in_tree(flags.has_xor, flags.has_amo, true, true, flags.low_structure)
+            .with_leaf_bailout(leaf_cap),
+        None => ReduceConfig::full(),
+    };
     rcfg = rcfg.with_fl_fss_reach(cfg.fl_fss_reach);
     if let Some(l) = cfg.ladder {
         rcfg = rcfg.with_ladder(l);
     }
-    if cfg.trace_depth.is_some() {
-        rcfg = rcfg.with_trace_context(0, "full");
+    if cfg.trace_depth.is_some_and(|td| start_depth <= td) {
+        rcfg = rcfg.with_trace_context(start_depth, start_prof);
     }
 
     let (cur, undo, rstats) = match reduce_with_config_scratch_obs(
@@ -4585,22 +4727,22 @@ fn solve_rfs_parallel_inner(
         &mut scratch.reduce.rscratch,
         obs,
         node_path,
-        0,
-        "full",
+        start_depth,
+        start_prof,
         stats.work,
     ) {
         (ReduceOutcome::Unsat, rs) => {
             stats.work += rs.work;
             stats.space_closed += 1.0;
             if let Some(o) = obs {
-                o.emit_node_exit(node_path, 0, "unsat", rs.stop_reason.as_str(), &stats.work, FormulaSnap { vars: rs.final_vars, clauses: rs.final_clauses, lits: rs.final_lits, bins: 0 });
+                o.emit_node_exit(node_path, start_depth, "unsat", rs.stop_reason.as_str(), &stats.work, FormulaSnap { vars: rs.final_vars, clauses: rs.final_clauses, lits: rs.final_lits, bins: rs.final_bins });
             }
             return (SolveOutcome::Unsat, stats, rs);
         }
         (ReduceOutcome::Sat(m), rs) => {
             stats.work += rs.work;
             if let Some(o) = obs {
-                o.emit_node_exit(node_path, 0, "sat", rs.stop_reason.as_str(), &stats.work, FormulaSnap { vars: rs.final_vars, clauses: rs.final_clauses, lits: rs.final_lits, bins: 0 });
+                o.emit_node_exit(node_path, start_depth, "sat", rs.stop_reason.as_str(), &stats.work, FormulaSnap { vars: rs.final_vars, clauses: rs.final_clauses, lits: rs.final_lits, bins: rs.final_bins });
             }
             let lifted = lift_model(m, None, remap.as_deref(), input.num_vars);
             return (SolveOutcome::Sat(lifted), stats, rs);
@@ -4625,16 +4767,27 @@ fn solve_rfs_parallel_inner(
         + rstats.t3_vivify_at
         + rstats.t3_vivify_lits
         + rstats.t3_bve_vars;
-    let low_structure = cfg.ladder.is_none()
-        && !has_algebra
-        && cur.num_clauses() >= 64
-        && t3_struct_hits * 20 <= cur.num_clauses();
-    stats.low_structure = low_structure;
-
-    let next_flags = SubtreeFlags {
-        has_xor: rstats.final_has_xor,
-        has_amo: rstats.final_has_amo,
-        low_structure,
+    let next_flags = match cfg.start_in_tree {
+        Some(flags) => {
+            stats.low_structure = flags.low_structure;
+            SubtreeFlags {
+                has_xor: flags.has_xor && rstats.final_has_xor,
+                has_amo: flags.has_amo && rstats.final_has_amo,
+                low_structure: flags.low_structure,
+            }
+        }
+        None => {
+            let low_structure = cfg.ladder.is_none()
+                && !has_algebra
+                && cur.num_clauses() >= 64
+                && t3_struct_hits * 20 <= cur.num_clauses();
+            stats.low_structure = low_structure;
+            SubtreeFlags {
+                has_xor: rstats.final_has_xor,
+                has_amo: rstats.final_has_amo,
+                low_structure,
+            }
+        }
     };
 
     // Post-reduction leaf check at root.
@@ -4646,8 +4799,8 @@ fn solve_rfs_parallel_inner(
             Some(m) => {
                 stats.leaf_sat += 1;
                 if let Some(o) = obs {
-                    o.emit_leaf_solve(node_path, 0, cur.active_vars(), "sat", &lw);
-                    o.emit_node_exit(node_path, 0, "sat", reduce_stop_str, &stats.work, FormulaSnap::of(&cur));
+                    o.emit_leaf_solve(node_path, start_depth, cur.active_vars(), "sat", &lw);
+                    o.emit_node_exit(node_path, start_depth, "sat", reduce_stop_str, &stats.work, FormulaSnap::of(&cur));
                 }
                 let lifted = lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
                 (SolveOutcome::Sat(lifted), stats, rstats)
@@ -4656,8 +4809,8 @@ fn solve_rfs_parallel_inner(
                 stats.leaf_unsat += 1;
                 stats.space_closed += 1.0;
                 if let Some(o) = obs {
-                    o.emit_leaf_solve(node_path, 0, cur.active_vars(), "unsat", &lw);
-                    o.emit_node_exit(node_path, 0, "unsat", reduce_stop_str, &stats.work, FormulaSnap::of(&cur));
+                    o.emit_leaf_solve(node_path, start_depth, cur.active_vars(), "unsat", &lw);
+                    o.emit_node_exit(node_path, start_depth, "unsat", reduce_stop_str, &stats.work, FormulaSnap::of(&cur));
                 }
                 (SolveOutcome::Unsat, stats, rstats)
             }
@@ -4673,7 +4826,7 @@ fn solve_rfs_parallel_inner(
                     .iter()
                     .map(|(sf, _)| (sf.active_vars(), sf.num_clauses()))
                     .collect();
-                o.emit_factor_split(node_path, 0, &sizes);
+                o.emit_factor_split(node_path, start_depth, &sizes);
             }
             let work_num_vars = work.num_vars;
             let cur_snap = if obs.is_some() { Some(FormulaSnap::of(&cur)) } else { None };
@@ -4685,6 +4838,7 @@ fn solve_rfs_parallel_inner(
             for (ci, (sub_f, local_to_global)) in components.into_iter().enumerate() {
                 if ext_stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                     stats.space_closed += 1.0 - prod_open;
+                    cancelled(&stats.work);
                     return (SolveOutcome::Interrupted, stats, rstats);
                 }
                 let child_path = if obs.is_some() {
@@ -4696,7 +4850,7 @@ fn solve_rfs_parallel_inner(
                     let mut comp_stats = RfsStats::default();
                     let (sub_out, _) = solve_rfs_node_par(
                         &sub_f,
-                        0,
+                        start_depth,
                         1.0,
                         next_flags,
                         cfg,
@@ -4715,12 +4869,13 @@ fn solve_rfs_parallel_inner(
                         SolveOutcome::Unsat => {
                             stats.space_closed += 1.0;
                             if let Some(o) = obs {
-                                o.emit_node_exit(node_path, 0, "unsat", "factor_unsat", &stats.work, cur_snap.unwrap());
+                                o.emit_node_exit(node_path, start_depth, "unsat", "factor_unsat", &stats.work, cur_snap.unwrap());
                             }
                             return (SolveOutcome::Unsat, stats, rstats);
                         }
                         SolveOutcome::Interrupted => {
                             stats.space_closed += 1.0 - prod_open;
+                            cancelled(&stats.work);
                             return (SolveOutcome::Interrupted, stats, rstats);
                         }
                         SolveOutcome::Sat(sub_m) => {
@@ -4734,16 +4889,21 @@ fn solve_rfs_parallel_inner(
                 }
             }
 
+            let comp_cfg = RfsConfig {
+                start_in_tree: (start_depth > 0).then_some(next_flags),
+                ..cfg
+            };
             if big_comps.len() == 1 {
                 let (sub_f, local_to_global, child_path) = big_comps.pop().unwrap();
                 let (sub_out, sub_stats, _) = solve_rfs_parallel_inner(
                     &sub_f,
-                    cfg,
+                    comp_cfg,
                     threads,
                     budget,
                     ext_stop,
                     obs,
                     &child_path,
+                    start_depth,
                     SatRodMode::Off,
                     None,
                 );
@@ -4753,12 +4913,13 @@ fn solve_rfs_parallel_inner(
                     SolveOutcome::Unsat => {
                         stats.space_closed += 1.0;
                         if let Some(o) = obs {
-                            o.emit_node_exit(node_path, 0, "unsat", "factor_unsat", &stats.work, cur_snap.unwrap());
+                            o.emit_node_exit(node_path, start_depth, "unsat", "factor_unsat", &stats.work, cur_snap.unwrap());
                         }
                         return (SolveOutcome::Unsat, stats, rstats);
                     }
                     SolveOutcome::Interrupted => {
                         stats.space_closed += 1.0 - prod_open;
+                        cancelled(&stats.work);
                         return (SolveOutcome::Interrupted, stats, rstats);
                     }
                     SolveOutcome::Sat(sub_m) => {
@@ -4790,12 +4951,13 @@ fn solve_rfs_parallel_inner(
                     let (sub_f, l2g, cpath) = &big_comps[idx];
                     let (out, st, _) = solve_rfs_parallel_inner(
                         sub_f,
-                        cfg,
+                        comp_cfg,
                         per_comp_threads,
                         budget,
                         Some(&comp_stop),
                         obs,
                         cpath,
+                        start_depth,
                         SatRodMode::Off,
                         None,
                     );
@@ -4836,18 +4998,20 @@ fn solve_rfs_parallel_inner(
                 if any_unsat {
                     stats.space_closed += 1.0;
                     if let Some(o) = obs {
-                        o.emit_node_exit(node_path, 0, "unsat", "factor_unsat", &stats.work, cur_snap.unwrap());
+                        o.emit_node_exit(node_path, start_depth, "unsat", "factor_unsat", &stats.work, cur_snap.unwrap());
                     }
                     return (SolveOutcome::Unsat, stats, rstats);
                 }
                 if any_int || ext_stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                     stats.space_closed += 1.0 - prod_open;
+                    cancelled(&stats.work);
                     return (SolveOutcome::Interrupted, stats, rstats);
                 }
             }
 
+            stats.space_closed += 1.0 - prod_open;
             if let Some(o) = obs {
-                o.emit_node_exit(node_path, 0, "sat", "factor_sat", &stats.work, cur_snap.unwrap());
+                o.emit_node_exit(node_path, start_depth, "sat", "factor_sat", &stats.work, cur_snap.unwrap());
             }
             let lifted = lift_model(combined, Some(&undo), remap.as_deref(), input.num_vars);
             return (SolveOutcome::Sat(lifted), stats, rstats);
@@ -4862,7 +5026,7 @@ fn solve_rfs_parallel_inner(
             m[lit_var(u)] = if lit_is_neg(u) { 0 } else { 1 };
         }
         if let Some(o) = obs {
-            o.emit_node_exit(node_path, 0, "sat", "no_plan", &stats.work, FormulaSnap::of(&cur));
+            o.emit_node_exit(node_path, start_depth, "sat", "no_plan", &stats.work, FormulaSnap::of(&cur));
         }
         let lifted = lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
         return (SolveOutcome::Sat(lifted), stats, rstats);
@@ -4882,7 +5046,7 @@ fn solve_rfs_parallel_inner(
         let cubes_d = collect_plan_cubes_for_obs(&plan);
         o.emit_branch_split(
             node_path,
-            0,
+            start_depth,
             cfg.split_rule.name(),
             plan.is_cut_split,
             plan.clause_len,
@@ -4902,21 +5066,18 @@ fn solve_rfs_parallel_inner(
             let cur_bi = bi;
             bi += 1;
             if ext_stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                cancelled(&stats.work);
                 return (SolveOutcome::Interrupted, stats, rstats);
             }
             let is_last = cursor.remaining() == 0;
             let sub_opt = {
                 let c_ref = cur_opt.as_ref().unwrap();
-                stats.work.clause_visits += c_ref.num_clauses() as u64;
-                stats.work.literal_reads += c_ref.input_lits() as u64;
-                restrict_lits(c_ref, &cube, &mut scratch.graph)
+                restrict_metered(c_ref, &cube, &mut scratch.graph, &mut stats.work, obs, node_path)
             };
             if is_last {
                 cur_opt = None;
             }
             if let Some(sub_f) = sub_opt {
-                stats.work.bytes_copied += sub_f.approx_heap_bytes() as u64;
-                stats.work.literal_writes += sub_f.input_lits() as u64;
                 let cpath = if obs.is_some() {
                     format!("{node_path}.b{cur_bi}")
                 } else {
@@ -4924,7 +5085,7 @@ fn solve_rfs_parallel_inner(
                 };
                 let (out, _) = solve_rfs_node_par(
                     &sub_f,
-                    1,
+                    start_depth + 1,
                     frac,
                     next_flags,
                     cfg,
@@ -4943,12 +5104,15 @@ fn solve_rfs_parallel_inner(
                             m[lit_var(l)] = if lit_is_neg(l) { 0 } else { 1 };
                         }
                         if let Some(o) = obs {
-                            o.emit_node_exit(node_path, 0, "sat", "branch_sat", &stats.work, cur_snap.unwrap());
+                            o.emit_node_exit(node_path, start_depth, "sat", "branch_sat", &stats.work, cur_snap.unwrap());
                         }
                         let lifted = lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
                         return (SolveOutcome::Sat(lifted), stats, rstats);
                     }
-                    SolveOutcome::Interrupted => return (SolveOutcome::Interrupted, stats, rstats),
+                    SolveOutcome::Interrupted => {
+                        cancelled(&stats.work);
+                        return (SolveOutcome::Interrupted, stats, rstats);
+                    }
                     SolveOutcome::Unsat => {}
                 }
             } else {
@@ -4956,7 +5120,7 @@ fn solve_rfs_parallel_inner(
             }
         }
         if let Some(o) = obs {
-            o.emit_node_exit(node_path, 0, "unsat", "branches_exhausted", &stats.work, cur_snap.unwrap());
+            o.emit_node_exit(node_path, start_depth, "unsat", "branches_exhausted", &stats.work, cur_snap.unwrap());
         }
         return (SolveOutcome::Unsat, stats, rstats);
     }
@@ -4980,14 +5144,10 @@ fn solve_rfs_parallel_inner(
     while let Some((cube, frac)) = cursor.next_owned() {
         let cur_bi = next_bi;
         next_bi += 1;
-        stats.work.clause_visits += cur.num_clauses() as u64;
-        stats.work.literal_reads += cur.input_lits() as u64;
-        if let Some(sub_f) = restrict_lits(&cur, &cube, &mut scratch.graph) {
-            stats.work.bytes_copied += sub_f.approx_heap_bytes() as u64;
-            stats.work.literal_writes += sub_f.input_lits() as u64;
+        if let Some(sub_f) = restrict_metered(&cur, &cube, &mut scratch.graph, &mut stats.work, obs, node_path) {
             first_job = Some(OrJob {
                 formula: sub_f,
-                depth: 1,
+                depth: start_depth + 1,
                 weight: frac,
                 flags: next_flags,
                 entry_cube: cube,
@@ -5007,7 +5167,7 @@ fn solve_rfs_parallel_inner(
     let Some(first_job) = first_job else {
         budget.release(helpers);
         if let Some(o) = obs {
-            o.emit_node_exit(node_path, 0, "unsat", "branches_exhausted", &stats.work, cur_snap.unwrap());
+            o.emit_node_exit(node_path, start_depth, "unsat", "branches_exhausted", &stats.work, cur_snap.unwrap());
         }
         return (SolveOutcome::Unsat, stats, rstats);
     };
@@ -5022,14 +5182,10 @@ fn solve_rfs_parallel_inner(
             };
             let cur_bi = next_bi;
             next_bi += 1;
-            stats.work.clause_visits += cur.num_clauses() as u64;
-            stats.work.literal_reads += cur.input_lits() as u64;
-            if let Some(sub_f) = restrict_lits(&cur, &cube, &mut scratch.graph) {
-                stats.work.bytes_copied += sub_f.approx_heap_bytes() as u64;
-                stats.work.literal_writes += sub_f.input_lits() as u64;
+            if let Some(sub_f) = restrict_metered(&cur, &cube, &mut scratch.graph, &mut stats.work, obs, node_path) {
                 init_jobs.push(OrJob {
                     formula: sub_f,
-                    depth: 1,
+                    depth: start_depth + 1,
                     weight: frac,
                     flags: next_flags,
                     entry_cube: cube,
@@ -5079,11 +5235,11 @@ fn solve_rfs_parallel_inner(
                                     let cur_bi = *rem_bi;
                                     *rem_bi += 1;
                                     if let Some(sub_f) =
-                                        restrict_lits(root_cur, &cube, &mut local_scratch.graph)
+                                        restrict_metered(root_cur, &cube, &mut local_scratch.graph, &mut local_stats.work, obs, node_path)
                                     {
                                         batch.push(OrJob {
                                             formula: sub_f,
-                                            depth: 1,
+                                            depth: start_depth + 1,
                                             weight: frac,
                                             flags: next_flags,
                                             entry_cube: cube,
@@ -5105,11 +5261,11 @@ fn solve_rfs_parallel_inner(
                             let cur_bi = *rem_bi;
                             *rem_bi += 1;
                             if let Some(sub_f) =
-                                restrict_lits(root_cur, &cube, &mut local_scratch.graph)
+                                restrict_metered(root_cur, &cube, &mut local_scratch.graph, &mut local_stats.work, obs, node_path)
                             {
                                 next_local = Some(OrJob {
                                     formula: sub_f,
-                                    depth: 1,
+                                    depth: start_depth + 1,
                                     weight: frac,
                                     flags: next_flags,
                                     entry_cube: cube,
@@ -5175,12 +5331,16 @@ fn solve_rfs_parallel_inner(
             let pool_ref = &pool;
             s.spawn(move || {
                 if hi == 0 && root_rod_mode.is_enabled() {
-                    let (rod_model, rod_work, rod_fl) = sat_rod_sniper_stoppable(
+                    let (rod_model, rod_work, rod_fl, visits) = run_rod(
                         input,
                         root_rod_mode,
                         cfg.fl_fss_reach,
                         Some(&pool_ref.stop),
+                        None,
                     );
+                    if let Some(o) = obs {
+                        o.emit_rod(&root_rod_mode.label(), true, rod_model.is_some(), visits, rod_fl, rod_work);
+                    }
                     let rod_ticks = rod_work.cache_ticks();
                     let mut rod_stats = RfsStats::default();
                     rod_stats.work = rod_work;
@@ -5197,6 +5357,7 @@ fn solve_rfs_parallel_inner(
                             parallel: true,
                             hit,
                             fl_used: rod_fl,
+                            dfs_visits: visits,
                             ticks: rod_ticks,
                         });
                     }
@@ -5227,7 +5388,7 @@ fn solve_rfs_parallel_inner(
         SolveOutcome::Unsat
     };
     if let Some(o) = obs {
-        o.emit_node_exit(node_path, 0, outcome_str(&final_out), "pool_done", &stats.work, cur_snap.unwrap());
+        o.emit_node_exit(node_path, start_depth, outcome_str(&final_out), "pool_done", &stats.work, cur_snap.unwrap());
     }
     (final_out, stats, rstats)
 }
@@ -5263,11 +5424,16 @@ fn solve_rfs_node_par(
         o.emit_node_enter(node_path, depth, weight, &fh, FormulaSnap::of(input), prof);
     }
 
+    let cancelled = |work: &Work| {
+        if let Some(o) = obs {
+            // Cancellation may occur after the local formula has been released.
+            o.emit_node_exit(node_path, depth, "interrupted", "cancelled", work, FormulaSnap::of(input));
+        }
+    };
     let (work_owned, remap): (Option<Formula>, Option<Vec<usize>>) =
         match compact_active_vars(input, &mut scratch.graph) {
             Some((c, map)) => {
-                stats.work.bytes_copied += c.approx_heap_bytes() as u64;
-                stats.work.literal_writes += c.input_lits() as u64;
+                charge_remap(&c, &mut stats.work, obs, node_path);
                 (Some(c), Some(map))
             }
             None => (None, None),
@@ -5343,7 +5509,7 @@ fn solve_rfs_node_par(
             }
             stats.space_closed += weight;
             if let Some(o) = obs {
-                o.emit_node_exit(node_path, depth, "unsat", rs.stop_reason.as_str(), &stats.work, FormulaSnap { vars: rs.final_vars, clauses: rs.final_clauses, lits: rs.final_lits, bins: 0 });
+                o.emit_node_exit(node_path, depth, "unsat", rs.stop_reason.as_str(), &stats.work, FormulaSnap { vars: rs.final_vars, clauses: rs.final_clauses, lits: rs.final_lits, bins: rs.final_bins });
             }
             return (SolveOutcome::Unsat, if depth == 0 { Some(rs) } else { None });
         }
@@ -5353,7 +5519,7 @@ fn solve_rfs_node_par(
                 stats.tree_reduce.merge_counts(&rs);
             }
             if let Some(o) = obs {
-                o.emit_node_exit(node_path, depth, "sat", rs.stop_reason.as_str(), &stats.work, FormulaSnap { vars: rs.final_vars, clauses: rs.final_clauses, lits: rs.final_lits, bins: 0 });
+                o.emit_node_exit(node_path, depth, "sat", rs.stop_reason.as_str(), &stats.work, FormulaSnap { vars: rs.final_vars, clauses: rs.final_clauses, lits: rs.final_lits, bins: rs.final_bins });
             }
             let lifted = lift_model(m, None, remap.as_deref(), input.num_vars);
             return (
@@ -5371,6 +5537,7 @@ fn solve_rfs_node_par(
     };
 
     if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        cancelled(&stats.work);
         return (SolveOutcome::Interrupted, None);
     }
 
@@ -5425,6 +5592,7 @@ fn solve_rfs_node_par(
             for (ci, (sub_f, local_to_global)) in components.into_iter().enumerate() {
                 if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                     stats.space_closed += weight * (1.0 - prod_open);
+                    cancelled(&stats.work);
                     return (SolveOutcome::Interrupted, None);
                 }
                 let mut comp_stats = RfsStats::default();
@@ -5460,6 +5628,7 @@ fn solve_rfs_node_par(
                     }
                     SolveOutcome::Interrupted => {
                         stats.space_closed += weight * (1.0 - prod_open);
+                        cancelled(&stats.work);
                         return (SolveOutcome::Interrupted, None);
                     }
                     SolveOutcome::Sat(sub_m) => {
@@ -5469,6 +5638,7 @@ fn solve_rfs_node_par(
                     }
                 }
             }
+            stats.space_closed += weight * (1.0 - prod_open);
             if let Some(o) = obs {
                 o.emit_node_exit(node_path, depth, "sat", "factor_sat", &stats.work, cur_snap.unwrap());
             }
@@ -5524,6 +5694,7 @@ fn solve_rfs_node_par(
     };
 
     let branch_count = plan.branch_count();
+    let delegated_before = stats.delegated_jobs;
     let want_offload = pool.is_some_and(|p| {
         branch_count >= 2
             && cur.active_vars() > leaf_cap + 4
@@ -5549,7 +5720,7 @@ fn solve_rfs_node_par(
                 let cur_bi = next_bi;
                 next_bi += 1;
                 let child_weight = weight * frac;
-                if let Some(sub_f) = restrict_lits(&cur, &cube, &mut scratch.graph) {
+                if let Some(sub_f) = restrict_metered(&cur, &cube, &mut scratch.graph, &mut stats.work, obs, node_path) {
                     offload.push(OrJob {
                         formula: sub_f,
                         depth: depth + 1,
@@ -5567,6 +5738,8 @@ fn solve_rfs_node_par(
                     stats.space_closed += child_weight;
                 }
             }
+            // Ancestors in this worker must also report local completion, not a proof.
+            stats.delegated_jobs += offload.len() as u64;
             p.commit_reserved(offload, granted, res_bytes);
 
             let mut cur_opt = Some(cur);
@@ -5579,12 +5752,13 @@ fn solve_rfs_node_par(
                 })
             }) {
                 if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    cancelled(&stats.work);
                     return (SolveOutcome::Interrupted, None);
                 }
                 let is_last = cursor.remaining() == 0;
                 let child_weight = weight * frac;
                 let sub_opt =
-                    restrict_lits(cur_opt.as_ref().unwrap(), &cube, &mut scratch.graph);
+                    restrict_metered(cur_opt.as_ref().unwrap(), &cube, &mut scratch.graph, &mut stats.work, obs, node_path);
                 if is_last {
                     cur_opt = None;
                 }
@@ -5621,7 +5795,10 @@ fn solve_rfs_node_par(
                                 lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
                             return (SolveOutcome::Sat(lifted), None);
                         }
-                        SolveOutcome::Interrupted => return (SolveOutcome::Interrupted, None),
+                        SolveOutcome::Interrupted => {
+                            cancelled(&stats.work);
+                            return (SolveOutcome::Interrupted, None);
+                        }
                         SolveOutcome::Unsat => {}
                     }
                 } else {
@@ -5629,7 +5806,12 @@ fn solve_rfs_node_par(
                 }
             }
             if let Some(o) = obs {
-                o.emit_node_exit(node_path, depth, "unsat", "branches_exhausted", &stats.work, cur_snap.unwrap());
+                let (status, reason) = if stats.delegated_jobs > delegated_before {
+                    ("delegated", "local_branches_exhausted")
+                } else {
+                    ("unsat", "branches_exhausted")
+                };
+                o.emit_node_exit(node_path, depth, status, reason, &stats.work, cur_snap.unwrap());
             }
             return (SolveOutcome::Unsat, None);
         }
@@ -5641,6 +5823,7 @@ fn solve_rfs_node_par(
     let mut branch_idx = 0usize;
     loop {
         if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            cancelled(&stats.work);
             return (SolveOutcome::Interrupted, None);
         }
         let bi = branch_idx;
@@ -5660,7 +5843,7 @@ fn solve_rfs_node_par(
                 branch_idx += 1;
                 let child_weight = weight * frac;
                 let sub_opt =
-                    restrict_lits(cur_opt.as_ref().unwrap(), cube_ref, &mut scratch.graph);
+                    restrict_metered(cur_opt.as_ref().unwrap(), cube_ref, &mut scratch.graph, &mut stats.work, obs, node_path);
                 if is_last {
                     cur_opt = None;
                 }
@@ -5697,7 +5880,10 @@ fn solve_rfs_node_par(
                                 lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
                             return (SolveOutcome::Sat(lifted), None);
                         }
-                        SolveOutcome::Interrupted => return (SolveOutcome::Interrupted, None),
+                        SolveOutcome::Interrupted => {
+                            cancelled(&stats.work);
+                            return (SolveOutcome::Interrupted, None);
+                        }
                         SolveOutcome::Unsat => {}
                     }
                 } else {
@@ -5709,7 +5895,7 @@ fn solve_rfs_node_par(
 
         let is_last = cursor.remaining() == 0;
         let child_weight = weight * frac;
-        let sub_opt = restrict_lits(cur_opt.as_ref().unwrap(), &cube_owned, &mut scratch.graph);
+        let sub_opt = restrict_metered(cur_opt.as_ref().unwrap(), &cube_owned, &mut scratch.graph, &mut stats.work, obs, node_path);
         if is_last {
             cur_opt = None;
         }
@@ -5745,7 +5931,10 @@ fn solve_rfs_node_par(
                     let lifted = lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
                     return (SolveOutcome::Sat(lifted), None);
                 }
-                SolveOutcome::Interrupted => return (SolveOutcome::Interrupted, None),
+                SolveOutcome::Interrupted => {
+                    cancelled(&stats.work);
+                    return (SolveOutcome::Interrupted, None);
+                }
                 SolveOutcome::Unsat => {}
             }
         } else {
@@ -5754,7 +5943,12 @@ fn solve_rfs_node_par(
     }
 
     if let Some(o) = obs {
-        o.emit_node_exit(node_path, depth, "unsat", "branches_exhausted", &stats.work, cur_snap.unwrap());
+        let (status, reason) = if stats.delegated_jobs > delegated_before {
+            ("delegated", "local_branches_exhausted")
+        } else {
+            ("unsat", "branches_exhausted")
+        };
+        o.emit_node_exit(node_path, depth, status, reason, &stats.work, cur_snap.unwrap());
     }
     (SolveOutcome::Unsat, None)
 }
@@ -5765,7 +5959,9 @@ pub struct ReplayNode {
     pub depth: usize,
     pub formula: Formula,
     pub verified_hops: usize,
+    pub fully_verified: bool,
     pub formula_hash: String,
+    pub subtree_flags: SubtreeFlags,
 }
 
 /// Deterministically replays an `obs-v1` trace from the root formula `orig` down to
@@ -5814,6 +6010,7 @@ pub fn replay_to_node(
         verified_hops += 1;
     }
 
+    let expected_hops = hops.len() + 1;
     for hop in hops {
         // Step 1: Compact
         let work_owned = compact_active_vars(&cur, &mut scratch.graph).map(|(c, _)| c);
@@ -5967,21 +6164,39 @@ pub fn replay_to_node(
         depth,
         formula: cur,
         verified_hops,
+        fully_verified: verified_hops == expected_hops,
         formula_hash: final_hash,
+        subtree_flags: flags,
     })
 }
 
 /// Preview the disjoint cubes that `rule` proposes on `formula` (read-only, for `--pilot`).
+#[allow(dead_code)]
 pub fn preview_split_cubes(formula: &Formula, rule: SplitRule) -> Vec<Vec<Lit>> {
+    split_cubes(formula, rule).collect()
+}
+
+/// The execution cursor is independent of the serialized Observatory preview.
+#[derive(Clone)]
+pub(crate) struct SplitCubes(Option<SplitBranchCursor>);
+
+impl Iterator for SplitCubes {
+    type Item = Vec<Lit>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.as_mut()?.next_owned().map(|(cube, _)| cube)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.0.as_ref().map_or(0, SplitBranchCursor::remaining);
+        (n, Some(n))
+    }
+}
+
+impl ExactSizeIterator for SplitCubes {}
+
+pub(crate) fn split_cubes(formula: &Formula, rule: SplitRule) -> SplitCubes {
     let mut scratch = SplitScratch::new(formula.num_vars);
-    let Some(plan) = rule.pick(formula, &mut scratch) else {
-        return Vec::new();
-    };
-    let dimacs_cubes = collect_plan_cubes_for_obs(&plan);
-    dimacs_cubes
-        .into_iter()
-        .map(|c| c.into_iter().map(crate::lit::lit_from_dimacs).collect())
-        .collect()
+    SplitCubes(rule.pick(formula, &mut scratch).map(SplitPlan::into_cursor))
 }
 
 /// Restrict `formula` by assigning `lits` true (for `--pilot`); returns `None` on immediate UNSAT.
@@ -6672,6 +6887,7 @@ pub struct SatRodReport {
     pub parallel: bool,
     pub hit: bool,
     pub fl_used: usize,
+    pub dfs_visits: usize,
     pub ticks: u64,
 }
 
@@ -6737,15 +6953,25 @@ fn pick_sat_rod_lits(formula: &Formula, occ: &mut Vec<u32>) -> Vec<Lit> {
 /// chases low-density SAT basins with gentle (`max satisfied 3-clauses`) decisions + `T0`
 /// in flat water, firing `pass fl` once `0.85 * n_active - m_2 <= R` to trigger surviving-wave
 /// 2-SAT / Renamable-Horn SAT captures. Supports cooperative cancellation via `ext_stop`.
+#[allow(dead_code)]
 pub fn sat_rod_sniper_stoppable(
     formula: &Formula,
     mode: SatRodMode,
     fl_fss_reach: Option<f64>,
     ext_stop: Option<&AtomicBool>,
 ) -> (Option<Vec<u8>>, Work, usize) {
+    let (model, work, fl, _) = run_rod(formula, mode, fl_fss_reach, ext_stop, None);
+    (model, work, fl)
+}
+
+fn run_rod(
+    formula: &Formula, mode: SatRodMode, fl_fss_reach: Option<f64>,
+    ext_stop: Option<&AtomicBool>, limit: Option<u64>,
+) -> (Option<Vec<u8>>, Work, usize, usize) {
+    let mut visits = 0usize;
     let mut total_work = Work::default();
     let fl_budget = match mode {
-        SatRodMode::Off => return (None, total_work, 0),
+        SatRodMode::Off => return (None, total_work, 0, 0),
         SatRodMode::Budget(n) => n,
         SatRodMode::Ballistic => {
             if ext_stop.is_some() {
@@ -6757,10 +6983,10 @@ pub fn sat_rod_sniper_stoppable(
         }
     };
     if fl_budget == 0 || formula.unsat_on_load || formula.num_clauses() == 0 {
-        return (None, total_work, 0);
+        return (None, total_work, 0, 0);
     }
     if ext_stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-        return (None, total_work, 0);
+        return (None, total_work, 0, 0);
     }
 
     let reach = fl_fss_reach.unwrap_or(DEFAULT_FL_FSS_REACH);
@@ -6770,7 +6996,7 @@ pub fn sat_rod_sniper_stoppable(
         .filter(|&cid| formula.clause(cid).len() == 2)
         .count();
     if init_n <= 40 || (0.85 * (init_n as f64) - (init_m2 as f64)) <= 20.0 {
-        return (None, total_work, 0);
+        return (None, total_work, 0, 0);
     }
 
     let t0_ladder = LadderSpec::parse("t0").unwrap_or_else(|_| LadderSpec::default_ladder());
@@ -6797,11 +7023,13 @@ pub fn sat_rod_sniper_stoppable(
         scratch: &mut NodeScratch,
         occ_buf: &mut Vec<u32>,
         total_work: &mut Work,
+        limit: Option<u64>,
         ext_stop: Option<&AtomicBool>,
     ) -> Option<Vec<u8>> {
         if *strike_fl >= strike_cap
             || *strike_nodes >= strike_node_cap
             || *fl_used >= fl_budget
+            || limit.is_some_and(|lim| total_work.cache_ticks() >= lim)
             || depth > 40
             || ext_stop.is_some_and(|s| s.load(Ordering::Relaxed))
         {
@@ -6846,6 +7074,7 @@ pub fn sat_rod_sniper_stoppable(
             return None;
         }
 
+        if limit.is_some_and(|lim| total_work.cache_ticks() >= lim) { return None; }
         // Step 2: Check FSS percolation cliff; fire FL if deficit <= reach (or n <= 88).
         let n_act = f1.active_vars();
         let m2 = (0..f1.num_clauses())
@@ -6896,12 +7125,14 @@ pub fn sat_rod_sniper_stoppable(
         if *strike_fl >= strike_cap
             || *strike_nodes >= strike_node_cap
             || *fl_used >= fl_budget
+            || limit.is_some_and(|lim| total_work.cache_ticks() >= lim)
             || ext_stop.is_some_and(|s| s.load(Ordering::Relaxed))
         {
             return None;
         }
 
         // Step 3: Pick gentle literal (max satisfied 3-clauses), diversified by strike_idx.
+        *total_work += transform_work(&f2, None);
         let top = pick_sat_rod_lits(&f2, occ_buf);
         if top.is_empty() {
             return None;
@@ -6936,11 +7167,12 @@ pub fn sat_rod_sniper_stoppable(
             if *strike_fl >= strike_cap
                 || *strike_nodes >= strike_node_cap
                 || *fl_used >= fl_budget
+            || limit.is_some_and(|lim| total_work.cache_ticks() >= lim)
                 || ext_stop.is_some_and(|s| s.load(Ordering::Relaxed))
             {
                 break;
             }
-            if let Some(sub) = restrict_lits(&f2, &[try_lit], &mut scratch.graph) {
+            if let Some(sub) = restrict_metered(&f2, &[try_lit], &mut scratch.graph, total_work, None, "rod") {
                 if let Some(mut m) = strike_dfs(
                     &sub,
                     depth + 1,
@@ -6958,6 +7190,7 @@ pub fn sat_rod_sniper_stoppable(
                     scratch,
                     occ_buf,
                     total_work,
+                    limit,
                     ext_stop,
                 ) {
                     if m.len() <= f2.num_vars {
@@ -6979,6 +7212,7 @@ pub fn sat_rod_sniper_stoppable(
     let mut si = 0usize;
     let mut root_unsat = false;
     while fl_used < fl_budget
+        && !limit.is_some_and(|lim| total_work.cache_ticks() >= lim)
         && !root_unsat
         && !ext_stop.is_some_and(|s| s.load(Ordering::Relaxed))
     {
@@ -6991,7 +7225,7 @@ pub fn sat_rod_sniper_stoppable(
         let strike_node_cap = cap.saturating_mul(64).max(128);
         let mut strike_fl = 0usize;
         let mut strike_nodes = 0usize;
-        if let Some(mut m) = strike_dfs(
+        let candidate = strike_dfs(
             formula,
             0,
             si,
@@ -7008,18 +7242,21 @@ pub fn sat_rod_sniper_stoppable(
             &mut scratch,
             &mut occ_buf,
             &mut total_work,
+            limit,
             ext_stop,
-        ) {
+        );
+        visits += strike_nodes;
+        if let Some(mut m) = candidate {
             if m.len() <= formula.num_vars {
                 m.resize(formula.num_vars + 1, 0);
             }
             if formula.verify_model(&m) {
-                return (Some(m), total_work, fl_used);
+                return (Some(m), total_work, fl_used, visits);
             }
         }
         si = si.saturating_add(1);
     }
-    (None, total_work, fl_used)
+    (None, total_work, fl_used, visits)
 }
 
 /// Top-level RFS entry point with optional `--sat-rod` sniper:
@@ -7040,31 +7277,37 @@ pub fn solve_rfs_parallel_obs_with_rod(
         return (out, stats, rstats, None);
     }
 
-    if threads <= 1 {
-        let (rod_model, rod_work, rod_fl) =
-            sat_rod_sniper_stoppable(formula, rod_mode, cfg.fl_fss_reach, None);
+    if threads <= 1 || cfg.max_cache_ticks.is_some() {
+        let (rod_model, rod_work, rod_fl, visits) =
+            run_rod(formula, rod_mode, cfg.fl_fss_reach, None, cfg.max_cache_ticks);
+        if let Some(o) = obs {
+            o.emit_rod(&rod_mode.label(), false, rod_model.is_some(), visits, rod_fl, rod_work);
+        }
         let rod_ticks = rod_work.cache_ticks();
         if let Some(model) = rod_model {
             let mut rs = RfsStats::default();
             rs.work = rod_work;
-            rs.nodes = rod_fl as u64;
             rs.peak_os_threads = 1;
             let report = SatRodReport {
                 mode: rod_mode,
                 parallel: false,
                 hit: true,
                 fl_used: rod_fl,
+                dfs_visits: visits,
                 ticks: rod_ticks,
             };
             return (SolveOutcome::Sat(model), rs, ReduceStats::default(), Some(report));
         }
-        let (out, mut rs, rstats) = solve_rfs_obs(formula, cfg, obs);
+        let mut rest = cfg;
+        rest.max_cache_ticks = cfg.max_cache_ticks.map(|limit| limit.saturating_sub(rod_ticks));
+        let (out, mut rs, rstats) = solve_rfs_obs(formula, rest, obs);
         rs.work += rod_work;
         let report = SatRodReport {
             mode: rod_mode,
             parallel: false,
             hit: false,
             fl_used: rod_fl,
+            dfs_visits: visits,
             ticks: rod_ticks,
         };
         return (out, rs, rstats, Some(report));
@@ -7083,15 +7326,21 @@ pub fn solve_rfs_parallel_obs_with_rod(
         None,
         obs,
         "0",
+        usize::from(cfg.start_in_tree.is_some()),
         rod_mode,
         Some(&rod_slot),
     );
     rfs_stats.peak_os_threads = rfs_stats.peak_os_threads.max(budget.peak());
-    let report = rod_slot.into_inner().unwrap().or(Some(SatRodReport {
+    let observed = rod_slot.into_inner().unwrap();
+    if observed.is_none() {
+        if let Some(o) = obs { o.emit_rod(&rod_mode.label(), true, false, 0, 0, Work::default()); }
+    }
+    let report = observed.or(Some(SatRodReport {
         mode: rod_mode,
         parallel: true,
         hit: false,
         fl_used: 0,
+        dfs_visits: 0,
         ticks: 0,
     }));
     (outcome, rfs_stats, rstats, report)

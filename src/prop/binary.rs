@@ -10,6 +10,8 @@ use crate::trail::Trail;
 ///   Detects conflicts (`x` and `~x` in same SCC), forced units (`~x ->* x`), and
 ///   global equivalences (`x <-> y` at level 0 -> published to GlobalBlackboard).
 pub struct BinaryGraph {
+    pub(crate) scc_vertices: u64,
+    pub(crate) scc_edges: u64,
     num_vars: usize,
     /// Static + blackboard-added implication adjacency: `impl_adj[a]` contains `b` meaning `a -> b`.
     impl_adj: Vec<Vec<Lit>>,
@@ -49,6 +51,8 @@ impl BinaryGraph {
             }
         }
         Self {
+            scc_vertices: 0,
+            scc_edges: 0,
             num_vars: f.num_vars,
             impl_adj,
             static_edges,
@@ -160,6 +164,8 @@ impl BinaryGraph {
         cnf_offs: &[u32],
         bb: &GlobalBlackboard,
     ) -> PropResult {
+        self.scc_vertices = 0;
+        self.scc_edges = 0;
         // Clear dynamic edges from previous run in O(touched).
         for &l in &self.dyn_touched {
             self.dyn_head[l as usize] = u32::MAX;
@@ -270,6 +276,7 @@ impl BinaryGraph {
                 };
 
                 if let Some(w) = next_w {
+                    self.scc_edges += 1;
                     if trail.eval(w) != 0 {
                         continue;
                     }
@@ -313,6 +320,7 @@ impl BinaryGraph {
                 }
             }
         }
+        self.scc_vertices = timer as u64;
 
         // Check for contradictions (`x` and `~x` in same SCC) and collect level-0 equivalences.
         let at_root = trail.decision_level() == 0;
