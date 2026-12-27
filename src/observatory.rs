@@ -6,7 +6,7 @@
 //! - `node_path`: deterministic structural RFS tree path (`"0"`, `"0.b1"`, `"0.b1.c0"`, ...)
 //!   so single-threaded and multi-threaded traces align node-for-node.
 //! - `formula_hash`: canonical SHA-256 prefix of the node's `Formula` state.
-//! - `work` / `work_delta`: orthogonal machine-independent `Work` vector (`work-v2`).
+//! - `work` / `work_delta`: orthogonal machine-independent `Work` vector (`work-v3`).
 //!
 //! Non-deterministic hardware/wall-clock metrics (`wall_ms`, `peak_live_bytes`,
 //! `peak_os_threads`) are isolated inside `host_telemetry` on `run_footer` only.
@@ -20,7 +20,7 @@ use crate::lit::{lit_from_dimacs, lit_to_dimacs, Formula, Lit};
 use crate::work::{Work, ACCOUNTING_VERSION};
 
 pub const SCHEMA_VERSION: &str = "obs-v1";
-pub const SOLVER_VERSION: &str = "v37-a";
+pub const SOLVER_VERSION: &str = "v37-e";
 
 /// Granularity of JSONL observatory output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,6 +323,7 @@ impl Observatory {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)] // Library compatibility for default root behavior.
     pub fn emit_run_header(
         &self,
         formula_hash: &str,
@@ -331,6 +332,22 @@ impl Observatory {
         split_rule: &str,
         ladder_spec: Option<&str>,
         leaf_limit: usize,
+        threads: usize,
+        fl_reach: Option<f64>,
+    ) {
+        self.emit_run_header_with_root(formula_hash, snap, seed, split_rule, ladder_spec,
+                                       leaf_limit, false, threads, fl_reach);
+    }
+
+    pub fn emit_run_header_with_root(
+        &self,
+        formula_hash: &str,
+        snap: FormulaSnap,
+        seed: Option<u64>,
+        split_rule: &str,
+        ladder_spec: Option<&str>,
+        leaf_limit: usize,
+        root_leaf: bool,
         threads: usize,
         fl_reach: Option<f64>,
     ) {
@@ -349,7 +366,7 @@ impl Observatory {
             None => "null".to_string(),
         };
         let line = format!(
-            "{{\"type\":\"run_header\",\"step\":{},\"schema_version\":\"{}\",\"accounting_version\":\"{}\",\"solver_version\":\"{}\",\"obs_level\":\"{}\",\"formula_hash\":\"{}\",\"seed\":{},\"init\":{},\"config\":{{\"split\":\"{}\",\"ladder\":{},\"leaf_limit\":{},\"threads\":{},\"fl_reach\":{}}}}}",
+            "{{\"type\":\"run_header\",\"step\":{},\"schema_version\":\"{}\",\"accounting_version\":\"{}\",\"solver_version\":\"{}\",\"obs_level\":\"{}\",\"formula_hash\":\"{}\",\"seed\":{},\"init\":{},\"config\":{{\"split\":\"{}\",\"ladder\":{},\"leaf_limit\":{},\"root_leaf\":{root_leaf},\"threads\":{},\"fl_reach\":{}}}}}",
             step,
             SCHEMA_VERSION,
             ACCOUNTING_VERSION,

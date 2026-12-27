@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Blackboard-SAT v36 Observatory Analyzer (`obs-v1` / `work-v2`).
+Blackboard-SAT Observatory Analyzer (`obs-v1` / `work-v2` or `work-v3`).
 Zero-dependency Python 3 (stdlib only) offline analyzer for JSONL traces emitted by
 `blackboard_sat --observe <trace.jsonl> [--obs-level nodes|passes]`.
 
@@ -130,7 +130,7 @@ def load_trace(path: str) -> Dict[str, Any]:
                 footer = rec
     if header is None:
         raise SystemExit(f"Trace {path} is missing a run_header record.")
-    if header.get("accounting_version") == "work-v2":
+    if header.get("accounting_version") in ("work-v2", "work-v3"):
         # Include worker, reduction, restriction and rod work in append order.
         running = zero_work()
         for index, event in enumerate(events):
@@ -242,7 +242,7 @@ def extract_clock_series(trace: Dict[str, Any]) -> List[Tuple[int, int, int, int
             )
     # Rod hits can end without a subsequent node snapshot.
     footer = trace["footer"]
-    if footer and header.get("accounting_version") == "work-v2":
+    if footer and header.get("accounting_version") in ("work-v2", "work-v3"):
         ticks = eval_cost(footer["total_work"], "CacheTicks")
         if ticks > points[-1][0]:
             points.append((ticks, *points[-1][1:6], "end (last snapshot)"))
@@ -394,7 +394,7 @@ def print_single_report(trace: Dict[str, Any], max_clock_rows: int = 12) -> None
                 f"{r['lits_elim']:>9,} {r['lit_yield']:>9.4f} {r['perm_deductions']:>8,} {ret_s:>8}"
             )
 
-    if hdr.get("accounting_version") != "work-v2":
+    if hdr.get("accounting_version") not in ("work-v2", "work-v3"):
         print("Legacy worker-local clocks cannot establish a run-wide collapse window.")
         return
     points = extract_clock_series(trace)

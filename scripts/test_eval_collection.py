@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standard-library integration tests. Run with --binary pointing at the v37-d build."""
+"""Standard-library integration tests. Run with --binary pointing at the v37-e build."""
 import argparse
 import itertools
 import json
@@ -39,6 +39,41 @@ class CollectionTests(unittest.TestCase):
                               text=True, capture_output=True, timeout=30)
         self.assertIn(proc.returncode, (0, 20), proc.stderr)
         return path, trace
+
+    def test_leaf_accounting_and_native_root_switch(self):
+        from bench_leaf import bench
+        report = bench(BINARY.resolve(), self.small, 1)
+        root = report["modes"]["root"]
+        self.assertEqual(root["leaf"]["calls"], 1)
+        self.assertEqual(root["leaf"]["tiers"], [1, 0, 0])
+        self.assertEqual(root["ticks"], root["leaf"]["cache_ticks"])
+        self.assertEqual(root["ticks"], root["leaf"]["work"]["ticks"])
+        self.assertEqual(report["modes"]["native"]["leaf"]["calls"], 0)
+
+    def test_adaptive_thresholds_and_shared_leaf_work(self):
+        from bench_leaf import bench
+        for copies in (1, 4):
+            path = self.root / f"density{copies}.cnf"
+            clauses = [f"{i} {i % 16 + 1} {(i+1) % 16 + 1} 0" for i in range(1,17)] * copies
+            path.write_text(f"p cnf 16 {len(clauses)}\n" + "\n".join(clauses) + "\n")
+            modes = bench(BINARY.resolve(), path, 1)["modes"]
+            expected = "fixed14" if copies == 1 else "fixed22"
+            self.assertEqual(modes["adaptive"]["ticks"], modes[expected]["ticks"])
+            self.assertEqual(modes["adaptive"]["leaf"], modes[expected]["leaf"])
+            self.assertNotEqual(modes["fixed14"]["ticks"], modes["fixed22"]["ticks"])
+
+    def test_native_root_trace_uses_new_work_once(self):
+        import analyze_observatory
+        path = self.root / "leaf.jsonl"
+        proc = subprocess.run([BINARY, self.small, "--root-leaf", "--verify",
+                               "--observe", path], capture_output=True, text=True)
+        self.assertIn(proc.returncode, (0, 10), proc.stderr)
+        trace = analyze_observatory.load_trace(path)
+        self.assertEqual(trace["header"]["accounting_version"], "work-v3")
+        self.assertTrue(trace["header"]["config"]["root_leaf"])
+        leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
+        self.assertEqual(len(leaves), 1)
+        self.assertEqual(leaves[0]["work_delta"], trace["footer"]["total_work"])
 
     def test_named_conditional_cannot_hide_a_restriction(self):
         report = self.batch("--macro", "pick = if n > 2 then assume @top-var",

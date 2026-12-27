@@ -1,6 +1,10 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-d)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-e)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
+
+## v37-e · Leaf instrumentation and threshold experiments
+
+Pilot now reports actual block visits, sieve eliminations, early termination and packed operations. The previous estimate remains available as `leaf.legacy_ticks`. For the optional `--root-leaf` shortcut, [adaptive policy](scripts/adaptive-leaf.pilot) and [benchmark](scripts/bench_leaf.py), see [section 10](#10-measuring-leaf-work-in-v37-e). Native defaults are unchanged.
 
 ## v37-d · Recursive Pilot search
 
@@ -16,7 +20,7 @@ Define named macros, preview concrete instructions with `expand-seq`, repeat ste
 - Pilot rejects inactive variables in assumptions and probes, including inside macros and explanations. An inactive variable occurs in neither a unit nor a remaining clause. Apply related assumptions together before reduction if they must refer to the original frame. An error discards the entire pending macro.
 - Cardinality merge targets and overlapping subsumption candidates now use ordered traversal. Earlier scores can change. This change targets repeated single-thread work counts. Wall time and parallel scheduling can still vary.
 
-### Reading a v37-d score
+### Reading a v37-e score
 
 - `cache_ticks` measures modeled work. Pilot sums the raw counters before rounding. `move_ticks` includes the opening decision or rewrite, and `downstream_ticks` is the remainder. Compare scores within the same accounting version.
 - Every score (`autopilot`, `eval-*`, `sweep`, `sweep-ops`) reports its effective reduction `profile` (and `child_profile` for branching moves), so root (`full`) vs. in-tree (`tree`/`low`) differences are always explicit.
@@ -421,3 +425,66 @@ python3 scripts/eval_collection.py \
 ```
 
 Check the number of comparable rows, verdicts and native calls together. For repeatable comparisons use the same starting frames, solver settings and search mode.
+
+## 10. Measuring leaf work in v37-e
+
+### Compare the two root paths
+
+Start Pilot with `--leaf-limit 22` on a small CNF. The native solver normally runs root reduction before considering the leaf solver. Enable the shortcut to try the bit solver first when the root fits the configured limit.
+
+```text
+set-root-leaf off
+auto
+set-root-leaf on
+auto
+eval-seq solve-leaf
+```
+
+The equivalent command-line experiment is `blackboard_sat problem.cnf --root-leaf --leaf-limit 22 --verify --stats`. The shortcut is off by default. Zero disables automatic leaf selection. Larger roots follow the existing search path. An explicit `solve-leaf` in a policy still uses the hard cap of 22 regardless of the native limit. Switching root mode clears the cached cutoff baselines and sweep rankings, so run `auto` again before applying a relative cutoff.
+
+### Read the counters
+
+The human output of `auto` and `eval-seq` includes a leaf summary. Their JSON reports include a nested `leaf` object. The same counters cover direct bit solves and those reached through native solver calls. In a recursive policy, the existing top-level `leaf_calls` counts explicit instructions only.
+
+| Field under `leaf` | Meaning |
+|---|---|
+| `calls`, `sat`, `unsat` | All leaf invocations and their outcomes |
+| `tiers` | Calls entering the 1–7, 8–14 and 15–22 active-variable kernels. Empty and already contradictory inputs may finish before tier selection. |
+| `possible_blocks` | One block of up to 128 assignments for tier A, otherwise 2^(active variables − 7) per call |
+| `tested_blocks` | Inner blocks actually visited |
+| `sieved_blocks` | Blocks ruled out by the sieve, including entire rejected top assignments |
+| `unvisited_blocks` | Blocks left unexplored after success. They have no recorded refutation. |
+| `top_visited`, `mid_survivors` | Top assignments entered and surviving middle bits in masks prepared for search |
+| `partition_checks` | Candidate versus clause-mask checks during greedy variable placement |
+| `clause_checks` | Packed mixed-clause predicates tested during enumeration |
+| `mask_unions`, `intersections` | Mask construction and intersection operations instrumented in the kernel |
+| `early_breaks` | Empty masks that end a scan or terminate preprocessing |
+| `word_ops`, `work` | Counted word events and the raw leaf work vector |
+| `cache_ticks`, `legacy_ticks` | Charged leaf work and the old full-enumeration estimate for reference |
+
+Check that `possible_blocks = tested_blocks + sieved_blocks + unvisited_blocks`. A SAT exit may leave valid blocks untouched. An UNSAT exit has no unvisited blocks.
+
+The accounting version is now `work-v3`. Input reads and clause visits are counted on executed scans. Word events include partition predicates, packed clause tests, mask unions and intersections, and extracted set bits. These are algorithmic counts. They do not measure CPU cycles, allocation overhead, sorting comparisons or every machine instruction. Pilot adds the measured vector once to total work. The legacy estimate is never charged. Compare run totals only within an accounting version. The Observatory analyzer reads both v2 and v3 traces and suppresses cross-version ratios.
+
+### Experiment with adaptive limits
+
+The supplied [adaptive policy](scripts/adaptive-leaf.pilot) recomputes clauses per active variable after T0 in every child. It allows larger leaves on denser residuals, where the extra constraints may eliminate more blocks before testing.
+
+```text
+macro high = if n <= 22 then solve-leaf else split @top-var recurse adaptive
+macro low = if n <= 14 then solve-leaf else split @top-var recurse adaptive
+macro adaptive = pass t0 ; if a_tot >= 3 then high else low
+eval-seq adaptive
+```
+
+The density threshold of 3 is an experimental choice. Edit the macro to test another boundary. It does not change Autopilot defaults.
+
+### Reproduce the comparison
+
+```bash
+cargo build --release --bin blackboard_sat
+python3 scripts/bench_leaf.py --random-suite --repeats 10 > random-leaves.jsonl
+python3 scripts/bench_leaf.py --repeats 10 cases/*.cnf > my-leaves.jsonl
+```
+
+The runner compares native search with the root shortcut off and on at the same limit of 22, plus three recursive T0 policies with fixed limits of 14 and 22 or adaptive selection. It rotates command order, drops one warm-up per mode and reports median milliseconds and ticks with the first measured leaf counters. The random suite checks 12 seeded formulas at each even size from 12 to 22 against an independent Python truth table. User-supplied formulas are checked for verdict agreement between modes. The runner stops on an inconsistent verdict, error, timeout or unexpected native handoff in a policy. Keep wall time and modeled work separate when interpreting results.

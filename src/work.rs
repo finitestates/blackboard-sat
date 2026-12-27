@@ -1,4 +1,4 @@
-//! Machine-independent computational accounting (`work-v2`).
+//! Machine-independent computational accounting (`work-v3`).
 //!
 //! Collects modeled work counters locally per worker (zero atomics on the hot path)
 //! so offline analyzers can evaluate multiple abstract-machine cost models (`Uniform`, `CacheTicks`,
@@ -6,7 +6,7 @@
 
 use std::ops::AddAssign;
 
-pub const ACCOUNTING_VERSION: &str = "work-v2";
+pub const ACCOUNTING_VERSION: &str = "work-v3";
 
 /// Built-in abstract-machine cost models over the raw `Work` vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +21,7 @@ pub enum CostModel {
     MemTraffic,
 }
 
-/// Modeled work with exact traversal counters and batched scan, split and leaf estimates.
+/// Modeled work with exact traversal counters and batched scan and split estimates, and measured leaf events.
 ///
 /// Conventions (avoiding double-counting):
 /// - `literal_reads`: literal occurrences inspected inside clause bodies.

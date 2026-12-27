@@ -1,7 +1,7 @@
 //! Depth-first execution of recursive Pilot policies. No Rust recursion across decisions.
 use super::*;
 use super::program::{Finish, Macros, Program};
-use crate::rfs::{bit_leaf_solve, estimate_leaf_work};
+use crate::rfs::measured_leaf;
 
 struct Edge {
     parent: Arc<Formula>,
@@ -33,8 +33,10 @@ impl Search {
         if self.exhausted(config.max_cache_ticks) { return; }
         if mode == Some(Finish::Leaf) {
             self.leaf_calls += 1;
-            self.score.downstream += estimate_leaf_work(f);
-            self.score.sat |= bit_leaf_solve(f).is_some();
+            let (model, leaf) = measured_leaf(f);
+            self.score.leaf.merge(&leaf);
+            self.score.downstream += leaf.work;
+            self.score.sat |= model.is_some();
         } else {
             self.native_calls += 1;
             self.score.solve(f, config);

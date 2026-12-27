@@ -1,0 +1,7 @@
+# Experimental threshold. Recompute clause density at each residual.
+macro high = if n <= 22 then solve-leaf else split @top-var recurse adaptive
+macro low = if n <= 14 then solve-leaf else split @top-var recurse adaptive
+macro adaptive = pass t0 ; if a_tot >= 3 then high else low
+auto
+eval-seq adaptive
+quit

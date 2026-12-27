@@ -102,6 +102,8 @@ impl PilotCutoff {
 
 pub struct PilotConfig {
     pub leaf_limit: usize,
+    /// Opt in to the pre-reduction bit solver at depth zero.
+    pub root_leaf: bool,
     pub fl_fss_reach: Option<f64>,
     pub fl_fss_metric: FlFssMetric,
     pub json_mode: bool,
@@ -118,6 +120,7 @@ pub struct PilotConfig {
 impl Default for PilotConfig {
     fn default() -> Self {
         Self {
+            root_leaf: false,
             leaf_limit: 14,
             fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
             fl_fss_metric: FlFssMetric::Raw,
@@ -319,6 +322,7 @@ fn make_rfs_cfg(
 ) -> RfsConfig {
     RfsConfig {
         leaf_limit: cfg.leaf_limit,
+        root_leaf: cfg.root_leaf,
         trace_depth: None,
         ladder: cfg.ladder.clone(),
         split_rule: cfg.split_rule,
@@ -552,6 +556,7 @@ type BranchRow = (String, String, u64, u64, u64);
 
 #[derive(Default)]
 struct Score {
+    leaf: crate::rfs::LeafStats,
     nodes: u64,
     splits: u64,
     opening: Work,
@@ -584,7 +589,7 @@ impl Score {
         let logical = if self.sat { "SAT" }
             else if self.stopped || self.partial_cover { "UNKNOWN" }
             else { "UNSAT" };
-        format!("\"move_ticks\":{mv},\"downstream_ticks\":{down},\"complete\":{},\"logical_verdict\":\"{logical}\"", !self.stopped)
+        format!("\"move_ticks\":{mv},\"downstream_ticks\":{down},\"complete\":{},\"logical_verdict\":\"{logical}\"", !self.stopped) + &format!(r#","leaf":{},"accounting_version":"{}""#, self.leaf.json(), crate::work::ACCOUNTING_VERSION)
     }
 
     fn solve(&mut self, f: &Formula, mut cfg: RfsConfig) -> (&'static str, u64, u64) {
@@ -595,6 +600,7 @@ impl Score {
         self.nodes += stats.nodes;
         self.splits += stats.splits;
         self.downstream += stats.work;
+        self.leaf.merge(&stats.leaf_stats);
         let verdict = match out {
             SolveOutcome::Sat(_) => {
                 self.sat = true;
@@ -2474,6 +2480,7 @@ fn write_help<W: Write>(out: &mut W) {
          set-fl-reach [R|off|default] Show/set active FSS fl gate reach (default 75.0)\n  \
          set-fl-metric [raw|effective] Show/set FSS fl gate metric (raw=m2 | effective=Molloy-Reed m2_eff)\n  \
          set-ladder [spec|default]    Show/set active reduction ladder\n  \
+         set-root-leaf [on|off]       Try the configured leaf limit before root reduction\n  \
          set-leaf-limit [N]           Show/set active bit_leaf_solve limit (0..={MAX_LEAF_LIMIT})\n  \
          cutoff [off|<ticks>|<R>x]    Show/set CacheTicks cutoff for eval-*/sweep counterfactuals\n  \
          sweep [K]                    Batch counterfactual: rank autopilot, built-in splitters & top-K vars\n  \
@@ -2612,7 +2619,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         &mut out,
                         true,
                         "help",
-                        "commands: macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                 } else {
                     write_help(&mut out);
@@ -5126,6 +5133,18 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     let _ = writeln!(out, "ladder={spec_str}");
                 }
             }
+            "set-root-leaf" => {
+                match rest {
+                    "on" | "off" => {
+                        cfg.root_leaf = rest == "on";
+                        baselines.clear();
+                        last_sweep = None;
+                    }
+                    "" => {}
+                    _ => { emit_error(&mut out, cfg.json_mode, &cmd, "Expected on or off"); break 'cmd; }
+                }
+                emit_info(&mut out, cfg.json_mode, "set_root_leaf", &format!("root_leaf={}", cfg.root_leaf));
+            }
             "set-leaf-limit" => {
                 if !rest.is_empty() {
                     match rest.parse::<usize>() {
@@ -6347,6 +6366,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     } else {
                         let _ = writeln!(out, "eval-seq [{}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
                             step_labels.join(" ; "));
+                        let _ = writeln!(out, "  {}", score.leaf.summary());
                         for (label, v, _, _, cost) in &score.branches {
                             let _ = writeln!(out, "  {label} -> {v} ({cost} ticks)");
                         }
@@ -7293,8 +7313,8 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 if cfg.json_mode {
                     let _ = writeln!(
                         out,
-                        "{{\"event\":\"autopilot\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{},\"split\":\"{}\",\"profile\":\"{bprof}\",\"wall_ms\":{:.3}}}",
-                        verdict, stats.nodes, stats.splits, tk, json_escape(cfg.split_rule.name()), wall
+                        "{{\"event\":\"autopilot\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{},\"split\":\"{}\",\"profile\":\"{bprof}\",\"wall_ms\":{:.3},\"root_leaf\":{},\"leaf\":{},\"accounting_version\":\"{}\"}}",
+                        verdict, stats.nodes, stats.splits, tk, json_escape(cfg.split_rule.name()), wall, cfg.root_leaf, stats.leaf_stats.json(), crate::work::ACCOUNTING_VERSION
                     );
                 } else {
                     let _ = writeln!(
@@ -7302,6 +7322,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         "autopilot({}) -> {} | prof={bprof} | Nodes={:4} Splits={:4} CacheTicks={:11} Wall={:.1}ms",
                         cfg.split_rule.name(), verdict, stats.nodes, stats.splits, tk, wall
                     );
+                    let _ = writeln!(out, "  {}", stats.leaf_stats.summary());
                 }
             }
             _ => {

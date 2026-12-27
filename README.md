@@ -1,6 +1,10 @@
-# `blackboard_sat` (v37-d)
+# `blackboard_sat` (v37-e)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
+
+## v37-e · Leaf instrumentation and threshold experiments
+
+Pilot now reports actual block visits, sieve eliminations, early termination and packed operations. The previous estimate remains available as `leaf.legacy_ticks`. For the optional `--root-leaf` shortcut, [adaptive policy](scripts/adaptive-leaf.pilot) and [benchmark](scripts/bench_leaf.py), see [section 10](PILOT_MANUAL.md#10-measuring-leaf-work-in-v37-e). Native defaults are unchanged.
 
 ## v37-d · Recursive Pilot search
 
@@ -110,7 +114,7 @@ Solve_{L, S}(F):
   - `--reconstruct <file.undo> <solver.out> [--verify]` parses SAT-Competition `v ... 0`, MiniSat `SAT\n...`, or raw literal outputs from any external solver and lifts them back to a verified model of the original variables.
 
 - **Regime IV — Machine-Independent Computational Accounting & Observatory (`src/work.rs`, `src/observatory.rs`, `scripts/analyze_observatory.py`)**
-  - **Raw `Work` vector (`work-v2`)**: Collects 11 cost counters locally per worker with zero atomics on the hot path (`literal_reads`, `literal_writes`, `binary_edges`, `watch_visits`, `clause_visits`, `scc_vertices`, `scc_edges`, `trail_pushes`, `trail_pops`, `word_ops`, `bytes_copied`), decoupled from internal `fl_probe` budgets. Supports retrospective evaluation across multiple abstract-machine cost models (`CostModel::Uniform`, `CostModel::CacheTicks`, `CostModel::MemTraffic`).
+  - **Raw `Work` vector (`work-v3`)**: Collects 11 cost counters locally per worker with zero atomics on the hot path (`literal_reads`, `literal_writes`, `binary_edges`, `watch_visits`, `clause_visits`, `scc_vertices`, `scc_edges`, `trail_pushes`, `trail_pops`, `word_ops`, `bytes_copied`), decoupled from internal `fl_probe` budgets. Supports retrospective evaluation across multiple abstract-machine cost models (`CostModel::Uniform`, `CostModel::CacheTicks`, `CostModel::MemTraffic`).
   - **Zero-dependency JSONL Observatory (`obs-v1`)**: Streams self-contained JSONL events (`run_header`, `node_enter`, `pass_end`, `factor_split`, `branch_split`, `leaf_solve`, `node_exit`, `run_footer`) keyed by pure-Rust SHA-256 `formula_fingerprint` and deterministic structural `node_path` IDs (`"0"`, `"0.b1"`, `"0.b1.c0"`) so matching nodes can be compared across schedules. Non-deterministic host measurements (`wall_ms`, `peak_live_bytes`, `peak_os_threads`) are isolated inside `host_telemetry` on `run_footer`.
   - **Deterministic Replay & Counterfactuals (`--replay`, `--at-node`, `--counterfactual`)**: Reconstructs the exact `Formula` at any `node_path` from `<orig.cnf>` + `<trace.jsonl>`, checking every available hash and distinguishing `reconstructed` from `fully_verified=true`. Use `--strict-replay` to require a recorded hash at every hop, optionally dumping the node CNF (`--out`) or running a counterfactual solve with an alternative `--split`, `--ladder`, or `--leaf-limit`.
   - **Offline Analyzer (`scripts/analyze_observatory.py`)**: Zero-dependency Python 3 stdlib analyzer reporting multi-machine work models, per-pass computational expenditure vs. mathematical yield & speculative retention rate, mathematical-clock percolation-cliff metrics (`active_vars` vs. cumulative `CacheTicks`), and `--compare <traceA.jsonl> <traceB.jsonl>` side-by-side diffs.
