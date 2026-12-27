@@ -58,7 +58,8 @@ def score(args, case):
     else:
         cmd.append(case["cnf"])
     # One fresh session per sample. Measure the reference before setting a budget.
-    commands = f"auto\ncutoff {args.cutoff}\neval-seq {args.policy}\nquit\n"
+    definitions = "".join(f"macro {body}\n" for body in args.macro)
+    commands = definitions + f"auto\ncutoff {args.cutoff}\neval-seq {args.policy}\nquit\n"
     proc = subprocess.run(cmd, input=commands, text=True, capture_output=True,
                           timeout=args.timeout)
     if proc.returncode:
@@ -76,7 +77,7 @@ def score(args, case):
     reason = "compared"
     if not move["complete"] or move["verdict"] == "CUTOFF":
         reason = "cutoff"
-    elif not preserves_problem(args.policy):
+    elif move.get("exploratory", not preserves_problem(args.policy)):
         reason = "exploratory"
     elif base["verdict"] not in ("SAT", "UNSAT") or base["verdict"] != move["verdict"]:
         reason = "verdict_mismatch"
@@ -117,6 +118,7 @@ def main():
     ap.add_argument("--replay", action="append", default=[], nargs=2, type=Path,
                     metavar=("CNF", "TRACE"), help="Replay recorded nodes. Repeat for multiple runs.")
     ap.add_argument("--depth", type=int, default=1, help="Replay depth (default 1)")
+    ap.add_argument("--macro", action="append", default=[], help="Repeatable NAME = STEPS definition")
     ap.add_argument("--policy", required=True, help="One quoted eval-seq body")
     ap.add_argument("--cutoff", default="off", help="Policy only, e.g. 1.5x or 50000")
     ap.add_argument("--profile", choices=["auto", "full", "in-tree", "low"], default="auto")
@@ -126,7 +128,7 @@ def main():
     if args.depth < 0 or not math.isfinite(args.timeout) or args.timeout <= 0:
         ap.error("Depth must be nonnegative and timeout must be finite and positive")
     if any(len(s.splitlines()) != 1 or "\n" in s or "\r" in s
-           for s in (args.policy, args.cutoff)) or not args.policy.strip(" ;\t"):
+           for s in (args.policy, args.cutoff, *args.macro)) or not args.policy.strip(" ;\t"):
         ap.error("Use a single nonempty line for the policy and cutoff")
     args.binary = args.binary.resolve()
     if not args.binary.is_file():
@@ -144,7 +146,7 @@ def main():
         except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
             rows.append(dict(case, status="error", error=str(exc), ratio=None))
     summary = summarize(rows)
-    json.dump({"policy": args.policy, "cutoff": args.cutoff, "profile": args.profile,
+    json.dump({"macros": args.macro, "policy": args.policy, "cutoff": args.cutoff, "profile": args.profile,
                "fl_metric": args.fl_metric, "summary": summary, "rows": rows},
               sys.stdout, indent=2, allow_nan=False)
     print()

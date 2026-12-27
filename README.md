@@ -1,6 +1,10 @@
-# `blackboard_sat` (v37-b)
+# `blackboard_sat` (v37-c)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
+
+## v37-c · Programmable Pilot openings
+
+Define named macros, preview concrete instructions with `expand-seq`, repeat steps to a bound or fixed point, and select a final two-way split using current formula metrics. See [section 8](PILOT_MANUAL.md#8-programming-a-search-opening-in-v37-c) and [the runnable policy](scripts/choose.pilot).
 
 ## v37-b · Stable rankings and repeatable work counts
 

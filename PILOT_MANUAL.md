@@ -1,6 +1,10 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-b)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-c)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
+
+## v37-c · Programmable Pilot openings
+
+Define named macros, preview concrete instructions with `expand-seq`, repeat steps to a bound or fixed point, and select a final two-way split using current formula metrics. See [section 8](#8-programming-a-search-opening-in-v37-c) and [the runnable policy](scripts/choose.pilot).
 
 ## v37-b · Stable rankings and repeatable work counts
 
@@ -8,7 +12,7 @@ Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternat
 - Pilot rejects inactive variables in assumptions and probes, including inside macros and explanations. An inactive variable occurs in neither a unit nor a remaining clause. Apply related assumptions together before reduction if they must refer to the original frame. An error discards the entire pending macro.
 - Cardinality merge targets and overlapping subsumption candidates now use ordered traversal. Earlier scores can change. This change targets repeated single-thread work counts. Wall time and parallel scheduling can still vary.
 
-### Reading a v37-b score
+### Reading a v37-c score
 
 - `cache_ticks` measures modeled work. Pilot sums the raw counters before rounding. `move_ticks` includes the opening decision or rewrite, and `downstream_ticks` is the remainder. Compare scores within the same accounting version.
 - Every score (`autopilot`, `eval-*`, `sweep`, `sweep-ops`) reports its effective reduction `profile` (and `child_profile` for branching moves), so root (`full`) vs. in-tree (`tree`/`low`) differences are always explicit.
@@ -269,3 +273,77 @@ Each case gets a fresh JSON session with the chosen `--profile` and `--fl-metric
 - Selector discovery is measured separately as elapsed `selector_ns`, included in policy wall time. CacheTicks measure modeled transforms, checks and solves. Timing depends on the host. Do not add nanoseconds to ticks.
 - Cutoffs, zero costs, mismatched profiles or verdicts and errors are excluded from ratios. A policy containing `assume`, `subst` or a non-strict clause edit is exploratory even if the verdict happens to agree.
 - An unavailable selector, failed replay or timeout produces an error row. The rest of the collection continues. Errors and verdict/profile mismatches give exit status 1 after printing the report. Invalid input lists give status 2. Always check `summary.compared` and `summary.counts`. If no rows qualify, win rate and geometric mean are null.
+
+## 8. Programming a search opening in v37-c
+
+Try the included example from the repository root.
+
+```bash
+./target/release/blackboard_sat --pilot --json problem.cnf < scripts/choose.pilot
+```
+
+Or paste these lines into an interactive session.
+
+```text
+macro clean = pass t0
+macro pick = if m2 > 0 then eval-var @top-wave-var else eval-var @top-var
+macro play = repeat 4 clean ; pick
+macros
+expand-seq play
+auto
+eval-seq play
+```
+
+Pilot repeats T0 until the formula stops changing or four iterations finish. If reduction decides the problem, execution ends immediately. Otherwise the macro selects a balanced wave variable when binary clauses remain and a high-degree variable otherwise. The solver searches the resulting branches with its configured child profile. The program controls the opening at the selected frame. Descendants use the normal solver strategy.
+
+### Definitions, preview and undo
+
+| Command | Effect |
+|---|---|
+| `macro NAME = STEPS` | Define or replace a session macro. Separate steps with semicolons on one line. |
+| `macros` | List names and bodies in name order. |
+| `expand-seq STEPS` | Run the reached transforms on a scratch formula, showing concrete instructions without launching downstream search. |
+| `seq STEPS` | Commit one undoable frame for the whole program. A command error discards pending changes. |
+| `eval-seq STEPS` | Score the opening and downstream search without changing the current frame. |
+| `repeat N STEP` | Shorthand for committing `seq repeat N STEP`. |
+
+Use a name as a complete step, as in `seq clean ; clean`. Names are case-sensitive, start with an ASCII letter and continue with ASCII letters, digits, underscores or hyphens. Avoid command names. Bodies resolve at invocation, so redefining a helper changes callers. The session retains definitions across undo and bookmark jumps. To reuse them in a new process, save the command lines in a text file like the supplied example. Use one definition per line and put comments on separate lines starting with #.
+
+With JSON output, `expand_seq` and `eval_seq` include `expanded` (literal commands in execution order), `steps` (result labels), `selector_ns` and `exploratory`. An expansion reports `outcome` as OPEN, SAT or UNSAT. OPEN means the program left work for the solver. A terminal split appears in the expansion without visiting either child. The preview performs actual reduction and discovery on a copy, so it can cost time. Only evaluation uses the scoring cutoff.
+
+### Control flow
+
+- `repeat N STEP` accepts 1 through 256 iterations. Use a macro name to repeat several actions. Each iteration reranks candidates on the current formula. The loop stops after an unchanged formula fingerprint, a terminal result, a cutoff or the bound. An unavailable selector is an error. There is a limit of 24 nesting levels and 4096 executed instructions per invocation, including control steps and macro calls.
+- `if METRIC OP VALUE then STEP else STEP` reads the intermediate formula at that point. The else arm is optional. Only the chosen arm executes. Use spaces around the operator. Choose from `<`, `<=`, `==`, `!=`, `>=`, `>`. Metrics are `n`, `m`, `m2`, `m3`, `a_tot`, `a2`, `m2_eff`, `fss_deficit` and `fl_gate`. Compare against finite numbers or use `fl_gate == OPEN` and `fl_gate == CLOSED`. Comparisons use unrounded values.
+- Each arm or loop body takes one step. A semicolon starts the next outer step. Wrap multi-step bodies and nested conditions in named macros.
+
+```text
+macro compress = def-or1 @top-er ; pass t0
+macro gated = if fl_gate == CLOSED then compress else pass t0
+expand-seq repeat 3 gated
+```
+
+This example needs an eligible pair whenever the gate is closed. Inspect the preview before committing. A rewrite that introduces a new variable can keep changing the fingerprint even when little is gained, so keep the bound small.
+
+### Relative branching and accounting
+
+End an `eval-seq` with `eval-var LITERAL` for an exact two-way partition. A signed literal selects the first polarity. The complement is second. Use `@top-wave` for a signed choice, or `@top-var#2` for the second highest-degree active variable. The standalone `eval-var` takes selectors too. Put the split after any repetition. Committing a branching program with `seq` is rejected.
+
+```text
+eval-all on
+eval-seq pass t0 ; eval-var @top-var#2
+eval-all off
+```
+
+Default evaluation stops at the first model. With `eval-all on`, both children are measured unless the budget is exhausted. JSON reports the visited `branches`, `child_profile` and `eval_all`. The prefix is charged once, then child construction and solving share the remaining budget. Compare like search modes. An exhaustive SAT cost includes work beyond the first model. A branch verdict after `assume` or `subst` only describes the restricted problem.
+
+### Reuse across collections
+
+```bash
+python3 scripts/eval_collection.py \
+  --macro 'clean = pass t0' \
+  --macro 'pick = if m2 > 0 then eval-var @top-wave-var else eval-var @top-var' \
+  --policy 'repeat 4 clean ; pick' cases/
+```
+
+Each fresh Pilot session receives all definitions. The report retains the definitions and each actual expansion. Executed assumptions, substitutions and non-strict edits mark a completed row exploratory even inside a nested macro. The runner excludes these rows from speed comparisons.

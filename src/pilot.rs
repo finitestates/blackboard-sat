@@ -1889,33 +1889,22 @@ enum SeqStepOutcome {
     Terminal(&'static str, Work, String),
 }
 
+mod program;
+
 fn apply_seq_step(
     cur: &Formula,
     frame: &PilotFrame,
     cfg: &PilotConfig,
-    raw_step: &str,
-    selector_time: &mut std::time::Duration,
+    op: &str,
+    rest: &str,
 ) -> Result<SeqStepOutcome, String> {
-    let step = raw_step.trim();
-    if step.is_empty() {
-        return Err("Empty step in sequence".to_string());
-    }
-    let mut parts = step.splitn(2, char::is_whitespace);
-    let op = parts.next().unwrap().to_ascii_lowercase();
-    let raw_rest = parts.next().unwrap_or("").trim();
-    let start = raw_rest.contains('@').then(Instant::now);
-    let expanded = resolve_seq_selectors(cur, cfg, &op, raw_rest)?;
-    if let Some(t) = start {
-        *selector_time += t.elapsed();
-    }
-    let rest = expanded.as_str();
-    match op.as_str() {
+    match op {
         "def-or" | "def-and" | "def-or1" => {
             let lits = parse_lits_in_range(rest, cur.num_vars)?;
             if lits.len() != 2 || lit_var(lits[0]) == lit_var(lits[1]) {
                 return Err(format!("Usage in seq: {op} <l1> <l2> (two distinct vars)"));
             }
-            let res = match op.as_str() {
+            let res = match op {
                 "def-and" => define_and(cur, lits[0], lits[1]),
                 "def-or1" => define_or_onesided(cur, lits[0], lits[1]),
                 _ => define_or(cur, lits[0], lits[1]),
@@ -2442,6 +2431,10 @@ fn write_help<W: Write>(out: &mut W) {
          xorsplit <v1> <v2> [v3 ...]  Commit generalized k-XOR parity partition (even | odd; k>=2)\n  \
          card-split <l1..lk> <= <b>   Commit cardinality partition (sum<=b | sum>=b+1)\n  \
          clausesplit <l1> [l2 ...]    Commit semantic clause cut (F /\\ (l1 v ... v lk) | F[~l1 ... ~lk])\n  \
+         macro NAME = STEPS | macros  Define or list session programs\n  \
+         expand-seq STEPS             Preview concrete steps without committing or searching\n  \
+         repeat N STEP                Commit up to N iterations, stopping on convergence\n  \
+         if METRIC OP X then A else B Conditional sequence step. End eval-seq with eval-var LIT to split\n  \
          seq <c1> ; <c2> [; ...]      Commit multi-step rewrite/pass macro (supports @top-* selectors)\n  \
          next                         Switch to next saved sibling branch on current frame\n  \
          ascend                       Walk up to nearest ancestor with remaining siblings and enter its next sibling\n  \
@@ -2548,6 +2541,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
     let mut baselines: BTreeMap<String, u64> = BTreeMap::new();
     let mut last_sweep: Option<(String, Vec<(String, ExplainMove)>)> = None;
 
+    let mut macros = program::Macros::new();
     let mut bookmarks: BTreeMap<String, PilotFrame> = BTreeMap::new();
 
     if !cfg.json_mode {
@@ -2615,7 +2609,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         &mut out,
                         true,
                         "help",
-                        "commands: status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: macro, macros, repeat, expand-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                 } else {
                     write_help(&mut out);
@@ -4157,26 +4151,26 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 }
             }
             "eval-var" => {
-                let Ok(v) = rest.parse::<usize>() else {
-                    emit_error(&mut out, cfg.json_mode, "eval-var", "Usage: eval-var <v>");
-                    break 'cmd;
+                let expanded = match resolve_seq_selectors(&frame.formula, &cfg, "eval-var", rest) {
+                    Ok(s) => s,
+                    Err(e) => { emit_error(&mut out, cfg.json_mode, "eval-var", &e); break 'cmd; }
                 };
-                let f = &stack.last().unwrap().formula;
-                if v == 0 || v > f.num_vars {
-                    emit_error(
-                        &mut out,
-                        cfg.json_mode,
-                        "eval-var",
-                        &format!("Variable {v} out of range 1..={}", f.num_vars),
-                    );
-                    break 'cmd;
+                let f = &frame.formula;
+                if let Ok(v) = expanded.parse::<usize>() {
+                    if v == 0 || v > f.num_vars {
+                        emit_error(&mut out, cfg.json_mode, "eval-var",
+                            &format!("Variable {v} out of range 1..={}", f.num_vars));
+                        break 'cmd;
+                    }
                 }
-                let lp = lit_pos(v);
-                let ln = lit_neg(lp);
-                let branches = [true, false].into_iter().map(|first| if first {
-                    (format!("[+{v}]"), restrict_formula_lits(f, &[lp]))
-                } else {
-                    (format!("[-{v}]"), restrict_formula_lits(f, &[ln]))
+                let first = match parse_assumptions(&expanded, f) {
+                    Ok(lits) if lits.len() == 1 => lits[0],
+                    Ok(_) => { emit_error(&mut out, cfg.json_mode, "eval-var", "Expected one literal"); break 'cmd; }
+                    Err(e) => { emit_error(&mut out, cfg.json_mode, "eval-var", &e); break 'cmd; }
+                };
+                let v = lit_var(first);
+                let branches = [first, lit_neg(first)].into_iter().map(|lit| {
+                    (format!("[{:+}]", lit_to_dimacs(lit)), restrict_formula_lits(f, &[lit]))
                 });
                 let score = eval_branches(f, branches, Work::default(),
                     make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_ticks)),
@@ -6265,36 +6259,85 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     }
                 }
             }
-            "seq" => {
-                let raw_steps: Vec<&str> = rest.split(';').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-                if raw_steps.is_empty() {
-                    emit_error(&mut out, cfg.json_mode, "seq", "Usage: seq <cmd1> ; <cmd2> [; ...]");
+            "macro" => match program::define(&mut macros, rest) {
+                Ok(msg) => emit_info(&mut out, cfg.json_mode, "macro", &msg),
+                Err(e) => emit_error(&mut out, cfg.json_mode, "macro", &e),
+            },
+            "macros" => {
+                let defs: Vec<_> = macros.iter().map(|(n,b)| format!("{n} = {b}")).collect();
+                if cfg.json_mode {
+                    let _ = writeln!(out, r#"{{"event":"macros","definitions":{}}}"#, json_str_slice(&defs));
+                } else {
+                    let _ = writeln!(out, "{}", defs.join("\n"));
+                }
+            }
+            "seq" | "repeat" | "expand-seq" | "eval-seq" => {
+                let cur_frame = stack.last().unwrap();
+                let lim = if cmd == "eval-seq" { cutoff.resolve(active_baseline_ticks) } else { None };
+                let body = if cmd == "repeat" { line } else { rest };
+                let result = match program::Program::run(cur_frame, &cfg, &macros, body, lim) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, &cmd, &e);
+                        break 'cmd;
+                    }
+                };
+                let cur_f = result.formula;
+                let acc_work = result.work;
+                let step_labels = result.steps;
+                let terminal = result.terminal;
+                let selector_ns = result.selectors.as_nanos();
+                let expanded = json_str_slice(&result.expanded);
+                let exploratory = result.exploratory;
+                if cmd == "expand-seq" {
+                    let outcome = terminal.unwrap_or("OPEN");
+                    if cfg.json_mode {
+                        let _ = writeln!(out, r#"{{"event":"expand_seq","expanded":{expanded},"steps":{},"outcome":"{outcome}","selector_ns":{selector_ns},"exploratory":{exploratory},"move_ticks":{}}}"#,
+                            json_str_slice(&step_labels), acc_work.cache_ticks());
+                    } else {
+                        let _ = writeln!(out, "expand-seq [{}] -> {outcome}", result.expanded.join(" ; "));
+                    }
                     break 'cmd;
                 }
-                let cur_frame = stack.last().unwrap().clone();
-                let mut cur_f = cur_frame.formula.clone();
-                let mut acc_work = Work::default();
-                let mut step_labels: Vec<String> = Vec::with_capacity(raw_steps.len());
-                let mut terminal: Option<&'static str> = None;
-                for s in &raw_steps {
-                    match apply_seq_step(&cur_f, &cur_frame, &cfg, s, &mut std::time::Duration::default()) {
-                        Err(e) => {
-                            emit_error(&mut out, cfg.json_mode, "seq", &e);
-                            break 'cmd;
-                        }
-                        Ok(SeqStepOutcome::Next(nf, w, lbl)) => {
-                            acc_work += w;
-                            step_labels.push(lbl);
-                            cur_f = nf;
-                        }
-                        Ok(SeqStepOutcome::Terminal(v, w, lbl)) => {
-                            acc_work += w;
-                            step_labels.push(lbl);
-                            terminal = Some(v);
-                            break;
+                if cmd == "eval-seq" {
+                    let bprof = effective_profile_label(cur_frame, &cfg, false);
+                    let score = if result.stopped || terminal.is_some() {
+                        Score { opening: acc_work, stopped: result.stopped,
+                            sat: terminal == Some("SAT"), ..Default::default() }
+                    } else if let Some(first) = result.branch {
+                        let children = [first, lit_neg(first)].into_iter().map(|lit| {
+                            (format!("[{:+}]", lit_to_dimacs(lit)), restrict_formula_lits(&cur_f, &[lit]))
+                        });
+                        eval_branches(&cur_f, children, acc_work,
+                            make_rfs_cfg(cur_frame, &cfg, true, lim), cfg.eval_all_branches)
+                    } else {
+                        eval_single_formula(&cur_f, make_rfs_cfg(cur_frame, &cfg, false, lim), acc_work)
+                    };
+                    let extra = if result.branch.is_some() {
+                        format!(r#","child_profile":"{}","branches":{},"eval_all":{}"#,
+                            effective_profile_label(cur_frame, &cfg, true),
+                            json_branches(&score.branches), cfg.eval_all_branches)
+                    } else { String::new() };
+                    let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                    let details = score.details();
+                    let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
+                    if cfg.json_mode {
+                        let _ = writeln!(out, r#"{{"event":"eval_seq","selector_ns":{selector_ns},"expanded":{expanded},"exploratory":{exploratory},"steps":{},"profile":"{bprof}","verdict":"{verdict}","nodes":{nodes},"splits":{splits},"cache_ticks":{ticks},{details},"wall_ms":{wall:.3}{extra}}}"#,
+                            json_str_slice(&step_labels));
+                    } else {
+                        let _ = writeln!(out, "eval-seq [{}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                            step_labels.join(" ; "));
+                        for (label, v, _, _, cost) in &score.branches {
+                            let _ = writeln!(out, "  {label} -> {v} ({cost} ticks)");
                         }
                     }
+                    break 'cmd;
                 }
+                if result.branch.is_some() {
+                    emit_error(&mut out, cfg.json_mode, &cmd, "Use eval-seq for a terminal eval-var split");
+                    break 'cmd;
+                }
+                let cur_frame = cur_frame.clone();
                 let mut total_work = cur_frame.work;
                 total_work += acc_work;
                 if let Some(v) = terminal {
@@ -6340,100 +6383,6 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         explored_siblings: Vec::new(),
                     });
                     write_status(&mut out, stack.last().unwrap(), stack.len() - 1, &cfg);
-                }
-            }
-            "eval-seq" => {
-                let raw_steps: Vec<&str> = rest.split(';').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-                if raw_steps.is_empty() {
-                    emit_error(&mut out, cfg.json_mode, "eval-seq", "Usage: eval-seq <cmd1> ; <cmd2> [; ...]");
-                    break 'cmd;
-                }
-                let cur_frame = stack.last().unwrap();
-                let mut cur_f = cur_frame.formula.clone();
-                let mut acc_work = Work::default();
-                let mut step_labels: Vec<String> = Vec::with_capacity(raw_steps.len());
-                let mut terminal: Option<&'static str> = None;
-                let lim = cutoff.resolve(active_baseline_ticks);
-                let mut selector_time = std::time::Duration::ZERO;
-                let mut hit_cutoff = false;
-                for s in &raw_steps {
-                    if lim.is_some_and(|l| acc_work.cache_ticks() >= l) {
-                        hit_cutoff = true;
-                        break;
-                    }
-                    match apply_seq_step(&cur_f, cur_frame, &cfg, s, &mut selector_time) {
-                        Err(e) => {
-                            emit_error(&mut out, cfg.json_mode, "eval-seq", &e);
-                            break 'cmd;
-                        }
-                        Ok(SeqStepOutcome::Next(nf, w, lbl)) => {
-                            acc_work += w;
-                            step_labels.push(lbl);
-                            cur_f = nf;
-                        }
-                        Ok(SeqStepOutcome::Terminal(v, w, lbl)) => {
-                            acc_work += w;
-                            step_labels.push(lbl);
-                            terminal = Some(v);
-                            break;
-                        }
-                    }
-                }
-                let bprof = effective_profile_label(cur_frame, &cfg, false);
-                let selector_ns = selector_time.as_nanos();
-                let wall_now = cmd_start.elapsed().as_secs_f64() * 1000.0;
-                if hit_cutoff {
-                    let tk = acc_work.cache_ticks();
-                    if cfg.json_mode {
-                        let _ = writeln!(
-                            out,
-                            "{{\"event\":\"eval_seq\",\"selector_ns\":{selector_ns},\"steps\":{},\"profile\":\"{bprof}\",\"verdict\":\"CUTOFF\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":false,\"logical_verdict\":\"UNKNOWN\",\"wall_ms\":{wall_now:.3}}}",
-                            json_str_slice(&step_labels)
-                        );
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            "eval-seq [{}] -> CUTOFF | prof={bprof} | CacheTicks={tk:11} Wall={wall_now:.1}ms",
-                            step_labels.join(" ; ")
-                        );
-                    }
-                } else if let Some(v) = terminal {
-                    let tk = acc_work.cache_ticks();
-                    if cfg.json_mode {
-                        let _ = writeln!(
-                            out,
-                            "{{\"event\":\"eval_seq\",\"selector_ns\":{selector_ns},\"steps\":{},\"profile\":\"{bprof}\",\"verdict\":\"{v}\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"{v}\",\"wall_ms\":{wall_now:.3}}}",
-                            json_str_slice(&step_labels)
-                        );
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            "eval-seq [{}] -> {v} (resolved during sequence) | prof={bprof} | CacheTicks={tk:11} Wall={wall_now:.1}ms",
-                            step_labels.join(" ; ")
-                        );
-                    }
-                } else {
-                    let score = eval_single_formula(
-                        &cur_f,
-                        make_rfs_cfg(cur_frame, &cfg, false, lim),
-                        acc_work,
-                    );
-                    let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
-                    let details = score.details();
-                    let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
-                    if cfg.json_mode {
-                        let _ = writeln!(
-                            out,
-                            "{{\"event\":\"eval_seq\",\"selector_ns\":{selector_ns},\"steps\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
-                            json_str_slice(&step_labels)
-                        );
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            "eval-seq [{}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
-                            step_labels.join(" ; ")
-                        );
-                    }
                 }
             }
             "profile" => {

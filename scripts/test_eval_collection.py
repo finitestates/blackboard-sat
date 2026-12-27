@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standard-library integration tests. Run with --binary pointing at the v37-a build."""
+"""Standard-library integration tests. Run with --binary pointing at the v37-c build."""
 import argparse
 import itertools
 import json
@@ -39,6 +39,29 @@ class CollectionTests(unittest.TestCase):
                               text=True, capture_output=True, timeout=30)
         self.assertIn(proc.returncode, (0, 20), proc.stderr)
         return path, trace
+
+    def test_named_conditional_cannot_hide_a_restriction(self):
+        report = self.batch("--macro", "pick = if n > 2 then assume @top-var",
+                            "--policy", "repeat 2 pick", self.small)
+        row = report["rows"][0]
+        self.assertEqual(row["status"], "exploratory")
+        self.assertIsNone(row["ratio"])
+        self.assertEqual(row["policy"]["expanded"], ["assume 1"])
+
+    def test_named_branch_counts_as_an_exact_partition(self):
+        report = self.batch("--macro", "choose = eval-var @top-var",
+                            "--policy", "choose", self.small)
+        self.assertEqual(report["summary"]["compared"], 1)
+        move = report["rows"][0]["policy"]
+        self.assertEqual(move["branches"][0]["label"], "[+1]")
+        self.assertEqual(move["expanded"], ["eval-var 1"])
+
+    def test_macro_definition_cannot_inject_a_command(self):
+        proc = subprocess.run([sys.executable, "-B", runner.__file__, "--binary", BINARY,
+                               "--macro", "foo = pass t0\nquit", "--policy", "foo", self.small],
+                              text=True, capture_output=True, timeout=60)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("single nonempty line", proc.stderr)
 
     def test_recursive_collection_and_symbolic_policy(self):
         sub = self.root / "inner dir"
