@@ -34,7 +34,7 @@ use crate::reduce::{
     format_dimacs_model, parse_solver_model, reduce_with_config, LadderSpec, ReduceConfig,
     ReduceOutcome, WitnessFile, DEFAULT_FL_FSS_REACH,
 };
-use crate::rfs::{replay_to_node, solve_rfs_parallel_obs, RfsConfig, SplitRule};
+use crate::rfs::{replay_to_node, solve_rfs_parallel_obs, solve_rfs_parallel_obs_with_rod, RfsConfig, SatRodMode, SplitRule};
 use crate::scheduler::SolveOutcome;
 
 #[global_allocator]
@@ -44,7 +44,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage:\n  blackboard_sat <file.cnf> [--threads N] [--verify] [--model] [--meter] [--stats] [--leaf-limit N] [--fl-reach <R|off>] [--ladder <csv|default|none>] [--split <sp-cube4|sp-tau4|beam2-tau4|up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--observe <trace.jsonl>] [--obs-level <nodes|passes>] [--seed N]\n  blackboard_sat <file.cnf> --compile|--compile-fast|--reduce-only [--out <compiled.cnf>] [--witness <file.undo>] [--verify] [--model] [--ladder <spec>]\n  blackboard_sat [orig.cnf] --reconstruct <file.undo> <solver_model.txt> [--verify] [--out <full_model.txt>]\n  blackboard_sat --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--out <node.cnf>] [--counterfactual] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--fl-reach <R|off>] [--threads N] [--observe <cf.jsonl>] [--obs-level <nodes|passes>] [--verify]\n  blackboard_sat --pilot <file.cnf> [--leaf-limit N] [--fl-reach <R|off>] [--json] [--eval-all]\n  blackboard_sat --pilot --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--leaf-limit N] [--fl-reach <R|off>] [--json] [--eval-all]"
+            "Usage:\n  blackboard_sat <file.cnf> [--threads N] [--verify] [--model] [--meter] [--stats] [--leaf-limit N] [--fl-reach <R|off>] [--sat-rod <N|ballistic|off>] [--ladder <csv|default|none>] [--split <sp-cube4|sp-tau4|beam2-tau4|up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--observe <trace.jsonl>] [--obs-level <nodes|passes>] [--seed N]\n  blackboard_sat <file.cnf> --compile|--compile-fast|--reduce-only [--out <compiled.cnf>] [--witness <file.undo>] [--verify] [--model] [--ladder <spec>]\n  blackboard_sat [orig.cnf] --reconstruct <file.undo> <solver_model.txt> [--verify] [--out <full_model.txt>]\n  blackboard_sat --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--out <node.cnf>] [--counterfactual] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--fl-reach <R|off>] [--threads N] [--observe <cf.jsonl>] [--obs-level <nodes|passes>] [--verify]\n  blackboard_sat --pilot <file.cnf> [--leaf-limit N] [--fl-reach <R|off>] [--json] [--eval-all]\n  blackboard_sat --pilot --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--leaf-limit N] [--fl-reach <R|off>] [--json] [--eval-all]"
         );
         process::exit(2);
     }
@@ -72,6 +72,7 @@ fn main() {
     let mut use_legacy_scheduler = false;
     let mut leaf_limit: usize = 12;
     let mut fl_fss_reach: Option<f64> = Some(DEFAULT_FL_FSS_REACH);
+    let mut sat_rod_mode = SatRodMode::Off;
     let mut trace_depth: Option<usize> = None;
     let mut ladder: Option<LadderSpec> = None;
     let mut ladder_raw: Option<String> = None;
@@ -180,6 +181,20 @@ fn main() {
                 i += 1;
                 if i < args.len() {
                     leaf_limit = args[i].parse().unwrap_or(12);
+                }
+            }
+            "--sat-rod" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Missing argument for --sat-rod");
+                    process::exit(2);
+                }
+                match SatRodMode::parse(&args[i]) {
+                    Ok(mode) => sat_rod_mode = mode,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        process::exit(2);
+                    }
                 }
             }
             "--fl-reach" => {
@@ -571,8 +586,8 @@ fn main() {
             split_rule,
             fl_fss_reach,
         };
-        let (outcome, rfs_stats, rstats) =
-            solve_rfs_parallel_obs(&formula, cfg, threads, obs.as_ref());
+        let (outcome, rfs_stats, rstats, sat_rod_report) =
+            solve_rfs_parallel_obs_with_rod(&formula, cfg, threads, obs.as_ref(), sat_rod_mode);
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let peak_bytes = alloc::peak_bytes();
         let peak_kb = peak_bytes as f64 / 1024.0;
@@ -608,6 +623,16 @@ fn main() {
             SolveOutcome::Interrupted => println!("s UNKNOWN"),
         }
         if show_stats || meter {
+            if let Some(rep) = sat_rod_report {
+                println!(
+                    "c sat_rod mode={} parallel={} hit={} fl={} ticks={}",
+                    rep.mode.label(),
+                    rep.parallel,
+                    rep.hit,
+                    rep.fl_used,
+                    rep.ticks
+                );
+            }
             println!("c reduce {}", rstats.format_summary());
             println!(
                 "c rfs time={:.2}ms leaf_limit={} {} peak={:.1}KB lits={} threads={}",

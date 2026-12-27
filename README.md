@@ -1,4 +1,4 @@
-# `blackboard_sat` (v35)
+# `blackboard_sat` (v36)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
@@ -55,7 +55,7 @@ Solve_{L, S}(F):
 - **Regime II — Stateless Multi-Core Reduce–Factor–Split (`src/rfs.rs`, default solver)**
   - **Compile-time firewall**: `NodeScratch` type-isolates `GraphScratch`, `SplitScratch`, and `ReduceWorkspace`; every split rule sees strictly `(&Formula, &mut SplitScratch)` with zero access to `GlobalBlackboard`, `ReduceScratch`, or lookahead probe telemetry.
   - **Selectable pure-`&Formula` split rules (`SplitRule`, `--split`)**:
-    - `sp-cube4` (**default, v31**): 1-separator Tarjan articulation-vertex priority (`min_side >= 4`) + 6-iteration pure-product **1-RSB Survey Propagation** (zero inner `exp`/`ln`) feeding dynamic SP clause tightness and contradiction pressure into read-only UP + 8-word bitset BIG transitive-closure dilemma + `8×8` shallow 2-ply micro-beam (`m_2 * 4 < active_vars`) scored by exact **4-leaf Newton Kullmann-$\tau$** (`kullmann_eff_red4`) with log-calibrated reductions + **native 4-way / asymmetric 3-branch disjoint cube-jumping** (`BlackboardSpec.v` Section 25).
+    - `sp-cube4` (**default, v31/v36**): 1-separator Tarjan articulation-vertex priority (`min_side >= 4`) + 6-iteration pure-product **1-RSB Survey Propagation** (zero inner `exp`/`ln`) feeding dynamic SP clause tightness and contradiction pressure into read-only UP + 8-word bitset BIG transitive-closure dilemma + `8×8` shallow 2-ply micro-beam (`m_2 * 4 < active_vars`) scored by exact **4-leaf Newton Kullmann-$\tau$** (`kullmann_eff_red4`) with log-calibrated reductions + **native 4-way / asymmetric 3-branch disjoint cube-jumping** (`BlackboardSpec.v` Section 25).
     - `sp-tau4`: Same 1-RSB SP + 4-leaf Newton Kullmann-$\tau$ 2-ply beam with pure 2-way branching (no 4-way/asym-3 cube-jumping).
     - `beam2-tau4` (alias `beam-tau2`): Zero-SP `UpBig` + bitset BIG dilemma + `8×8` shallow 2-ply beam scored by exact 4-leaf Newton Kullmann-$\tau$.
     - `up-big` (v28 baseline): Top-32 static Full-BIG prefilter + read-only UP scoring `3 -> 1` unit cascades, BIG-welding transitive gain, and `/rem_vars` shrinkage, smooth 2-way `min_len == 3` splitting, and asymmetric heavy-first polarity (`>= 1.5x`).
@@ -63,6 +63,7 @@ Solve_{L, S}(F):
   - **Stateless multi-core work-stealing (`solve_rfs_parallel`, `--threads N`)**: Pure `std::thread::scope` (`ParOrPool`) with bounded shallow-first stealing, lock-free hot-path recursion when saturated, zero-alloc stack-linked `LocalLift` chains materialized only on offload, instant `AtomicBool` SAT cancellation, and root AND-component parallelism. Zero overhead when `threads <= 1` or on 0-split algebraic solves.
   - **3-Tier Bit-Parallel SWAR Leaf Solver (`bit_leaf_solve`, `--leaf-limit N`, max `22`)**: Evaluates up to `2^22` assignments via 8 top + 7 mid + 7 inner 128-bit SWAR masks, with mid-reduction bailout once `active_vars <= leaf_limit`.
   - **Dynamic connected-component factoring**: Zero-allocation multi-component detection splitting disconnected cores (`F = F_1 /\ ... /\ F_k`) smallest-first at every node.
+  - **Opt-in SAT-Seeking Lightning-Rod Sniper (`--sat-rod <N|ballistic|off>`, default `off`)**: Incomplete gentle-polarity (`max satisfied 3-clauses`) + `T0` + FSS-gated `FL` surviving-wave SAT sniper (`sat_rod_sniper_stoppable` / `solve_rfs_parallel_obs_with_rod`, `BlackboardSpec.v` Section 26). On `--threads 1`, runs as a bounded `N`-FL pre-pass before RFS; on `--threads >= 2`, runs on helper worker `0` inside `ParOrPool` concurrently with RFS (`pool.stop` cooperative cancellation), immediately joining the RFS work-stealing pool if a bounded budget misses, or firing diversified strikes continuously under `--sat-rod ballistic`.
 
 - **Regime III — Standalone Logical Compiler / Preprocessor (`--compile`, `--compile-fast`, `--witness`, `--reconstruct`)**
   - Compiles any DIMACS CNF to a fixpoint: solves algebraic/Schaefer instances outright at level 0, or emits a densely compacted `1..=k` CNF (`Formula::compact_dense`) paired with a self-contained `.undo` witness file (`WitnessFile`).
@@ -76,8 +77,8 @@ Solve_{L, S}(F):
   - **Offline Analyzer (`scripts/analyze_observatory.py`)**: Zero-dependency Python 3 stdlib analyzer reporting multi-machine work models, per-pass computational expenditure vs. mathematical yield & speculative retention rate, mathematical-clock percolation-cliff metrics (`active_vars` vs. cumulative `CacheTicks`), and `--compare <traceA.jsonl> <traceB.jsonl>` side-by-side diffs.
 
 - **Formal Verification (`spec/BlackboardSpec.v`)**
-  - `spec/BlackboardSpec.v` verified cleanly with `coqc`: **`173 Qed.`, `0 Admitted.`, `0 Axiom`** (Sections 1–25, covering Tier-0/1/2/3 entailment, BVE/BCE/Autarky equisatisfiability, DL v2, Monien–Speckenmeyer exact partitions, Depth-3 Triple Lookahead, Supercritical Wavefront Dilemmas Depths 4–6, Surviving-Wave 2-SAT / Renamable-Horn SAT Captures, Concrete BIG Bicycle/Pigeonhole-SCC/Closed-Core Collapse Bounds, Directed Percolation Energy `Lambda_BIG = E_perc / m_2`, Parameter-Bounded Recursion Complexity, the Supercritical Ratchet Collapse Theorem, and 2-Ply 4-Way / Asymmetric-3 Disjoint Cube-Jumping Partitions).
-  - Unit tests and brute-force / multi-threaded / compiler-roundtrip / observatory-replay differential fuzzing in `tests/reduction_and_soundness.rs` (**`56` tests, 0 warnings**).
+  - `spec/BlackboardSpec.v` verified cleanly with `coqc`: **`186 Qed.`, `0 Admitted.`, `0 Axiom`** (Sections 1–26, covering Tier-0/1/2/3 entailment, BVE/BCE/Autarky equisatisfiability, DL v2, Monien–Speckenmeyer exact partitions, Depth-3 Triple Lookahead, Supercritical Wavefront Dilemmas Depths 4–6, Surviving-Wave 2-SAT / Renamable-Horn SAT Captures, Concrete BIG Bicycle/Pigeonhole-SCC/Closed-Core Collapse Bounds, Directed Percolation Energy `Lambda_BIG = E_perc / m_2`, Parameter-Bounded Recursion Complexity, the Supercritical Ratchet Collapse Theorem, 2-Ply 4-Way / Asymmetric-3 Disjoint Cube-Jumping Partitions, and SAT-Seeking Lightning-Rod Sniper Gentle-Polarity Clause-Density Drop, Basin-Capture Completeness & Parallel/Ballistic Race Soundness).
+  - Unit tests and brute-force / multi-threaded / compiler-roundtrip / observatory-replay differential fuzzing in `tests/reduction_and_soundness.rs` (**`57` tests, 0 warnings**).
 
 ## Benchmarks (v31)
 
@@ -128,12 +129,29 @@ Solve_{L, S}(F):
 | `n = 225` (6 inst) | `684,710,779` | **`463,945,543`** | **`0.678×`** | `2,851.1ms` | **`1,884.5ms`** | **`0.661×`** |
 | `n = 250` (4 inst) | `2,113,039,282` | **`1,371,657,284`** | **`0.649×`** | `7,939.1ms` | **`5,726.5ms`** | **`0.721×`** |
 
+### 5. v36 Opt-In SAT-Seeking Lightning-Rod Sniper (`--sat-rod <N|ballistic|off>`, 20-inst Mixed SAT + UNSAT)
+10 hard SAT (5 quiet-planted `n=180` + 5 random 3-SAT `n=185`) + 10 hard UNSAT (6 random 3-SAT `n=185` + 4 random 3-SAT `n=210`), `--verify`, ratios vs. `--sat-rod off` at matching thread count:
+
+| Config | `--sat-rod` | SAT Snipes | SAT `CacheTicks` | SAT Wall | UNSAT `n=185` | UNSAT `n=210` | All-20 `CacheTicks` | All-20 Wall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `--threads 1` | `8` | `3/10` | `0.351×` | `0.412×` | `1.101×` T | `1.033×` T | `0.614×` | `0.663×` |
+| `--threads 1` | **`16`** | **`5/10`** | **`0.286×`** | **`0.328×`** | `1.201×` T | **`1.072×`** T | **`0.573×`** | **`0.615×`** |
+| `--threads 2` | **`16`** | **`5/10`** | **`0.644×`** | **`0.773×`** | `1.206×` ms | **`1.076×`** ms | **`0.863×`** | **`0.944×`** |
+| `--threads 4` *(2-core VM)* | **`16`** | `4/10` | `0.647×` | `0.791×` | `1.163×` ms | `1.092×` ms | `0.865×` | `0.947×` |
+
+- `ballistic` dedicates worker `0` to unbounded diversified strikes on `--threads >= 2` until SAT or RFS UNSAT (sniping deep basins like `qsat_180_s502` at `83fl` and `r3sat_185_s106` at `45fl`, with expected UNSAT overhead scaling as $T/(T-1)$ on $T$-core hardware).
+
 ## Interactive Pilot (`--pilot`)
 
 Drop into the root of any CNF—or teleport to any mid-search `node_path` from an Observatory trace—to inspect the wavefront (`n`, `m2`, `a2`, `fss_deficit = 0.85n - m2`, `fl=OPEN/CLOSED`), discover structural targets (`pairs`, `motifs`, `wave`, `inspect`), preview built-in splitters, inject **arbitrary manual cube partitions** (`branch` / `eval-branch` with automatic exact-cover checking), **2-var equivalence cuts** (`eqsplit` / `eval-eq`), **3-var XOR parity cuts** (`xorsplit` / `eval-xor3`), **semantic clause/lemma cuts** (`clausesplit` / `eval-clause`), **Extended-Resolution Tseitin definitions** (`def-or`, `def-and`, `def-xor`), or **manual Davis-Putnam / BVE elimination** (`resolve`), run ranked **batch counterfactual sweeps** (`sweep`, `sweep-ops`, `--eval-all`), and drive multi-step agent exploration over deterministic `ready`-framed NDJSON (`--json`, `mark`/`goto`/`marks`, `undo [N|all]`). See **[`PILOT_MANUAL.md`](PILOT_MANUAL.md)** for the full crash-course user's manual and worked syntax examples.
 
 ## Changelog
 
+- **v36**: Audited and pruned **`SpCube4` (`src/rfs.rs`)** credit-assignment overlaps and added 4-clause-aware scoring:
+  - Fixed single-vertex double-counting in `eval_sp_up_beam::chord2` (per-vertex `in_nucleus || ply1_nuc_deg > 0` OR instead of summing both flags), removed duplicate binary-degree weighting in `sp_weld` (`long_deg` instead of `lit_deg`, which overlapped `new_e_perc * 8.0`), stopped squaring variable-level `contra` across `sp * sn`, aligned 2-ply log-space polarity comparisons (`+ ln(1.5)` instead of `* 1.5` in both `pick_split_sp_beam` and `pick_split_beam2_tau4`), and aligned ply-2 conflict leaf reduction (`d2 = 100.0`) with ply-1 conflicts.
+  - Added a mild 4-clause-aware term (`cl.len() == 4` susceptibility `0.25 * (0.5 + sum q_other)` in `run_survey_prop::sp_chi` and deduplicated `unass == 3 && cl.len() == 4` `sp_weld += 8.0` in `eval_sp_up_beam`), zero-overhead on pure 3-SAT while lifting 4-XOR / 4-coloring hubs.
+  - Cuts Tseitin Goldreich $P_5$ $n=56$ `CacheTicks` to **`0.908×` gmean** (`8/12` wins), $n=64$ Tseitin (`s=7`) to **`0.702×`** (`63 -> 43` nodes), and Mycielski 4-coloring (`m5_0b1`) to **`0.965×`** while staying **`1.000×`** on `SOLS(6)` and `pxor_75`.
+  - Added opt-in SAT-seeking lightning-rod sniper `--sat-rod <N|ballistic|off>` (default `off`) integrated directly into `ParOrPool` worker `0` on `--threads >= 2` with `pool.stop` cooperative cancellation, formalized in `spec/BlackboardSpec.v` Section 26 (**`186 Qed., 0 Admitted., 0 Axiom`**), and bumped `SOLVER_VERSION` to `"v36"` (**`57` tests, 0 warnings**).
 - **v35**: Added **Interactive Pilot (`--pilot`)** (`src/pilot.rs`) and crash-course manual (`PILOT_MANUAL.md`) for human and AI-driven mid-search exploration:
   - Supports launching from root (`--pilot <file.cnf>`) or hash-verified Observatory replay (`--pilot --replay <orig.cnf> <trace.jsonl> --at-node <node_path>`), with strict `ready`-framed NDJSON `--json` output across every command (`replay_ok`, `status`, `cands`, `inspect`, `pairs`, `motifs`, `wave`, `probe`, `pass`, `eval-*`, `sweep`, `sweep-ops`, `autopilot`, `mark`/`marks`, errors, and `ready`) plus stack bookmarks (`mark`/`goto`/`marks`) and `undo [N|all]` for script/agent driving.
   - Exposes wavefront dashboard (`status`), built-in splitter & top-$K$ `T0` previews (`cands`), structural discovery (`pairs` over 3..6-clauses + binary-bridge Zykov pairs, `motifs` partial XOR3 triples + BIG triangles/diamonds, `wave` $T_0$ `fss_deficit` ranking, `inspect` with full long clauses), non-mutating multi-literal dry-runs (`probe`), single-pass triggers (`pass <name>`, bypassing the FSS gate on explicit `pass fl`), undo/sibling stack (`split`, `next`, `undo`, `save`), `--eval-all` / `eval-all [on|off]` unbiased branch evaluation, ranked counterfactual sweeps (`sweep [K]`, `sweep-ops [K]`), and per-move `CacheTicks` evaluators (`autopilot`, `eval-pass`, `eval-split`, `eval-var`, `eval-branch`, `eval-eq`, `eval-xor3`, `eval-clause`, `eval-def-or`, `eval-def-and`, `eval-def-xor`, `eval-resolve`).
@@ -172,16 +190,21 @@ Drop into the root of any CNF—or teleport to any mid-search `node_path` from a
 ## Build & Usage
 
 ```bash
-# Verify Rocq/Coq specification (173 Qed., 0 Admitted., 0 Axiom)
+# Verify Rocq/Coq specification (186 Qed., 0 Admitted., 0 Axiom)
 coqc spec/BlackboardSpec.v
 
-# Run full test suite (56 tests: unit, differential fuzz, multi-core, compiler roundtrip, v32 structural checks, v33 observatory & replay, v34 FSS gate, v35 pilot+)
+# Run full test suite (57 tests: unit, differential fuzz, multi-core, compiler roundtrip, v32 structural checks, v33 observatory & replay, v34 FSS gate, v35 pilot+, v36 sp-cube4)
 cargo test --release
 cargo build --release --bin blackboard_sat
 
 # Default stateless RFS solver (sp-cube4 splitter, single-core or multi-core)
 ./target/release/blackboard_sat problem.cnf --leaf-limit 14 --verify --stats
 ./target/release/blackboard_sat problem.cnf --threads 4 --leaf-limit 14 --verify --stats
+
+# Opt-in SAT-seeking lightning-rod sniper (bounded pre-pass on 1T, integrated ParOrPool worker on >=2T)
+./target/release/blackboard_sat problem.cnf --sat-rod 16 --verify --stats
+./target/release/blackboard_sat problem.cnf --threads 4 --sat-rod 16 --verify --stats
+./target/release/blackboard_sat problem.cnf --threads 4 --sat-rod ballistic --verify --stats
 
 # Experiment with custom reduction ladders and pure-&Formula split rules (zero recompile)
 ./target/release/blackboard_sat problem.cnf --split sp-tau4 --verify --stats

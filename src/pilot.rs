@@ -697,7 +697,7 @@ fn write_help<W: Write>(out: &mut W) {
          eval-all [on|off]            Toggle evaluating ALL branches on SAT (disables short-circuit bias)\n  \
          sweep [K]                    Batch counterfactual: rank autopilot, built-in splitters & top-K vars\n  \
          sweep-ops [K]                Broad operator discovery sweep: vars + eq/clause/xor3/def-or/def-xor\n  \
-         autopilot                    Finish current formula with default v35 solver and report CacheTicks\n  \
+         autopilot                    Finish current formula with default v36 solver and report CacheTicks\n  \
          undo [N|all]                 Pop N frames (default 1, or all back to step 0)\n  \
          mark <name> | goto <name>    Save or restore a named formula snapshot (list with marks)\n  \
          save <path.cnf>              Write current formula to DIMACS file\n  \

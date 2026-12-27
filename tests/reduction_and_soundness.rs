@@ -4065,3 +4065,119 @@ quit\n";
     assert!(transcript.contains("\"event\":\"marks\",\"names\":[\"start\"]"));
     assert!(transcript.contains("goto:start(k6_root)"));
 }
+
+#[test]
+fn test_v36_sat_rod_bounded_and_ballistic_soundness() {
+    use blackboard_sat::rfs::{solve_rfs_parallel_obs_with_rod, RfsConfig, SatRodMode};
+    use blackboard_sat::scheduler::SolveOutcome;
+
+    assert_eq!(SatRodMode::parse("off").unwrap(), SatRodMode::Off);
+    assert_eq!(SatRodMode::parse("16").unwrap(), SatRodMode::Budget(16));
+    assert_eq!(SatRodMode::parse("ballistic").unwrap(), SatRodMode::Ballistic);
+    assert!(SatRodMode::parse("bogus").is_err());
+
+    // Build a deterministic 60-var planted 3-SAT instance + an UNSAT PHP-like/3-SAT instance.
+    let mut sat_dimacs = String::from("p cnf 60 250\n");
+    let mut rng: u64 = 0x5A7_B0D_1234;
+    let next_u64 = |st: &mut u64| -> u64 {
+        *st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *st
+    };
+    let mut assign = [false; 61];
+    for v in 1..=60 {
+        assign[v] = ((next_u64(&mut rng) >> 32) & 1) == 1;
+    }
+    for _ in 0..250 {
+        let mut lits = [0i32; 3];
+        let mut sat_any = false;
+        for j in 0..3 {
+            let v = ((next_u64(&mut rng) % 60) + 1) as usize;
+            let sign = ((next_u64(&mut rng) >> 32) & 1) == 1;
+            if sign == assign[v] {
+                sat_any = true;
+            }
+            lits[j] = if sign { v as i32 } else { -(v as i32) };
+        }
+        if !sat_any {
+            lits[0] = -lits[0];
+        }
+        sat_dimacs.push_str(&format!("{} {} {} 0\n", lits[0], lits[1], lits[2]));
+    }
+    let f_sat = Formula::parse_dimacs(&sat_dimacs).unwrap();
+    for &(threads, mode) in &[
+        (1usize, SatRodMode::Budget(16)),
+        (2usize, SatRodMode::Budget(16)),
+        (2usize, SatRodMode::Ballistic),
+    ] {
+        let (out, stats, _, rep) =
+            solve_rfs_parallel_obs_with_rod(&f_sat, RfsConfig::default(), threads, None, mode);
+        match out {
+            SolveOutcome::Sat(m) => assert!(f_sat.verify_model(&m), "invalid SAT model"),
+            other => panic!("expected SAT for ({threads}, {mode:?}), got {other:?}"),
+        }
+        assert!(stats.peak_os_threads <= threads);
+        let r = rep.expect("expected SatRodReport");
+        assert_eq!(r.parallel, threads >= 2);
+    }
+
+    // Small UNSAT 3-SAT (55 vars, 300 distinct-var random 3-clauses => ratio 5.45, solidly UNSAT).
+    let mut unsat_dimacs = String::from("p cnf 55 300\n");
+    for _ in 0..300 {
+        let mut vars = [0i32; 3];
+        let mut k = 0;
+        while k < 3 {
+            let v = ((next_u64(&mut rng) % 55) + 1) as i32;
+            if !vars[..k].contains(&v) {
+                vars[k] = v;
+                k += 1;
+            }
+        }
+        let mut lits = [0i32; 3];
+        for j in 0..3 {
+            let sign = ((next_u64(&mut rng) >> 32) & 1) == 1;
+            lits[j] = if sign { vars[j] } else { -vars[j] };
+        }
+        unsat_dimacs.push_str(&format!("{} {} {} 0\n", lits[0], lits[1], lits[2]));
+    }
+    let f_unsat = Formula::parse_dimacs(&unsat_dimacs).unwrap();
+    for &(threads, mode) in &[
+        (1usize, SatRodMode::Budget(8)),
+        (2usize, SatRodMode::Budget(8)),
+        (2usize, SatRodMode::Ballistic),
+    ] {
+        let (out, stats, _, rep) =
+            solve_rfs_parallel_obs_with_rod(&f_unsat, RfsConfig::default(), threads, None, mode);
+        assert!(
+            matches!(out, SolveOutcome::Unsat),
+            "expected UNSAT for ({threads}, {mode:?})"
+        );
+        assert!(stats.peak_os_threads <= threads);
+        let r = rep.expect("expected SatRodReport");
+        assert!(!r.hit);
+    }
+
+    // Regression: 1-thread Ballistic must terminate immediately on depth-0 T0-UNSAT (fl_used == 0)
+    // and on sparse high-var flat-water formulas where FL never triggers before depth > 40.
+    let mut t0_unsat = String::from("p cnf 50 50\n1 0\n-1 0\n");
+    for i in 1..=48 {
+        t0_unsat.push_str(&format!("{i} {} {} 0\n", i + 1, i + 2));
+    }
+    let f_t0_unsat = Formula::parse_dimacs(&t0_unsat).unwrap();
+    let (out_t0, _, _, rep_t0) =
+        solve_rfs_parallel_obs_with_rod(&f_t0_unsat, RfsConfig::default(), 1, None, SatRodMode::Ballistic);
+    assert!(matches!(out_t0, SolveOutcome::Unsat));
+    assert!(!rep_t0.unwrap().hit);
+
+    let mut sparse_sat = String::from("p cnf 180 60\n");
+    for i in 0..60 {
+        let a = i * 3 + 1;
+        sparse_sat.push_str(&format!("{a} {} {} 0\n", a + 1, a + 2));
+    }
+    let f_sparse = Formula::parse_dimacs(&sparse_sat).unwrap();
+    let (out_sp, _, _, _) =
+        solve_rfs_parallel_obs_with_rod(&f_sparse, RfsConfig::default(), 1, None, SatRodMode::Ballistic);
+    match out_sp {
+        SolveOutcome::Sat(m) => assert!(f_sparse.verify_model(&m)),
+        other => panic!("expected SAT on sparse formula with 1T ballistic, got {other:?}"),
+    }
+}
