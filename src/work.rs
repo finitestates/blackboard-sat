@@ -1,12 +1,12 @@
-//! Machine-independent computational accounting (`work-v1`).
+//! Machine-independent computational accounting (`work-v2`).
 //!
-//! Collects orthogonal primitive operation counts locally per worker (zero atomics on the hot path)
+//! Collects modeled work counters locally per worker (zero atomics on the hot path)
 //! so offline analyzers can evaluate multiple abstract-machine cost models (`Uniform`, `CacheTicks`,
 //! `MemTraffic`) retrospectively without rerunning benchmarks.
 
 use std::ops::AddAssign;
 
-pub const ACCOUNTING_VERSION: &str = "work-v1";
+pub const ACCOUNTING_VERSION: &str = "work-v2";
 
 /// Built-in abstract-machine cost models over the raw `Work` vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +21,7 @@ pub enum CostModel {
     MemTraffic,
 }
 
-/// Orthogonal vector of machine-independent primitive work counters.
+/// Modeled work with exact traversal counters and batched scan, split and leaf estimates.
 ///
 /// Conventions (avoiding double-counting):
 /// - `literal_reads`: literal occurrences inspected inside clause bodies.
@@ -32,7 +32,7 @@ pub enum CostModel {
 /// - `scc_vertices` / `scc_edges`: Tarjan SCC graph traversals.
 /// - `trail_pushes` / `trail_pops`: assignments made and unwound (permanent + speculative).
 /// - `word_ops`: fixed-width 64/128-bit bitset, SWAR, and GF(2) RREF word operations.
-/// - `bytes_copied`: bulk memory copies (Formula clones, restrictions, remaps, undo lifts).
+/// - `bytes_copied`: bulk memory copies (logical payload of clones, restrictions and remaps).
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Work {
     pub literal_reads: u64,

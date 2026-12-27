@@ -133,6 +133,14 @@ impl Formula {
     }
 
     #[inline]
+    pub fn payload_bytes(&self) -> u64 {
+        // Copy accounting depends on contents alone. Queue limits use allocation capacity.
+        (std::mem::size_of_val(self.lit_slab.as_slice())
+            + std::mem::size_of_val(self.clause_offs.as_slice())
+            + std::mem::size_of_val(self.unit_lits.as_slice())) as u64
+    }
+
+    #[inline]
     pub fn approx_heap_bytes(&self) -> usize {
         self.lit_slab.capacity() * std::mem::size_of::<Lit>()
             + self.clause_offs.capacity() * std::mem::size_of::<u32>()

@@ -10,6 +10,7 @@ mod observatory;
 mod oneway_bin;
 mod parallel;
 mod pilot;
+mod pilot_ops;
 mod prop;
 mod reduce;
 mod rfs;
@@ -28,13 +29,13 @@ use std::time::Instant;
 use crate::alloc::TrackingAlloc;
 use crate::blackboard::GlobalBlackboard;
 use crate::lit::Formula;
-use crate::observatory::{formula_fingerprint, FormulaSnap, ObsLevel, Observatory, ParsedTrace};
+use crate::observatory::{formula_fingerprint, json_escape, FormulaSnap, ObsLevel, Observatory, ParsedTrace};
 use crate::parallel::solve_parallel_detailed;
 use crate::reduce::{
-    format_dimacs_model, parse_solver_model, reduce_with_config, LadderSpec, ReduceConfig,
-    ReduceOutcome, WitnessFile, DEFAULT_FL_FSS_REACH,
+    format_dimacs_model, parse_solver_model, reduce_with_config, FlFssMetric, LadderSpec,
+    ReduceConfig, ReduceOutcome, WitnessFile, DEFAULT_FL_FSS_REACH,
 };
-use crate::rfs::{replay_to_node, solve_rfs_parallel_obs, RfsConfig, SplitRule};
+use crate::rfs::{replay_to_node, solve_rfs_parallel_obs_at_depth, solve_rfs_parallel_obs_with_rod, RfsConfig, SatRodMode, SplitRule};
 use crate::scheduler::SolveOutcome;
 
 #[global_allocator]
@@ -44,7 +45,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage:\n  blackboard_sat <file.cnf> [--threads N] [--verify] [--model] [--meter] [--stats] [--leaf-limit N] [--fl-reach <R|off>] [--ladder <csv|default|none>] [--split <sp-cube4|sp-tau4|beam2-tau4|up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--observe <trace.jsonl>] [--obs-level <nodes|passes>] [--seed N]\n  blackboard_sat <file.cnf> --compile|--compile-fast|--reduce-only [--out <compiled.cnf>] [--witness <file.undo>] [--verify] [--model] [--ladder <spec>]\n  blackboard_sat [orig.cnf] --reconstruct <file.undo> <solver_model.txt> [--verify] [--out <full_model.txt>]\n  blackboard_sat --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--out <node.cnf>] [--counterfactual] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--fl-reach <R|off>] [--threads N] [--observe <cf.jsonl>] [--obs-level <nodes|passes>] [--verify]\n  blackboard_sat --pilot <file.cnf> [--leaf-limit N] [--fl-reach <R|off>] [--json] [--eval-all]\n  blackboard_sat --pilot --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--leaf-limit N] [--fl-reach <R|off>] [--json] [--eval-all]"
+            "Usage:\n  blackboard_sat <file.cnf> [--threads N] [--cutoff <ticks>] [--verify] [--model] [--meter] [--stats] [--leaf-limit N] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--sat-rod <N|ballistic|off>] [--ladder <csv|default|none>] [--split <sp-cube4|sp-tau4|beam2-tau4|up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--observe <trace.jsonl>] [--obs-level <nodes|passes>] [--seed N]\n  blackboard_sat <file.cnf> --compile|--compile-fast|--reduce-only [--out <compiled.cnf>] [--witness <file.undo>] [--verify] [--model] [--ladder <spec>]\n  blackboard_sat [orig.cnf] --reconstruct <file.undo> <solver_model.txt> [--verify] [--out <full_model.txt>]\n  blackboard_sat --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--strict-replay] [--out <node.cnf>] [--counterfactual] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--threads N] [--observe <cf.jsonl>] [--obs-level <nodes|passes>] [--verify]\n  blackboard_sat --pilot <file.cnf> [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--json] [--eval-all] [--profile <auto|full|in-tree|low>] [--cutoff <ticks>]\n  blackboard_sat --pilot --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--strict-replay] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--json] [--eval-all] [--profile <auto|full|in-tree|low>] [--cutoff <ticks>]"
         );
         process::exit(2);
     }
@@ -59,6 +60,9 @@ fn main() {
     let mut pilot_mode = false;
     let mut json_mode = false;
     let mut eval_all_branches = false;
+    let mut pilot_profile_mode = pilot::PilotProfileMode::Auto;
+    let mut strict_replay = false;
+    let mut pilot_cutoff_ticks: Option<u64> = None;
     let mut observe_path: Option<String> = None;
     let mut obs_level = ObsLevel::Nodes;
     let mut seed: Option<u64> = None;
@@ -72,6 +76,8 @@ fn main() {
     let mut use_legacy_scheduler = false;
     let mut leaf_limit: usize = 12;
     let mut fl_fss_reach: Option<f64> = Some(DEFAULT_FL_FSS_REACH);
+    let mut fl_fss_metric: FlFssMetric = FlFssMetric::Raw;
+    let mut sat_rod_mode = SatRodMode::Off;
     let mut trace_depth: Option<usize> = None;
     let mut ladder: Option<LadderSpec> = None;
     let mut ladder_raw: Option<String> = None;
@@ -124,10 +130,39 @@ fn main() {
                 }
                 at_node = args[i].clone();
             }
+            "--strict-replay" => strict_replay = true,
             "--counterfactual" => counterfactual = true,
             "--pilot" => pilot_mode = true,
             "--json" => json_mode = true,
             "--eval-all" => eval_all_branches = true,
+            "--profile" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Missing argument for --profile");
+                    process::exit(2);
+                }
+                match pilot::PilotProfileMode::parse(&args[i]) {
+                    Ok(m) => pilot_profile_mode = m,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        process::exit(2);
+                    }
+                }
+            }
+            "--cutoff" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Missing argument for --cutoff");
+                    process::exit(2);
+                }
+                match args[i].parse::<u64>() {
+                    Ok(v) => pilot_cutoff_ticks = Some(v),
+                    Err(_) => {
+                        eprintln!("Invalid --cutoff '{}': expected integer CacheTicks", args[i]);
+                        process::exit(2);
+                    }
+                }
+            }
             "--observe" => {
                 i += 1;
                 if i >= args.len() {
@@ -182,6 +217,20 @@ fn main() {
                     leaf_limit = args[i].parse().unwrap_or(12);
                 }
             }
+            "--sat-rod" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Missing argument for --sat-rod");
+                    process::exit(2);
+                }
+                match SatRodMode::parse(&args[i]) {
+                    Ok(mode) => sat_rod_mode = mode,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        process::exit(2);
+                    }
+                }
+            }
             "--fl-reach" => {
                 i += 1;
                 if i >= args.len() {
@@ -198,6 +247,20 @@ fn main() {
                             eprintln!("Invalid --fl-reach value: {} (expected non-negative number or 'off')", args[i]);
                             process::exit(2);
                         }
+                    }
+                }
+            }
+            "--fl-metric" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Missing argument for --fl-metric");
+                    process::exit(2);
+                }
+                match FlFssMetric::parse(&args[i]) {
+                    Ok(fm) => fl_fss_metric = fm,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        process::exit(2);
                     }
                 }
             }
@@ -269,13 +332,18 @@ fn main() {
             eprintln!("Replay error for node '{at_node}': {e}");
             process::exit(1);
         });
+        if strict_replay && !replayed.fully_verified {
+            eprintln!("Replay requires a recorded formula hash at every hop");
+            process::exit(2);
+        }
         let snap = FormulaSnap::of(&replayed.formula);
         if pilot_mode && json_mode {
             println!(
-                "{{\"event\":\"replay_ok\",\"node_path\":\"{}\",\"depth\":{},\"verified_hops\":{},\"hash\":\"{}\",\"vars\":{},\"clauses\":{},\"lits\":{},\"bins\":{}}}",
+                "{{\"event\":\"replay_ok\",\"node_path\":\"{}\",\"depth\":{},\"verified_hops\":{},\"fully_verified\":{},\"hash\":\"{}\",\"vars\":{},\"clauses\":{},\"lits\":{},\"bins\":{}}}",
                 replayed.node_path,
                 replayed.depth,
                 replayed.verified_hops,
+                replayed.fully_verified,
                 replayed.formula_hash,
                 snap.vars,
                 snap.clauses,
@@ -284,10 +352,12 @@ fn main() {
             );
         } else {
             println!(
-                "c replay ok node={} depth={} verified_hops={} hash={} vars={} clauses={} lits={} bins={}",
+                "c replay {} node={} depth={} verified_hops={} fully_verified={} hash={} vars={} clauses={} lits={} bins={}",
+                if replayed.fully_verified { "verified" } else { "reconstructed" },
                 replayed.node_path,
                 replayed.depth,
                 replayed.verified_hops,
+                replayed.fully_verified,
                 replayed.formula_hash,
                 snap.vars,
                 snap.clauses,
@@ -300,7 +370,11 @@ fn main() {
                 eprintln!("Failed to write replayed node CNF to {op}: {e}");
                 process::exit(2);
             });
-            println!("c wrote replayed node CNF to {op}");
+            if pilot_mode && json_mode {
+                println!("{{\"event\":\"wrote_cnf\",\"path\":\"{}\"}}", json_escape(&op));
+            } else {
+                println!("c wrote replayed node CNF to {op}");
+            }
         }
         if pilot_mode {
             pilot::run_pilot(
@@ -308,9 +382,16 @@ fn main() {
                 pilot::PilotConfig {
                     leaf_limit,
                     fl_fss_reach,
+                    fl_fss_metric,
                     json_mode,
                     eval_all_branches,
                     start_label: format!("replay:{}", replayed.node_path),
+                    start_depth: replayed.depth,
+                    start_flags: replayed.subtree_flags,
+                    profile_mode: pilot_profile_mode,
+                    cutoff_ticks: pilot_cutoff_ticks,
+                    split_rule,
+                    ladder,
                 },
             );
             return;
@@ -347,9 +428,12 @@ fn main() {
                 ladder,
                 split_rule,
                 fl_fss_reach,
+                fl_fss_metric,
+                start_in_tree: (replayed.depth > 0).then_some(replayed.subtree_flags),
+                max_cache_ticks: pilot_cutoff_ticks,
             };
             let (outcome, rfs_stats, _rstats) =
-                solve_rfs_parallel_obs(&replayed.formula, cfg, threads, obs.as_ref());
+                solve_rfs_parallel_obs_at_depth(&replayed.formula, cfg, threads, obs.as_ref(), replayed.depth);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let peak_bytes = alloc::peak_bytes();
             let verdict = match &outcome {
@@ -462,9 +546,16 @@ fn main() {
             pilot::PilotConfig {
                 leaf_limit,
                 fl_fss_reach,
+                fl_fss_metric,
                 json_mode,
                 eval_all_branches,
                 start_label: "root".to_string(),
+                start_depth: 0,
+                start_flags: crate::rfs::SubtreeFlags::default(),
+                profile_mode: pilot_profile_mode,
+                cutoff_ticks: pilot_cutoff_ticks,
+                split_rule,
+                ladder,
             },
         );
         return;
@@ -477,7 +568,8 @@ fn main() {
         } else {
             ReduceConfig::full()
         }
-        .with_fl_fss_reach(fl_fss_reach);
+        .with_fl_fss_reach(fl_fss_reach)
+        .with_fl_fss_metric(fl_fss_metric);
         if let Some(l) = ladder {
             rcfg = rcfg.with_ladder(l);
         }
@@ -570,9 +662,12 @@ fn main() {
             ladder,
             split_rule,
             fl_fss_reach,
+            fl_fss_metric,
+            max_cache_ticks: pilot_cutoff_ticks,
+            ..RfsConfig::default()
         };
-        let (outcome, rfs_stats, rstats) =
-            solve_rfs_parallel_obs(&formula, cfg, threads, obs.as_ref());
+        let (outcome, rfs_stats, rstats, sat_rod_report) =
+            solve_rfs_parallel_obs_with_rod(&formula, cfg, threads, obs.as_ref(), sat_rod_mode);
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let peak_bytes = alloc::peak_bytes();
         let peak_kb = peak_bytes as f64 / 1024.0;
@@ -608,6 +703,17 @@ fn main() {
             SolveOutcome::Interrupted => println!("s UNKNOWN"),
         }
         if show_stats || meter {
+            if let Some(rep) = sat_rod_report {
+                println!(
+                    "c sat_rod mode={} parallel={} hit={} fl={} dfs_visits={} ticks={}",
+                    rep.mode.label(),
+                    rep.parallel,
+                    rep.hit,
+                    rep.fl_used,
+                    rep.dfs_visits,
+                    rep.ticks
+                );
+            }
             println!("c reduce {}", rstats.format_summary());
             println!(
                 "c rfs time={:.2}ms leaf_limit={} {} peak={:.1}KB lits={} threads={}",

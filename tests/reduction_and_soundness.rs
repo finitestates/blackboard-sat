@@ -1732,7 +1732,8 @@ fn test_custom_ladder_spec_and_soundness() {
                 ladder: Some(ladder),
                 split_rule,
                     fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
-    };
+        ..RfsConfig::default()
+        };
             let (out, _, _) = solve_rfs(&f, cfg);
             match out {
                 SolveOutcome::Sat(model) => {
@@ -2336,7 +2337,8 @@ fn test_up_big_and_polar_heavy_split_soundness() {
                 ladder: Some(none_ladder),
                 split_rule: rule,
                     fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
-    };
+        ..RfsConfig::default()
+        };
             let (out, stats, _) = solve_rfs(&f, cfg);
             match out {
                 SolveOutcome::Sat(model) => {
@@ -2547,6 +2549,7 @@ fn test_stateless_parallel_rfs_soundness_and_space_conservation() {
                 2 => SplitRule::Beam2Tau4,
                 _ => SplitRule::UpBig,
             },
+            ..RfsConfig::default()
         };
 
         let (out1, st1, _) = solve_rfs_parallel(&f, cfg, 1);
@@ -2603,7 +2606,8 @@ fn test_stateless_parallel_rfs_soundness_and_space_conservation() {
         ladder: Some(none_ladder),
         split_rule: SplitRule::UpBig,
             fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
-    };
+        ..RfsConfig::default()
+        };
     let (out_sat, st_sat, _) = solve_rfs_parallel(&f_and_sat, cfg_full, 4);
     match out_sat {
         SolveOutcome::Sat(m) => {
@@ -2744,7 +2748,8 @@ fn test_v32_lazy_ms_prefix_and_xor_rref_budget() {
             ladder: Some(LadderSpec::parse("none").unwrap()),
             split_rule: rule,
                 fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
-    };
+        ..RfsConfig::default()
+        };
         let (out, stats, _) = solve_rfs(&f, cfg);
         match out {
             SolveOutcome::Sat(m) => assert!(f.verify_model(&m), "wide clause model invalid"),
@@ -2802,7 +2807,8 @@ p cnf 7 9
             ladder: Some(LadderSpec::parse("none").unwrap()),
             split_rule: SplitRule::VanillaMs,
                 fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
-    };
+        ..RfsConfig::default()
+        };
         let (out, stats, _) = solve_rfs_parallel(&f, cfg, threads);
         assert!(
             matches!(out, SolveOutcome::Unsat),
@@ -2856,7 +2862,8 @@ fn test_v32_thread_and_queue_caps_enforced() {
         ladder: Some(LadderSpec::parse("none").unwrap()),
         split_rule: SplitRule::VanillaMs,
             fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
-    };
+        ..RfsConfig::default()
+        };
     let (out, stats, _) = solve_rfs_parallel(&f, cfg, 2);
     match out {
         SolveOutcome::Sat(m) => assert!(f.verify_model(&m)),
@@ -2992,7 +2999,8 @@ fn test_v33_work_accounting_nonzero_and_cost_models() {
         ladder: Some(LadderSpec::parse("t0,fl1,vivify").unwrap()),
         split_rule: SplitRule::SpCube4,
             fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
-    };
+        ..RfsConfig::default()
+        };
     let (_out, rfs_stats, rstats) = solve_rfs(&f, cfg);
 
     assert!(
@@ -3092,7 +3100,8 @@ fn test_v33_observatory_jsonl_schema_and_pass_events() {
         ladder: Some(LadderSpec::parse("t0,fl1").unwrap()),
         split_rule: SplitRule::UpBig,
             fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
-    };
+        ..RfsConfig::default()
+        };
     let (out, rfs_stats, _rstats) = solve_rfs_obs(&f, cfg, Some(&obs));
     let verdict = match out {
         SolveOutcome::Sat(_) => "sat",
@@ -3200,7 +3209,8 @@ fn test_v33_replay_and_counterfactual_hash_verification() {
         ladder: Some(LadderSpec::parse("none").unwrap()),
         split_rule: SplitRule::SpCube4,
             fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
-    };
+        ..RfsConfig::default()
+        };
     let (_out, rfs_stats, _) = solve_rfs_obs(&f, cfg, Some(&obs));
     obs.emit_run_footer(
         "unsat",
@@ -3258,7 +3268,8 @@ fn test_v33_replay_and_counterfactual_hash_verification() {
         ladder: Some(LadderSpec::parse("t0").unwrap()),
         split_rule: SplitRule::VanillaMs,
             fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
-    };
+        ..RfsConfig::default()
+        };
     let (cf_out, cf_stats, _) = solve_rfs(&replayed.formula, cf_cfg);
     if let SolveOutcome::Sat(model) = cf_out {
         assert!(
@@ -3336,7 +3347,8 @@ fn test_v33_parallel_node_path_alignment() {
         ladder: Some(LadderSpec::parse("none").unwrap()),
         split_rule: SplitRule::SpTau4,
             fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
-    };
+        ..RfsConfig::default()
+        };
     let (_out, rfs_stats, _) = solve_rfs_parallel_obs(&f, cfg, 2, Some(&obs));
     obs.emit_run_footer(
         "unsat",
@@ -3480,7 +3492,8 @@ fn test_v34_fss_gate_soundness_and_observatory_replay() {
         ladder: None,
         split_rule: SplitRule::SpCube4,
         fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
-    };
+        ..RfsConfig::default()
+        };
     let (out_gated, stats_gated, _) = solve_rfs_parallel_obs(&f, cfg_gated, 1, Some(&obs));
 
     // Solve with FSS gate OFF (v33 baseline)
@@ -3490,7 +3503,8 @@ fn test_v34_fss_gate_soundness_and_observatory_replay() {
         ladder: None,
         split_rule: SplitRule::SpCube4,
         fl_fss_reach: None,
-    };
+        ..RfsConfig::default()
+        };
     let (out_ungated, _stats_ungated, _) = solve_rfs_parallel_obs(&f, cfg_ungated, 1, None);
 
     match (&out_gated, &out_ungated) {
@@ -3586,6 +3600,7 @@ fn test_v35_pilot_io_cube_cover_and_parity_cut_soundness() {
             json_mode: false,
             eval_all_branches: false,
             start_label: "test_root".to_string(),
+            ..PilotConfig::default()
         },
         Cursor::new(script.as_bytes()),
         &mut out_buf,
@@ -3658,6 +3673,7 @@ quit\n";
             json_mode: true,
             eval_all_branches: false,
             start_label: "lbl\"with\\quote".to_string(),
+            ..PilotConfig::default()
         },
         Cursor::new(script.as_bytes()),
         &mut out_buf,
@@ -3800,6 +3816,7 @@ quit\n";
             json_mode: true,
             eval_all_branches: false,
             start_label: "ndjson_root".to_string(),
+            ..PilotConfig::default()
         },
         Cursor::new(script.as_bytes()),
         &mut out_buf,
@@ -3955,6 +3972,7 @@ quit\n";
             json_mode: true,
             eval_all_branches: false,
             start_label: "disc_root".to_string(),
+            ..PilotConfig::default()
         },
         Cursor::new(script.as_bytes()),
         &mut out_buf,
@@ -4052,6 +4070,7 @@ quit\n";
             json_mode: true,
             eval_all_branches: false,
             start_label: "k6_root".to_string(),
+            ..PilotConfig::default()
         },
         Cursor::new(script.as_bytes()),
         &mut out_buf,
@@ -4064,4 +4083,282 @@ quit\n";
     assert!(transcript.contains("\"event\":\"mark\",\"name\":\"start\""));
     assert!(transcript.contains("\"event\":\"marks\",\"names\":[\"start\"]"));
     assert!(transcript.contains("goto:start(k6_root)"));
+}
+
+#[test]
+fn test_v36_sat_rod_bounded_and_ballistic_soundness() {
+    use blackboard_sat::rfs::{solve_rfs_parallel_obs_with_rod, RfsConfig, SatRodMode};
+    use blackboard_sat::scheduler::SolveOutcome;
+
+    assert_eq!(SatRodMode::parse("off").unwrap(), SatRodMode::Off);
+    assert_eq!(SatRodMode::parse("16").unwrap(), SatRodMode::Budget(16));
+    assert_eq!(SatRodMode::parse("ballistic").unwrap(), SatRodMode::Ballistic);
+    assert!(SatRodMode::parse("bogus").is_err());
+
+    // Build a deterministic 60-var planted 3-SAT instance + an UNSAT PHP-like/3-SAT instance.
+    let mut sat_dimacs = String::from("p cnf 60 250\n");
+    let mut rng: u64 = 0x5A7_B0D_1234;
+    let next_u64 = |st: &mut u64| -> u64 {
+        *st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *st
+    };
+    let mut assign = [false; 61];
+    for v in 1..=60 {
+        assign[v] = ((next_u64(&mut rng) >> 32) & 1) == 1;
+    }
+    for _ in 0..250 {
+        let mut lits = [0i32; 3];
+        let mut sat_any = false;
+        for j in 0..3 {
+            let v = ((next_u64(&mut rng) % 60) + 1) as usize;
+            let sign = ((next_u64(&mut rng) >> 32) & 1) == 1;
+            if sign == assign[v] {
+                sat_any = true;
+            }
+            lits[j] = if sign { v as i32 } else { -(v as i32) };
+        }
+        if !sat_any {
+            lits[0] = -lits[0];
+        }
+        sat_dimacs.push_str(&format!("{} {} {} 0\n", lits[0], lits[1], lits[2]));
+    }
+    let f_sat = Formula::parse_dimacs(&sat_dimacs).unwrap();
+    for &(threads, mode) in &[
+        (1usize, SatRodMode::Budget(16)),
+        (2usize, SatRodMode::Budget(16)),
+        (2usize, SatRodMode::Ballistic),
+    ] {
+        let (out, stats, _, rep) =
+            solve_rfs_parallel_obs_with_rod(&f_sat, RfsConfig::default(), threads, None, mode);
+        match out {
+            SolveOutcome::Sat(m) => assert!(f_sat.verify_model(&m), "invalid SAT model"),
+            other => panic!("expected SAT for ({threads}, {mode:?}), got {other:?}"),
+        }
+        assert!(stats.peak_os_threads <= threads);
+        let r = rep.expect("expected SatRodReport");
+        assert_eq!(r.parallel, threads >= 2);
+    }
+
+    // Small UNSAT 3-SAT (55 vars, 300 distinct-var random 3-clauses => ratio 5.45, solidly UNSAT).
+    let mut unsat_dimacs = String::from("p cnf 55 300\n");
+    for _ in 0..300 {
+        let mut vars = [0i32; 3];
+        let mut k = 0;
+        while k < 3 {
+            let v = ((next_u64(&mut rng) % 55) + 1) as i32;
+            if !vars[..k].contains(&v) {
+                vars[k] = v;
+                k += 1;
+            }
+        }
+        let mut lits = [0i32; 3];
+        for j in 0..3 {
+            let sign = ((next_u64(&mut rng) >> 32) & 1) == 1;
+            lits[j] = if sign { vars[j] } else { -vars[j] };
+        }
+        unsat_dimacs.push_str(&format!("{} {} {} 0\n", lits[0], lits[1], lits[2]));
+    }
+    let f_unsat = Formula::parse_dimacs(&unsat_dimacs).unwrap();
+    for &(threads, mode) in &[
+        (1usize, SatRodMode::Budget(8)),
+        (2usize, SatRodMode::Budget(8)),
+        (2usize, SatRodMode::Ballistic),
+    ] {
+        let (out, stats, _, rep) =
+            solve_rfs_parallel_obs_with_rod(&f_unsat, RfsConfig::default(), threads, None, mode);
+        assert!(
+            matches!(out, SolveOutcome::Unsat),
+            "expected UNSAT for ({threads}, {mode:?})"
+        );
+        assert!(stats.peak_os_threads <= threads);
+        let r = rep.expect("expected SatRodReport");
+        assert!(!r.hit);
+    }
+
+    // Regression: 1-thread Ballistic must terminate immediately on depth-0 T0-UNSAT (fl_used == 0)
+    // and on sparse high-var flat-water formulas where FL never triggers before depth > 40.
+    let mut t0_unsat = String::from("p cnf 50 50\n1 0\n-1 0\n");
+    for i in 1..=48 {
+        t0_unsat.push_str(&format!("{i} {} {} 0\n", i + 1, i + 2));
+    }
+    let f_t0_unsat = Formula::parse_dimacs(&t0_unsat).unwrap();
+    let (out_t0, _, _, rep_t0) =
+        solve_rfs_parallel_obs_with_rod(&f_t0_unsat, RfsConfig::default(), 1, None, SatRodMode::Ballistic);
+    assert!(matches!(out_t0, SolveOutcome::Unsat));
+    assert!(!rep_t0.unwrap().hit);
+
+    let mut sparse_sat = String::from("p cnf 180 60\n");
+    for i in 0..60 {
+        let a = i * 3 + 1;
+        sparse_sat.push_str(&format!("{a} {} {} 0\n", a + 1, a + 2));
+    }
+    let f_sparse = Formula::parse_dimacs(&sparse_sat).unwrap();
+    let (out_sp, _, _, _) =
+        solve_rfs_parallel_obs_with_rod(&f_sparse, RfsConfig::default(), 1, None, SatRodMode::Ballistic);
+    match out_sp {
+        SolveOutcome::Sat(m) => assert!(f_sparse.verify_model(&m)),
+        other => panic!("expected SAT on sparse formula with 1T ballistic, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_v36_pilot_faithful_in_tree_profile_cutoff_wave_vars_and_preview_er() {
+    use blackboard_sat::observatory::{Observatory, ObsLevel, ParsedTrace};
+    use blackboard_sat::pilot::{run_pilot_io, PilotConfig, PilotProfileMode};
+    use blackboard_sat::rfs::{replay_to_node, solve_rfs_obs, RfsConfig, SplitRule};
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    // Build a deterministic multi-split random 3-SAT instance (n=110, m=470).
+    let n = 110usize;
+    let m = 470usize;
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut clauses: Vec<Vec<i32>> = Vec::with_capacity(m);
+    for _ in 0..m {
+        let mut vs = [0usize; 3];
+        let mut k = 0;
+        while k < 3 {
+            let v = (next_u64() as usize % n) + 1;
+            if !vs[..k].contains(&v) {
+                vs[k] = v;
+                k += 1;
+            }
+        }
+        let cl: Vec<i32> = vs
+            .iter()
+            .map(|&v| if (next_u64() & 1) == 0 { v as i32 } else { -(v as i32) })
+            .collect();
+        clauses.push(cl);
+    }
+    let f = Formula::parse_dimacs(&make_dimacs(n, &clauses)).unwrap();
+
+    // Record obs-v1 trace to find a genuine mid-search node (depth >= 1).
+    let trace_path = std::env::temp_dir().join("bb_v36_pilot_profile_test.jsonl");
+    let trace_path_str = trace_path.to_string_lossy().to_string();
+    let obs = Arc::new(Observatory::from_file(&trace_path_str, ObsLevel::Nodes).unwrap());
+    let cfg = RfsConfig {
+        leaf_limit: 12,
+        split_rule: SplitRule::SpCube4,
+        ..RfsConfig::default()
+    };
+    let snap = blackboard_sat::observatory::FormulaSnap::of(&f);
+    let root_hash = blackboard_sat::observatory::formula_fingerprint(&f);
+    obs.emit_run_header(&root_hash, snap, Some(42), cfg.split_rule.name(), None, cfg.leaf_limit, 1, cfg.fl_fss_reach);
+    let (out, stats, _) = solve_rfs_obs(&f, cfg, Some(&obs));
+    obs.emit_run_footer(
+        match out {
+            SolveOutcome::Sat(_) => "sat",
+            SolveOutcome::Unsat => "unsat",
+            SolveOutcome::Interrupted => "unknown",
+        },
+        &stats.work,
+        stats.nodes,
+        stats.splits,
+        stats.space_closed,
+        1.0,
+        0,
+        1,
+    );
+    drop(obs);
+
+    let trace = ParsedTrace::parse_jsonl(&std::fs::read_to_string(&trace_path).unwrap()).unwrap();
+    let _ = std::fs::remove_file(&trace_path);
+
+    // Find a depth-1 branch node ("0.b0") from the trace.
+    assert!(
+        trace.node_hashes.contains_key("0.b0"),
+        "Expected multi-split trace containing 0.b0 (nodes={})",
+        stats.nodes
+    );
+    let replayed = replay_to_node(&f, &trace, "0.b0").unwrap();
+    assert_eq!(replayed.depth, 1);
+
+    // Run --pilot in JSON mode starting at the replayed node:
+    // 1) Startup status reports depth=1 and in-tree profile ("low" or "tree", NOT "full").
+    // 2) `profile` toggles cleanly between auto, full, in-tree, low.
+    // 3) `wave-vars 4` and `wave --balanced 4` emit `wave_vars` with `worst_deficit` & `both_open`.
+    // 4) `preview-er 4` emits `preview_er` with `rewritten_clauses` & `d_deficit` without mutating stack.
+    // 5) `cutoff 1` causes `autopilot` to return CUTOFF; `cutoff off` restores full solve; `cutoff 0.001x` cuts off `eval-var`.
+    let script = "\
+profile
+autopilot
+profile full
+profile
+profile auto
+wave-vars 4
+wave --balanced 3
+preview-er 4
+cutoff 1
+autopilot
+cutoff off
+cutoff 0.001x
+eval-var 1
+cutoff off
+quit
+";
+    let mut out_buf = Vec::new();
+    run_pilot_io(
+        replayed.formula.clone(),
+        PilotConfig {
+            leaf_limit: 12,
+            json_mode: true,
+            eval_all_branches: true,
+            start_label: format!("replay:{}", replayed.node_path),
+            start_depth: replayed.depth,
+            start_flags: replayed.subtree_flags,
+            profile_mode: PilotProfileMode::Auto,
+            cutoff_ticks: None,
+            ..PilotConfig::default()
+        },
+        Cursor::new(script.as_bytes()),
+        &mut out_buf,
+    );
+    let transcript = String::from_utf8(out_buf).unwrap();
+    let lines: Vec<&str> = transcript.lines().collect();
+
+    // Verify startup status has depth:1 and non-full profile
+    let status_line = lines.iter().find(|l| l.contains("\"event\":\"status\"")).unwrap();
+    assert!(status_line.contains("\"depth\":1"), "Expected depth:1 in {status_line}");
+    assert!(
+        status_line.contains("\"profile\":\"low\"") || status_line.contains("\"profile\":\"tree\""),
+        "Expected in-tree profile (low/tree) at replayed depth=1, got: {status_line}"
+    );
+
+    // Verify profile override to full works
+    assert!(lines.iter().any(|l| l.contains("\"event\":\"profile\",\"mode\":\"full\",\"effective\":\"full\"")));
+
+    // Verify wave-vars and wave --balanced
+    let wv_count = lines.iter().filter(|l| l.contains("\"event\":\"wave_vars\"") && l.contains("\"worst_deficit\":") && l.contains("\"both_open\":")).count();
+    assert_eq!(wv_count, 2, "Expected 2 wave_vars events (wave-vars + wave --balanced)");
+
+    // Verify preview-er
+    assert!(lines.iter().any(|l| l.contains("\"event\":\"preview_er\"") && l.contains("\"rewritten_clauses\":") && l.contains("\"d_deficit\":")));
+
+    // Also verify cutoff on the splitting root formula `f` (guaranteed to split):
+    let cut_script = "autopilot\ncutoff 1\nautopilot\ncutoff off\ncutoff 0.001x\neval-var 1\ncutoff off\nquit\n";
+    let mut cut_buf = Vec::new();
+    run_pilot_io(
+        f.clone(),
+        PilotConfig {
+            leaf_limit: 12,
+            json_mode: true,
+            eval_all_branches: true,
+            ..PilotConfig::default()
+        },
+        Cursor::new(cut_script.as_bytes()),
+        &mut cut_buf,
+    );
+    let cut_transcript = String::from_utf8(cut_buf).unwrap();
+    let cut_lines: Vec<&str> = cut_transcript.lines().collect();
+    assert!(cut_lines.iter().any(|l| l.contains("\"event\":\"autopilot\",\"verdict\":\"CUTOFF\"")), "Expected CUTOFF on autopilot with cutoff=1");
+    assert!(cut_lines.iter().any(|l| l.contains("\"event\":\"eval_var\"") && l.contains("\"verdict\":\"CUTOFF\"")), "Expected CUTOFF on eval-var with cutoff=0.001x");
+
+    // Verify every command ended with ready at step 0 (preview-er and evals did not mutate stack)
+    assert!(lines.last().unwrap().contains("\"event\":\"ready\",\"step\":0"));
 }

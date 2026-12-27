@@ -196,9 +196,9 @@ impl FlProbeScratch {
     }
 
     #[inline]
-    fn next_epoch(&mut self, num_lits: usize) -> u32 {
+    fn next_epoch(&mut self, _num_lits: usize) -> u32 {
         if self.ep == u32::MAX {
-            self.pos_mark[..num_lits].fill(0);
+            self.pos_mark.fill(0);
             self.ep = 0;
         }
         self.ep += 1;
@@ -206,9 +206,9 @@ impl FlProbeScratch {
     }
 
     #[inline]
-    fn next_inner_epoch(&mut self, num_lits: usize) -> u32 {
+    fn next_inner_epoch(&mut self, _num_lits: usize) -> u32 {
         if self.dl_inner_ep == u32::MAX {
-            self.dl_inner_mark[..num_lits].fill(0);
+            self.dl_inner_mark.fill(0);
             self.dl_inner_ep = 0;
         }
         self.dl_inner_ep += 1;
@@ -216,9 +216,9 @@ impl FlProbeScratch {
     }
 
     #[inline]
-    fn next_cand_epoch(&mut self, n: usize) -> u32 {
+    fn next_cand_epoch(&mut self, _n: usize) -> u32 {
         if self.dl_cand_ep == u32::MAX {
-            self.dl_cand_seen[..=n].fill(0);
+            self.dl_cand_seen.fill(0);
             self.dl_cand_ep = 0;
         }
         self.dl_cand_ep += 1;
@@ -226,9 +226,9 @@ impl FlProbeScratch {
     }
 
     #[inline]
-    fn next_tl_epoch(&mut self, num_lits: usize) -> u32 {
+    fn next_tl_epoch(&mut self, _num_lits: usize) -> u32 {
         if self.tl_pos_ep == u32::MAX {
-            self.tl_pos_mark[..num_lits].fill(0);
+            self.tl_pos_mark.fill(0);
             self.tl_pos_ep = 0;
         }
         self.tl_pos_ep += 1;
@@ -2413,4 +2413,27 @@ pub fn cpr_emit_one_pr_binary(
         }
     }
     Ok(0)
+}
+
+
+#[test]
+fn epoch_wrap_after_shrink_does_not_publish_a_false_unit() {
+    let f = Formula::parse_dimacs("p cnf 5 3\n1 2 0\n1 5 0\n3 4 0\n").unwrap();
+    let old = Formula::parse_dimacs("p cnf 5 4\n-1 3 0\n-1 4 0\n-2 5 0\n-2 3 0\n").unwrap();
+    let mut s = FlProbeScratch::new(5);
+    fl_probe_depth1(&old, &GlobalBlackboard::new(5), &mut s);
+    let lit = lit_pos(5);
+    assert_eq!(s.pos_mark[lit as usize], 2);
+    s.clear_cache();
+    s.ep = u32::MAX - 2;
+    let small = Formula::parse_dimacs("p cnf 3 2\n1 2 0\n1 3 0\n").unwrap();
+    fl_probe_depth1(&small, &GlobalBlackboard::new(3), &mut s);
+    s.clear_cache();
+    let bb = GlobalBlackboard::new(5);
+    let fresh = GlobalBlackboard::new(5);
+    fl_probe_depth1(&f, &bb, &mut s);
+    fl_probe_depth1(&f, &fresh, &mut FlProbeScratch::new(5));
+    assert!(f.verify_model(&[0,1,0,1,0,0]));
+    assert_eq!(bb.eval_lit(lit), 0);
+    assert_eq!(fresh.eval_lit(lit), 0);
 }

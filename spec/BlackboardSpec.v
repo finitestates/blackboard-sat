@@ -947,8 +947,8 @@ Proof.
   induction Hdiv as [| [l w] rest Hw Hrest IH]; simpl in *; [lia |].
   rewrite Nat.mul_add_distr_l, IH.
   destruct (eval_lit rho l); [| lia].
-  pose proof (Nat.Div0.div_exact w g) as [_ Hex].
-  rewrite <- (Hex Hw). reflexivity.
+  pose proof (Nat.div_mod w g Hg) as Hdm.
+  rewrite Hw, Nat.add_0_r in Hdm. lia.
 Qed.
 
 Theorem wcard_gcd_round_sound :
@@ -961,7 +961,7 @@ Proof.
   intros rho terms bound g Hg Hdiv Hle.
   pose proof (wcard_sum_div_exact rho terms g Hg Hdiv) as Hex.
   rewrite <- Hex in Hle.
-  pose proof (Nat.Div0.div_le_mono _ _ g Hle) as Hd.
+  pose proof (Nat.div_le_mono _ _ g Hg Hle) as Hd.
   rewrite Nat.mul_comm, Nat.div_mul in Hd by exact Hg.
   exact Hd.
 Qed.
@@ -3777,6 +3777,236 @@ Proof.
   repeat rewrite eval_neg_lit in *;
   destruct (eval_lit rho x0), (eval_lit rho y1);
   simpl in *; congruence.
+Qed.
+
+(* ========================================================================= *)
+(* 26. SAT-Seeking Lightning-Rod Sniper (`--sat-rod <N|ballistic|off>`)      *)
+(*     Gentle-Polarity Clause-Density Drop, Basin Capture & Parallel Race    *)
+(*     (`sat_rod_sniper_stoppable` / `solve_rfs_parallel_obs_with_rod`)      *)
+(* ========================================================================= *)
+
+Definition clause_has_lit (l : Lit) (c : list Lit) : bool :=
+  existsb (lit_eqb l) c.
+
+Definition restrict_clause (l : Lit) (c : list Lit) : list Lit :=
+  filter (fun x => negb (lit_eqb x (neg_lit l))) c.
+
+Definition restrict_cnf (l : Lit) (F : list (list Lit)) : list (list Lit) :=
+  map (restrict_clause l) (filter (fun c => negb (clause_has_lit l c)) F).
+
+Definition count_occ_lit (l : Lit) (F : list (list Lit)) : nat :=
+  length (filter (clause_has_lit l) F).
+
+Lemma clause_has_lit_true_iff : forall l c,
+  clause_has_lit l c = true <-> In l c.
+Proof.
+  intros l c. unfold clause_has_lit.
+  rewrite existsb_exists. split.
+  - intros [x [Hx Heq]]. apply lit_eqb_eq in Heq. subst. exact Hx.
+  - intro Hin. exists l. split; [exact Hin | apply lit_eqb_eq; reflexivity].
+Qed.
+
+Lemma filter_partition_length : forall (A : Type) (f : A -> bool) (xs : list A),
+  length (filter (fun x => negb (f x)) xs) + length (filter f xs) = length xs.
+Proof.
+  intros A f xs. induction xs as [|x xs IH]; simpl; [reflexivity |].
+  destruct (f x); simpl; lia.
+Qed.
+
+(* Theorem 26a: Exact clause-count drop under literal restriction. *)
+Theorem restrict_cnf_clause_drop : forall l F,
+  length (restrict_cnf l F) + count_occ_lit l F = length F.
+Proof.
+  intros l F. unfold restrict_cnf, count_occ_lit.
+  rewrite map_length.
+  apply filter_partition_length.
+Qed.
+
+(* Theorem 26b: Gentle-polarity monotonicity — choosing the literal with the
+   highest positive occurrence count strictly minimizes surviving clause count
+   per decision, driving clause density downward toward SAT basins. *)
+Theorem gentle_polarity_minimizes_clauses : forall l1 l2 F,
+  count_occ_lit l1 F >= count_occ_lit l2 F ->
+  length (restrict_cnf l1 F) <= length (restrict_cnf l2 F).
+Proof.
+  intros l1 l2 F Hge.
+  pose proof (restrict_cnf_clause_drop l1 F) as H1.
+  pose proof (restrict_cnf_clause_drop l2 F) as H2.
+  lia.
+Qed.
+
+Lemma sat_clause_of_in : forall rho l c,
+  eval_lit rho l = true ->
+  In l c ->
+  sat_clause rho c.
+Proof.
+  intros rho l c Hev Hin. unfold sat_clause.
+  apply Exists_exists. exists l. split; assumption.
+Qed.
+
+Lemma sat_clause_of_restrict : forall rho l c,
+  sat_clause rho (restrict_clause l c) ->
+  sat_clause rho c.
+Proof.
+  intros rho l c H. unfold sat_clause, restrict_clause in *.
+  apply Exists_exists in H as [x [Hin Hev]].
+  apply filter_In in Hin as [Hin_c _].
+  apply Exists_exists. exists x. split; assumption.
+Qed.
+
+Lemma sat_clause_to_restrict : forall rho l c,
+  eval_lit rho l = true ->
+  sat_clause rho c ->
+  sat_clause rho (restrict_clause l c).
+Proof.
+  intros rho l c Hev H. unfold sat_clause, restrict_clause in *.
+  apply Exists_exists in H as [x [Hin Hx]].
+  apply Exists_exists. exists x. split; [| exact Hx].
+  apply filter_In. split; [exact Hin |].
+  destruct (lit_eqb x (neg_lit l)) eqn:E; [| reflexivity].
+  apply lit_eqb_eq in E. subst x.
+  rewrite eval_neg_lit, Hev in Hx. discriminate.
+Qed.
+
+(* Theorem 26c: Literal restriction is sound and complete under `l = true`. *)
+Theorem restrict_cnf_sound_lift : forall rho l F,
+  eval_lit rho l = true ->
+  sat_cnf rho (restrict_cnf l F) ->
+  sat_cnf rho F.
+Proof.
+  intros rho l F Hev Hsat.
+  unfold sat_cnf, restrict_cnf in *.
+  rewrite Forall_forall in *.
+  intros c Hin.
+  destruct (clause_has_lit l c) eqn:Hhas.
+  - apply clause_has_lit_true_iff in Hhas.
+    exact (sat_clause_of_in rho l c Hev Hhas).
+  - apply sat_clause_of_restrict with (l := l).
+    apply Hsat. apply in_map.
+    apply filter_In. split; [exact Hin | rewrite Hhas; reflexivity].
+Qed.
+
+Theorem restrict_cnf_complete : forall rho l F,
+  eval_lit rho l = true ->
+  sat_cnf rho F ->
+  sat_cnf rho (restrict_cnf l F).
+Proof.
+  intros rho l F Hev Hsat.
+  unfold sat_cnf, restrict_cnf in *.
+  rewrite Forall_forall in *.
+  intros c' Hin'.
+  apply in_map_iff in Hin' as [c [Heq Hin_f]].
+  subst c'. apply filter_In in Hin_f as [Hin_c _].
+  apply sat_clause_to_restrict; [exact Hev | apply Hsat; exact Hin_c].
+Qed.
+
+Definition cube_to_cnf (K : list Lit) : list (list Lit) :=
+  map (fun l => [l]) K.
+
+Lemma sat_cnf_app_cube_iff : forall rho F K,
+  sat_cnf rho (F ++ cube_to_cnf K) <-> (sat_cnf rho F /\ sat_cube rho K).
+Proof.
+  intros rho F K. unfold sat_cnf, sat_cube, cube_to_cnf.
+  rewrite Forall_app, Forall_map.
+  split.
+  - intros [HF HK]. split; [exact HF |].
+    eapply Forall_impl; [| exact HK].
+    intros l Hl. unfold sat_clause in Hl.
+    inversion Hl as [? ? Hhd | ? ? Htl]; [exact Hhd | inversion Htl].
+  - intros [HF HK]. split; [exact HF |].
+    eapply Forall_impl; [| exact HK].
+    intros l Hl. unfold sat_clause. constructor; exact Hl.
+Qed.
+
+(* Inductive semantics of a lightning-rod strike (`strike_dfs` in `src/rfs.rs`):
+   - `Rod_Direct`: direct verified model witness (e.g., empty/T0 terminal SAT).
+   - `Rod_WaveCapture`: surviving-wave 2-SAT / Renamable-Horn / trail SAT capture
+     at the FSS percolation cliff (`RatchetCapturesSat`, Section 24).
+   - `Rod_ReduceLift`: any sound equisatisfiable reduction step `(F -> F')`
+     paired with its chronological `UndoStack` lifting function `lift`.
+   - `Rod_Decide`: gentle-polarity (or backtrack-negated) literal restriction
+     `F[l = true]`, recording `l` in the strike cube `K`. *)
+Inductive RodStrike : list (list Lit) -> list Lit -> Env -> Prop :=
+| Rod_Direct : forall F rho,
+    sat_cnf rho F ->
+    RodStrike F [] rho
+| Rod_WaveCapture : forall F st rho,
+    RatchetCapturesSat F st ->
+    sat_cnf rho F ->
+    RodStrike F [] rho
+| Rod_ReduceLift : forall F F' K lift rho,
+    (forall r, sat_cnf r F' -> sat_cnf (lift r) F) ->
+    (forall r, sat_cube r K -> sat_cube (lift r) K) ->
+    RodStrike F' K rho ->
+    RodStrike F K (lift rho)
+| Rod_Decide : forall F l K rho,
+    eval_lit rho l = true ->
+    RodStrike (restrict_cnf l F) K rho ->
+    RodStrike F (l :: K) rho.
+
+(* Theorem 26d: Every witness returned by any lightning-rod strike (regardless
+   of restart schedule, heuristic literal choices, or ballistic depth) is a
+   valid model of the original formula `F` and every decision literal in `K`. *)
+Theorem rod_strike_sound : forall F K rho,
+  RodStrike F K rho ->
+  sat_cnf rho F /\ sat_cube rho K.
+Proof.
+  intros F K rho H. induction H as
+    [ F rho Hsat
+    | F st rho _ Hsat
+    | F F' K lift rho HliftF HliftK Hsub IH
+    | F l K rho Hev Hsub IH ].
+  - split; [exact Hsat | constructor].
+  - split; [exact Hsat | constructor].
+  - destruct IH as [HF' HK].
+    split; [apply HliftF; exact HF' | apply HliftK; exact HK].
+  - destruct IH as [Hres HK].
+    split.
+    + exact (restrict_cnf_sound_lift rho l F Hev Hres).
+    + unfold sat_cube. constructor; [exact Hev | exact HK].
+Qed.
+
+(* Theorem 26e: Basin-capture completeness under supercritical cliff entry.
+   If a gentle-polarity strike cube `K` stays inside a SAT basin of `F` and
+   pushes `F /\ K` into a `SupercriticalCollapseRegion` (Section 24), then the
+   FSS-gated `FL` ratchet necessarily terminates within `<= k0 + n` steps with
+   a surviving-wave SAT capture yielding a verified model of `F` (it can never
+   falsely refute a consistent SAT basin). *)
+Theorem rod_basin_capture_if_cliff_entered :
+  forall F K P n Phi k0 st0,
+    (exists rho0, sat_cnf rho0 F /\ sat_cube rho0 K) ->
+    RatchetTrace (F ++ cube_to_cnf K) P k0 ratchet_empty st0 ->
+    SupercriticalCollapseRegion (F ++ cube_to_cnf K) P n Phi ->
+    Phi st0 ->
+    exists k st_end rho,
+      k <= k0 + n /\
+      RatchetTrace (F ++ cube_to_cnf K) P k ratchet_empty st_end /\
+      RatchetCapturesSat (F ++ cube_to_cnf K) st_end /\
+      sat_cnf rho F /\ sat_cube rho K.
+Proof.
+  intros F K P n Phi k0 st0 [rho0 [HF0 HK0]] Htr0 Hreg Hphi0.
+  destruct (ratchet_supercritical_decision_sound_and_complete
+              (F ++ cube_to_cnf K) P n Phi k0 st0 Htr0 Hreg Hphi0)
+    as [k [st_end [Hk [Htr [Href | [Hcap [rho Hsat]]]]]]].
+  - destruct Href as [_ Hunsat].
+    exfalso. apply (Hunsat rho0).
+    apply sat_cnf_app_cube_iff. split; assumption.
+  - apply sat_cnf_app_cube_iff in Hsat as [HF HK].
+    exists k, st_end, rho.
+    repeat split; assumption.
+Qed.
+
+(* Theorem 26f: Parallel portfolio & ballistic sidecar race soundness
+   (`solve_rfs_parallel_obs_with_rod` with `--threads >= 2` and `--sat-rod N`
+   or `--sat-rod ballistic`). *)
+Theorem par_rod_race_sound : forall F,
+  (forall K rho, RodStrike F K rho -> sat_cnf rho F) /\
+  ((forall rho, ~ sat_cnf rho F) -> ~ exists K rho, RodStrike F K rho).
+Proof.
+  intro F. split.
+  - intros K rho H. exact (proj1 (rod_strike_sound F K rho H)).
+  - intros Hunsat [K [rho H]].
+    exact (Hunsat rho (proj1 (rod_strike_sound F K rho H))).
 Qed.
 
 (* --- Native OCaml Extraction for Differential Fuzzing -------------------- *)

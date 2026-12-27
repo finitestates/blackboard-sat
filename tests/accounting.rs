@@ -1,0 +1,398 @@
+//! Cross-layer accounting invariants. Run with cargo test --test accounting.
+use blackboard_sat::{
+    blackboard::GlobalBlackboard,
+    lit::Formula,
+    observatory::formula_fingerprint,
+    pilot::{run_pilot_io, PilotConfig},
+    prop::xor::WatchedXor,
+    reduce::{reduce_with_config, LadderSpec, ReduceConfig},
+    rfs::{
+        preview_split_cubes, solve_rfs, solve_rfs_parallel, solve_rfs_parallel_obs_with_rod,
+        RfsConfig, SatRodMode, SplitRule,
+    },
+    scheduler::SolveOutcome,
+    trail::Trail,
+};
+use std::{io::Cursor, sync::Arc};
+
+fn parse(text: &str) -> Formula {
+    Formula::parse_dimacs(text).unwrap()
+}
+
+fn config() -> RfsConfig {
+    RfsConfig {
+        leaf_limit: 0,
+        ladder: Some(LadderSpec::parse("none").unwrap()),
+        split_rule: SplitRule::VanillaMs,
+        ..RfsConfig::default()
+    }
+}
+
+fn pilot(f: Formula, script: &str) -> String {
+    let mut buf = Vec::new();
+    run_pilot_io(
+        f,
+        PilotConfig {
+            json_mode: true,
+            ..Default::default()
+        },
+        Cursor::new(script.as_bytes()),
+        &mut buf,
+    );
+    String::from_utf8(buf).unwrap()
+}
+
+#[test]
+fn xor_exit_and_copy_cost_are_independent_of_allocation() {
+    let mut f = parse("p cnf 4 8\n1 2 -3 0\n1 -2 3 0\n-1 2 3 0\n-1 -2 -3 0\n1 2 -4 0\n1 -2 4 0\n-1 2 4 0\n-1 -2 -4 0\n");
+    let mut x = WatchedXor::from_formula(&f);
+    let mut trail = Trail::new(f.num_vars);
+    x.propagate(&mut trail);
+    x.run_gauss_exit(
+        &mut trail,
+        &f.lit_slab,
+        &f.clause_offs,
+        &GlobalBlackboard::new(f.num_vars),
+    );
+    assert!(x.rref_word_ops > 0);
+    let cfg = RfsConfig {
+        ladder: Some(LadderSpec::parse("xor").unwrap()),
+        ..config()
+    };
+    let (_, before, rs) = solve_rfs(&f, cfg);
+    assert_eq!(rs.solved_by, Some("t1_xor_sat"));
+    assert_eq!(before.work.word_ops, x.rref_word_ops);
+    let hash = formula_fingerprint(&f);
+    f.lit_slab.reserve_exact(4096);
+    f.unit_lits.reserve(2048);
+    f.clause_offs.reserve(1024);
+    assert_eq!(formula_fingerprint(&f), hash);
+    assert_eq!(before.work, solve_rfs(&f, cfg).1.work);
+}
+
+#[test]
+fn pending_t0_counts_the_same_work_as_a_normal_terminal_pass() {
+    let f = parse("p cnf 2 1\n1 2 0\n");
+    let run = |rounds| {
+        let mut cfg = ReduceConfig::full();
+        cfg.max_rounds = rounds;
+        reduce_with_config(&f, &Arc::new(GlobalBlackboard::new(2)), cfg).1
+    };
+    let flushed = run(0);
+    assert_eq!(flushed.work, run(1).work);
+    assert_eq!(flushed.t0_runs, 1);
+    assert_eq!(flushed.final_bins, 1);
+    assert_eq!(flushed.work.scc_vertices, 4);
+    assert_eq!(flushed.work.scc_edges, 2);
+    assert_eq!(flushed.work.literal_reads, 2);
+}
+
+#[test]
+fn pilot_can_visit_the_only_satisfying_branch_beyond_the_preview() {
+    let mut text = String::from("p cnf 70 70\n");
+    for v in 1..=70 {
+        text.push_str(&format!("{v} "));
+    }
+    text.push_str("0\n");
+    for v in 1..70 {
+        text.push_str(&format!("-{v} 0\n"));
+    }
+    let f = parse(&text);
+    assert_eq!(preview_split_cubes(&f, SplitRule::VanillaMs).len(), 70);
+    let log = pilot(f, "eval-split vanilla-ms\nsplit vanilla-ms 69\nquit\n");
+    assert!(log.lines().any(|l| l.contains("\"eval_split\"")
+        && l.contains("\"verdict\":\"SAT\"")
+        && l.contains("\"num_branches\":70")
+        && l.contains("\"label\":\"b69\"")));
+    assert!(log.contains("vanilla-ms:b69"));
+    let no_plan = pilot(parse("p cnf 1 1\n1 0\n"), "eval-split vanilla-ms\n");
+    assert!(no_plan.contains("No split plan"));
+    assert!(!no_plan.contains("UNSAT"));
+}
+
+#[test]
+fn pilot_does_not_infer_unsat_from_a_partial_cover() {
+    let log = pilot(parse("p cnf 2 1\n1 0\n"), "eval-branch -1 | -1 2\n");
+    assert!(log.contains("\"verdict\":\"PARTIAL\""));
+    assert!(log.contains("\"logical_verdict\":\"UNKNOWN\""));
+}
+
+#[test]
+fn pilot_cutoff_keeps_the_model_and_marks_missing_work() {
+    let log = pilot(
+        parse("p cnf 3 1\n1 2 3 0\n"),
+        "eval-all on\ncutoff 12\neval-var 1\nsweep 1\n",
+    );
+    let event = log.lines().find(|l| l.contains("\"eval_var\"")).unwrap();
+    assert!(event.contains("\"verdict\":\"CUTOFF\""));
+    assert!(event.contains("\"logical_verdict\":\"SAT\""));
+    assert!(event.contains("\"complete\":false"));
+    let sweep = log.lines().find(|l| l.contains("\"sweep\"")).unwrap();
+    let (complete, rest) = sweep.split_once("\"incomplete\":").unwrap();
+    assert!(!complete.contains("\"var:1\""));
+    assert!(rest.contains("\"var:1\""));
+}
+
+#[test]
+fn pilot_preserves_sibling_order_and_undoable_terminal_costs() {
+    let log = pilot(
+        parse("p cnf 3 1\n1 2 3 0\n"),
+        "branch 1 | -1 2 | -1 -2\nnext\nnext\nundo all\npass full\nstatus\nundo\n",
+    );
+    assert!(log.contains("manual:b2"));
+    let mut statuses = log
+        .lines()
+        .filter(|l| l.contains("\"event\":\"status\""))
+        .rev();
+    assert!(statuses.next().unwrap().contains("\"cum_ticks\":0,"));
+    let terminal = statuses.next().unwrap();
+    assert!(terminal.contains("pass:full:SAT"));
+    assert!(!terminal.contains("\"cum_ticks\":0,"));
+}
+
+#[test]
+fn successful_components_keep_the_union_of_refuted_mass() {
+    let f = parse("p cnf 6 2\n1 2 3 0\n4 5 6 0\n");
+    for threads in [1, 2, 4] {
+        let (out, st, _) = solve_rfs_parallel(&f, config(), threads);
+        assert!(matches!(out, SolveOutcome::Sat(m) if f.verify_model(&m)));
+        assert_eq!(st.space_closed, 15.0 / 64.0);
+    }
+}
+
+#[test]
+fn exhaustive_tree_preserves_the_work_vector_on_all_workers() {
+    let mut text = String::from("p cnf 7 128\n");
+    for bits in 0..128 {
+        for v in 1..=7 {
+            let l = if bits & (1 << (7 - v)) == 0 { v } else { -v };
+            text.push_str(&format!("{l} "));
+        }
+        text.push_str("0\n");
+    }
+    let f = parse(&text);
+    for rule in [SplitRule::VanillaMs, SplitRule::SpCube4] {
+        let cfg = RfsConfig {
+            split_rule: rule,
+            ..config()
+        };
+        let (_, expected, _) = solve_rfs(&f, cfg);
+        assert!(expected.splits > 1);
+        for threads in [2, 4] {
+            let (out, st, _) = solve_rfs_parallel(&f, cfg, threads);
+            assert!(matches!(out, SolveOutcome::Unsat));
+            assert_eq!((st.nodes, st.splits), (expected.nodes, expected.splits));
+            assert_eq!(st.work, expected.work);
+            assert_eq!(st.space_closed, 1.0);
+        }
+    }
+}
+
+#[test]
+fn rod_visits_and_cutoff_are_separate_from_rfs_nodes() {
+    let mut text = String::from("p cnf 41 42\n");
+    for v in 1..=41 {
+        text.push_str(&format!("{v} "));
+    }
+    text.push_str("0\n");
+    for v in 1..=41 {
+        text.push_str(&format!("{v} 0\n"));
+    }
+    let f = parse(&text);
+    let (out, st, _, rep) =
+        solve_rfs_parallel_obs_with_rod(&f, config(), 1, None, SatRodMode::Budget(8));
+    let r = rep.unwrap();
+    assert!(matches!(out, SolveOutcome::Sat(m) if f.verify_model(&m)));
+    assert_eq!((r.dfs_visits, r.fl_used, st.nodes), (1, 0, 0));
+    assert_eq!(r.ticks, st.work.cache_ticks());
+    assert!(r.ticks > 0);
+    for mode in [SatRodMode::Off, SatRodMode::Budget(8)] {
+        let cfg = RfsConfig {
+            max_cache_ticks: Some(0),
+            ..config()
+        };
+        let (out, st, _, _) = solve_rfs_parallel_obs_with_rod(&f, cfg, 4, None, mode);
+        assert!(matches!(out, SolveOutcome::Interrupted));
+        assert!(st.work.is_zero());
+        assert_eq!(st.nodes, 0);
+    }
+}
+
+#[test]
+fn pilot_next_undo_preserves_siblings() {
+    let f = parse("p cnf 4 3\n1 2 3 0\n-1 2 4 0\n-2 -3 -4 0\n");
+    let log = pilot(
+        f,
+        "branch 1 | -1 2 | -1 -2\nnext\nundo\nnext\nnext\n",
+    );
+    assert!(!log.contains("\"event\":\"error\""));
+    let labels: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("\"event\":\"status\""))
+        .collect();
+    assert!(labels.len() >= 6);
+    assert!(labels[3].contains("\"label\":\"manual:b0[1]\"") && labels[3].contains("\"siblings\":2"));
+    assert!(labels[4].contains("\"label\":\"manual:b1[-1, 2]\"") && labels[4].contains("\"siblings\":1"));
+    assert!(labels[5].contains("\"label\":\"manual:b2[-1, -2]\"") && labels[5].contains("\"siblings\":0"));
+}
+
+#[test]
+fn pilot_respects_configured_split_rule_and_ladder() {
+    let mut text = String::from("p cnf 5 32\n");
+    for bits in 0..32 {
+        for v in 1..=5 {
+            let l = if bits & (1 << (5 - v)) == 0 { v } else { -v };
+            text.push_str(&format!("{l} "));
+        }
+        text.push_str("0\n");
+    }
+    let f = parse(&text);
+    let rcfg = RfsConfig {
+        leaf_limit: 0,
+        split_rule: SplitRule::VanillaMs,
+        ladder: Some(LadderSpec::parse("none").unwrap()),
+        ..RfsConfig::default()
+    };
+    let (_, expected, _) = solve_rfs(&f, rcfg.clone());
+    let mut buf = Vec::new();
+    run_pilot_io(
+        f,
+        PilotConfig {
+            leaf_limit: 0,
+            split_rule: SplitRule::VanillaMs,
+            ladder: Some(LadderSpec::parse("none").unwrap()),
+            json_mode: true,
+            ..Default::default()
+        },
+        Cursor::new(b"auto\n"),
+        &mut buf,
+    );
+    let log = String::from_utf8(buf).unwrap();
+    let auto_line = log.lines().find(|l| l.contains("\"event\":\"autopilot\"")).unwrap();
+    assert!(auto_line.contains("\"split\":\"vanilla-ms\""));
+    assert!(auto_line.contains(&format!("\"cache_ticks\":{}", expected.work.cache_ticks())));
+}
+
+#[test]
+fn pilot_rejects_malformed_split_index() {
+    let f = parse("p cnf 4 3\n1 2 3 0\n-1 2 4 0\n-2 -3 -4 0\n");
+    let log = pilot(f, "split sp-cube4 -1\nsplit sp-cube4 bogus\nstatus\n");
+    let errs: Vec<&str> = log.lines().filter(|l| l.contains("\"event\":\"error\"")).collect();
+    assert_eq!(errs.len(), 2);
+    let last_status = log.lines().filter(|l| l.contains("\"event\":\"status\"")).last().unwrap();
+    assert!(last_status.contains("\"step\":0,") && last_status.contains("\"label\":\"root\""));
+}
+
+#[test]
+fn pilot_probe_and_wave_vars_use_undecided_not_open() {
+    let f = parse("p cnf 4 3\n1 2 3 0\n-1 2 4 0\n-2 -3 -4 0\n");
+    let log = pilot(f, "probe 1\nwave-vars 2\n");
+    let probe_line = log.lines().find(|l| l.contains("\"event\":\"probe\"")).unwrap();
+    assert!(probe_line.contains("\"status\":\"UNDECIDED\""));
+    assert!(!probe_line.contains("\"status\":\"OPEN\""));
+    let wv_line = log.lines().find(|l| l.contains("\"event\":\"wave_vars\"")).unwrap();
+    assert!(wv_line.contains("\"pos_status\":\"UNDECIDED\""));
+    assert!(wv_line.contains("\"pos_fl_gate\":"));
+    assert!(wv_line.contains("\"neg_fl_gate\":"));
+}
+
+#[test]
+fn pilot_json_help_lists_all_commands() {
+    let f = parse("p cnf 3 1\n1 2 3 0\n");
+    let log = pilot(f, "help\n");
+    let help_line = log.lines().find(|l| l.contains("\"event\":\"help\"")).unwrap();
+    for cmd in ["profile", "cutoff", "wave-vars", "preview-er", "explain"] {
+        assert!(help_line.contains(cmd), "missing {cmd} in JSON help: {help_line}");
+    }
+}
+
+#[test]
+fn pilot_per_hash_cutoff_and_effective_profiles() {
+    let f = parse("p cnf 5 6\n1 2 3 0\n-1 2 4 0\n-2 -3 5 0\n3 -4 -5 0\n-1 -4 5 0\n1 -3 -5 0\n");
+    let log = pilot(
+        f,
+        "mark root\nauto\ncutoff 1.2x\neval-var 1\nsplit sp-cube4 0\nauto\ncutoff\ngoto root\ncutoff\n",
+    );
+    let eval_var = log.lines().find(|l| l.contains("\"event\":\"eval_var\"")).unwrap();
+    assert!(eval_var.contains("\"profile\":\"full\""));
+    assert!(eval_var.contains("\"child_profile\":\"tree\""));
+    let cutoffs: Vec<&str> = log.lines().filter(|l| l.contains("\"event\":\"cutoff\"")).collect();
+    assert_eq!(cutoffs.len(), 3);
+    assert_eq!(cutoffs[0], cutoffs[2]);
+    assert!(cutoffs[0].contains("\"baseline_hash\":"));
+    assert_ne!(cutoffs[0], cutoffs[1]);
+}
+
+#[test]
+fn pilot_explain_reports_pass_costs_and_decisive_passes() {
+    let mut text = String::from("p cnf 5 32\n");
+    for bits in 0..32 {
+        for v in 1..=5 {
+            let l = if bits & (1 << (5 - v)) == 0 { v } else { -v };
+            text.push_str(&format!("{l} "));
+        }
+        text.push_str("0\n");
+    }
+    let f = parse(&text);
+    let log = pilot(f, "sweep-ops 2\nexplain 1\nexplain auto\n");
+    let explains: Vec<&str> = log.lines().filter(|l| l.contains("\"event\":\"explain\"")).collect();
+    assert_eq!(explains.len(), 2);
+    assert!(explains[0].contains("\"pass_diffs\":"));
+    assert!(explains[0].contains("\"baseline_decisive\":"));
+    assert!(explains[0].contains("\"move_decisive\":"));
+    assert!(explains[1].contains("\"passes\":"));
+    assert!(explains[1].contains("\"decisive\":"));
+}
+
+#[test]
+fn pilot_apply_commits_ranked_sweep_move() {
+    let mut text = String::from("p cnf 5 32\n");
+    for bits in 0..32 {
+        for v in 1..=5 {
+            let l = if bits & (1 << (5 - v)) == 0 { v } else { -v };
+            text.push_str(&format!("{l} "));
+        }
+        text.push_str("0\n");
+    }
+    let f = parse(&text);
+    // Find a non-autopilot rank by running sweep-ops then applying rank 1 (or 2 if 1 is autopilot)
+    let log = pilot(f, "sweep-ops 2\napply 1\napply 2\n");
+    assert!(log.contains("\"event\":\"apply\""), "expected apply event: {log}");
+    // Step should advance to 1 once a non-autopilot move is applied
+    assert!(log.contains("\"event\":\"status\",\"step\":1,"), "expected step 1 after apply: {log}");
+}
+
+#[test]
+fn pilot_diff_reports_vars_bins_equivs_and_shortened_clauses() {
+    let f = parse("p cnf 5 4\n1 2 3 0\n-1 2 4 0\n2 4 5 0\n-2 -4 5 0\n");
+    let log = pilot(f, "mark init\ndef-or 2 4\ndiff init\npass t0\ndiff\n");
+    let diffs: Vec<&str> = log.lines().filter(|l| l.contains("\"event\":\"diff\"")).collect();
+    assert_eq!(diffs.len(), 2);
+    assert!(diffs[0].contains("\"from\":\"init\""));
+    assert!(diffs[0].contains("\"new_vars\":[6]"));
+    assert!(diffs[0].contains("\"dm2\":"));
+    assert!(diffs[1].contains("\"from\":\"step:1(def-or:z6)\""));
+}
+
+#[test]
+fn pilot_path_siblings_and_ascend() {
+    let f = parse("p cnf 5 3\n1 2 3 0\n-1 2 4 0\n-2 -3 5 0\n");
+    let log = pilot(
+        f,
+        "branch 1 | -1\nsiblings\nbranch 2 | -2\npath\nsiblings\nascend\npath\nsiblings\n",
+    );
+    assert!(!log.contains("\"event\":\"error\""), "unexpected error: {log}");
+    let ascend_line = log.lines().find(|l| l.contains("\"event\":\"ascend\"")).unwrap();
+    assert!(ascend_line.contains("\"from_step\":2,\"ancestor_step\":1"));
+    assert!(ascend_line.contains("\"entered\":\"manual:b1[-1]\""));
+    let sibs: Vec<&str> = log.lines().filter(|l| l.contains("\"event\":\"siblings\"")).collect();
+    assert_eq!(sibs.len(), 3);
+    assert!(sibs[0].contains("\"remaining\":[\"manual:b1[-1]\"]"));
+    assert!(sibs[1].contains("\"remaining\":[\"manual:b1[-2]\"]"));
+    assert!(sibs[2].contains("\"explored\":[\"manual:b0[1]\",\"manual:b1[-1]\"]"));
+    assert!(sibs[2].contains("\"remaining\":[]"));
+    let paths: Vec<&str> = log.lines().filter(|l| l.contains("\"event\":\"path\"")).collect();
+    assert_eq!(paths.len(), 2);
+    assert!(paths[0].contains("\"len\":3"));
+    assert!(paths[1].contains("\"len\":3"));
+}

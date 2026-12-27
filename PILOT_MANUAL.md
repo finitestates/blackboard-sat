@@ -1,6 +1,14 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v35)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37)
 
-Because `blackboard_sat` is stateless, the **entire solver state** at any node $y$ is just the compacted CNF `Formula`. Interactive Pilot (`--pilot`) drops you (or an AI/script over stdin) directly into that formula so you can inspect the wavefront, test alternative moves, invent manual operators not yet in the solver, and score every counterfactual in exact machine-independent **`CacheTicks`**.
+Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
+
+### Reading a v36.1 score
+
+- `cache_ticks` measures modeled work. Pilot sums the raw counters before rounding. `move_ticks` includes the opening decision or rewrite, and `downstream_ticks` is the remainder. Compare scores within the same accounting version.
+- Every score (`autopilot`, `eval-*`, `sweep`, `sweep-ops`) reports its effective reduction `profile` (and `child_profile` for branching moves), so root (`full`) vs. in-tree (`tree`/`low`) differences are always explicit.
+- A preview can show only a prefix. Evaluation uses the full plan and normally stops on the first model. Use `eval-all on` to measure every branch. A missing plan is an error. An unsuccessful search of a manual partition with unproven coverage reports `PARTIAL`.
+- `complete` describes whether the requested evaluation finished. If an all-branch evaluation finds a model and then hits the budget, it reports `verdict=CUTOFF`, `complete=false`, and `logical_verdict=SAT`. Use `cutoff 0` for a zero budget and `cutoff off` to remove it.
+- Sweeps separate `ranked`, `incomplete` and exhaustive SAT `all_branch_scores`. A null ratio means the score has no comparable baseline. Use `--strict-replay` when a replay needs a recorded hash at every hop.
 
 ---
 
@@ -8,7 +16,7 @@ Because `blackboard_sat` is stateless, the **entire solver state** at any node $
 
 ### From the root of a CNF
 ```bash
-./target/release/blackboard_sat --pilot problem.cnf --leaf-limit 14
+./target/release/blackboard_sat --pilot problem.cnf --leaf-limit 14 [--split <rule>] [--ladder <spec>]
 ```
 
 ### Teleporting to any mid-search node from an Observatory trace
@@ -44,7 +52,7 @@ Every step prints a 1-line status bar:
 | `status` (`s`) | Reprint the current wavefront dashboard. |
 | `cands [K]` | Show what `sp-cube4`, `sp-tau4`, `up-big`, and `big-ms` propose right now, plus the top-$K$ degree variables (default 8) with 1-step `T0` previews for both `+v` and `-v`. |
 | `inspect <var>` | List binary neighbors and long-clause counts for `+<var>` and `-<var>`. |
-| `probe <l1> [l2 ...]` | Dry-run assuming literals `l1, l2, ...` followed by `T0` (UP + 2-SAT SCC + ELS) **without** changing state; prints `Δn`, `Δm2`, `Δa2`, new `fss_deficit`, and `fl=OPEN/CLOSED`. |
+| `probe <l1> [l2 ...]` | Dry-run assuming literals `l1, l2, ...` followed by `T0` (UP + 2-SAT SCC + ELS) **without** changing state; prints `UNDECIDED`/`SAT`/`UNSAT`, `Δn`, `Δm2`, `Δa2`, new `fss_deficit`, and `fl=OPEN/CLOSED`. |
 
 ### Step Forward / Rewind
 | Command | What it does |
@@ -56,14 +64,18 @@ Every step prints a 1-line status bar:
 | `xorsplit <v1> <v2> <v3>` | Commit a 3-variable XOR parity cut `(v1 ^ v2 ^ v3 == 0) \| (v1 ^ v2 ^ v3 == 1)`. |
 | `clausesplit <l1> [l2 ...]` | Commit a semantic clause cut `(F /\ (l1 v ... v lk)) \| F[~l1, ..., ~lk]`. |
 | `next` | Pop and enter the next saved sibling branch on the current frame. |
+| `ascend` | Walk up the stack to the nearest ancestor frame with remaining siblings and enter its next sibling (preserving `undo`). |
+| `path` | Show the full ancestry stack from step 0 to the current frame (`depth`, `label`, `hash`, `n/m/m2`, `fl_gate`, `siblings`). |
+| `siblings` | Show explored and remaining sibling branches (with assumption labels) on the current frame. |
+| `diff [bookmark]` | Structural diff against `<bookmark>` (or the previous step when omitted): metric deltas, eliminated/new vars, added/removed binaries, new 2-clause equivalences, shortened clauses, BIG triangles/diamonds, and new XOR3 blocks. |
 | `undo` (`u`) | Pop back to the previous formula state. |
 | `save <path.cnf>` | Export the current formula to a DIMACS file. |
 
-### Counterfactual Scoring (read-only, exact `CacheTicks`)
+### Counterfactual Scoring (read-only, modeled `CacheTicks`)
 | Command | What it does |
 | :--- | :--- |
-| `autopilot` (`auto`) | Solve the current formula to completion with the default v35 solver and report `Nodes`, `Splits`, `CacheTicks`, and wall time. |
-| `eval-split <rule>` | Solve **every** branch of `<rule>` with autopilot and print total + per-branch `CacheTicks`. |
+| `autopilot` (`auto`) | Solve the current formula to completion with the configured solver and report `Nodes`, `Splits`, `CacheTicks`, and wall time. |
+| `eval-split <rule>` | Evaluate `<rule>` until SAT, exhaustion or cutoff. Use `eval-all on` to keep going after SAT. |
 | `eval-var <v>` | Counterfactual 2-way split `[+v] \| [-v]`. |
 | `eval-eq <v1> <v2>` | Counterfactual 2-variable equivalence/parity cut `(v1 == v2) \| (v1 != v2)`. |
 | `eval-xor3 <v1> <v2> <v3>` | Counterfactual 3-variable XOR parity cut `(v1 ^ v2 ^ v3 == 0) \| (v1 ^ v2 ^ v3 == 1)`. |
@@ -171,24 +183,57 @@ Compare `CacheTicks` across `sweep`, `eval-split`, `eval-var`, `eval-branch`, `e
 | :--- | :--- |
 | `pairs [K]` | List top-$K$ 3..6-clause co-occurring pairs (inverse-length weighted) (with dominant literal pair for `clausesplit`/`def-or`) and top-$K$ non-adjacent binary-bridge pairs ranked by shared binary neighbors (Zykov `eqsplit` targets). |
 | `motifs [K]` (`xors`) | Find 2/4 and 3/4 partial XOR3 triples (printing exact missing clauses for `clausesplit`/`xorsplit`) plus BIG triangle/diamond counts. |
-| `wave [K]` | Probe top candidate variables via `T0` and rank single literals by largest $\Delta\text{fss\_deficit}$ drop toward `fl=OPEN`. |
-| `inspect <var>` | Shows binary neighbors **and** actual long clauses touching `+<var>` and `-<var>` (full lists in `--json`). |
+| `wave [--balanced] [K]` | Probe top candidate variables via `T0` and rank single literals (or balanced variables with `--balanced`) by $\Delta\text{fss\_deficit}$ drop toward `fl=OPEN`. |
+| `wave-vars [K]` | Balanced cliff-crosser ranking: probes both `+v` and `-v` via `T0`, ranking variables by `(both_open, worst_deficit = max(def(+v), def(-v)))`. |
+| `preview-er [K]` | Cheap read-only ER dry-run on top-$K$ co-occurring pairs (`def-or`/`def-xor`), reporting `rewritten_clauses`, `dn`, `dm2`, `d_fss_deficit`, and `fl_gate` without solving. |
+| `preview-bva [K]` | Cheap read-only one-sided BVA biclique scan (2- and 3-literal bicliques with $q \ge 2$), ranked by net clause reduction (`matched_clauses` vs. `p + q`). |
+| `preview-bridge [K]` (`preview-hbr`) | Cheap read-only bipolar bridge scan (`c_+ >= 1` and `c_- >= 1`), recommending `hbr` vs. `factorize` and reporting exact $\Delta m_{2,\text{eff}}$. |
+| `clauses [var\|lit\|--len L\|--limit K]` | List clauses with their `cid` indices (`0..m-1`) for `res-pair` and `del-clause` (default limit 32). |
+| `components` | Report connected components of the clause-variable primal graph (`num_components`, `disconnected`, `largest_var_frac`, sizes, sample vars). |
+| `cut-check [--t0] <v\|l ...>` | Analyze whether removing variables (or restricting literals + `T0` with `--t0`) disconnects the primal graph. |
+| `inspect <var>` | Shows binary neighbors, clause IDs (`pos_bin_cids`, `neg_bin_cids`, `pos_long_cids`, `neg_long_cids`), **and** actual long clauses touching `+<var>` and `-<var>`. |
 
-### Rewriting, Extended-Resolution (ER) & Manual BVE
+### Rewriting, Extended-Resolution (ER), Proof & Structural Primitives
 | Command | What it does |
 | :--- | :--- |
+| `add-clause [--rup] <l1> [l2 ...]` | Add a single clause/lemma directly with automatic `T0` RUP verification (`proof=RUP\|TAUTOLOGY\|UNVERIFIED`); `--rup` refuses `UNVERIFIED` clauses. |
+| `del-clause [--rup] <cid>` | Delete clause `cid` with automatic `T0` RUP redundancy check against the remaining formula; `--rup` refuses non-RUP deletions. |
+| `res-pair <cid1> <cid2>` | Resolve two clauses on their unique complementary pivot literal without global BVE blowup (reports `UNSAT` on empty resolvent). |
+| `hbr [<l1> <l2> \| all [limit]]` | Apply targeted Hyper-Binary Resolution on `(l1, l2)` or globally across 3..6-clauses (up to `limit`, default 256). |
+| `bridge <l1> <l2>` | Bipolar bridge compression: emits explicit HBR when $c_+ c_- \le c_+ + c_-$, else factorizes through one-sided ER variable `z => (l1 v l2)` with `(~z v u)` binaries. |
+| `assume <l1> [l2 ...]` | Commit a single-branch literal restriction (no siblings), automatically reporting `autarky=true/false`. |
+| `subst <v> <lit>` | Commit a single-branch variable substitution $x_v := \text{lit}$ (no siblings). |
 | `def-or <l1> <l2>` | Commit Tseitin ER definition $z \leftrightarrow (l_1 \lor l_2)$ and rewrite clauses containing $\{l_1, l_2\}$. |
+| `def-or1 <l1> <l2>` | Commit one-sided ER OR ($z \Rightarrow l_1 \lor l_2$): rewrites clauses containing $\{l_1, l_2\}$ to $z$ and appends only `(~z v l1 v l2)` (omitting redundant definitional binaries so `m2` / `fss_deficit` is not spoofed). |
 | `def-and <l1> <l2>` | Commit Tseitin ER definition $z \leftrightarrow (l_1 \land l_2)$ and rewrite clauses containing $\{\neg l_1, \neg l_2\}$ to $\neg z$. |
 | `def-xor <v1> <v2>` | Commit Tseitin ER definition $z \leftrightarrow (v_1 \oplus v_2)$ and compress matching XOR-pair clauses `(v1 v v2 v R) /\ (~v1 v ~v2 v R) -> (z v R)` (and odd pairs to `~z v R`). |
+| `def-ite <c> <t> <e>` | Commit 3-input ER multiplexer $z \leftrightarrow \text{ITE}(c, t, e)$ and compress matching ITE-pair clauses `(~c v t v R) /\ (c v e v R) -> (z v R)` (and `~t`/`~e` pairs to `~z v R`). |
+| `bva <l1> <l2> [l3 ...]` | Commit one-sided Bounded Variable Addition (Manthey–Heule–Biere) replacing all complete biclique clauses $L \times R$ (including duplicates) with `(~z v l)` and `(z v R)`. |
 | `resolve <v> [max_res]` | Commit manual single-variable Davis-Putnam / BVE elimination of `<v>` (default cap `2048` resolvents). |
+| `xorsplit <v1> <v2> [v3 ...]` | Generalized $k$-XOR parity partition ($k \ge 2$): exact clauses for $k=2,3,4$ (`WatchedXor`-compatible); Tseitin 3-XOR chain for $k \ge 5$. |
+| `card-split <l1..lk> <= <b>` | Cardinality partition ($\sum l_i \le b \mid \sum l_i \ge b+1$) using direct pairwise encoding for small `b=1` or triangular Sinz sequential counters. |
+| `seq <c1> ; <c2> [; ...]` | Commit a multi-step macro chain onto the undo stack (supports symbolic selectors `@top-var`, `@top-wave`, `@top-wave-var`, `@top-er`, `@top-bva`, `@top-bridge`, optionally `#k`). |
 
-### Extended Counterfactuals & Broad Sweeps
+### Extended Counterfactuals, Live Knobs & Broad Sweeps
 | Command | What it does |
 | :--- | :--- |
 | `eval-pass <name>` | Read-only counterfactual: apply `pass <name>` (bypassing FSS gate) + `autopilot`, reporting `pass_ticks + downstream_ticks`. |
-| `eval-def-or`, `eval-def-and`, `eval-def-xor`, `eval-resolve` | Read-only `CacheTicks` counterfactuals for each ER/rewriting operator above. |
+| `eval-add-clause`, `eval-del-clause`, `eval-res-pair`, `eval-hbr`, `eval-bridge`, `eval-assume`, `eval-subst` | Read-only `CacheTicks` counterfactuals for each proof/structural/restriction operator above. |
+| `eval-def-or`, `eval-def-or1`, `eval-def-and`, `eval-def-xor`, `eval-def-ite`, `eval-bva`, `eval-resolve` | Read-only `CacheTicks` counterfactuals for each ER/BVA/rewriting operator above. |
+| `eval-xor <v1> <v2> [v3 ...]` | Read-only generalized $k$-XOR parity split counterfactual (alongside `eval-xor3`). |
+| `eval-card <l1..lk> <= <b>` | Read-only cardinality split counterfactual ($\sum l_i \le b \mid \sum l_i \ge b+1$). |
+| `eval-seq <c1> ; <c2> [; ...]` | Read-only multi-step macro counterfactual chaining any sequence of `def-or`, `def-or1`, `def-and`, `def-xor`, `def-ite`, `bva`, `add-clause`, `res-pair`, `hbr`, `bridge`, `del-clause`, `assume`, `subst`, `resolve`, and `pass <name>` followed by `autopilot` (supports `@top-*` symbolic selectors and cooperative cutoffs). |
+| `set-split [rule]` | Show or live-override the active `SplitRule` (`sp-cube4`, `up-big`, `sp-tau4`, `big-ms`, etc.) inside the current pilot session (clears cached per-hash cutoff baselines on change). |
+| `set-fl-reach [R\|off\|default]` | Show or live-override the active FSS `fl` gate reach inside the current pilot session (clears cached per-hash cutoff baselines on change). |
+| `set-fl-metric [raw\|effective]` | Show or live-switch the FSS `fl` gate metric between raw `m2` (`raw`, default) and the ER-safe directed Molloy–Reed effective binary count `m2_eff = n * sum(pos_bin * neg_bin) / m2` (`effective`; also `--fl-metric raw\|effective` on the CLI). |
+| `set-ladder [spec\|default]` | Show or live-override the active reduction ladder spec inside the current pilot session (clears cached per-hash cutoff baselines on change). |
+| `set-leaf-limit [N]` | Show or live-override the active `bit_leaf_solve` limit (`0..=22`) inside the current pilot session (clears cached per-hash cutoff baselines on change). |
 | `eval-all [on\|off]` | Toggle evaluating **all** branches on SAT formulas (disables short-circuit branch-order bias; also `--eval-all` CLI flag). |
+| `profile [auto\|full\|in-tree\|low]` | Show or override the reduction profile (`auto` uses `full` at root `depth=0` and exact `in-tree` `SubtreeFlags` at replayed mid-search nodes and child branches; also `--profile` CLI flag). |
+| `cutoff [off\|<ticks>\|<R>x]` | Set a cooperative `CacheTicks` cutoff (absolute ticks or multiplier of the current formula hash's `autopilot` baseline, falling back to the last baseline, e.g. `cutoff 1.5x`) to abort losing `eval-*`/`sweep` counterfactuals early with `verdict=CUTOFF` (also `--cutoff <ticks>` CLI flag). |
 | `sweep-ops [K]` | Broad operator discovery sweep ranking `autopilot`, built-in splitters, top-$K$ vars, co-occurring & binary-bridge `eqsplit`/`clausesplit`, partial-XOR3 `xorsplit`/`clausesplit`, and `def-or`/`def-xor` by `CacheTicks`. |
+| `explain [auto\|<rank>\|<op> ...]` | Pass-level attribution and decisive-pass breakdown (`fl:unsat`, `t0:unsat`, `leaf:unsat`, etc.) using an in-memory Observatory trace. Supports `auto`, sweep `<rank>`, and direct operator forms including all new primitives. |
+| `apply <rank> [branch_idx]` | Commit ranked move `#<rank>` (1-based) from the last `sweep`/`sweep-ops` directly on the current formula state (entering `branch_idx`, default `0`, for branching moves). |
 
 ### Python / Agent Scripting Ergonomics (`--json`)
 - **Deterministic framing:** In `--json` mode, startup and **every** command (including errors and multi-line mutating commands) ends with `{"event":"ready","step":<depth>}`. A Python client simply reads lines until `ev["event"] == "ready"` with zero per-command special cases.

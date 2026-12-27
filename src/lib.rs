@@ -10,6 +10,7 @@ pub mod observatory;
 pub mod oneway_bin;
 pub mod parallel;
 pub mod pilot;
+pub mod pilot_ops;
 pub mod prop;
 pub mod reduce;
 pub mod rfs;

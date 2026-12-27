@@ -483,6 +483,7 @@ pub struct ReduceStats {
     pub final_vars: usize,
     pub final_clauses: usize,
     pub final_lits: usize,
+    pub final_bins: usize,
     pub rounds: usize,
     pub stop_reason: ReduceStopReason,
     pub solved_by: Option<&'static str>,
@@ -537,7 +538,7 @@ pub struct ReduceStats {
     pub t4_horn_runs: usize,
     pub final_has_xor: bool,
     pub final_has_amo: bool,
-    /// Machine-independent computational work vector (`work-v1`).
+    /// Machine-independent computational work vector (`work-v2`).
     pub work: Work,
 }
 
@@ -939,6 +940,20 @@ impl LadderSpec {
     pub fn as_slice(&self) -> &[PassId] {
         &self.passes[..self.len]
     }
+
+    pub fn to_spec_string(&self) -> String {
+        if *self == Self::default_ladder() {
+            return "default".to_string();
+        }
+        if self.len <= 1 {
+            return "none".to_string();
+        }
+        self.passes[1..self.len]
+            .iter()
+            .map(|p| p.name())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
 /// Critical depth-5 binary-clause density (`alpha_2 = m_2 / n_active`) for the bounded
@@ -957,8 +972,72 @@ pub const DEFAULT_FL_FSS_REACH: f64 = 75.0;
 /// `reach` (default `75.0`). For small formulas where `0.85 * n_active <= reach`
 /// (`n_active <= 88` at `reach = 75.0`), the gate always passes because the entire
 /// formula sits within the reach of depth 1..6 `fl`.
-#[inline]
-pub fn fl_passes_fss_gate(f: &Formula, reach: Option<f64>) -> bool {
+/// Metric used by the FSS constant-reach `fl` gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FlFssMetric {
+    /// Raw binary-clause count `m2` (`0.85 * n - m2 <= R`).
+    #[default]
+    Raw,
+    /// Directed Molloy-Reed effective binary count `m2_eff = n * sum_v(pos_bin[v] * neg_bin[v]) / m2`,
+    /// which is invariant to one-polarity Tseitin/ER stub binaries (`def-or`).
+    Effective,
+}
+
+impl FlFssMetric {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "raw" | "m2" => Ok(Self::Raw),
+            "effective" | "eff" | "m2_eff" | "m2-eff" => Ok(Self::Effective),
+            other => Err(format!("Invalid fl-metric '{other}'. Expected raw|effective")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Effective => "effective",
+        }
+    }
+}
+
+/// Directed Molloy-Reed effective binary count `m2_eff = n * sum_v(pos_bin[v] * neg_bin[v]) / m2`.
+/// On uniform organic (2+p)-SAT, E[m2_eff] == m2; under one-polarity Tseitin definitions (`def-or`),
+/// auxiliary stubs have `pos_bin[z] * neg_bin[z] == 0` so `m2_eff` resists artificial FSS deflation.
+pub fn effective_binary_count(f: &Formula) -> f64 {
+    let n = f.active_vars();
+    if n == 0 {
+        return 0.0;
+    }
+    let mut m2 = 0usize;
+    let mut pos_bin = vec![0u32; f.num_vars + 1];
+    let mut neg_bin = vec![0u32; f.num_vars + 1];
+    for cid in 0..f.num_clauses() {
+        let cl = f.clause(cid);
+        if cl.len() == 2 && lit_var(cl[0]) != lit_var(cl[1]) {
+            m2 += 1;
+            for &l in cl {
+                let v = lit_var(l);
+                if v <= f.num_vars {
+                    if lit_is_neg(l) {
+                        neg_bin[v] += 1;
+                    } else {
+                        pos_bin[v] += 1;
+                    }
+                }
+            }
+        }
+    }
+    if m2 == 0 {
+        return 0.0;
+    }
+    let mut cross: u64 = 0;
+    for v in 1..=f.num_vars {
+        cross += (pos_bin[v] as u64) * (neg_bin[v] as u64);
+    }
+    (n as f64) * (cross as f64) / (m2 as f64)
+}
+
+pub fn fl_passes_fss_gate_with_metric(f: &Formula, reach: Option<f64>, metric: FlFssMetric) -> bool {
     let Some(r) = reach else {
         return true;
     };
@@ -970,13 +1049,24 @@ pub fn fl_passes_fss_gate(f: &Formula, reach: Option<f64>) -> bool {
     if min_bins <= 0.0 {
         return true;
     }
-    let mut m2 = 0usize;
-    for cid in 0..f.num_clauses() {
-        if f.clause(cid).len() == 2 {
-            m2 += 1;
+    match metric {
+        FlFssMetric::Raw => {
+            let mut m2 = 0usize;
+            for cid in 0..f.num_clauses() {
+                if f.clause(cid).len() == 2 {
+                    m2 += 1;
+                }
+            }
+            (m2 as f64) >= min_bins
         }
+        FlFssMetric::Effective => effective_binary_count(f) >= min_bins,
     }
-    (m2 as f64) >= min_bins
+}
+
+#[allow(dead_code)]
+#[inline]
+pub fn fl_passes_fss_gate(f: &Formula, reach: Option<f64>) -> bool {
+    fl_passes_fss_gate_with_metric(f, reach, FlFssMetric::Raw)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1006,6 +1096,7 @@ pub struct ReduceConfig {
     /// Optional finite-size-scaling (FSS) reach `R` gating `PassId::Fl` via
     /// `0.85 * n_active - m_2 <= R` (`None` disables the gate).
     pub fl_fss_reach: Option<f64>,
+    pub fl_fss_metric: FlFssMetric,
     /// Optional structured pass/stop trace context `(node_depth, profile_name)`.
     pub trace_context: Option<(usize, &'static str)>,
 }
@@ -1033,6 +1124,7 @@ impl ReduceConfig {
             ladder: LadderSpec::default_ladder(),
             leaf_bailout: 0,
             fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            fl_fss_metric: FlFssMetric::Raw,
             trace_context: None,
         }
     }
@@ -1065,6 +1157,7 @@ impl ReduceConfig {
             ladder: LadderSpec::default_ladder(),
             leaf_bailout: 0,
             fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            fl_fss_metric: FlFssMetric::Raw,
             trace_context: None,
         }
     }
@@ -1096,6 +1189,7 @@ impl ReduceConfig {
             ladder: LadderSpec::default_ladder(),
             leaf_bailout: 0,
             fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
+            fl_fss_metric: FlFssMetric::Raw,
             trace_context: None,
         }
     }
@@ -1115,6 +1209,12 @@ impl ReduceConfig {
     #[inline]
     pub fn with_fl_fss_reach(mut self, reach: Option<f64>) -> Self {
         self.fl_fss_reach = reach;
+        self
+    }
+
+    #[inline]
+    pub fn with_fl_fss_metric(mut self, metric: FlFssMetric) -> Self {
+        self.fl_fss_metric = metric;
         self
     }
 
@@ -1383,7 +1483,10 @@ fn pass_tier1_xor(ctx: &mut ReduceCtx<'_>) -> RuleStep {
         }
         PropResult::NoChange | PropResult::Enqueued => {}
     }
-    match xor.run_gauss_exit(&mut trail, &ctx.cur.lit_slab, &ctx.cur.clause_offs, ctx.bb) {
+    let result = xor.run_gauss_exit(&mut trail, &ctx.cur.lit_slab, &ctx.cur.clause_offs, ctx.bb);
+    // Each pass constructs a new matrix. Account for it before any early return.
+    ctx.stats.work.word_ops += xor.rref_word_ops;
+    match result {
         PropResult::Conflict => {
             ctx.bb.mark_unsat();
             ctx.stats.solved_by = Some("t1_xor_gauss");
@@ -1525,7 +1628,9 @@ fn pass_tier2_cross_algebra(ctx: &mut ReduceCtx<'_>) -> RuleStep {
 }
 
 fn pass_tier3_fl_probe(ctx: &mut ReduceCtx<'_>) -> RuleStep {
-    if !ctx.cfg.enable_fl_probe || !fl_passes_fss_gate(&ctx.cur, ctx.cfg.fl_fss_reach) {
+    if !ctx.cfg.enable_fl_probe
+        || !fl_passes_fss_gate_with_metric(&ctx.cur, ctx.cfg.fl_fss_reach, ctx.cfg.fl_fss_metric)
+    {
         return RuleStep::NoChange;
     }
     let ep_before = ctx.bb.epoch();
@@ -1828,6 +1933,7 @@ fn finalize_reduce_stats(
     trace_context: Option<(usize, &'static str)>,
 ) {
     stats.stop_reason = reason;
+    stats.final_bins = (0..cur.num_clauses()).filter(|&i| cur.clause(i).len() == 2).count();
     stats.final_vars = cur.active_vars();
     stats.final_clauses = cur.num_clauses() + cur.unit_lits.len();
     stats.final_lits = cur.input_lits();
@@ -1882,7 +1988,12 @@ fn is_pass_active(pid: PassId, ctx: &mut ReduceCtx<'_>) -> bool {
         PassId::Ssr => ctx.cfg.enable_ssr,
         PassId::GateHash => ctx.cfg.enable_gate_hash,
         PassId::Fl => {
-            ctx.cfg.enable_fl_probe && fl_passes_fss_gate(&ctx.cur, ctx.cfg.fl_fss_reach)
+            ctx.cfg.enable_fl_probe
+                && fl_passes_fss_gate_with_metric(
+                    &ctx.cur,
+                    ctx.cfg.fl_fss_reach,
+                    ctx.cfg.fl_fss_metric,
+                )
         }
         PassId::Fl1 | PassId::Dl => ctx.cfg.enable_fl_probe,
         PassId::Vivify => ctx.cfg.enable_vivify,
@@ -1894,6 +2005,88 @@ fn is_pass_active(pid: PassId, ctx: &mut ReduceCtx<'_>) -> bool {
         PassId::Cpr => ctx.cfg.enable_cpr,
         PassId::Horn => ctx.cfg.enable_horn,
     }
+}
+
+// The last T0 flush and normal rounds must have identical accounting semantics.
+fn run_metered_pass(
+    ctx: &mut ReduceCtx<'_>,
+    pid: PassId,
+    obs: Option<&Arc<Observatory>>,
+    node_path: &str,
+    node_depth: usize,
+    profile: &'static str,
+    base_cum_work: Work,
+) -> (RuleStep, Option<FormulaSnap>) {
+    let emit_pass = obs.is_some_and(|o| o.level() == ObsLevel::Passes);
+    let before_snap = if emit_pass || ctx.cfg.trace_context.is_some() {
+        Some(FormulaSnap::of(&ctx.cur))
+    } else {
+        None
+    };
+    let pre_clauses = ctx.cur.num_clauses() as u64;
+    let pre_lits = ctx.cur.input_lits() as u64;
+    let fl_work_before = ctx.scratch.fl_probe.work;
+    let work_before = ctx.stats.work;
+    let ded_before = (ctx.stats.units_removed
+        + ctx.stats.equivs_substituted
+        + ctx.stats.t0_oneway_units
+        + ctx.stats.t3_fl_units
+        + ctx.stats.t3_fl_equivs
+        + ctx.stats.t3_probe_units
+        + ctx.stats.t3_probe_equivs) as u64;
+
+    let step_res = (pid.entry().run)(ctx);
+
+    // Fold exact fine-grained work from FL probing and XOR RREF, plus batched
+    // clause-scan work for formula-scanning passes without double-counting.
+    let fl_delta = ctx.scratch.fl_probe.work.delta(&fl_work_before);
+    ctx.stats.work += fl_delta;
+    if fl_delta.is_zero() {
+        let post_lits = ctx.cur.input_lits() as u64;
+        ctx.stats.work.clause_visits += pre_clauses;
+        ctx.stats.work.literal_reads += pre_lits;
+        if post_lits != pre_lits || matches!(step_res, RuleStep::Progress(_)) {
+            ctx.stats.work.literal_writes += post_lits;
+        }
+    }
+
+    if emit_pass {
+        let obs_ref = obs.unwrap();
+        let work_delta = ctx.stats.work.delta(&work_before);
+        let mut cum_work = base_cum_work;
+        cum_work += ctx.stats.work;
+        let after_snap = FormulaSnap::of(&ctx.cur);
+        let ded_after = (ctx.stats.units_removed
+            + ctx.stats.equivs_substituted
+            + ctx.stats.t0_oneway_units
+            + ctx.stats.t3_fl_units
+            + ctx.stats.t3_fl_equivs
+            + ctx.stats.t3_probe_units
+            + ctx.stats.t3_probe_equivs) as u64;
+        let (out_str, dmask) = match &step_res {
+            RuleStep::NoChange => ("no_change", 0u8),
+            RuleStep::Progress(d) => ("progress", *d),
+            RuleStep::Sat(_) => ("sat", 0u8),
+            RuleStep::Unsat => ("unsat", 0u8),
+        };
+        obs_ref.emit_pass_end(
+            node_path,
+            node_depth,
+            profile,
+            ctx.stats.rounds,
+            pid.name(),
+            dmask,
+            out_str,
+            &work_delta,
+            &cum_work,
+            before_snap.unwrap(),
+            after_snap,
+            ded_after.saturating_sub(ded_before),
+        );
+    } else if let Some(o) = obs {
+        o.emit_work(node_path, pid.name(), &ctx.stats.work.delta(&work_before));
+    }
+    (step_res, before_snap)
 }
 
 pub fn reduce_with_config_scratch(
@@ -1944,7 +2137,10 @@ pub fn reduce_with_config_scratch_obs(
     scratch.eliminated_var[..=original.num_vars].fill(false);
     scratch.fl_probe.clear_cache();
 
-    stats.work.bytes_copied += original.approx_heap_bytes() as u64;
+    stats.work.bytes_copied += original.payload_bytes();
+    if let Some(o) = obs {
+        o.emit_work(node_path, "clone", &stats.work);
+    }
     let mut ctx = ReduceCtx {
         cur: original.clone(),
         orig_vars: original.num_vars,
@@ -1974,76 +2170,9 @@ pub fn reduce_with_config_scratch_obs(
                 if !is_pass_active(pid, &mut ctx) {
                     continue;
                 }
-                let emit_pass = obs.is_some_and(|o| o.level() == ObsLevel::Passes);
-                let before_snap = if emit_pass || cfg.trace_context.is_some() {
-                    Some(FormulaSnap::of(&ctx.cur))
-                } else {
-                    None
-                };
-                let pre_clauses = ctx.cur.num_clauses() as u64;
-                let pre_lits = ctx.cur.input_lits() as u64;
-                let fl_work_before = ctx.scratch.fl_probe.work;
-                let xor_wops_before = ctx.xor.as_ref().map_or(0, |x| x.rref_word_ops);
-                let work_before = ctx.stats.work;
-                let ded_before = (ctx.stats.units_removed
-                    + ctx.stats.equivs_substituted
-                    + ctx.stats.t0_oneway_units
-                    + ctx.stats.t3_fl_units
-                    + ctx.stats.t3_fl_equivs
-                    + ctx.stats.t3_probe_units
-                    + ctx.stats.t3_probe_equivs) as u64;
-
-                let step_res = (entry.run)(&mut ctx);
-
-                // Fold exact fine-grained work from FL probing and XOR RREF, plus batched
-                // clause-scan work for formula-scanning passes without double-counting.
-                let fl_delta = ctx.scratch.fl_probe.work.delta(&fl_work_before);
-                ctx.stats.work += fl_delta;
-                let xor_wops_after = ctx.xor.as_ref().map_or(0, |x| x.rref_word_ops);
-                ctx.stats.work.word_ops += xor_wops_after.saturating_sub(xor_wops_before);
-                if fl_delta.is_zero() {
-                    let post_lits = ctx.cur.input_lits() as u64;
-                    ctx.stats.work.clause_visits += pre_clauses;
-                    ctx.stats.work.literal_reads += pre_lits;
-                    if post_lits != pre_lits || matches!(step_res, RuleStep::Progress(_)) {
-                        ctx.stats.work.literal_writes += post_lits;
-                    }
-                }
-
-                if emit_pass {
-                    let obs_ref = obs.unwrap();
-                    let work_delta = ctx.stats.work.delta(&work_before);
-                    let mut cum_work = base_cum_work;
-                    cum_work += ctx.stats.work;
-                    let after_snap = FormulaSnap::of(&ctx.cur);
-                    let ded_after = (ctx.stats.units_removed
-                        + ctx.stats.equivs_substituted
-                        + ctx.stats.t0_oneway_units
-                        + ctx.stats.t3_fl_units
-                        + ctx.stats.t3_fl_equivs
-                        + ctx.stats.t3_probe_units
-                        + ctx.stats.t3_probe_equivs) as u64;
-                    let (out_str, dmask) = match &step_res {
-                        RuleStep::NoChange => ("no_change", 0u8),
-                        RuleStep::Progress(d) => ("progress", *d),
-                        RuleStep::Sat(_) => ("sat", 0u8),
-                        RuleStep::Unsat => ("unsat", 0u8),
-                    };
-                    obs_ref.emit_pass_end(
-                        node_path,
-                        node_depth,
-                        profile,
-                        ctx.stats.rounds,
-                        pid.name(),
-                        dmask,
-                        out_str,
-                        &work_delta,
-                        &cum_work,
-                        before_snap.unwrap(),
-                        after_snap,
-                        ded_after.saturating_sub(ded_before),
-                    );
-                }
+                let (step_res, before_snap) = run_metered_pass(
+                    &mut ctx, pid, obs, node_path, node_depth, profile, base_cum_work,
+                );
 
                 match step_res {
                     RuleStep::NoChange => {}
@@ -2109,7 +2238,10 @@ pub fn reduce_with_config_scratch_obs(
     // Flush any final-round blackboard publications onto `ctx.cur` and `ctx.undo`
     // only if `'fixpoint` exited via `max_rounds` with pending Tier 0 work.
     if (pending[0] & PassId::T0.entry().triggers) != 0 {
-        match pass_tier0_up_scc(&mut ctx) {
+        let (step, _) = run_metered_pass(
+            &mut ctx, PassId::T0, obs, node_path, node_depth, profile, base_cum_work,
+        );
+        match step {
             RuleStep::Unsat => {
                 finalize_reduce_stats(
                     &mut ctx.stats,
@@ -2655,7 +2787,10 @@ fn run_tier0_to_fixpoint(
             scratch.trail.lits.clear();
         }
         let mut bin = BinaryGraph::from_formula(cur);
-        match bin.run_scc_exit(&mut scratch.trail, &cur.lit_slab, &cur.clause_offs, bb) {
+        let result = bin.run_scc_exit(&mut scratch.trail, &cur.lit_slab, &cur.clause_offs, bb);
+        stats.work.scc_vertices += bin.scc_vertices;
+        stats.work.scc_edges += bin.scc_edges;
+        match result {
             PropResult::Conflict => {
                 bb.mark_unsat();
                 stats.solved_by = Some("t0_2sat_unsat");
