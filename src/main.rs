@@ -384,6 +384,7 @@ fn main() {
             pilot::run_pilot(
                 replayed.formula,
                 pilot::PilotConfig {
+                    flight: Default::default(),
                     leaf_limit,
                     root_leaf,
                     fl_fss_reach,
@@ -552,6 +553,7 @@ fn main() {
         pilot::run_pilot(
             formula,
             pilot::PilotConfig {
+                    flight: Default::default(),
                 leaf_limit,
                 root_leaf,
                 fl_fss_reach,

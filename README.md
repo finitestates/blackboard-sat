@@ -1,4 +1,4 @@
-# `blackboard_sat` (v37-c)
+# `blackboard_sat` (v37-d)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `CacheTicks` (`work-v4`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
@@ -209,11 +209,18 @@ python3 scripts/audit_v36.py --trials 100
 python3 scripts/test_eval_collection.py -v
 ```
 
-Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_primitives.rs`, `pilot_solo.rs`, `pilot_flight.rs`, `pilot_v37a.rs`, `pilot_v37b.rs`, `pilot_v37c.rs`, `pilot_v37d.rs`, `reduction_and_soundness.rs`.
+Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_primitives.rs`, `pilot_solo.rs`, `pilot_flight.rs`, `pilot_adaptive.rs`, `pilot_v37a.rs`, `pilot_v37b.rs`, `pilot_v37c.rs`, `pilot_v37d.rs`, `reduction_and_soundness.rs`.
 
 ## Changelog
 
-### v37-c · Solo search results and checkpoints (current branch)
+### v37-d · Adaptive Solo policies (current branch)
+
+- Parameterize recursive policies and compare combinations with `sweep-param`.
+- Budget selector and combined work, change decision depth, and branch on recent conflicts or cumulative costs.
+- Save and restore Solo checkpoints across sessions. Resume timing now reports both cumulative and per-command durations.
+- See the [Pilot manual](PILOT_MANUAL.md#v37-d--adaptive-solo-policies) for commands and examples.
+
+### v37-c · Solo search results and checkpoints
 
 - Evaluate a policy with `eval-seq --model`, then inspect, verify or save its assignment.
 - Save the Solo frontier at a tick cutoff with `checkpoint NAME` and continue with `resume NAME EXTRA_TICKS`.

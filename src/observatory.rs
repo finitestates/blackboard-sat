@@ -20,7 +20,7 @@ use crate::lit::{lit_from_dimacs, lit_to_dimacs, Formula, Lit};
 use crate::work::{Work, ACCOUNTING_VERSION};
 
 pub const SCHEMA_VERSION: &str = "obs-v1";
-pub const SOLVER_VERSION: &str = "v37-c";
+pub const SOLVER_VERSION: &str = "v37-d";
 
 /// Granularity of JSONL observatory output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +210,12 @@ impl Sha256 {
         }
         out
     }
+}
+
+pub(crate) fn checkpoint_digest(data: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(data);
+    hash.finalize()
 }
 
 /// Computes a deterministic 128-bit (32 hex char) SHA-256 fingerprint of a `Formula`.

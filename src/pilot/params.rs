@@ -1,0 +1,176 @@
+//! Numeric macro bindings and bounded Cartesian parameter sweeps.
+use super::program::Macros;
+use super::*;
+
+pub fn signature(text: &str) -> Result<(&str, Vec<&str>), String> {
+    if let Some((name, args)) = text.split_once('(') {
+        let args = args.strip_suffix(')').ok_or("Expected NAME(P,Q)")?;
+        let fields: Vec<_> = args.split(',').map(str::trim).collect();
+        if fields.is_empty() || fields.iter().any(|x| x.is_empty()) {
+            return Err("Empty parameter".into());
+        }
+        Ok((name, fields))
+    } else {
+        Ok((text, vec![]))
+    }
+}
+pub fn validate(fields: &[&str]) -> Result<(), String> {
+    if fields.len() > 16
+        || fields.iter().collect::<BTreeSet<_>>().len() != fields.len()
+        || fields.iter().any(|s| {
+            !s.starts_with(|c: char| c.is_ascii_alphabetic())
+                || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    {
+        return Err("Use up to 16 distinct parameter names".into());
+    }
+    Ok(())
+}
+fn definition<'a>(macros: &'a Macros, name: &str) -> Result<(Vec<&'a str>, &'a str), String> {
+    let (key, body) = macros
+        .iter()
+        .find(|(key, _)| key.split('(').next() == Some(name))
+        .ok_or_else(|| format!("Unknown macro '{name}'"))?;
+    Ok((signature(key)?.1, body))
+}
+pub fn bind(macros: &Macros, call: &str) -> Result<String, String> {
+    let (name, args) = signature(call)?;
+    let (params, body) = definition(macros, name)?;
+    if args.len() != params.len()
+        || args
+            .iter()
+            .any(|a| !a.parse::<f64>().is_ok_and(f64::is_finite))
+    {
+        return Err(format!(
+            "{name} expects {} finite numeric arguments",
+            params.len()
+        ));
+    }
+    let mut out = String::new();
+    for token in body.split_inclusive(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        let word = token.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        if let Some(i) = params.iter().position(|x| *x == word) {
+            out.push_str(args[i]);
+            out.push_str(&token[word.len()..]);
+        } else {
+            out.push_str(token);
+        }
+        if out.len() > 1_048_576 {
+            return Err("Macro expansion too large".into());
+        }
+    }
+    Ok(out)
+}
+
+fn values(spec: &str) -> Result<Vec<String>, String> {
+    if let Some((lo, tail)) = spec.split_once("..") {
+        let (hi, step) = tail.split_once(':').unwrap_or((tail, "1"));
+        let num = |s: &str| {
+            s.parse::<i64>()
+                .map_err(|_| "Expected integer range LOW..HIGH:STEP")
+        };
+        let (a, b, k) = (num(lo)?, num(hi)?, num(step)?);
+        if k <= 0 || a > b {
+            return Err("Expected ascending range and positive step".into());
+        }
+        let mut v = vec![];
+        let mut x = a;
+        while x <= b {
+            if v.len() == 1024 {
+                return Err("Sweep exceeds 1024 trials".into());
+            }
+            v.push(x.to_string());
+            let Some(next) = x.checked_add(k) else { break };
+            x = next;
+        }
+        Ok(v)
+    } else {
+        let v: Vec<_> = spec.split(',').map(str::to_owned).collect();
+        if v.iter()
+            .any(|s| !s.parse::<f64>().is_ok_and(f64::is_finite))
+        {
+            return Err("Expected numeric values".into());
+        }
+        Ok(v)
+    }
+}
+pub fn sweep<W: Write>(
+    out: &mut W,
+    frame: &PilotFrame,
+    cfg: &PilotConfig,
+    macros: &Macros,
+    limit: Option<u64>,
+    rest: &str,
+) -> Result<(), String> {
+    let mut args = rest.split_whitespace();
+    let name = args
+        .next()
+        .ok_or("Expected sweep-param NAME P=LOW..HIGH:STEP")?;
+    let (params, _) = definition(macros, name)?;
+    if params.is_empty() {
+        return Err("Expected parameterized macro".into());
+    }
+    let mut grid = BTreeMap::new();
+    for arg in args {
+        let (k, s) = arg.split_once('=').ok_or("Expected PARAM=VALUES")?;
+        if !params.contains(&k) || grid.insert(k, values(s)?).is_some() {
+            return Err(format!("Unknown or repeated parameter {k}"));
+        }
+    }
+    let mut calls = vec![vec![]];
+    for p in params {
+        let vals = grid
+            .get(p)
+            .ok_or_else(|| format!("Missing parameter {p}"))?;
+        if calls.len().saturating_mul(vals.len()) > 1024 {
+            return Err("Sweep exceeds 1024 trials".into());
+        }
+        let mut next = vec![];
+        for prefix in calls {
+            for val in vals {
+                let mut c = prefix.clone();
+                c.push(val.as_str());
+                next.push(c);
+            }
+        }
+        calls = next;
+    }
+    for args in calls {
+        let call = format!("{}({})", name, args.join(","));
+        let start = Instant::now();
+        let res = program::Program::run(frame, cfg, macros, &call, limit)
+            .and_then(|p| search::Search::evaluate(&p, frame, cfg, macros, limit, None));
+        let run = match res {
+            Ok(r) => r,
+            Err(e) => {
+                emit_error(out, cfg.json_mode, "sweep-param", &format!("{call}: {e}"));
+                continue;
+            }
+        };
+        let s = &run.score;
+        let ticks = s.ticks();
+        let total = ticks.saturating_add(run.selector_ticks);
+        if cfg.json_mode {
+            let _ = writeln!(
+                out,
+                r#"{{"event":"sweep_param","call":"{call}","verdict":"{}","cache_ticks":{ticks},"selector_ticks":{},"total_ticks":{total},"native_calls":{},"policy_nodes":{},"selector_ns":{},"wall_ms":{:.3},{}}}"#,
+                s.verdict(),
+                run.selector_ticks,
+                run.native_calls,
+                run.policy_nodes,
+                run.selector_ns,
+                start.elapsed().as_secs_f64() * 1000.,
+                s.details()
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{call} -> {} solver={ticks} selector={} total={total} nodes={}",
+                s.verdict(),
+                run.selector_ticks,
+                run.policy_nodes
+            );
+        }
+    }
+    Ok(())
+}

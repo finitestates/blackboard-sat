@@ -1,4 +1,5 @@
 //! Iterative policy DFS. Pending siblings share their parent and reconstruction trail.
+mod checkpoint;
 use super::program::{Finish, Macros, Program};
 use super::*;
 use crate::reduce::UndoStack;
@@ -6,16 +7,21 @@ use crate::rfs::measured_leaf;
 
 #[derive(Clone)]
 struct Trail {
+    prior: History,
     previous: Option<(Arc<Trail>, Lit)>,
     undo: UndoStack,
 }
 
 impl Trail {
     fn lift(&self, model: &mut [u8]) {
-        self.undo.reconstruct_self(model);
-        if let Some((parent, lit)) = &self.previous {
+        let mut current = self;
+        loop {
+            current.undo.reconstruct_self(model);
+            let Some((parent, lit)) = &current.previous else {
+                break;
+            };
             model[lit_var(*lit)] = u8::from(!lit_is_neg(*lit));
-            parent.lift(model);
+            current = parent;
         }
     }
 }
@@ -46,7 +52,7 @@ struct Depth {
     first_size: Option<usize>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Branch {
     lit: Lit,
     ticks: u64,
@@ -70,10 +76,28 @@ pub(super) struct Search {
     depths: BTreeMap<usize, Depth>,
     stack: Vec<Edge>,
     branch: Option<Branch>,
+    recent: u32,
+    samples: u32,
     pub paused: Option<Box<Search>>,
 }
 
 impl Search {
+    fn observe(&mut self, conflict: bool) {
+        self.recent = (self.recent << 1) | u32::from(conflict);
+        self.samples = (self.samples + 1).min(32);
+    }
+    fn prior(&self) -> History {
+        let mut work = self.score.opening;
+        work += self.score.downstream;
+        History {
+            work,
+            selectors: self.selector_ticks,
+            nodes: self.policy_nodes,
+            bits: self.recent,
+            samples: self.samples,
+        }
+    }
+
     pub fn telemetry(&self) -> String {
         let rows=self.depths.iter().map(|(d,r)|{
             let hist=r.leaves.iter().map(|(n,k)|format!(r#""{n}":{k}"#)).collect::<Vec<_>>().join(",");
@@ -203,14 +227,21 @@ impl Search {
         frame: &PilotFrame,
         cfg: &PilotConfig,
         partial: Option<&Program>,
+        limit: Option<u64>,
     ) {
         let d = frame.depth + edge.depth;
         let f = partial
             .map(|p| &p.formula)
             .or(edge.ready.as_ref())
             .unwrap_or(&edge.parent);
-        let reason = partial.and_then(|p| p.stop_reason).unwrap_or("cutoff");
-        if cfg.solo && reason == "cutoff" {
+        let reason = partial
+            .and_then(|p| p.stop_reason)
+            .or_else(|| {
+                cfg.flight
+                    .stop(limit, self.score.ticks(), self.selector_ticks)
+            })
+            .unwrap_or("cutoff");
+        if cfg.solo && reason.ends_with("cutoff") {
             let mut saved = self.clone();
             saved.stack.push(edge.clone());
             self.paused = Some(Box::new(saved));
@@ -247,6 +278,7 @@ impl Search {
                 s.score.nodes = 0;
             }
             let trail = Arc::new(Trail {
+                prior: Default::default(),
                 previous: None,
                 undo: root.undo.clone(),
             });
@@ -273,14 +305,19 @@ impl Search {
                 if !cfg.solo && root.recurse.is_none() {
                     s.score.splits = 0;
                 }
-            } else if limit.is_some_and(|lim| s.score.ticks() >= lim) {
+            } else if let Some(reason) = cfg.flight.stop(limit, s.score.ticks(), s.selector_ticks) {
                 s.score.stopped = true;
-                s.incomplete(&root.formula, "cutoff", frame.depth, 1);
+                s.incomplete(&root.formula, reason, frame.depth, 1);
             } else {
                 s.finish(
                     &root.formula,
                     root.finish,
-                    make_rfs_cfg(frame, cfg, false, limit),
+                    make_rfs_cfg(
+                        frame,
+                        cfg,
+                        false,
+                        cfg.flight.solver_limit(limit, s.selector_ticks),
+                    ),
                     cfg.solo,
                     0,
                     frame.depth,
@@ -312,8 +349,12 @@ impl Search {
     ) -> Result<(), String> {
         while let Some(mut edge) = self.stack.pop() {
             let d = edge.depth;
-            if limit.is_some_and(|lim| self.score.ticks() >= lim) {
-                self.pause(edge, frame, cfg, None);
+            if cfg
+                .flight
+                .stop(limit, self.score.ticks(), self.selector_ticks)
+                .is_some()
+            {
+                self.pause(edge, frame, cfg, None, limit);
                 break;
             }
             if d == 1 && self.branch.is_none() {
@@ -350,8 +391,10 @@ impl Search {
                 }
                 child
             };
+            let mut conflict = child.is_none();
             if let Some(formula) = child {
                 let mut trail = Trail {
+                    prior: self.prior(),
                     previous: Some((edge.trail.clone(), edge.lit)),
                     undo: Default::default(),
                 };
@@ -360,9 +403,13 @@ impl Search {
                     self.score.model = Some(vec![0; formula.num_vars + 1]);
                 } else if edge.policy.is_none() && cfg.solo {
                     self.incomplete(&formula, "eval_var_boundary", frame.depth + d, 1);
-                } else if limit.is_some_and(|lim| self.score.ticks() >= lim) {
+                } else if cfg
+                    .flight
+                    .stop(limit, self.score.ticks(), self.selector_ticks)
+                    .is_some()
+                {
                     edge.ready = Some(formula);
-                    self.pause(edge, frame, cfg, None);
+                    self.pause(edge, frame, cfg, None, limit);
                     break;
                 } else if let Some(name) = &edge.policy {
                     let cf = PilotFrame {
@@ -374,8 +421,7 @@ impl Search {
                         siblings: Siblings::Empty,
                         explored_siblings: vec![],
                     };
-                    let mut prior = self.score.opening;
-                    prior += self.score.downstream;
+                    let prior = trail.prior;
                     let mut p = Program::run_with_prior(&cf, cfg, macros, name, limit, prior)
                         .map_err(|e| format!("Policy {name} at depth {d}: {e}"))?;
                     if p.exploratory {
@@ -385,22 +431,23 @@ impl Search {
                     }
                     if p.stopped {
                         edge.ready = Some(cf.formula);
-                        self.pause(edge, frame, cfg, Some(&p));
+                        self.pause(edge, frame, cfg, Some(&p), limit);
                         break;
                     }
                     self.record(&p, d);
                     self.score.downstream += p.work;
                     trail.undo = std::mem::take(&mut p.undo);
                     if let Some(v) = p.terminal {
+                        conflict = v == "UNSAT";
                         if v == "SAT" {
                             self.score.sat = true;
                             self.score.model =
                                 Some(p.model.unwrap_or_else(|| vec![0; p.formula.num_vars + 1]));
                         }
                     } else if let Some(choice) = p.branch {
-                        if d >= 256 {
+                        if d >= cfg.flight.max_depth {
                             if !cfg.solo {
-                                return Err("Policy exceeded 256 decision levels. Add a depth guard or solve".into());
+                                return Err(format!("Policy exceeded {} decision levels. Add a depth guard or solve",cfg.flight.max_depth));
                             }
                             self.score.stopped = true;
                             self.incomplete(
@@ -410,6 +457,7 @@ impl Search {
                                 self.stack.len() as u64 + 1,
                             );
                         } else {
+                            self.observe(false);
                             self.split(p.formula, choice, p.recurse, d, Arc::new(trail));
                             continue;
                         }
@@ -417,17 +465,29 @@ impl Search {
                         self.finish(
                             &p.formula,
                             p.finish,
-                            make_rfs_cfg(&cf, cfg, false, limit),
+                            make_rfs_cfg(
+                                &cf,
+                                cfg,
+                                false,
+                                cfg.flight.solver_limit(limit, self.selector_ticks),
+                            ),
                             cfg.solo,
                             d,
                             frame.depth,
                         );
+                        conflict =
+                            p.finish.is_some() && self.score.model.is_none() && !self.score.stopped;
                     }
                 } else {
                     self.finish(
                         &formula,
                         None,
-                        make_rfs_cfg(frame, cfg, true, limit),
+                        make_rfs_cfg(
+                            frame,
+                            cfg,
+                            true,
+                            cfg.flight.solver_limit(limit, self.selector_ticks),
+                        ),
                         false,
                         d,
                         frame.depth,
@@ -435,6 +495,7 @@ impl Search {
                 }
                 self.capture(&trail);
             }
+            self.observe(conflict);
             let stop = self.score.stopped || (self.score.sat && !cfg.eval_all_branches);
             if stop || self.stack.last().is_none_or(|e| e.depth == 1) {
                 self.close_branch();

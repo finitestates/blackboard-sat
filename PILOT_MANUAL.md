@@ -1,4 +1,4 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-c)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-d)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
 
@@ -26,6 +26,84 @@ The first evaluation satisfies the clause on the positive branch and stops. The 
 - Read `complete` and `logical_verdict` together. A model can establish SAT even when exhaustive evaluation is unfinished. An open child prevents an UNSAT conclusion. `open_branches` counts unfinished branches and `residual` describes one representative formula, with its depth and cumulative ticks at the boundary. Use the separate `checkpoint` command after a Solo tick cutoff.
 - Normal boundaries use `no_finish` or `eval_var_boundary`. A tick limit gives CUTOFF. Solo instruction or decision-depth exhaustion gives STOPPED. Use an absolute tick limit for a fresh Solo session because a relative cutoff needs a matching Autopilot baseline.
 
+## v37-d · Adaptive Solo policies
+
+### Parameterize a strategy
+
+Start `blackboard_sat --pilot-solo problem.cnf --json`. Each definition occupies one line. The example changes polarity after D decisions on a root flight and uses the bit solver at L active variables.
+
+```text
+macro mix(D,L) = pass t0 ; if n <= L then solve-leaf else choose(D,L)
+macro choose(D,L) = if depth < D then split -@top-var recurse mix(D,L) else split @top-var recurse mix(D,L)
+set-max-depth 1024
+cutoff-total 200000000
+sweep-param mix D=25..125:25 L=14,18,22
+eval-seq --model mix(100,22)
+```
+
+A call binds up to 16 distinct, case-sensitive names to finite numbers. Omit spaces inside a call. Parameters substitute whole identifiers, including rank arguments such as `@top-var#K`. Use parameter names distinct from commands, policy names and metric names. Arguments can pass through helpers and recursive calls. Integer-only instructions still require integers. Definitions replace earlier macros of the same name. Bare macros still work.
+
+`sweep-param` takes one assignment for each parameter in any order. Use a constant, a comma-separated list, or an inclusive ascending integer range with optional positive step. The example runs 15 independent trials in declaration order, varying L fastest. A grid is limited to 1,024 calls. All trials start on the same frame with fresh work, history and budgets. A JSON `sweep_param` row includes the concrete `call`, verdict, completion status, solver and selector costs, total ticks, policy nodes, native calls and timings. Invalid grids fail before evaluation. An invalid individual trial emits an error identifying the call and the sweep continues. Compare complete results, then run a selected call with `eval-seq` to retain a model or checkpoint. Sweeps leave the previous individual result intact.
+
+### Limit the search
+
+| Command | Scope |
+| --- | --- |
+| `cutoff N` | Existing solver budget in work-v4 CacheTicks |
+| `cutoff-selector N` | Selector discovery budget for policy evaluation |
+| `cutoff-total N` | Combined budget for solver plus selector ticks |
+| `set-max-depth N` | Maximum decisions below the current frame, 1 through 4,096, default 256 |
+
+Enter a command alone to inspect its setting. Use `off` to remove a tick cap. The new caps apply to `eval-seq`, Solo `eval-var` and parameter sweeps. Manual transformations and expansion previews ignore them. Limits share the whole evaluation, including both siblings. At a boundary Pilot checks solver, selector and total limits in that order. The corresponding policy stop reasons are `cutoff`, `selector_cutoff` and `total_cutoff`. A single restriction, selector, reduction or leaf call can overshoot its limit. JSON `total_ticks` adds `cache_ticks` and `selector_ticks` without changing work-v4. Raising the decision guard does not change macro nesting or fuel limits.
+
+### Branch on observed work
+
+```text
+macro adapt = pass t0 ; if n <= 18 then solve-leaf else decide
+macro decide = if selector_fraction > 0.20 then cheap else probe_next
+macro probe_next = if recent_conflict_rate < 0.05 then split @top-wave-var recurse adapt else cheap
+macro cheap = split @top-var recurse adapt
+eval-seq adapt
+```
+
+| Metric | Value immediately before the condition |
+| --- | --- |
+| `solver_ticks`, `selector_ticks`, `total_ticks` | Cumulative costs including the current prefix |
+| `selector_fraction` | Selector ticks divided by total ticks, initially zero |
+| `policy_nodes` | Prior policy invocations, excluding the current invocation |
+| `recent_samples` | Number of observations in the current window, up to 32 |
+| `recent_conflict_rate` | Fraction of those child visits ending in conflict, initially zero |
+
+The window follows DFS visit order across siblings. An immediate contradiction, terminal UNSAT pass or UNSAT leaf counts as a conflict. A child that splits contributes a nonconflict before either descendant runs. A cutoff before evaluating a pending child leaves that child unobserved. A new evaluation resets history. Resume preserves it. These conditions depend on search outcomes and modeled work, so machine timing cannot change their decisions.
+
+### Manage and persist a flight
+
+After a Solo tick cutoff, use any of the following. A named snapshot is immutable until replaced. `resume-latest` uses the pending cutoff from the most recent individual evaluation or resume.
+
+```text
+checkpoint morning
+checkpoints
+checkpoint-info morning
+save-checkpoint morning morning.pilotcp
+resume-latest 1000000
+drop-checkpoint morning
+```
+
+In a fresh session on the same formula and frame, run the following.
+
+```text
+load-checkpoint restored morning.pilotcp
+resume restored 100000000
+```
+
+Saving replaces the target file. Loading creates or replaces a named snapshot. Dropping a name leaves its file and any pending cutoff intact. Each resume increases every enabled saved tick cap by the supplied amount, measured from the greater of the cap and actual spend. With a single exhausted cap this grants the requested additional work even after an overshoot. Live session settings stay unchanged.
+
+The v37-d format stores the macros, Solo settings, counters, timing, history, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
+
+### Interpret resumed timing
+
+On `eval_seq` and `resume`, `wall_ms`, `wall_ns` and `selector_ns` cover the cumulative flight. For the latest command alone use `command_wall_ms`, `command_wall_ns` and `command_selector_ns`. Divide selector nanoseconds by wall nanoseconds of the same scope. Timings include any interrupted prefix executed again on resume. They exclude idle time and separate save/load commands. Logical ticks count the prefix once.
+
 ## v37-c · Finishing and resuming a Solo flight
 
 Start with `blackboard_sat --pilot-solo --json problem.cnf`. This policy tries the negative branch first. It uses the bit solver when at most 14 active variables remain.
@@ -51,7 +129,7 @@ checkpoint morning
 resume morning 100000000
 ```
 
-The positive integer adds solver ticks to the **actual ticks spent** at the checkpoint. The session cutoff stays unchanged. A JSON `resume` event reports cumulative work and branch results. Its wall time measures just the resume command. Return to the same formula, depth and subtree flags before resuming. A checkpoint keeps the original macros, profile, Solo setting, branch coverage mode, witness, completed work and pending siblings. Editing a macro later leaves the saved search unchanged.
+With only a solver cutoff, the positive integer adds solver ticks to the **actual ticks spent** at the checkpoint. The session cutoff stays unchanged. A JSON `resume` event reports cumulative work and branch results. Use `command_wall_ms` for the resume command alone. Return to the same formula, depth and subtree flags before resuming. A checkpoint keeps the original macros, profile, Solo setting, branch coverage mode, witness, completed work and pending siblings. Editing a macro later leaves the saved search unchanged.
 
 Each name refers to an in-memory snapshot. Resuming leaves it available for another trial. After another cutoff, use `checkpoint morning` again to advance that name. Each distinct snapshot can retain substantial memory until Pilot exits. If interrupted inside a macro, Pilot reruns that node from its restricted input, counting the interrupted prefix once in the final logical work. A cutoff during the opening can rerun the opening. Completed subtrees are never searched again. Only Solo tick cutoffs are resumable. An unfinished policy, fuel exhaustion or the decision-depth guard needs a policy change.
 
@@ -397,7 +475,7 @@ With JSON output, `expand_seq` and `eval_seq` include `expanded` (literal comman
 ### Control flow
 
 - `repeat N STEP` accepts 1 through 256 iterations. Use a macro name to repeat several actions. Each iteration reranks candidates on the current formula. The loop stops after an unchanged formula fingerprint, a terminal result, a cutoff or the bound. An unavailable selector is an error. There is a limit of 24 nesting levels and 4096 executed instructions per invocation, including control steps and macro calls.
-- `if METRIC OP VALUE then STEP else STEP` reads the intermediate formula at that point. The else arm is optional. Only the chosen arm executes. Use spaces around the operator. Choose from `<`, `<=`, `==`, `!=`, `>=`, `>`. Metrics are `n`, `m`, `m2`, `m3`, `a_tot`, `a2`, `m2_eff`, `fss_deficit` and `fl_gate`. Compare against finite numbers or use `fl_gate == OPEN` and `fl_gate == CLOSED`. Comparisons use unrounded values.
+- `if METRIC OP VALUE then STEP else STEP` reads the intermediate formula at that point. The else arm is optional. Only the chosen arm executes. Use spaces around the operator. Choose from `<`, `<=`, `==`, `!=`, `>=`, `>`. See [adaptive policies](#v37-d--adaptive-solo-policies) for search history and cost metrics. Frame and formula metrics are `depth`, `n`, `m`, `m2`, `m3`, `a_tot`, `a2`, `m2_eff`, `fss_deficit` and `fl_gate`. Compare against finite numbers or use `fl_gate == OPEN` and `fl_gate == CLOSED`. Comparisons use unrounded values.
 - Each arm or loop body takes one step. A semicolon starts the next outer step. Wrap multi-step bodies and nested conditions in named macros.
 
 ```text
@@ -458,7 +536,7 @@ At each node the policy runs T0. A terminal reduction ends that subtree. Otherwi
 | `solve` | Hand the current formula to the configured native solver. |
 | `eval-var LITERAL` | Make one partition and use the native solver on its children, as in section 8. |
 
-These are final instructions. Put them after any repeat loop. Ordinary macro calls still expand in the current frame and have a 24-level nesting limit. Only `split ... recurse` starts a fresh program in a child. The child may run a different named macro. Its 4096-instruction allowance is fresh, while the work budget belongs to the entire evaluation. If a program ends without a decision, split or explicit solver instruction, Pilot uses the native solver on that residual.
+These are final instructions. Put them after any repeat loop. Ordinary macro calls still expand in the current frame and have a 24-level nesting limit. Only `split ... recurse` starts a fresh program in a child. The child may run a different named macro. Its 4096-instruction allowance is fresh, while the work budget belongs to the entire evaluation. If a program ends without a decision, split or explicit solver instruction, native mode solves the residual and Solo leaves it open.
 
 The `depth` condition metric counts decisions from the original root, including the starting depth of a replayed frame. The following hybrid policy lets Pilot control the first six levels and delegates deeper nodes.
 
@@ -468,7 +546,7 @@ macro hybrid = pass t0 ; if depth >= 6 then solve else decide
 eval-seq hybrid
 ```
 
-A signed choice such as `@top-wave` tries the selected polarity first. Numeric IDs can become inactive after restriction. Selectors resolve against the current child after each transformation. Empty satisfied children and immediate contradictions require no macro call. Auto profile uses the parent frame's subtree settings for descendants. The interpreter uses a depth-first stack with a limit of 256 decisions below the starting frame. Exceeding this limit produces an error. Use a depth guard for policies that can grow the formula.
+A signed choice such as `@top-wave` tries the selected polarity first. Numeric IDs can become inactive after restriction. Selectors resolve against the current child after each transformation. Empty satisfied children and immediate contradictions require no macro call. Auto profile uses the parent frame's subtree settings for descendants. The depth-first stack defaults to 256 decisions below the starting frame. Use `set-max-depth` to change the limit. Hitting the guard produces STOPPED in Solo and an error in native mode. Use a depth guard for policies that can grow the formula.
 
 ### Correctness and accounting
 
@@ -539,7 +617,7 @@ The human output of `auto` and `eval-seq` includes a leaf summary. Their JSON re
 
 Check that `possible_blocks = tested_blocks + sieved_blocks + unvisited_blocks`. A SAT exit may leave valid blocks untouched. An UNSAT exit has no unvisited blocks.
 
-The current accounting version is `work-v4`. Partition checks stream eight-byte tuples and contribute to `bytes_copied` at one tick per 64 bytes. Each leaf call bills one word operation per four packed clause checks, rounded up. The counters still report the raw number of checks. T0 and instrumented reduction engines contribute their measured work directly. The fallback scan applies only when no instrumented writer contributed. These are modeled costs, not CPU cycles. The legacy leaf estimate is never charged. The analyzer validates work journals from v2 through v4 and suppresses ratios across accounting versions. Recompute older baselines before comparing them with v37-c.
+The current accounting version is `work-v4`. Partition checks stream eight-byte tuples and contribute to `bytes_copied` at one tick per 64 bytes. Each leaf call bills one word operation per four packed clause checks, rounded up. The counters still report the raw number of checks. T0 and instrumented reduction engines contribute their measured work directly. The fallback scan applies only when no instrumented writer contributed. These are modeled costs, not CPU cycles. The legacy leaf estimate is never charged. The analyzer validates work journals from v2 through v4 and suppresses ratios across accounting versions. Recompute older baselines before comparing them with v37-d.
 
 ### Experiment with adaptive limits
 

@@ -1,0 +1,426 @@
+//! Versioned, dependency-free Solo checkpoints. Serialize counters and a spine
+//! of decisions, never unchecked Formula objects. Rebuild only the active path.
+use super::*;
+use std::fmt::Write as _;
+use std::io::Read;
+use std::str::Lines;
+
+type Result<T> = std::result::Result<T, String>;
+const VERSION: &str = "Pilot-v37-d-work-v4-1";
+const MAX: u64 = 64 * 1024 * 1024;
+
+trait Disk: Sized {
+    fn put(&self, s: &mut String);
+    fn get(lines: &mut Lines<'_>) -> Result<Self>;
+}
+macro_rules! scalar {
+    ($($t:ty),*)=>{$(
+        impl Disk for $t{
+            fn put(&self,s:&mut String){writeln!(s,"{self}").unwrap();}
+            fn get(l:&mut Lines<'_>)->Result<Self>{l.next().ok_or("Truncated checkpoint")?.parse().map_err(|_|"Invalid checkpoint field".into())}
+        }
+    )*}
+}
+scalar!(bool, u8, u32, u64, u128, usize, f64, String);
+impl<T: Disk> Disk for Option<T> {
+    fn put(&self, s: &mut String) {
+        self.is_some().put(s);
+        if let Some(v) = self {
+            v.put(s)
+        }
+    }
+    fn get(l: &mut Lines<'_>) -> Result<Self> {
+        bool::get(l)?.then(|| T::get(l)).transpose()
+    }
+}
+impl<T: Disk> Disk for Vec<T> {
+    fn put(&self, s: &mut String) {
+        self.len().put(s);
+        for x in self {
+            x.put(s)
+        }
+    }
+    fn get(l: &mut Lines<'_>) -> Result<Self> {
+        let mut v = vec![];
+        for _ in 0..usize::get(l)? {
+            v.push(T::get(l)?);
+        }
+        Ok(v)
+    }
+}
+impl<K: Ord + Disk, V: Disk> Disk for BTreeMap<K, V> {
+    fn put(&self, s: &mut String) {
+        self.len().put(s);
+        for (k, v) in self {
+            k.put(s);
+            v.put(s);
+        }
+    }
+    fn get(l: &mut Lines<'_>) -> Result<Self> {
+        let mut v = Self::new();
+        for _ in 0..usize::get(l)? {
+            v.insert(K::get(l)?, V::get(l)?);
+        }
+        Ok(v)
+    }
+}
+impl Disk for [u64; 3] {
+    fn put(&self, s: &mut String) {
+        for x in self {
+            x.put(s)
+        }
+    }
+    fn get(l: &mut Lines<'_>) -> Result<Self> {
+        Ok([u64::get(l)?, u64::get(l)?, u64::get(l)?])
+    }
+}
+impl Disk for BranchRow {
+    fn put(&self, s: &mut String) {
+        self.0.put(s);
+        self.1.put(s);
+        self.2.put(s);
+        self.3.put(s);
+        self.4.put(s);
+    }
+    fn get(l: &mut Lines<'_>) -> Result<Self> {
+        Ok((
+            Disk::get(l)?,
+            Disk::get(l)?,
+            Disk::get(l)?,
+            Disk::get(l)?,
+            Disk::get(l)?,
+        ))
+    }
+}
+impl Disk for &'static str {
+    fn put(&self, s: &mut String) {
+        self.to_string().put(s)
+    }
+    fn get(l: &mut Lines<'_>) -> Result<Self> {
+        match l.next() {
+            Some("no_finish") => Ok("no_finish"),
+            Some("eval_var_boundary") => Ok("eval_var_boundary"),
+            _ => Err("Invalid boundary".into()),
+        }
+    }
+}
+macro_rules! fields {
+    ($t:ty,$($field:ident),+)=>{impl Disk for $t{
+        fn put(&self,s:&mut String){$(self.$field.put(s);)+}
+        fn get(l:&mut Lines<'_>)->Result<Self>{
+            let mut val=Self::default();
+            $(val.$field=Disk::get(l)?;)+
+            Ok(val)
+        }
+    }}
+}
+fields!(
+    Work,
+    literal_reads,
+    literal_writes,
+    binary_edges,
+    watch_visits,
+    clause_visits,
+    scc_vertices,
+    scc_edges,
+    trail_pushes,
+    trail_pops,
+    word_ops,
+    bytes_copied
+);
+fields!(
+    crate::rfs::LeafStats,
+    calls,
+    sat,
+    tiers,
+    possible_blocks,
+    tested_blocks,
+    sieved_blocks,
+    top_visited,
+    mid_survivors,
+    partition_checks,
+    clause_checks,
+    mask_unions,
+    intersections,
+    early_breaks,
+    work,
+    legacy
+);
+fields!(History, work, selectors, nodes, bits, samples);
+fields!(FlightLimits, max_depth, selector, total);
+fields!(SubtreeFlags, has_xor, has_amo, low_structure);
+fields!(
+    ResidualSummary,
+    vars,
+    clauses,
+    lits,
+    bins,
+    max_len,
+    depth,
+    ticks
+);
+fields!(
+    Depth, nodes, splits, conflicts, sat, unsat, t0_sat, t0_unsat, removed, leaves, pairs,
+    imbalance, first_size
+);
+fields!(Branch, lit, ticks, nodes, splits, sat, incomplete);
+fields!(
+    Score,
+    leaf,
+    nodes,
+    splits,
+    opening,
+    downstream,
+    sat,
+    incomplete,
+    stop_reason,
+    open_branches,
+    residual,
+    partial_cover,
+    all_branches,
+    branches
+);
+// The stack is rebuilt separately. A live frontier has no nested paused search.
+fields!(
+    Search,
+    score,
+    selector_ns,
+    selector_ticks,
+    policy_nodes,
+    policy_splits,
+    leaf_calls,
+    native_calls,
+    max_depth,
+    witness,
+    depths,
+    branch,
+    recent,
+    samples
+);
+
+impl Search {
+    fn save_path(&self, s: &mut String) {
+        self.put(s);
+        self.stack.len().put(s);
+        for edge in &self.stack {
+            edge.depth.put(s);
+            edge.lit.put(s);
+            edge.ready.is_some().put(s);
+        }
+        let mut trail = &self.stack.last().unwrap().trail;
+        let mut path = Vec::new();
+        while let Some((parent, lit)) = &trail.previous {
+            path.push((*lit, trail.prior));
+            trail = parent;
+        }
+        for (lit, h) in path.into_iter().rev() {
+            lit.put(s);
+            h.put(s);
+        }
+    }
+
+    fn restore(
+        l: &mut Lines<'_>,
+        frame: &PilotFrame,
+        cfg: &PilotConfig,
+        macros: &Macros,
+        root: &Program,
+    ) -> Result<Self> {
+        let mut search = Self::get(l)?;
+        let n = usize::get(l)?;
+        if n == 0 || n > cfg.flight.max_depth + 1 || search.native_calls != 0 || search.samples > 32
+        {
+            return Err("Invalid frontier".into());
+        }
+        let mut edges = Vec::new();
+        for _ in 0..n {
+            edges.push((usize::get(l)?, Lit::get(l)?, bool::get(l)?));
+        }
+        let depth = edges.last().unwrap().0;
+        if depth == 0 || depth > cfg.flight.max_depth {
+            return Err("Invalid checkpoint depth".into());
+        }
+        let mut edges = edges.into_iter().peekable();
+        let mut p = root.clone();
+        let mut trail = Arc::new(Trail {
+            prior: Default::default(),
+            previous: None,
+            undo: std::mem::take(&mut p.undo),
+        });
+        for d in 1..=depth {
+            let first = p.branch.ok_or("Missing checkpoint decision")?;
+            let formula = Arc::new(p.formula);
+            while edges.peek().is_some_and(|e| e.0 == d) {
+                let (_, lit, ready) = edges.next().unwrap();
+                if lit != first && lit != lit_neg(first) {
+                    return Err("Invalid pending literal".into());
+                }
+                let ready = if ready {
+                    Some(
+                        restrict_formula_lits(&formula, &[lit])
+                            .ok_or("Invalid pending restriction")?,
+                    )
+                } else {
+                    None
+                };
+                search.stack.push(Edge {
+                    parent: formula.clone(),
+                    trail: trail.clone(),
+                    lit,
+                    policy: p.recurse.clone(),
+                    depth: d,
+                    ready,
+                });
+            }
+            if d == depth {
+                break;
+            }
+            let lit = Lit::get(l)?;
+            if lit != first && lit != lit_neg(first) {
+                return Err("Invalid path decision".into());
+            }
+            let prior = History::get(l)?;
+            let child = PilotFrame {
+                formula: restrict_formula_lits(&formula, &[lit]).ok_or("Invalid decision")?,
+                depth: frame.depth + d,
+                subtree_flags: frame.subtree_flags,
+                label: String::new(),
+                work: Work::default(),
+                siblings: Siblings::Empty,
+                explored_siblings: vec![],
+            };
+            p = Program::run_with_prior(
+                &child,
+                cfg,
+                macros,
+                p.recurse.as_deref().ok_or("Missing recursive policy")?,
+                None,
+                prior,
+            )?;
+            trail = Arc::new(Trail {
+                prior,
+                previous: Some((trail, lit)),
+                undo: std::mem::take(&mut p.undo),
+            });
+        }
+        if search.stack.len() != n {
+            return Err("Unordered checkpoint".into());
+        }
+        Ok(search)
+    }
+}
+impl Checkpoint {
+    pub(in crate::pilot) fn save(&self, path: &str) -> Result<()> {
+        let mut text = String::new();
+        let s = &mut text;
+        VERSION.to_string().put(s);
+        self.hash.put(s);
+        self.flags.put(s);
+        self.depth.put(s);
+        self.ticks.put(s);
+        self.selectors.put(s);
+        self.wall_ns.put(s);
+        self.selector_ns.put(s);
+        self.solver_budget.put(s);
+        self.macros.put(s);
+        self.body.put(s);
+        let c = &self.config;
+        c.flight.put(s);
+        c.eval_all_branches.put(s);
+        c.leaf_limit.put(s);
+        c.root_leaf.put(s);
+        c.fl_fss_reach.put(s);
+        c.fl_fss_metric.as_str().to_string().put(s);
+        c.profile_mode.as_str().to_string().put(s);
+        c.ladder.map(|v| v.to_spec_string()).put(s);
+        self.frontier.is_some().put(s);
+        if let Some(f) = &self.frontier {
+            f.save_path(s);
+        }
+        if text.len() as u64 + 32 > MAX {
+            return Err("Checkpoint exceeds 64 MiB".into());
+        }
+        let mut bytes = text.into_bytes();
+        bytes.extend_from_slice(&crate::observatory::checkpoint_digest(&bytes));
+        std::fs::write(path, bytes).map_err(|e| e.to_string())
+    }
+    pub(in crate::pilot) fn load(path: &str, frame: &PilotFrame, json_mode: bool) -> Result<Self> {
+        let mut bytes = vec![];
+        std::fs::File::open(path)
+            .and_then(|f| f.take(MAX + 1).read_to_end(&mut bytes))
+            .map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX || bytes.len() < 32 {
+            return Err("Invalid checkpoint size".into());
+        }
+        let (bytes, digest) = bytes.split_at(bytes.len() - 32);
+        if crate::observatory::checkpoint_digest(bytes) != digest {
+            return Err("Checkpoint checksum mismatch".into());
+        }
+        let mut lines = std::str::from_utf8(bytes)
+            .map_err(|_| "Invalid checkpoint")?
+            .lines();
+        let l = &mut lines;
+        if l.next() != Some(VERSION) {
+            return Err("Unsupported checkpoint version".into());
+        }
+        let hash = String::get(l)?;
+        let flags = SubtreeFlags::get(l)?;
+        let depth = usize::get(l)?;
+        if hash != formula_fingerprint(&frame.formula)
+            || depth != frame.depth
+            || flags != frame.subtree_flags
+        {
+            return Err("Checkpoint frame mismatch".into());
+        }
+        let ticks = u64::get(l)?;
+        let selectors = u64::get(l)?;
+        let wall_ns = u128::get(l)?;
+        let selector_ns = u128::get(l)?;
+        let solver_budget = Option::get(l)?;
+        let macros: Macros = Disk::get(l)?;
+        let body = String::get(l)?;
+        let config = PilotConfig {
+            solo: true,
+            json_mode,
+            flight: FlightLimits::get(l)?,
+            eval_all_branches: bool::get(l)?,
+            leaf_limit: usize::get(l)?,
+            root_leaf: bool::get(l)?,
+            fl_fss_reach: Option::get(l)?,
+            fl_fss_metric: FlFssMetric::parse(&String::get(l)?)?,
+            profile_mode: PilotProfileMode::parse(&String::get(l)?)?,
+            ladder: Option::<String>::get(l)?
+                .map(|s| LadderSpec::parse(&s))
+                .transpose()?,
+            ..Default::default()
+        };
+        if !(1..=4096).contains(&config.flight.max_depth) {
+            return Err("Invalid checkpoint guard".into());
+        }
+        let (root, frontier) = if bool::get(l)? {
+            let p = Program::run(frame, &config, &macros, &body, None)?;
+            let f = Search::restore(l, frame, &config, &macros, &p)?;
+            (Some(p), Some(Box::new(f)))
+        } else {
+            (None, None)
+        };
+        if l.next().is_some() {
+            return Err("Trailing checkpoint data".into());
+        }
+        Ok(Self {
+            hash,
+            flags,
+            depth,
+            ticks,
+            selectors,
+            wall_ns,
+            selector_ns,
+            solver_budget,
+            config,
+            macros,
+            body,
+            root,
+            frontier,
+        })
+    }
+}

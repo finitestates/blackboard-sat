@@ -5,7 +5,9 @@ pub(super) type Macros = BTreeMap<String, String>;
 
 pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> {
     let (name, body) = text.split_once('=').ok_or("Expected macro NAME = STEPS")?;
-    let name = name.trim();
+    let signature = name.trim();
+    let (name, fields) = params::signature(signature)?;
+    params::validate(&fields)?;
     let body = body.trim();
     if !name.starts_with(|c: char| c.is_ascii_alphabetic())
         || !name
@@ -30,8 +32,9 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
     {
         return Err("Expected a non-reserved macro name and a nonempty body".into());
     }
-    macros.insert(name.into(), body.into());
-    Ok(format!("{name} = {body}"))
+    macros.retain(|k, _| k.split('(').next() != Some(name));
+    macros.insert(signature.into(), body.into());
+    Ok(format!("{signature} = {body}"))
 }
 
 #[derive(Clone)]
@@ -62,7 +65,7 @@ pub(super) enum Finish {
 }
 
 struct Context<'a> {
-    prior: Work,
+    prior: History,
     frame: &'a PilotFrame,
     config: &'a PilotConfig,
     macros: &'a Macros,
@@ -77,7 +80,7 @@ impl Program {
         text: &str,
         limit: Option<u64>,
     ) -> Result<Self, String> {
-        Self::run_with_prior(frame, config, macros, text, limit, Work::default())
+        Self::run_with_prior(frame, config, macros, text, limit, History::default())
     }
 
     pub fn run_with_prior(
@@ -86,7 +89,7 @@ impl Program {
         macros: &Macros,
         text: &str,
         limit: Option<u64>,
-        prior: Work,
+        prior: History,
     ) -> Result<Self, String> {
         let mut state = Self {
             undo: Default::default(),
@@ -124,7 +127,20 @@ impl Program {
             ctx.config.fl_fss_reach,
             ctx.config.fl_fss_metric,
         );
+        let mut work = ctx.prior.work;
+        work += self.work;
+        let selectors = ctx.prior.selectors.saturating_add(self.selector_ticks);
+        let total = work.cache_ticks().saturating_add(selectors);
         let value = match metric {
+            "selector_fraction" => selectors as f64 / total.max(1) as f64,
+            "selector_ticks" => selectors as f64,
+            "solver_ticks" => work.cache_ticks() as f64,
+            "total_ticks" => total as f64,
+            "policy_nodes" => ctx.prior.nodes as f64,
+            "recent_conflict_rate" => {
+                ctx.prior.bits.count_ones() as f64 / ctx.prior.samples.max(1) as f64
+            }
+            "recent_samples" => ctx.prior.samples as f64,
             "depth" => ctx.frame.depth as f64,
             "n" => s.vars as f64,
             "m" => s.clauses as f64,
@@ -173,11 +189,15 @@ impl Program {
             if self.finish.is_some() {
                 return Err("A solve instruction must be last".into());
             }
-            let mut spent = ctx.prior;
+            let mut spent = ctx.prior.work;
             spent += self.work;
-            if ctx.limit.is_some_and(|lim| spent.cache_ticks() >= lim) {
+            if let Some(reason) = ctx.config.flight.stop(
+                ctx.limit,
+                spent.cache_ticks(),
+                ctx.prior.selectors.saturating_add(self.selector_ticks),
+            ) {
                 self.stopped = true;
-                self.stop_reason = Some("cutoff");
+                self.stop_reason = Some(reason);
                 break;
             }
             match self.fuel.checked_sub(1) {
@@ -189,8 +209,13 @@ impl Program {
                 }
                 None => return Err("Sequence exceeded 4096 instructions".into()),
             }
-            if let Some(body) = ctx.macros.get(step) {
+            if let Some(body) = ctx.macros.get(step).filter(|_| !step.contains('(')) {
                 self.execute(ctx, body, depth + 1)?;
+                continue;
+            }
+            if step.contains('(') && !step.contains(char::is_whitespace) {
+                let body = params::bind(ctx.macros, step)?;
+                self.execute(ctx, &body, depth + 1)?;
                 continue;
             }
             let (op, args) = step.split_once(char::is_whitespace).unwrap_or((step, ""));
@@ -221,7 +246,9 @@ impl Program {
                     let [selector, "recurse", name] = parts.as_slice() else {
                         return Err("Expected split LITERAL recurse NAME".into());
                     };
-                    if !ctx.macros.contains_key(*name) {
+                    if name.contains('(') {
+                        params::bind(ctx.macros, name)?;
+                    } else if !ctx.macros.contains_key(*name) {
                         return Err(format!("Unknown recursive policy '{name}'"));
                     }
                     if self.formula.unsat_on_load || self.formula.input_lits() == 0 {
@@ -242,6 +269,15 @@ impl Program {
                     )?;
                     if selector.contains('@') {
                         self.selectors += start.elapsed();
+                        if let Some(reason) = ctx.config.flight.stop(
+                            ctx.limit,
+                            spent.cache_ticks(),
+                            ctx.prior.selectors.saturating_add(self.selector_ticks),
+                        ) {
+                            self.stopped = true;
+                            self.stop_reason = Some(reason);
+                            break;
+                        }
                     }
                     let lits = parse_assumptions(&arg, &self.formula)?;
                     if lits.len() != 1 {
@@ -312,6 +348,15 @@ impl Program {
                     )?;
                     if args.contains('@') {
                         self.selectors += start.elapsed();
+                        if let Some(reason) = ctx.config.flight.stop(
+                            ctx.limit,
+                            spent.cache_ticks(),
+                            ctx.prior.selectors.saturating_add(self.selector_ticks),
+                        ) {
+                            self.stopped = true;
+                            self.stop_reason = Some(reason);
+                            break;
+                        }
                     }
                     let line = format!("{op} {expanded}").trim_end().to_string();
                     self.expanded.push(line.clone());
