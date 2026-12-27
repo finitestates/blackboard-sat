@@ -809,6 +809,17 @@ fn explain_move_run(
     mv: &ExplainMove,
     lim: Option<u64>,
 ) -> Result<ExplainSummary, String> {
+    // Some formula helpers also return None for malformed operands. Validate
+    // those before treating a failed construction as a logical contradiction.
+    use crate::pilot_ops::validate_distinct_lits;
+    match mv {
+        ExplainMove::DefOr(a, b) | ExplainMove::DefOr1(a, b) | ExplainMove::DefAnd(a, b) =>
+            validate_distinct_lits(f, &[*a, *b], "definition")?,
+        ExplainMove::DefIte(c, t, e) =>
+            validate_distinct_lits(f, &[*c, *t, *e], "def-ite")?,
+        ExplainMove::Bva(lits) => validate_distinct_lits(f, lits, "bva")?,
+        _ => {}
+    }
     let is_branching = matches!(
         mv,
         ExplainMove::Split(_)
@@ -853,13 +864,14 @@ fn explain_move_run(
                 (res, ow, Some("move:def_ite"))
             }
             ExplainMove::Bva(lits) => {
-                let res = define_bva(f, lits).map(|(nf, _, _, _)| nf);
-                let ow = transform_work(f, res.as_ref());
-                (res, ow, Some("move:bva"))
+                let (nf, _, _, _) = define_bva(f, lits)
+                    .ok_or_else(|| "No complete biclique matched for bva".to_string())?;
+                let ow = transform_work(f, Some(&nf));
+                (Some(nf), ow, Some("move:bva"))
             }
             ExplainMove::AddClause(lits, req_rup) => {
-                let (res, _) = add_lemma_clause(f, lits, *req_rup)?;
-                let ow = transform_work(f, res.as_ref());
+                let (res, rup) = add_lemma_clause(f, lits, *req_rup)?;
+                let ow = rup.move_work(f, res.as_ref());
                 (res, ow, Some("move:add_clause"))
             }
             ExplainMove::ResPair(c1, c2) => {
@@ -886,8 +898,8 @@ fn explain_move_run(
                 (res, ow, Some("move:bridge"))
             }
             ExplainMove::DelClause(cid, req_rup) => {
-                let (nf, _, _) = delete_clause(f, *cid, *req_rup)?;
-                let ow = transform_work(f, Some(&nf));
+                let (nf, _, rup) = delete_clause(f, *cid, *req_rup)?;
+                let ow = rup.move_work(f, Some(&nf));
                 (Some(nf), ow, Some("move:del_clause"))
             }
             ExplainMove::Assume(lits) => {
@@ -1865,6 +1877,7 @@ fn apply_seq_step(
     frame: &PilotFrame,
     cfg: &PilotConfig,
     raw_step: &str,
+    selector_time: &mut std::time::Duration,
 ) -> Result<SeqStepOutcome, String> {
     let step = raw_step.trim();
     if step.is_empty() {
@@ -1873,7 +1886,11 @@ fn apply_seq_step(
     let mut parts = step.splitn(2, char::is_whitespace);
     let op = parts.next().unwrap().to_ascii_lowercase();
     let raw_rest = parts.next().unwrap_or("").trim();
+    let start = raw_rest.contains('@').then(Instant::now);
     let expanded = resolve_seq_selectors(cur, cfg, &op, raw_rest)?;
+    if let Some(t) = start {
+        *selector_time += t.elapsed();
+    }
     let rest = expanded.as_str();
     match op.as_str() {
         "def-or" | "def-and" | "def-or1" => {
@@ -1940,9 +1957,9 @@ fn apply_seq_step(
             let lits = parse_lits_in_range(lit_str, cur.num_vars)?;
             let (nf_opt, rup) = add_lemma_clause(cur, &lits, req_rup)?;
             match nf_opt {
-                None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), format!("add-clause:{}:unsat", rup.status.as_str()))),
+                None => Ok(SeqStepOutcome::Terminal("UNSAT", rup.move_work(cur, None), format!("add-clause:{}:unsat", rup.status.as_str()))),
                 Some(nf) => {
-                    let w = transform_work(cur, Some(&nf));
+                    let w = rup.move_work(cur, Some(&nf));
                     Ok(SeqStepOutcome::Next(nf, w, format!("add-clause{}({})", format_cube(&lits), rup.status.as_str())))
                 }
             }
@@ -2008,7 +2025,7 @@ fn apply_seq_step(
             let (req_rup, cid_str) = parse_rup_flag(rest);
             let cid = cid_str.parse::<usize>().map_err(|_| "Usage in seq: del-clause [--rup] <cid>".to_string())?;
             let (nf, _, rup) = delete_clause(cur, cid, req_rup)?;
-            let w = transform_work(cur, Some(&nf));
+            let w = rup.move_work(cur, Some(&nf));
             Ok(SeqStepOutcome::Next(nf, w, format!("del-clause({cid}:{})", rup.status.as_str())))
         }
         "assume" => {
@@ -2388,7 +2405,7 @@ fn write_help<W: Write>(out: &mut W) {
          preview-bridge [K]           Dry-run bipolar bridge/HBR preview ranked by Delta m2_eff (alias: preview-hbr)\n  \
          probe <lit1> [lit2 ...]      Dry-run restricting by literals + T0 (no state change)\n  \
          pass <name>                  Apply one pass (t0|oneway_fl|fl|fl1|dl|vivify|ssr|bve|ple|autarky|xor|amo|horn|full)\n  \
-         add-clause [--rup] <l1 ...>  Commit single clause/lemma with automatic T0 RUP check\n  \
+         add-clause [--rup] <l1 ...>  Commit single clause/lemma with strict RUP check and T0 fallback\n  \
          del-clause [--rup] <cid>     Delete clause cid with automatic RUP redundancy check\n  \
          res-pair <cid1> <cid2>       Resolve two clauses on their unique complementary pivot\n  \
          hbr [<l1> <l2>|all [limit]]  Apply targeted or global Hyper-Binary Resolution\n  \
@@ -2450,7 +2467,7 @@ fn write_help<W: Write>(out: &mut W) {
          sweep-ops [K]                Broad operator discovery sweep: vars + eq/clause/xor3/def-or/def-xor\n  \
          explain [auto|<rank>|<op>]   Pass-cost & decisive-pass breakdown (compare sweep rank #<N> vs autopilot)\n  \
          apply <rank> [branch_idx]    Commit ranked move #<N> from last sweep/sweep-ops directly\n  \
-         autopilot                    Finish current formula with default v37 solver and report CacheTicks\n  \
+         autopilot                    Finish current formula with configured v37-a solver and report CacheTicks\n  \
          undo [N|all]                 Pop N frames (default 1, or all back to step 0)\n  \
          mark <name> | goto <name>    Save or restore a named formula snapshot (list with marks)\n  \
          save <path.cnf>              Write current formula to DIMACS file\n  \
@@ -2512,7 +2529,6 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
         None => PilotCutoff::Off,
     };
     let mut baselines: BTreeMap<String, u64> = BTreeMap::new();
-    let mut last_baseline: Option<(String, u64)> = None;
     let mut last_sweep: Option<(String, Vec<(String, ExplainMove)>)> = None;
 
     let mut bookmarks: BTreeMap<String, PilotFrame> = BTreeMap::new();
@@ -2540,13 +2556,11 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
 
         let cmd_start = Instant::now();
         'cmd: {
-        let cur_hash12 = formula_fingerprint(&stack.last().unwrap().formula)[..12].to_string();
-        let active_baseline: Option<(String, u64)> = baselines
-            .get(&cur_hash12)
-            .copied()
-            .map(|t| (cur_hash12.clone(), t))
-            .or_else(|| last_baseline.clone());
-        let active_baseline_ticks = active_baseline.as_ref().map(|(_, t)| *t);
+        let frame = stack.last().unwrap();
+        let hash = formula_fingerprint(&frame.formula);
+        let state_key = format!("{}:{:?}:{:?}", hash,
+            active_in_tree_flags(frame, &cfg, false), active_in_tree_flags(frame, &cfg, true));
+        let active_baseline_ticks = baselines.get(&state_key).copied();
         if matches!(
             cmd.as_str(),
             "eval-pass"
@@ -2557,7 +2571,6 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 | "eval-def-or1"
                 | "eval-def-ite"
                 | "eval-bva"
-                | "eval-seq"
                 | "eval-add-clause"
                 | "eval-del-clause"
                 | "eval-res-pair"
@@ -2978,7 +2991,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     emit_error(&mut out, cfg.json_mode, "apply", "No sweep results yet. Run 'sweep' or 'sweep-ops' first.");
                     break 'cmd;
                 };
-                if shash != &cur_hash12 {
+                if shash != &state_key {
                     emit_error(&mut out, cfg.json_mode, "apply", "Last sweep belongs to a different formula state. Re-run 'sweep' or 'sweep-ops' here.");
                     break 'cmd;
                 }
@@ -4435,8 +4448,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 let auto = eval_single_formula(f, make_rfs_cfg(cur_frame, &cfg, false, lim), Work::default());
                 let cur_base = if !auto.stopped {
                     let t = auto.ticks();
-                    baselines.insert(cur_hash12.clone(), t);
-                    last_baseline = Some((cur_hash12.clone(), t));
+                    baselines.insert(state_key.clone(), t);
                     Some(t)
                 } else {
                     active_baseline_ticks
@@ -4469,7 +4481,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
 
                 let ranked_moves = write_sweep(&mut out, "sweep", k, cfg.json_mode, bprof, cprof, rows,
                     cmd_start.elapsed().as_secs_f64() * 1000.0);
-                last_sweep = Some((cur_hash12.clone(), ranked_moves));
+                last_sweep = Some((state_key.clone(), ranked_moves));
             }
             "eval-all" => {
                 match rest.to_ascii_lowercase().as_str() {
@@ -4958,7 +4970,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                             if r != cfg.split_rule {
                                 cfg.split_rule = r;
                                 baselines.clear();
-                                last_baseline = None;
+                                last_sweep = None;
                             }
                         }
                         Err(e) => {
@@ -4992,7 +5004,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     if new_reach != cfg.fl_fss_reach {
                         cfg.fl_fss_reach = new_reach;
                         baselines.clear();
-                        last_baseline = None;
+                        last_sweep = None;
                     }
                 }
                 let (_, _, _, cur_def, fl_open, _) =
@@ -5030,7 +5042,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                             if fm != cfg.fl_fss_metric {
                                 cfg.fl_fss_metric = fm;
                                 baselines.clear();
-                                last_baseline = None;
+                                last_sweep = None;
                             }
                         }
                         Err(e) => {
@@ -5080,7 +5092,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                             if new_ladder != cfg.ladder {
                                 cfg.ladder = new_ladder;
                                 baselines.clear();
-                                last_baseline = None;
+                                last_sweep = None;
                             }
                         }
                         Err(e) => {
@@ -5107,7 +5119,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                             if n != cfg.leaf_limit {
                                 cfg.leaf_limit = n;
                                 baselines.clear();
-                                last_baseline = None;
+                                last_sweep = None;
                             }
                         }
                         _ => {
@@ -5436,7 +5448,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                             let _ = writeln!(out, "add-clause {} | proof={} ({}, rup_ticks={})", format_cube(&lits), rup.status.as_str(), rup.probe_status, rup.ticks);
                         }
                         let mut work = stack.last().unwrap().work;
-                        work += transform_work(f, Some(&nf));
+                        work += rup.move_work(f, Some(&nf));
                         stack.push(PilotFrame {
                             formula: nf,
                             label: format!("add-clause:{}", rup.status.as_str()),
@@ -5463,7 +5475,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 match add_lemma_clause(f, &lits, req_rup) {
                     Err(e) => emit_error(&mut out, cfg.json_mode, "eval-add-clause", &e),
                     Ok((None, rup)) => {
-                        let ow = transform_work(f, None);
+                        let ow = rup.move_work(f, None);
                         let tk = ow.cache_ticks();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
@@ -5480,7 +5492,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         let score = eval_single_formula(
                             &nf,
                             make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
-                            transform_work(f, Some(&nf)),
+                            rup.move_work(f, Some(&nf)),
                         );
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
                         let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
@@ -5822,7 +5834,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                             let _ = writeln!(out, "del-clause [{cid}] {} | proof={} ({})", format_cube(&removed), rup.status.as_str(), rup.probe_status);
                         }
                         let mut work = stack.last().unwrap().work;
-                        work += transform_work(f, Some(&nf));
+                        work += rup.move_work(f, Some(&nf));
                         stack.push(PilotFrame {
                             formula: nf,
                             label: format!("del-clause:{cid}"),
@@ -5849,7 +5861,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         let score = eval_single_formula(
                             &nf,
                             make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
-                            transform_work(f, Some(&nf)),
+                            rup.move_work(f, Some(&nf)),
                         );
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
                         let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
@@ -6248,7 +6260,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 let mut step_labels: Vec<String> = Vec::with_capacity(raw_steps.len());
                 let mut terminal: Option<&'static str> = None;
                 for s in &raw_steps {
-                    match apply_seq_step(&cur_f, &cur_frame, &cfg, s) {
+                    match apply_seq_step(&cur_f, &cur_frame, &cfg, s, &mut std::time::Duration::default()) {
                         Err(e) => {
                             emit_error(&mut out, cfg.json_mode, "seq", &e);
                             break 'cmd;
@@ -6325,13 +6337,14 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 let mut step_labels: Vec<String> = Vec::with_capacity(raw_steps.len());
                 let mut terminal: Option<&'static str> = None;
                 let lim = cutoff.resolve(active_baseline_ticks);
+                let mut selector_time = std::time::Duration::ZERO;
                 let mut hit_cutoff = false;
                 for s in &raw_steps {
                     if lim.is_some_and(|l| acc_work.cache_ticks() >= l) {
                         hit_cutoff = true;
                         break;
                     }
-                    match apply_seq_step(&cur_f, cur_frame, &cfg, s) {
+                    match apply_seq_step(&cur_f, cur_frame, &cfg, s, &mut selector_time) {
                         Err(e) => {
                             emit_error(&mut out, cfg.json_mode, "eval-seq", &e);
                             break 'cmd;
@@ -6350,13 +6363,14 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     }
                 }
                 let bprof = effective_profile_label(cur_frame, &cfg, false);
+                let selector_ns = selector_time.as_nanos();
                 let wall_now = cmd_start.elapsed().as_secs_f64() * 1000.0;
                 if hit_cutoff {
                     let tk = acc_work.cache_ticks();
                     if cfg.json_mode {
                         let _ = writeln!(
                             out,
-                            "{{\"event\":\"eval_seq\",\"steps\":{},\"profile\":\"{bprof}\",\"verdict\":\"CUTOFF\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":false,\"logical_verdict\":\"UNKNOWN\",\"wall_ms\":{wall_now:.3}}}",
+                            "{{\"event\":\"eval_seq\",\"selector_ns\":{selector_ns},\"steps\":{},\"profile\":\"{bprof}\",\"verdict\":\"CUTOFF\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":false,\"logical_verdict\":\"UNKNOWN\",\"wall_ms\":{wall_now:.3}}}",
                             json_str_slice(&step_labels)
                         );
                     } else {
@@ -6371,7 +6385,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     if cfg.json_mode {
                         let _ = writeln!(
                             out,
-                            "{{\"event\":\"eval_seq\",\"steps\":{},\"profile\":\"{bprof}\",\"verdict\":\"{v}\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"{v}\",\"wall_ms\":{wall_now:.3}}}",
+                            "{{\"event\":\"eval_seq\",\"selector_ns\":{selector_ns},\"steps\":{},\"profile\":\"{bprof}\",\"verdict\":\"{v}\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"{v}\",\"wall_ms\":{wall_now:.3}}}",
                             json_str_slice(&step_labels)
                         );
                     } else {
@@ -6393,7 +6407,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     if cfg.json_mode {
                         let _ = writeln!(
                             out,
-                            "{{\"event\":\"eval_seq\",\"steps\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
+                            "{{\"event\":\"eval_seq\",\"selector_ns\":{selector_ns},\"steps\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
                             json_str_slice(&step_labels)
                         );
                     } else {
@@ -6408,7 +6422,13 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             "profile" => {
                 if !rest.is_empty() {
                     match PilotProfileMode::parse(rest) {
-                        Ok(m) => cfg.profile_mode = m,
+                        Ok(m) => {
+                            if cfg.profile_mode != m {
+                                cfg.profile_mode = m;
+                                baselines.clear();
+                                last_sweep = None;
+                            }
+                        }
                         Err(e) => {
                             emit_error(&mut out, cfg.json_mode, "profile", &e);
                             break 'cmd;
@@ -6442,7 +6462,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     }
                 }
                 let eff = cutoff.resolve(active_baseline_ticks);
-                let base_hash = active_baseline.as_ref().map(|(h, _)| h.as_str());
+                let base_hash = active_baseline_ticks.map(|_| &hash[..12]);
                 if cfg.json_mode {
                     let eff_str = match eff {
                         Some(v) => v.to_string(),
@@ -6865,8 +6885,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 let auto = eval_single_formula(f, make_rfs_cfg(cur_frame, &cfg, false, lim), Work::default());
                 let cur_base = if !auto.stopped {
                     let t = auto.ticks();
-                    baselines.insert(cur_hash12.clone(), t);
-                    last_baseline = Some((cur_hash12.clone(), t));
+                    baselines.insert(state_key.clone(), t);
                     Some(t)
                 } else {
                     active_baseline_ticks
@@ -6984,7 +7003,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
 
                 let ranked_moves = write_sweep(&mut out, "sweep_ops", k, cfg.json_mode, bprof, cprof, rows,
                     cmd_start.elapsed().as_secs_f64() * 1000.0);
-                last_sweep = Some((cur_hash12.clone(), ranked_moves));
+                last_sweep = Some((state_key.clone(), ranked_moves));
             }
             "explain" => {
                 let cur_frame = stack.last().unwrap();
@@ -7000,7 +7019,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         emit_error(&mut out, cfg.json_mode, "explain", "No sweep results yet. Run 'sweep' or 'sweep-ops' first.");
                         break 'cmd;
                     };
-                    if shash != &cur_hash12 {
+                    if shash != &state_key {
                         emit_error(&mut out, cfg.json_mode, "explain", "Last sweep belongs to a different formula state. Re-run 'sweep' or 'sweep-ops' here.");
                         break 'cmd;
                     }
@@ -7177,11 +7196,19 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         })
                         .collect();
                     diffs.sort_by(|a, b| b.3.abs().cmp(&a.3.abs()).then_with(|| a.0.cmp(&b.0)));
-                    let delta_tot = ms.total_ticks as i128 - base_sum.total_ticks as i128;
-                    let saved_pct = if base_sum.total_ticks > 0 {
-                        100.0 * (base_sum.total_ticks as f64 - ms.total_ticks as f64) / (base_sum.total_ticks as f64)
+                    // Partial work is a lower bound. Exhaustive SAT and
+                    // single-slice runs are different experiments from autopilot.
+                    let comparable = matches!(base_sum.verdict, "SAT" | "UNSAT")
+                        && base_sum.verdict == ms.verdict && base_sum.total_ticks > 0
+                        && !(cfg.eval_all_branches && ms.verdict == "SAT" && !ms.branches.is_empty())
+                        && !matches!(target_move, ExplainMove::Assume(_) | ExplainMove::Subst(..)
+                            | ExplainMove::AddClause(_, false) | ExplainMove::DelClause(_, false));
+                    let (delta, percent, comparison) = if comparable {
+                        let d = ms.total_ticks as i128 - base_sum.total_ticks as i128;
+                        let pct = -100.0 * d as f64 / base_sum.total_ticks as f64;
+                        (d.to_string(), format!("{pct:.2}"), format!("delta={d:+} ({pct:+.2}% saved)"))
                     } else {
-                        0.0
+                        ("null".into(), "null".into(), "comparison unavailable".to_owned())
                     };
                     if cfg.json_mode {
                         let branches_json = ms.branches.iter().map(|b| {
@@ -7195,7 +7222,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         }).collect::<Vec<_>>().join(",");
                         let _ = writeln!(
                             out,
-                            "{{\"event\":\"explain\",\"move\":\"{}\",\"baseline_profile\":\"{}\",\"move_profile\":\"{}\",\"baseline_verdict\":\"{}\",\"move_verdict\":\"{}\",\"baseline_ticks\":{},\"move_ticks\":{},\"opening_ticks\":{},\"delta_ticks\":{delta_tot},\"saved_percent\":{saved_pct:.2},\"baseline_decisive\":{},\"move_decisive\":{},\"branches\":[{branches_json}],\"pass_diffs\":[{diffs_json}],\"wall_ms\":{wall:.3}}}",
+                            "{{\"event\":\"explain\",\"move\":\"{}\",\"baseline_profile\":\"{}\",\"move_profile\":\"{}\",\"baseline_verdict\":\"{}\",\"move_verdict\":\"{}\",\"baseline_ticks\":{},\"move_ticks\":{},\"opening_ticks\":{},\"comparable\":{comparable},\"delta_ticks\":{delta},\"saved_percent\":{percent},\"baseline_decisive\":{},\"move_decisive\":{},\"branches\":[{branches_json}],\"pass_diffs\":[{diffs_json}],\"wall_ms\":{wall:.3}}}",
                             json_escape(&move_label), base_sum.profile, ms.profile, base_sum.verdict, ms.verdict,
                             base_sum.total_ticks, ms.total_ticks, ms.opening_ticks,
                             format_decisive_json(&base_sum.decisive), format_decisive_json(&ms.decisive)
@@ -7203,9 +7230,9 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     } else {
                         let _ = writeln!(
                             out,
-                            "explain {} vs autopilot({}) | base={} ({}, prof={}) -> move={} ({}, prof={}) | delta={:+} ({:+.2}% saved) | wall={:.1}ms",
+                            "explain {} vs autopilot({}) | base={} ({}, prof={}) -> move={} ({}, prof={}) | {comparison} | wall={:.1}ms",
                             move_label, cfg.split_rule.name(), base_sum.total_ticks, base_sum.verdict, base_sum.profile,
-                            ms.total_ticks, ms.verdict, ms.profile, delta_tot, saved_pct, wall
+                            ms.total_ticks, ms.verdict, ms.profile, wall
                         );
                         let _ = writeln!(out, "  Baseline decisive: {}", format_decisive_text(&base_sum.decisive));
                         let _ = writeln!(out, "  Move     decisive: {}", format_decisive_text(&ms.decisive));
@@ -7274,8 +7301,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     SolveOutcome::Interrupted => if lim.is_some() { "CUTOFF" } else { "INT" },
                 };
                 if verdict != "CUTOFF" {
-                    baselines.insert(cur_hash12.clone(), tk);
-                    last_baseline = Some((cur_hash12.clone(), tk));
+                    baselines.insert(state_key.clone(), tk);
                 }
                 if cfg.json_mode {
                     let _ = writeln!(

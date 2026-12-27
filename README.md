@@ -1,6 +1,22 @@
-# `blackboard_sat` (v37)
+# `blackboard_sat` (v37-a)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
+
+## v37-a · Pilot fixes and collection runs
+
+Use a single policy across CNFs or replayed nodes with Python 3 and the release binary.
+
+```bash
+cargo build --release --bin blackboard_sat
+python3 scripts/eval_collection.py --policy 'def-or1 @top-er ; pass t0' benchmarks/ > report.json
+python3 scripts/eval_collection.py --policy 'pass t0' --replay problem.cnf trace.jsonl --depth 1
+```
+
+The report includes per-case scores, selector discovery time, geometric mean of policy-to-baseline CacheTicks, win rate, and the five largest regressions. See [the Pilot manual](PILOT_MANUAL.md#7-evaluating-a-collection) for exclusions and options.
+
+- `explain` rejects invalid or unavailable definitions and suppresses savings for incomplete or incompatible runs. A profile change clears cached baselines and rankings.
+- Strict `--rup` only accepts unit-propagation conflicts and tautologies. Non-strict operations distinguish `T0_VERIFIED` from `RUP`. Clause checks now contribute to the opening cost.
+- The optional effective binary metric filters recognized OR/AND definition edges. Raw binary count remains the default. Recompute affected v37 results before comparing these scores.
 
 ## v36.1 accounting and correctness changes
 
@@ -87,7 +103,7 @@ Solve_{L, S}(F):
 
 - **Formal Verification (`spec/BlackboardSpec.v`)**
   - `spec/BlackboardSpec.v` verified cleanly with `coqc`: **`186 Qed.`, `0 Admitted.`, `0 Axiom`** (Sections 1–26, covering Tier-0/1/2/3 entailment, BVE/BCE/Autarky equisatisfiability, DL v2, Monien–Speckenmeyer exact partitions, Depth-3 Triple Lookahead, Supercritical Wavefront Dilemmas Depths 4–6, Surviving-Wave 2-SAT / Renamable-Horn SAT Captures, Concrete BIG Bicycle/Pigeonhole-SCC/Closed-Core Collapse Bounds, Directed Percolation Energy `Lambda_BIG = E_perc / m_2`, Parameter-Bounded Recursion Complexity, the Supercritical Ratchet Collapse Theorem, 2-Ply 4-Way / Asymmetric-3 Disjoint Cube-Jumping Partitions, and SAT-Seeking Lightning-Rod Sniper Gentle-Polarity Clause-Density Drop, Basin-Capture Completeness & Parallel/Ballistic Race Soundness).
-  - Rust regressions live in `tests/reduction_and_soundness.rs`, `tests/accounting.rs` and `src/fl_probe.rs`. The CLI and trace checks live in `scripts/audit_v36.py`.
+  - Rust regressions live in `tests/` and `src/fl_probe.rs`. The CLI and trace checks live in `scripts/audit_v36.py`.
 
 ## Benchmarks (v31)
 
@@ -156,8 +172,8 @@ Drop into the root of any CNF—or teleport to any mid-search `node_path` from a
 
 ## Changelog
 
-- **v37**: Added the ER-safe **effective binary count FSS metric (`FlFssMetric` / `m2_eff`)** and the **complete Interactive Pilot primitive operator suite** (subsumes v36 PR #7 and v36.1 PR #8):
-  - Added directed Molloy–Reed effective binary count `m2_eff = n * sum_v(pos_bin[v] * neg_bin[v]) / m2` (`FlFssMetric::Raw | Effective`, `--fl-metric raw|effective`) wired consistently through `src/reduce.rs`, `src/rfs.rs`, `src/main.rs`, and all `pilot` metrics/dashboards so one-polarity Tseitin stubs cannot artificially deflate `fss_deficit`.
+- **v37**: Added the **effective binary count FSS metric (`FlFssMetric` / `m2_eff`)** and the **complete Interactive Pilot primitive operator suite** (subsumes v36 PR #7 and v36.1 PR #8):
+  - Added directed Molloy–Reed effective binary count `m2_eff = n * sum_v(pos_bin[v] * neg_bin[v]) / m2` (`FlFssMetric::Raw | Effective`, `--fl-metric raw|effective`) wired consistently through `src/reduce.rs`, `src/rfs.rs`, `src/main.rs`, and all `pilot` metrics/dashboards. See v37-a for the correction to definition handling.
   - Added pure formula operator module `src/pilot_ops.rs` (registered in both `src/lib.rs` and `src/main.rs`) implementing audited one-sided ER OR (`def-or1`), BVA (`bva` / `preview-bva`, consuming duplicate biclique copies cleanly), 3-input ITE (`def-ite`), RUP-checked lemma injection & clause deletion (`add-clause`, `del-clause` with `--rup`), single-pair resolution (`res-pair`), targeted/global HBR (`hbr`), bipolar bridge compression (`bridge` / `preview-bridge`, switching between explicit HBR and factorized `z`), autarky-checked `assume` & `subst`, generalized $k$-XOR parity encodings (`k = 2, 3, 4` `WatchedXor`-native; $k \ge 5$ Tseitin 3-XOR chain), triangular Sinz cardinality splits (`card-split`), and primal-graph connected-component / structural cut analysis (`components`, `cut-check`).
   - Added live Pilot solver knobs (`set-split`, `set-fl-reach`, `set-fl-metric`, `set-ladder`, `set-leaf-limit`), `seq`/`eval-seq` macros with dynamic `@top-*` symbolic selectors and inter-step cooperative cutoffs, `clauses` listing & `cid` fields on `inspect`, extended `explain`/`help`/`cutoff 0` coverage, and updated `PILOT_MANUAL.md`.
   - Bumped `SOLVER_VERSION` to `"v37"` and added `tests/pilot_primitives.rs` (**`91` Rust tests passing, 0 warnings**).
@@ -212,6 +228,7 @@ cargo test
 cargo test --release
 cargo build --release --bin blackboard_sat
 python3 scripts/audit_v36.py --trials 100
+python3 scripts/test_eval_collection.py -v
 
 # Compare 4,000 traces with the extracted oracle (requires ocamlopt)
 (cd spec && ocamlopt -o /tmp/bb_oracle blackboard_oracle.mli blackboard_oracle.ml oracle_driver.ml)

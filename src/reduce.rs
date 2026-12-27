@@ -978,8 +978,7 @@ pub enum FlFssMetric {
     /// Raw binary-clause count `m2` (`0.85 * n - m2 <= R`).
     #[default]
     Raw,
-    /// Directed Molloy-Reed effective binary count `m2_eff = n * sum_v(pos_bin[v] * neg_bin[v]) / m2`,
-    /// which is invariant to one-polarity Tseitin/ER stub binaries (`def-or`).
+    /// Directed Molloy-Reed estimate excluding one-polarity OR/AND definition edges.
     Effective,
 }
 
@@ -1000,41 +999,71 @@ impl FlFssMetric {
     }
 }
 
-/// Directed Molloy-Reed effective binary count `m2_eff = n * sum_v(pos_bin[v] * neg_bin[v]) / m2`.
-/// On uniform organic (2+p)-SAT, E[m2_eff] == m2; under one-polarity Tseitin definitions (`def-or`),
-/// auxiliary stubs have `pos_bin[z] * neg_bin[z] == 0` so `m2_eff` resists artificial FSS deflation.
+/// Filter the two defining binaries of a one-polarity OR output. The signed
+/// pattern also recognizes AND by De Morgan. Counting those edges at the
+/// inputs can create artificial cross terms even when z has none itself.
+/// Keep other edges (including rewritten clauses and bipolar bridges).
+/// This changes the heuristic only, never the CNF or the propagation graph.
 pub fn effective_binary_count(f: &Formula) -> f64 {
-    let n = f.active_vars();
-    if n == 0 {
+    if !(0..f.num_clauses()).any(|cid| f.clause(cid).len() == 2) {
         return 0.0;
     }
-    let mut m2 = 0usize;
-    let mut pos_bin = vec![0u32; f.num_vars + 1];
-    let mut neg_bin = vec![0u32; f.num_vars + 1];
+    let mut degree = vec![0usize; 2 * (f.num_vars + 1)];
+    let mut occurrences = vec![0usize; f.num_vars + 1];
+    let mut binaries = HashSet::new();
+    for &l in f.unit_lits.iter().chain(&f.lit_slab) {
+        occurrences[lit_var(l)] += 1;
+    }
     for cid in 0..f.num_clauses() {
-        let cl = f.clause(cid);
-        if cl.len() == 2 && lit_var(cl[0]) != lit_var(cl[1]) {
-            m2 += 1;
-            for &l in cl {
-                let v = lit_var(l);
-                if v <= f.num_vars {
-                    if lit_is_neg(l) {
-                        neg_bin[v] += 1;
-                    } else {
-                        pos_bin[v] += 1;
+        if let &[a, b] = f.clause(cid) {
+            if lit_var(a) != lit_var(b) {
+                degree[a as usize] += 1;
+                degree[b as usize] += 1;
+                binaries.insert(pack_bin(a, b));
+            }
+        }
+    }
+    let mut excluded = HashSet::new();
+    for cid in 0..f.num_clauses() {
+        if let &[a, b, c] = f.clause(cid) {
+            for (nz, x, y) in [(a, b, c), (b, c, a), (c, a, b)] {
+                let z = lit_neg(nz);
+                if degree[nz as usize] != 0 || degree[z as usize] < 2 || lit_var(x) == lit_var(y) {
+                    continue;
+                }
+                // (~z OR x OR y), (z OR ~x), (z OR ~y)
+                let left = pack_bin(z, lit_neg(x));
+                let right = pack_bin(z, lit_neg(y));
+                if binaries.contains(&left) && binaries.contains(&right) {
+                    excluded.extend([left, right]);
+                    // A fresh unused output occurs only in this definition.
+                    if occurrences[lit_var(z)] == 3 {
+                        occurrences[lit_var(z)] = 0;
                     }
                 }
+            }
+        }
+    }
+    let mut m2 = 0usize;
+    for cid in 0..f.num_clauses() {
+        if let &[a, b] = f.clause(cid) {
+            if lit_var(a) == lit_var(b) {
+                continue;
+            }
+            if excluded.contains(&pack_bin(a, b)) {
+                degree[a as usize] -= 1;
+                degree[b as usize] -= 1;
+            } else {
+                m2 += 1;
             }
         }
     }
     if m2 == 0 {
         return 0.0;
     }
-    let mut cross: u64 = 0;
-    for v in 1..=f.num_vars {
-        cross += (pos_bin[v] as u64) * (neg_bin[v] as u64);
-    }
-    (n as f64) * (cross as f64) / (m2 as f64)
+    let n = occurrences.iter().filter(|&&d| d != 0).count();
+    let cross: f64 = degree.chunks_exact(2).map(|d| d[0] as f64 * d[1] as f64).sum();
+    n as f64 * cross / m2 as f64
 }
 
 pub fn fl_passes_fss_gate_with_metric(f: &Formula, reach: Option<f64>, metric: FlFssMetric) -> bool {

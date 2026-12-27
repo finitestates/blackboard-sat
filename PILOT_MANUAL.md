@@ -1,8 +1,8 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-a)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
 
-### Reading a v36.1 score
+### Reading a v37-a score
 
 - `cache_ticks` measures modeled work. Pilot sums the raw counters before rounding. `move_ticks` includes the opening decision or rewrite, and `downstream_ticks` is the remainder. Compare scores within the same accounting version.
 - Every score (`autopilot`, `eval-*`, `sweep`, `sweep-ops`) reports its effective reduction `profile` (and `child_profile` for branching moves), so root (`full`) vs. in-tree (`tree`/`low`) differences are always explicit.
@@ -196,8 +196,8 @@ Compare `CacheTicks` across `sweep`, `eval-split`, `eval-var`, `eval-branch`, `e
 ### Rewriting, Extended-Resolution (ER), Proof & Structural Primitives
 | Command | What it does |
 | :--- | :--- |
-| `add-clause [--rup] <l1> [l2 ...]` | Add a single clause/lemma directly with automatic `T0` RUP verification (`proof=RUP\|TAUTOLOGY\|UNVERIFIED`); `--rup` refuses `UNVERIFIED` clauses. |
-| `del-clause [--rup] <cid>` | Delete clause `cid` with automatic `T0` RUP redundancy check against the remaining formula; `--rup` refuses non-RUP deletions. |
+| `add-clause [--rup] <l1> [l2 ...]` | Check and add a clause. Use `--rup` to require strict reverse unit propagation or a tautology. |
+| `del-clause [--rup] <cid>` | Check redundancy against the remaining formula before deleting the clause. Use `--rup` to require strict RUP or a tautology. |
 | `res-pair <cid1> <cid2>` | Resolve two clauses on their unique complementary pivot literal without global BVE blowup (reports `UNSAT` on empty resolvent). |
 | `hbr [<l1> <l2> \| all [limit]]` | Apply targeted Hyper-Binary Resolution on `(l1, l2)` or globally across 3..6-clauses (up to `limit`, default 256). |
 | `bridge <l1> <l2>` | Bipolar bridge compression: emits explicit HBR when $c_+ c_- \le c_+ + c_-$, else factorizes through one-sided ER variable `z => (l1 v l2)` with `(~z v u)` binaries. |
@@ -225,16 +225,41 @@ Compare `CacheTicks` across `sweep`, `eval-split`, `eval-var`, `eval-branch`, `e
 | `eval-seq <c1> ; <c2> [; ...]` | Read-only multi-step macro counterfactual chaining any sequence of `def-or`, `def-or1`, `def-and`, `def-xor`, `def-ite`, `bva`, `add-clause`, `res-pair`, `hbr`, `bridge`, `del-clause`, `assume`, `subst`, `resolve`, and `pass <name>` followed by `autopilot` (supports `@top-*` symbolic selectors and cooperative cutoffs). |
 | `set-split [rule]` | Show or live-override the active `SplitRule` (`sp-cube4`, `up-big`, `sp-tau4`, `big-ms`, etc.) inside the current pilot session (clears cached per-hash cutoff baselines on change). |
 | `set-fl-reach [R\|off\|default]` | Show or live-override the active FSS `fl` gate reach inside the current pilot session (clears cached per-hash cutoff baselines on change). |
-| `set-fl-metric [raw\|effective]` | Show or live-switch the FSS `fl` gate metric between raw `m2` (`raw`, default) and the ER-safe directed Molloy–Reed effective binary count `m2_eff = n * sum(pos_bin * neg_bin) / m2` (`effective`; also `--fl-metric raw\|effective` on the CLI). |
+| `set-fl-metric [raw\|effective]` | Show or live-switch the FSS `fl` gate metric between raw `m2` (`raw`, default) and the filtered directed Molloy–Reed estimate `m2_eff` (`effective`; also `--fl-metric raw\|effective` on the CLI). |
 | `set-ladder [spec\|default]` | Show or live-override the active reduction ladder spec inside the current pilot session (clears cached per-hash cutoff baselines on change). |
 | `set-leaf-limit [N]` | Show or live-override the active `bit_leaf_solve` limit (`0..=22`) inside the current pilot session (clears cached per-hash cutoff baselines on change). |
 | `eval-all [on\|off]` | Toggle evaluating **all** branches on SAT formulas (disables short-circuit branch-order bias; also `--eval-all` CLI flag). |
 | `profile [auto\|full\|in-tree\|low]` | Show or override the reduction profile (`auto` uses `full` at root `depth=0` and exact `in-tree` `SubtreeFlags` at replayed mid-search nodes and child branches; also `--profile` CLI flag). |
-| `cutoff [off\|<ticks>\|<R>x]` | Set a cooperative `CacheTicks` cutoff (absolute ticks or multiplier of the current formula hash's `autopilot` baseline, falling back to the last baseline, e.g. `cutoff 1.5x`) to abort losing `eval-*`/`sweep` counterfactuals early with `verdict=CUTOFF` (also `--cutoff <ticks>` CLI flag). |
+| `cutoff [off\|<ticks>\|<R>x]` | Set a cooperative `CacheTicks` cutoff (absolute ticks or multiplier of the current formula hash's `autopilot` baseline, with the same active reduction flags, e.g. `cutoff 1.5x`) to abort losing `eval-*`/`sweep` counterfactuals early with `verdict=CUTOFF` (also `--cutoff <ticks>` CLI flag). |
 | `sweep-ops [K]` | Broad operator discovery sweep ranking `autopilot`, built-in splitters, top-$K$ vars, co-occurring & binary-bridge `eqsplit`/`clausesplit`, partial-XOR3 `xorsplit`/`clausesplit`, and `def-or`/`def-xor` by `CacheTicks`. |
 | `explain [auto\|<rank>\|<op> ...]` | Pass-level attribution and decisive-pass breakdown (`fl:unsat`, `t0:unsat`, `leaf:unsat`, etc.) using an in-memory Observatory trace. Supports `auto`, sweep `<rank>`, and direct operator forms including all new primitives. |
 | `apply <rank> [branch_idx]` | Commit ranked move `#<rank>` (1-based) from the last `sweep`/`sweep-ops` directly on the current formula state (entering `branch_idx`, default `0`, for branching moves). |
 
+### Comparison and proof semantics
+
+- The JSON explanation for a move reports `comparable=false`, `saved_percent=null` and `delta_ticks=null` for a cutoff, a verdict mismatch, a zero baseline, or incompatible work such as exhaustive SAT against first-model search. Individual pass counts remain available. Missing BVA matches and malformed definitions produce command errors.
+- Pilot stores relative cutoff baselines by full formula fingerprint and active search flags. A new profile or changed solver setting clears stale comparisons. If `cutoff` reports a null effective budget, run `auto` on that frame before evaluating with a multiplier. Absolute budgets work immediately.
+- `RUP` means assigning the negation of the clause led to a conflict by restriction or unit propagation alone. `TAUTOLOGY` is also accepted. `T0_VERIFIED` means the stronger T0 reduction found a contradiction after propagation stalled. `UNVERIFIED` means neither test proved redundancy. Strict mode refuses the last two. Without `--rup`, an unverified edit can change the problem. `rup_ticks` reports the modeled check cost already included in the opening cost.
+- The effective metric recognizes the signed pattern `(~z OR x OR y), (z OR ~x), (z OR ~y)` when the output has a single binary polarity. It excludes the two defining edges at **both** endpoints, and excludes unused outputs from the estimate's normalization. AND uses the dual signed pattern. Genuine rewritten clauses and bipolar bridges still contribute. The gate continues to use the full active-variable count for its threshold. This structural heuristic cannot identify every possible encoding.
+
 ### Python / Agent Scripting Ergonomics (`--json`)
 - **Deterministic framing:** In `--json` mode, startup and **every** command (including errors and multi-line mutating commands) ends with `{"event":"ready","step":<depth>}`. A Python client simply reads lines until `ev["event"] == "ready"` with zero per-command special cases.
 - **Stack navigation & bookmarks:** Use `undo [N|all]` to pop multiple frames at once, and `mark <name>` / `goto <name>` / `marks` to snapshot and jump back to any formula state during multi-step tree search.
+
+
+## 7. Evaluating a collection
+
+Build the release solver, then pass CNFs, directories, or repeatable `--replay CNF TRACE` pairs. Directories are searched recursively for `*.cnf`. Each pair selects every distinct recorded node at `--depth` (default 1). Pilot checks every replay hop and the runner checks the target hash. Use `--binary PATH` to select another build.
+
+```bash
+python3 scripts/eval_collection.py --policy 'def-or1 @top-er ; pass t0' cases/ > roots.json
+python3 scripts/eval_collection.py --policy 'pass t0' --cutoff 1.5x --depth 1 \
+    --replay a.cnf a.jsonl --replay b.cnf b.jsonl > children.json
+```
+
+Each case gets a fresh JSON session with the chosen `--profile` and `--fl-metric`. The runner measures unbounded autopilot before applying the policy cutoff. The trace locates the starting formula. Both solves use the current Pilot configuration. Selectors resolve again on each intermediate formula. A sample contributes once per input occurrence.
+
+- Each row reports baseline and policy details. `ratio` is policy CacheTicks divided by baseline CacheTicks. Below 1 is a win. The summary calculates the geometric mean, win fraction, ties, losses and five worst regressions over comparable rows.
+- Selector discovery is measured separately as elapsed `selector_ns`, included in policy wall time. CacheTicks measure modeled transforms, checks and solves. Timing depends on the host. Do not add nanoseconds to ticks.
+- Cutoffs, zero costs, mismatched profiles or verdicts and errors are excluded from ratios. A policy containing `assume`, `subst` or a non-strict clause edit is exploratory even if the verdict happens to agree.
+- An unavailable selector, failed replay or timeout produces an error row. The rest of the collection continues. Errors and verdict/profile mismatches give exit status 1 after printing the report. Invalid input lists give status 2. Always check `summary.compared` and `summary.counts`. If no rows qualify, win rate and geometric mean are null.
