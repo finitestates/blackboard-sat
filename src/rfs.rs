@@ -3658,7 +3658,7 @@ fn pick_split_sp_beam(
 }
 
 #[inline]
-fn estimate_leaf_work(f: &Formula) -> Work {
+pub(crate) fn estimate_leaf_work(f: &Formula) -> Work {
     let k = f.active_vars().min(22);
     let inner_words = if k <= 7 { 1u64 } else { 1u64 << (k - 7) };
     Work {

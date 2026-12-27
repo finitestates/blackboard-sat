@@ -1890,6 +1890,7 @@ enum SeqStepOutcome {
 }
 
 mod program;
+mod search;
 
 fn apply_seq_step(
     cur: &Formula,
@@ -2431,6 +2432,8 @@ fn write_help<W: Write>(out: &mut W) {
          xorsplit <v1> <v2> [v3 ...]  Commit generalized k-XOR parity partition (even | odd; k>=2)\n  \
          card-split <l1..lk> <= <b>   Commit cardinality partition (sum<=b | sum>=b+1)\n  \
          clausesplit <l1> [l2 ...]    Commit semantic clause cut (F /\\ (l1 v ... v lk) | F[~l1 ... ~lk])\n  \
+         split LIT recurse NAME       End a policy with a recursive two-way split (inside eval-seq)\n  \
+         solve-leaf | solve           Finish with the bit solver (up to 22 variables) or native solver\n  \
          macro NAME = STEPS | macros  Define or list session programs\n  \
          expand-seq STEPS             Preview concrete steps without committing or searching\n  \
          repeat N STEP                Commit up to N iterations, stopping on convergence\n  \
@@ -2609,7 +2612,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         &mut out,
                         true,
                         "help",
-                        "commands: macro, macros, repeat, expand-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                 } else {
                     write_help(&mut out);
@@ -6282,11 +6285,12 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         break 'cmd;
                     }
                 };
-                let cur_f = result.formula;
+                let recursive = result.recurse.is_some() || result.finish.is_some();
+                let branch = result.branch;
                 let acc_work = result.work;
-                let step_labels = result.steps;
+                let step_labels = &result.steps;
                 let terminal = result.terminal;
-                let selector_ns = result.selectors.as_nanos();
+                let mut selector_ns = result.selectors.as_nanos();
                 let expanded = json_str_slice(&result.expanded);
                 let exploratory = result.exploratory;
                 if cmd == "expand-seq" {
@@ -6301,19 +6305,35 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 }
                 if cmd == "eval-seq" {
                     let bprof = effective_profile_label(cur_frame, &cfg, false);
-                    let score = if result.stopped || terminal.is_some() {
+                    let mut stats = String::new();
+                    let score = if recursive {
+                        let run = match search::Search::evaluate(&result, cur_frame, &cfg, &macros, lim) {
+                            Ok(run) => run,
+                            Err(e) => { emit_error(&mut out, cfg.json_mode, &cmd, &e); break 'cmd; }
+                        };
+                        if !cfg.json_mode {
+                            let _ = writeln!(out,
+                                "  policy nodes={} splits={} max_depth={} leaf_calls={} native_calls={}",
+                                run.policy_nodes, run.policy_splits, run.max_depth, run.leaf_calls, run.native_calls);
+                        }
+                        selector_ns = run.selector_ns;
+                        stats = format!(r#","policy_nodes":{},"policy_splits":{},"leaf_calls":{},"native_calls":{},"max_policy_depth":{}"#,
+                            run.policy_nodes, run.policy_splits, run.leaf_calls, run.native_calls, run.max_depth);
+                        run.score
+                    } else if result.stopped || terminal.is_some() {
                         Score { opening: acc_work, stopped: result.stopped,
                             sat: terminal == Some("SAT"), ..Default::default() }
-                    } else if let Some(first) = result.branch {
+                    } else if let Some(first) = branch {
+                        let cur_f = &result.formula;
                         let children = [first, lit_neg(first)].into_iter().map(|lit| {
-                            (format!("[{:+}]", lit_to_dimacs(lit)), restrict_formula_lits(&cur_f, &[lit]))
+                            (format!("[{:+}]", lit_to_dimacs(lit)), restrict_formula_lits(cur_f, &[lit]))
                         });
-                        eval_branches(&cur_f, children, acc_work,
+                        eval_branches(cur_f, children, acc_work,
                             make_rfs_cfg(cur_frame, &cfg, true, lim), cfg.eval_all_branches)
                     } else {
-                        eval_single_formula(&cur_f, make_rfs_cfg(cur_frame, &cfg, false, lim), acc_work)
+                        eval_single_formula(&result.formula, make_rfs_cfg(cur_frame, &cfg, false, lim), acc_work)
                     };
-                    let extra = if result.branch.is_some() {
+                    let extra = if branch.is_some() {
                         format!(r#","child_profile":"{}","branches":{},"eval_all":{}"#,
                             effective_profile_label(cur_frame, &cfg, true),
                             json_branches(&score.branches), cfg.eval_all_branches)
@@ -6322,7 +6342,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     let details = score.details();
                     let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                     if cfg.json_mode {
-                        let _ = writeln!(out, r#"{{"event":"eval_seq","selector_ns":{selector_ns},"expanded":{expanded},"exploratory":{exploratory},"steps":{},"profile":"{bprof}","verdict":"{verdict}","nodes":{nodes},"splits":{splits},"cache_ticks":{ticks},{details},"wall_ms":{wall:.3}{extra}}}"#,
+                        let _ = writeln!(out, r#"{{"event":"eval_seq","selector_ns":{selector_ns},"expanded":{expanded},"exploratory":{exploratory},"steps":{},"profile":"{bprof}","verdict":"{verdict}","nodes":{nodes},"splits":{splits},"cache_ticks":{ticks},{details},"wall_ms":{wall:.3}{extra}{stats}}}"#,
                             json_str_slice(&step_labels));
                     } else {
                         let _ = writeln!(out, "eval-seq [{}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
@@ -6333,8 +6353,9 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     }
                     break 'cmd;
                 }
-                if result.branch.is_some() {
-                    emit_error(&mut out, cfg.json_mode, &cmd, "Use eval-seq for a terminal eval-var split");
+                let cur_f = result.formula;
+                if branch.is_some() || recursive {
+                    emit_error(&mut out, cfg.json_mode, &cmd, "Use eval-seq for terminal search instructions");
                     break 'cmd;
                 }
                 let cur_frame = cur_frame.clone();

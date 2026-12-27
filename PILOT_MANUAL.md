@@ -1,6 +1,10 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-c)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-d)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
+
+## v37-d · Recursive Pilot search
+
+Run a named strategy on both children of each decision. The [recursive example](scripts/recursive.pilot) uses T0 reduction, degree-based splitting and direct bit solving. See [section 9](#9-recursive-search-in-v37-d) for depth guards, shared cutoffs and search counters.
 
 ## v37-c · Programmable Pilot openings
 
@@ -12,7 +16,7 @@ Define named macros, preview concrete instructions with `expand-seq`, repeat ste
 - Pilot rejects inactive variables in assumptions and probes, including inside macros and explanations. An inactive variable occurs in neither a unit nor a remaining clause. Apply related assumptions together before reduction if they must refer to the original frame. An error discards the entire pending macro.
 - Cardinality merge targets and overlapping subsumption candidates now use ordered traversal. Earlier scores can change. This change targets repeated single-thread work counts. Wall time and parallel scheduling can still vary.
 
-### Reading a v37-c score
+### Reading a v37-d score
 
 - `cache_ticks` measures modeled work. Pilot sums the raw counters before rounding. `move_ticks` includes the opening decision or rewrite, and `downstream_ticks` is the remainder. Compare scores within the same accounting version.
 - Every score (`autopilot`, `eval-*`, `sweep`, `sweep-ops`) reports its effective reduction `profile` (and `child_profile` for branching moves), so root (`full`) vs. in-tree (`tree`/`low`) differences are always explicit.
@@ -347,3 +351,73 @@ python3 scripts/eval_collection.py \
 ```
 
 Each fresh Pilot session receives all definitions. The report retains the definitions and each actual expansion. Executed assumptions, substitutions and non-strict edits mark a completed row exploratory even inside a nested macro. The runner excludes these rows from speed comparisons.
+
+## 9. Recursive search in v37-d
+
+Run [scripts/recursive.pilot](scripts/recursive.pilot) from the repository root.
+
+```bash
+./target/release/blackboard_sat --pilot --json problem.cnf < scripts/recursive.pilot
+```
+
+The same policy fits on one definition line in an interactive session.
+
+```text
+macro strategy = pass t0 ; if n <= 14 then solve-leaf else split @top-var recurse strategy
+expand-seq strategy
+eval-seq strategy
+```
+
+At each node the policy runs T0. A terminal reduction ends that subtree. Otherwise the policy counts the remaining active variables. At 14 or fewer it solves the residual formula directly with the bit solver. Above 14 it chooses the highest-degree active variable, restricts the formula to its positive polarity and starts the strategy again. If that subtree fails, Pilot searches the negative sibling from the same parent. This example controls every branching decision. Its `native_calls` count is zero when a recursive search runs.
+
+### Instructions and stopping rules
+
+| Instruction inside a program | Behavior |
+|---|---|
+| `split LITERAL recurse NAME` | Evaluate a complete two-way partition. Apply the named macro in each nonterminal child. Use a signed literal or a selector resolving to exactly one active literal. |
+| `solve-leaf` | Use the exact bit solver on up to 22 active variables. This explicit instruction works independently of the native solver's leaf threshold. Larger residuals produce an error. |
+| `solve` | Hand the current formula to the configured native solver. |
+| `eval-var LITERAL` | Make one partition and use the native solver on its children, as in section 8. |
+
+These are final instructions. Put them after any repeat loop. Ordinary macro calls still expand in the current frame and have a 24-level nesting limit. Only `split ... recurse` starts a fresh program in a child. The child may run a different named macro. Its 4096-instruction allowance is fresh, while the work budget belongs to the entire evaluation. If a program ends without a decision, split or explicit solver instruction, Pilot uses the native solver on that residual.
+
+The `depth` condition metric counts decisions from the original root, including the starting depth of a replayed frame. The following hybrid policy lets Pilot control the first six levels and delegates deeper nodes.
+
+```text
+macro decide = if m2 > 0 then split @top-wave-var recurse hybrid else split @top-var recurse hybrid
+macro hybrid = pass t0 ; if depth >= 6 then solve else decide
+eval-seq hybrid
+```
+
+A signed choice such as `@top-wave` tries the selected polarity first. Numeric IDs can become inactive after restriction. Selectors resolve against the current child after each transformation. Empty satisfied children and immediate contradictions require no macro call. Auto profile uses the parent frame's subtree settings for descendants. The interpreter uses a depth-first stack with a limit of 256 decisions below the starting frame. Exceeding this limit produces an error. Use a depth guard for policies that can grow the formula.
+
+### Correctness and accounting
+
+- Use problem-preserving operations in recursive search. Pilot rejects executed assumptions, substitutions and non-strict clause edits in recursive children and in a prefix that reaches a recursive split. This prevents a failed restricted slice from closing a whole subtree. A command error discards the evaluation. The current formula, siblings and undo stack stay unchanged.
+- `expand-seq` previews the current node through its next split or solver instruction. It never descends the tree. `eval-seq` runs the search and reports a verdict and costs. It does not export a model or proof. Use the ordinary solver's model and verification options for a witness.
+- Pilot stops on the first model by default. `eval-all on` visits both polarities at every policy decision. This measures exhaustive policy work, not a model count. One cooperative cutoff covers the whole search. A cutoff after a model preserves `logical_verdict=SAT` alongside `verdict=CUTOFF` and `complete=false`.
+- The root prefix and construction of visited root children contribute to `move_ticks`. Deeper work and solver calls contribute to `downstream_ticks`. Pilot sums raw work before rounding. Root branch rows use incremental ticks and omit the shared prefix. Selector time accumulates separately across the tree in `selector_ns`.
+
+### Reading a recursive score
+
+The `eval_seq` JSON event retains the root expansion. When execution reaches a recursive split or explicit solve instruction, it also reports these counters.
+
+| Field | Meaning |
+|---|---|
+| `policy_nodes` | Program invocations at search nodes, including the root. Helper macros in the same frame do not add nodes. |
+| `policy_splits` | Partition decisions made by the program. |
+| `leaf_calls` | Explicit bit-solver calls. |
+| `native_calls` | Handoffs to the native search engine. A zero count confirms the policy handled the search itself. |
+| `max_policy_depth` | Deepest edge visited relative to the starting frame. |
+
+`nodes` and `splits` include policy work and native solver counts. The `branches` array summarizes the visited root subtrees. A reduction that settles the root before a search instruction uses the ordinary terminal sequence report.
+
+### Run a collection
+
+```bash
+python3 scripts/eval_collection.py \
+  --macro 'strategy = pass t0 ; if n <= 14 then solve-leaf else split @top-var recurse strategy' \
+  --policy strategy cases/
+```
+
+Check the number of comparable rows, verdicts and native calls together. For repeatable comparisons use the same starting frames, solver settings and search mode.

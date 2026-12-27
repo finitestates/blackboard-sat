@@ -1,6 +1,10 @@
-# `blackboard_sat` (v37-c)
+# `blackboard_sat` (v37-d)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
+
+## v37-d · Recursive Pilot search
+
+Run a named strategy on both children of each decision. The [recursive example](scripts/recursive.pilot) uses T0 reduction, degree-based splitting and direct bit solving. See [section 9](PILOT_MANUAL.md#9-recursive-search-in-v37-d) for depth guards, shared cutoffs and search counters.
 
 ## v37-c · Programmable Pilot openings
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standard-library integration tests. Run with --binary pointing at the v37-c build."""
+"""Standard-library integration tests. Run with --binary pointing at the v37-d build."""
 import argparse
 import itertools
 import json
@@ -62,6 +62,21 @@ class CollectionTests(unittest.TestCase):
                               text=True, capture_output=True, timeout=60)
         self.assertEqual(proc.returncode, 2)
         self.assertIn("single nonempty line", proc.stderr)
+
+    def test_recursive_strategy_uses_no_native_handoff(self):
+        path, _ = self.trace()
+        policy = "walk = if n <= 2 then solve-leaf else split @top-var recurse walk"
+        report = self.batch("--macro", policy, "--policy", "walk", path, self.small)
+        self.assertEqual(report["summary"]["compared"], 2)
+        unsat, sat = [r["policy"] for r in report["rows"]]
+        self.assertEqual(unsat["verdict"], "UNSAT")
+        self.assertEqual(unsat["policy_splits"], 7)
+        self.assertEqual(unsat["leaf_calls"], 8)
+        self.assertEqual(sat["verdict"], "SAT")
+        for result in (sat, unsat):
+            self.assertEqual(result["native_calls"], 0)
+            self.assertEqual(result["move_ticks"] + result["downstream_ticks"],
+                             result["cache_ticks"])
 
     def test_recursive_collection_and_symbolic_policy(self):
         sub = self.root / "inner dir"
