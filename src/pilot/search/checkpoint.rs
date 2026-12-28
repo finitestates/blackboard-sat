@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v37-g-work-v4";
+const VERSION: &str = "Pilot-v37-h-work-v4";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -191,7 +191,29 @@ fields!(
     work,
     legacy
 );
-fields!(History, work, selectors, nodes, bits, samples);
+fields!(adaptive::Sample, conflicts, forced, ticks, removed);
+impl Disk for adaptive::Window {
+    fn put(&self, s: &mut String) {
+        self.0.put(s);
+        self.1.put(s);
+    }
+    fn get(l: &mut Lines<'_>) -> Result<Self> {
+        let n = usize::get(l)?;
+        if n > 32 {
+            return Err("Invalid probe history".into());
+        }
+        let mut samples = Vec::with_capacity(32);
+        for _ in 0..n {
+            samples.push(adaptive::Sample::get(l)?);
+        }
+        let next = usize::get(l)?;
+        if next >= 32 || (n < 32 && next != 0) {
+            return Err("Invalid probe cursor".into());
+        }
+        Ok(Self(Arc::new(samples), next))
+    }
+}
+fields!(History, carry, probes, work, selectors, nodes, bits, samples);
 fields!(FlightLimits, max_depth, selector, total);
 fields!(SubtreeFlags, has_xor, has_amo, low_structure);
 fields!(
@@ -209,7 +231,16 @@ fields!(
     removed, leaves, pairs, imbalance, first_size
 );
 fields!(flight::Counter, calls, ticks, hits, misses);
-fields!(flight::Profile, rows, invocations, probes, last);
+fields!(
+    flight::Profile,
+    carry,
+    metered,
+    billed,
+    rows,
+    invocations,
+    probes,
+    last
+);
 fields!(Branch, step, ticks, nodes, splits, sat, incomplete);
 fields!(
     Score,
@@ -242,6 +273,8 @@ fields!(
     witness,
     depths,
     branch,
+    probes,
+    carry,
     recent,
     samples
 );
@@ -258,7 +291,7 @@ impl Search {
         let mut trail = &self.stack.last().unwrap().trail;
         let mut path = Vec::new();
         while let Some((parent, step)) = &trail.previous {
-            path.push((step.clone(), trail.prior));
+            path.push((step.clone(), trail.prior.clone()));
             trail = parent;
         }
         for (step, h) in path.into_iter().rev() {
@@ -276,7 +309,12 @@ impl Search {
     ) -> Result<Self> {
         let mut search = Self::get(l)?;
         let n = usize::get(l)?;
-        if n == 0 || n > 1_000_000 || search.native_calls != 0 || search.samples > 32 {
+        if n == 0
+            || n > 1_000_000
+            || search.native_calls != 0
+            || search.samples > 32
+            || search.carry >= 64
+        {
             return Err("Invalid frontier".into());
         }
         let mut edges = Vec::new();
@@ -326,6 +364,9 @@ impl Search {
                 return Err("Invalid path decision".into());
             }
             let prior = History::get(l)?;
+            if prior.carry >= 64 {
+                return Err("Invalid accounting carry".into());
+            }
             let child = PilotFrame {
                 formula: step.apply(&formula)?.ok_or("Invalid decision")?,
                 depth: frame.depth + d,
@@ -341,7 +382,7 @@ impl Search {
                 macros,
                 p.recurse.as_deref().ok_or("Missing recursive policy")?,
                 None,
-                prior,
+                prior.clone(),
             )?;
             trail = Arc::new(Trail {
                 prior,

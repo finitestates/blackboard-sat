@@ -62,7 +62,7 @@ pub fn bind(macros: &Macros, call: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn values(spec: &str) -> Result<Vec<String>, String> {
+pub(super) fn values(spec: &str) -> Result<Vec<String>, String> {
     if let Some((lo, tail)) = spec.split_once("..") {
         let (hi, step) = tail.split_once(':').unwrap_or((tail, "1"));
         let num = |s: &str| {
@@ -102,41 +102,7 @@ pub fn sweep<W: Write>(
     limit: Option<u64>,
     rest: &str,
 ) -> Result<(), String> {
-    let mut args = rest.split_whitespace();
-    let name = args
-        .next()
-        .ok_or("Expected sweep-param NAME P=LOW..HIGH:STEP")?;
-    let (params, _) = definition(macros, name)?;
-    if params.is_empty() {
-        return Err("Expected parameterized macro".into());
-    }
-    let mut grid = BTreeMap::new();
-    for arg in args {
-        let (k, s) = arg.split_once('=').ok_or("Expected PARAM=VALUES")?;
-        if !params.contains(&k) || grid.insert(k, values(s)?).is_some() {
-            return Err(format!("Unknown or repeated parameter {k}"));
-        }
-    }
-    let mut calls = vec![vec![]];
-    for p in params {
-        let vals = grid
-            .get(p)
-            .ok_or_else(|| format!("Missing parameter {p}"))?;
-        if calls.len().saturating_mul(vals.len()) > 1024 {
-            return Err("Sweep exceeds 1024 trials".into());
-        }
-        let mut next = vec![];
-        for prefix in calls {
-            for val in vals {
-                let mut c = prefix.clone();
-                c.push(val.as_str());
-                next.push(c);
-            }
-        }
-        calls = next;
-    }
-    for args in calls {
-        let call = format!("{}({})", name, args.join(","));
+    for call in grid(macros, rest.split_whitespace(), &mut Work::default())? {
         let start = Instant::now();
         let res = program::Program::run(frame, cfg, macros, &call, limit)
             .and_then(|p| search::Search::evaluate(&p, frame, cfg, macros, limit, None));
@@ -175,4 +141,56 @@ pub fn sweep<W: Write>(
         }
     }
     Ok(())
+}
+
+pub(super) fn grid<'a>(
+    macros: &Macros,
+    mut args: impl Iterator<Item = &'a str>,
+    work: &mut Work,
+) -> Result<Vec<String>, String> {
+    let name = args
+        .next()
+        .ok_or("Expected sweep-param NAME P=LOW..HIGH:STEP")?;
+    let (params, _) = definition(macros, name)?;
+    if params.is_empty() {
+        return Err("Expected parameterized macro".into());
+    }
+    let mut grid = BTreeMap::new();
+    for arg in args {
+        let (k, s) = arg.split_once('=').ok_or("Expected PARAM=VALUES")?;
+        let vals = values(s)?;
+        work.word_ops += 2 * vals.len() as u64;
+        work.bytes_copied += vals.iter().map(|v| 24 + v.len() as u64).sum::<u64>();
+        if !params.contains(&k) || grid.insert(k, vals).is_some() {
+            return Err(format!("Unknown or repeated parameter {k}"));
+        }
+    }
+    let mut calls = vec![vec![]];
+    for p in params {
+        let vals = grid
+            .get(p)
+            .ok_or_else(|| format!("Missing parameter {p}"))?;
+        if calls.len().saturating_mul(vals.len()) > 1024 {
+            return Err("Sweep exceeds 1024 trials".into());
+        }
+        let mut next = vec![];
+        for prefix in calls {
+            for val in vals {
+                work.word_ops += 2;
+                work.bytes_copied += 24 + 16 * (prefix.len() + 1) as u64;
+                let mut c = prefix.clone();
+                c.push(val.as_str());
+                next.push(c);
+            }
+        }
+        calls = next;
+    }
+    let mut names = Vec::with_capacity(calls.len());
+    for args in calls {
+        let call = format!("{}({})", name, args.join(","));
+        work.word_ops += 1;
+        work.bytes_copied += 24 + call.len() as u64;
+        names.push(call);
+    }
+    Ok(names)
 }

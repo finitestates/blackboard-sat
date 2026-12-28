@@ -10,12 +10,29 @@ pub(super) struct Counter {
 }
 #[derive(Clone, Default)]
 pub(super) struct Profile {
+    pub metered: Work,
+    pub billed: u64,
+    pub carry: u64,
     pub rows: BTreeMap<String, Counter>,
     pub invocations: BTreeMap<String, u64>,
     pub probes: BTreeMap<String, u64>,
     pub last: String,
 }
 impl Profile {
+    pub fn bill(&mut self, name: &str, owner: &str, w: Work, ticks: &mut u64, hit: bool) {
+        // Stream partial cache lines across operations and recursive nodes.
+        self.metered += w;
+        let mut delta = w;
+        delta.bytes_copied += self.carry;
+        self.carry = delta.bytes_copied % 64;
+        let cost = delta.cache_ticks();
+        self.billed += cost;
+        *ticks += cost;
+        self.charge(name, owner, cost);
+        if hit {
+            self.rows.get_mut(name).unwrap().hits += 1;
+        }
+    }
     pub fn charge(&mut self, name: &str, owner: &str, ticks: u64) {
         for key in [name.to_owned(), format!("macro:{owner}")] {
             let c = self.rows.entry(key).or_default();
@@ -25,6 +42,8 @@ impl Profile {
         self.last = name.into();
     }
     pub fn merge(&mut self, other: &Self) {
+        self.metered += other.metered;
+        self.billed += other.billed;
         for (key, v) in &other.rows {
             let c = self.rows.entry(key.clone()).or_default();
             c.ticks += v.ticks;
@@ -71,14 +90,17 @@ impl Profile {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            r#"{{"costs":{{{rows}}},"macro_calls":{{{calls}}},"probing":{{{probes}}},"last_operation":"{}"}}"#,
-            json_escape(&self.last)
+            r#"{{"costs":{{{rows}}},"macro_calls":{{{calls}}},"probing":{{{probes}}},"last_operation":"{}","policy_work":{},"billed_policy_ticks":{}}}"#,
+            json_escape(&self.last),
+            self.metered.to_json_object(),
+            self.billed
         )
     }
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Cache {
+    pub scratch: adaptive::Scratch,
     pub values: BTreeMap<(String, usize), Option<SelectorValue>>,
     pub profile: Profile,
     pub owner: String,
@@ -90,8 +112,18 @@ pub(super) fn group(
     f: &Formula,
     sel: &str,
     index: usize,
-    ticks: &mut u64,
+    work: &mut Work,
+    scratch: &mut adaptive::Scratch,
 ) -> Option<SelectorValue> {
+    work.word_ops += 1;
+    if sel != "@top-amo-var" {
+        if let Some(g) = &scratch.groups {
+            return g.pick(sel, index, work);
+        }
+    }
+    *work += transform_work(f, None);
+    work.bytes_copied += 8 * (f.num_vars + 1) as u64;
+    work.word_ops += f.input_lits() as u64;
     let mut edges = BTreeSet::new();
     let mut degree = vec![0usize; f.num_vars + 1];
 
@@ -107,6 +139,7 @@ pub(super) fn group(
             }
         }
     }
+    work.bytes_copied += 8 * edges.len() as u64;
     let ranked = |scores: Vec<usize>| {
         let mut vars: Vec<_> = (1..scores.len()).filter(|&v| scores[v] > 0).collect();
         vars.sort_unstable_by_key(|&v| (std::cmp::Reverse(scores[v]), v));
@@ -119,7 +152,7 @@ pub(super) fn group(
         for &(a, b) in &edges {
             forward.entry(a).or_default().push(b);
         }
-        let mut work = Work::default();
+        work.bytes_copied += 4 * edges.len() as u64 + 16 * (f.num_vars + 1) as u64;
         for (&a, next) in &forward {
             for (i, &b) in next.iter().enumerate() {
                 for &c in &next[i + 1..] {
@@ -132,11 +165,12 @@ pub(super) fn group(
                 }
             }
         }
-        *ticks += work.cache_ticks();
+        work.word_ops += amo.iter().sum::<usize>() as u64 + amo.len() as u64;
+        adaptive::rank_work(work, amo.iter().filter(|&&v| v > 0).count(), 8);
         return ranked(amo);
     }
     let mut groups = BTreeSet::new();
-    let mut work = Work::default();
+    *work += transform_work(f, None);
     for id in 0..f.num_clauses() {
         let cl = f.clause(id);
         if cl.len() < 2 {
@@ -148,35 +182,28 @@ pub(super) fn group(
                 lit_var(a) != lit_var(b) && edges.contains(&pair(a, b))
             })
         }) {
+            work.bytes_copied += 4 * cl.len() as u64 + 24;
+            work.word_ops += cl.len() as u64 * (1 + cl.len().ilog2() as u64);
             let mut g = cl.to_vec();
             g.sort_unstable();
             groups.insert(g);
         }
     }
-    *ticks += work.cache_ticks();
-    if sel == "@top-eo-var" {
-        let mut counts = vec![0; f.num_vars + 1];
-        for g in groups {
-            for l in g {
-                counts[lit_var(l)] += 1;
-            }
-        }
-        return ranked(counts);
-    }
-    let mut groups: Vec<_> = groups.into_iter().collect();
-    groups.sort_by_key(|g| {
-        let pressure = if sel == "@tightest-eo" {
-            g.iter().map(|&l| degree[lit_var(l)]).sum::<usize>()
-        } else {
-            0
-        };
-        (g.len(), std::cmp::Reverse(pressure))
+    let catalog = Arc::new(adaptive::Groups {
+        degree,
+        sets: groups.into_iter().collect(),
     });
-    groups
-        .get(index)
-        .map(|g| SelectorValue::Lits(g.iter().map(|&l| lit_to_dimacs(l) as i64).collect()))
+    let val = catalog.pick(sel, index, work);
+    scratch.groups = Some(catalog);
+    val
 }
 
+fn positive_budget(s: &str) -> Result<u64, String> {
+    s.parse()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or("Expected positive portfolio budget".into())
+}
 pub(super) fn portfolio<W: Write>(
     out: &mut W,
     frame: &PilotFrame,
@@ -186,22 +213,49 @@ pub(super) fn portfolio<W: Write>(
     rest: &str,
 ) -> Result<Option<Vec<u8>>, String> {
     let mut plans = vec![];
-    for token in rest.split_whitespace() {
-        let (name, n) = token
-            .rsplit_once(':')
-            .ok_or("Expected portfolio CALL:TICKS ...")?;
-        params::bind(macros, name)?;
-        let budget = n
-            .parse::<u64>()
-            .ok()
-            .filter(|&n| n > 0)
-            .ok_or("Expected positive portfolio budget")?;
-        plans.push((name, budget));
+    let mut planning = Work::default();
+    let words = rest.split_whitespace();
+    if words.clone().any(|t| t.contains('=')) {
+        let mut schedule = None;
+        let mut fields = Vec::new();
+        for word in words {
+            if let Some(spec) = word.strip_prefix("budget=") {
+                if schedule.is_some() {
+                    return Err("Duplicate portfolio budget".into());
+                }
+                schedule = Some(params::values(spec)?);
+            } else {
+                fields.push(word);
+            }
+        }
+        let budgets = schedule.ok_or("Expected portfolio NAME PARAM=VALUES budget=TICKS")?;
+        let names = params::grid(macros, fields.into_iter(), &mut planning)?;
+        if names.len().saturating_mul(budgets.len()) > 1024 {
+            return Err("Portfolio exceeds 1024 trials".into());
+        }
+        for n in budgets {
+            let budget = positive_budget(&n)?;
+            planning.bytes_copied += 24 + n.len() as u64;
+            planning.word_ops += 2;
+            for name in &names {
+                planning.word_ops += 2;
+                planning.bytes_copied += 32 + name.len() as u64;
+                plans.push((name.clone(), budget));
+            }
+        }
+    } else {
+        for token in words {
+            let (name, n) = token
+                .rsplit_once(':')
+                .ok_or("Expected portfolio CALL:TICKS ...")?;
+            params::bind(macros, name)?;
+            plans.push((name.to_string(), positive_budget(n)?));
+        }
     }
     if plans.is_empty() {
         return Err("Expected portfolio CALL:TICKS ...".into());
     }
-    let (mut solver, mut selectors, mut native) = (0u64, 0u64, 0u64);
+    let (mut solver, mut selectors, mut native) = (0u64, planning.cache_ticks(), 0u64);
     let mut verdict = "INCOMPLETE";
     let mut attempts = vec![];
     let mut model = None;
@@ -221,7 +275,7 @@ pub(super) fn portfolio<W: Write>(
                     .saturating_sub(solver.saturating_add(selectors)),
             ),
         );
-        let p = program::Program::run(frame, &local, macros, name, lim)?;
+        let p = program::Program::run(frame, &local, macros, &name, lim)?;
         if p.exploratory {
             return Err("Portfolio requires problem-preserving policies".into());
         }
@@ -232,7 +286,7 @@ pub(super) fn portfolio<W: Write>(
         selectors = selectors.saturating_add(run.selector_ticks);
         native += run.native_calls;
         verdict = run.score.verdict();
-        attempts.push(format!(r#"{{"call":"{}","budget":{},"verdict":"{}","cache_ticks":{},"selector_ticks":{},"total_ticks":{},"policy_nodes":{},"profile":{}}}"#,json_escape(name),local.flight.total.unwrap(),verdict,cost,run.selector_ticks,total,run.policy_nodes,run.profile_json(&local,lim)));
+        attempts.push(format!(r#"{{"call":"{}","budget":{},"verdict":"{}","cache_ticks":{},"selector_ticks":{},"total_ticks":{},"policy_nodes":{},"profile":{}}}"#,json_escape(&name),local.flight.total.unwrap(),verdict,cost,run.selector_ticks,total,run.policy_nodes,run.profile_json(&local,lim)));
         model = run.witness;
         if model.is_some() {
             verdict = "SAT";
@@ -244,14 +298,18 @@ pub(super) fn portfolio<W: Write>(
     }
     let total = solver.saturating_add(selectors);
     let attempts = attempts.join(",");
+    let plan = planning.to_json_object();
     if cfg.json_mode {
         let _ = writeln!(
             out,
-            r#"{{"event":"portfolio","verdict":"{verdict}","cache_ticks":{solver},"selector_ticks":{selectors},"total_ticks":{total},"native_calls":{native},"model_available":{},"attempts":[{attempts}]}}"#,
+            r#"{{"event":"portfolio","verdict":"{verdict}","cache_ticks":{solver},"selector_ticks":{selectors},"total_ticks":{total},"native_calls":{native},"model_available":{},"planning_work":{plan},"attempts":[{attempts}]}}"#,
             model.is_some()
         );
     } else {
-        let _ = writeln!(out, "portfolio -> {verdict} total={total} [{attempts}]");
+        let _ = writeln!(
+            out,
+            "portfolio -> {verdict} total={total} planning={plan} [{attempts}]"
+        );
     }
     Ok(model)
 }
@@ -261,6 +319,8 @@ pub(super) fn neighborhood(
     work: &mut Work,
 ) -> (Vec<u8>, Vec<bool>, Vec<u32>) {
     let (n, m) = (cur.num_vars, cur.num_clauses());
+    work.bytes_copied += (5 * (n + 1) + m) as u64;
+    work.word_ops += spec.seeds.len() as u64;
     let mut var_dist = vec![u8::MAX; n + 1];
     for &s in &spec.seeds {
         if s <= n {
@@ -316,6 +376,8 @@ pub(super) fn neighborhood(
                     for &l in cl {
                         let v = lit_var(l);
                         if v <= n && var_dist[v] == u8::MAX {
+                            work.bytes_copied += 8;
+                            work.word_ops += 1;
                             newly_reached.push(v);
                         }
                     }
@@ -362,11 +424,15 @@ pub(super) fn cone_counts(
             }
         }
     }
+    work.bytes_copied += (n + 1) as u64;
+    work.word_ops += m as u64;
     let mut orig_in_cone = vec![false; n + 1];
     let mut cone_clauses = 0usize;
     for cid in 0..m {
         if clause_in_cone[cid] {
             cone_clauses += 1;
+            work.clause_visits += 1;
+            work.literal_reads += cur.clause(cid).len() as u64;
             for &l in cur.clause(cid) {
                 let v = lit_var(l);
                 if v <= n {

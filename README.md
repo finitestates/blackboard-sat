@@ -1,4 +1,4 @@
-# `blackboard_sat` (v37-g)
+# `blackboard_sat` (v37-h)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `CacheTicks` (`work-v4`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
@@ -213,9 +213,13 @@ Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_pri
 
 ## Changelog
 
+### v37-h · Adaptive policies and accounting
+
+The [Pilot manual](PILOT_MANUAL.md#v37-h--adaptive-policies-and-accounting) covers reusable structural measurements, range portfolios and budget schedules, arithmetic guards, rolling probe history, and ordered choice splits. Use v37-h for new checkpoints. Pilot reports additional scratch, memory and word operations under the existing work-v4 model.
+
 ### v37-g · Adaptive Solo search
 
-See the [Pilot manual](PILOT_MANUAL.md#v37-g--adaptive-solo-search) for budgeted portfolios, probing metrics, cone and cut measurements, group selectors, multiway `choicesplit`, and cost profiles. Use v37-g to create new checkpoints. The disk format changed to preserve multiway frontiers and profiling counters.
+See the [Pilot manual](PILOT_MANUAL.md#v37-g--adaptive-solo-search) for budgeted portfolios, probing metrics, cone and cut measurements, group selectors, multiway `choicesplit`, and cost profiles. The disk format changed to preserve multiway frontiers and profiling counters.
 
 ### v37-f · Locally-Scoped Failed-Literal Probing (`fl-local`) & Multi-Level FL Caching
 

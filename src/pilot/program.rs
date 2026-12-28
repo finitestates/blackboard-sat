@@ -196,6 +196,7 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
 
 #[derive(Clone)]
 pub(super) struct Program {
+    pub probes: adaptive::Window,
     pub undo: crate::reduce::UndoStack,
     pub model: Option<Vec<u8>>,
     pub selector_ticks: u64,
@@ -290,6 +291,7 @@ impl Program {
         prior: History,
     ) -> Result<Self, String> {
         let mut state = Self {
+            probes: prior.probes.clone(),
             undo: Default::default(),
             model: None,
             selector_ticks: 0,
@@ -314,6 +316,7 @@ impl Program {
             owner: "root".into(),
             metrics: Default::default(),
         };
+        state.selector_cache.profile.carry = prior.carry;
         let ctx = Context {
             frame,
             config,
@@ -322,23 +325,28 @@ impl Program {
             prior,
         };
         state.execute(&ctx, text, 0)?;
+        // A retained root/checkpoint needs the counters, never the scratch.
+        state.selector_cache.scratch = Default::default();
+        state.selector_cache.values.clear();
         Ok(state)
     }
 
-    fn eval_metric_cmp(&self, ctx: &Context, metric: &str, op: CmpOp, threshold: f64) -> f64 {
+    fn metric(&self, ctx: &Context, metric: &str, bill: &mut Work, extended: bool) -> f64 {
+        if metric.starts_with("recent_probe_") {
+            return self.probes.metric(metric, bill);
+        }
         if let Some(v) = self.metrics.get(metric) {
             return *v;
         }
-        let (s, density, a2, deficit, open, effective) = formula_metrics(
-            &self.formula,
-            ctx.config.fl_fss_reach,
-            ctx.config.fl_fss_metric,
-        );
+        if metric.starts_with("probe_") || metric.starts_with("cone_") || metric.starts_with("cut_")
+        {
+            return 0.0;
+        }
         let mut work = ctx.prior.work;
         work += self.work;
         let selectors = ctx.prior.selectors.saturating_add(self.selector_ticks);
         let total = work.cache_ticks().saturating_add(selectors);
-        let value = match metric {
+        match metric {
             "selector_fraction" => selectors as f64 / total.max(1) as f64,
             "selector_ticks" => selectors as f64,
             "solver_ticks" => work.cache_ticks() as f64,
@@ -349,68 +357,137 @@ impl Program {
             }
             "recent_samples" => ctx.prior.samples as f64,
             "depth" => ctx.frame.depth as f64,
-            "n" => s.vars as f64,
-            "m" => s.clauses as f64,
-            "m2" => s.bins as f64,
-            "m3" => (self.formula.num_clauses() - s.bins) as f64,
-            "m4" => (0..self.formula.num_clauses())
-                .filter(|&cid| self.formula.clause(cid).len() >= 4)
-                .count() as f64,
-            "lits" => self.formula.input_lits() as f64,
-            "max_len" => (0..self.formula.num_clauses())
-                .map(|cid| self.formula.clause(cid).len())
-                .max()
-                .unwrap_or_else(|| usize::from(!self.formula.unit_lits.is_empty()))
-                as f64,
-            "avg_len" => {
-                if s.clauses > 0 {
-                    self.formula.input_lits() as f64 / s.clauses as f64
+            _ => {
+                let f = &self.formula;
+                // Constant-time properties do not construct a FormulaSnap.
+                if metric == "m" {
+                    return (f.num_clauses() + f.unit_lits.len()) as f64;
+                }
+                if metric == "lits" {
+                    return f.input_lits() as f64;
+                }
+                if metric == "n" {
+                    if extended {
+                        bill.literal_reads += f.input_lits() as u64;
+                        bill.bytes_copied += (f.num_vars + 1) as u64;
+                        bill.word_ops += (f.num_vars + 1) as u64;
+                    }
+                    return f.active_vars() as f64;
+                }
+                if extended {
+                    *bill += transform_work(f, None);
+                    bill.bytes_copied += (f.num_vars + 1) as u64;
+                    bill.word_ops += (f.num_vars + f.num_clauses() + 1) as u64;
+                }
+                let (s, density, a2, deficit, open, effective) = if matches!(
+                    metric,
+                    "m2_eff" | "fl_gate" | "fss_deficit" | "a2" | "a_tot"
+                ) {
+                    if extended {
+                        *bill += transform_work(f, None);
+                        bill.bytes_copied +=
+                            24 * (f.num_vars + 1) as u64 + 16 * f.num_clauses() as u64;
+                        bill.word_ops += f.input_lits() as u64 + 4;
+                    }
+                    formula_metrics(f, ctx.config.fl_fss_reach, ctx.config.fl_fss_metric)
                 } else {
-                    0.0
+                    (FormulaSnap::of(f), 0., 0., 0., false, 0.)
+                };
+                match metric {
+                    "m2" => s.bins as f64,
+                    "m3" => (self.formula.num_clauses() - s.bins) as f64,
+                    "m4" => (0..self.formula.num_clauses())
+                        .filter(|&cid| self.formula.clause(cid).len() >= 4)
+                        .count() as f64,
+
+                    "max_len" => (0..self.formula.num_clauses())
+                        .map(|cid| self.formula.clause(cid).len())
+                        .max()
+                        .unwrap_or_else(|| usize::from(!self.formula.unit_lits.is_empty()))
+                        as f64,
+                    "avg_len" => {
+                        if s.clauses > 0 {
+                            self.formula.input_lits() as f64 / s.clauses as f64
+                        } else {
+                            0.0
+                        }
+                    }
+                    "a_tot" => density,
+                    "a2" => a2,
+                    "fss_deficit" => deficit,
+                    "m2_eff" => effective,
+                    "fl_gate" => u8::from(open) as f64,
+                    _ => unreachable!("validated metric"),
                 }
             }
-            "a_tot" => density,
-            "a2" => a2,
-            "fss_deficit" => deficit,
-            "m2_eff" => effective,
-            "fl_gate" => u8::from(open) as f64,
-            "probe_candidates"
-            | "probe_polarities"
-            | "probe_forced"
-            | "probe_conflicts"
-            | "probe_bins"
-            | "probe_ticks"
-            | "probe_lits_removed"
-            | "probe_equivs"
-            | "probe_selected"
-            | "probe_transient_bins"
-            | "probe_published_bins"
-            | "cone_vars"
-            | "cone_clauses"
-            | "cone_fraction"
-            | "cut_components"
-            | "cut_largest_component" => 0.0,
-            _ => unreachable!("metric validated at parse time"),
-        };
-        let _ = (op, threshold);
-        value
+        }
     }
 
+    fn numeric(
+        &self,
+        ctx: &Context,
+        x: &Number,
+        w: &mut Work,
+        extended: bool,
+    ) -> Result<f64, String> {
+        if extended {
+            w.word_ops += 1;
+        }
+        match x {
+            Number::Value(v) => Ok(*v),
+            Number::Metric(m) => Ok(self.metric(ctx, m, w, extended)),
+            Number::Binary(op, l, r) => {
+                let a = self.numeric(ctx, l, w, true)?;
+                let b = self.numeric(ctx, r, w, true)?;
+                if matches!(op, '/' | '%') && b == 0. {
+                    return Err("Division by zero in Pilot condition".into());
+                }
+                let v = match op {
+                    '+' => a + b,
+                    '-' => a - b,
+                    '*' => a * b,
+                    '/' => a / b,
+                    '%' => a % b,
+                    _ => unreachable!(),
+                };
+                if !v.is_finite() {
+                    return Err("Non-finite Pilot arithmetic".into());
+                }
+                Ok(v)
+            }
+        }
+    }
     fn eval_cond(&mut self, ctx: &Context, spent: &Work, expr: &CondExpr) -> Result<bool, String> {
         match expr {
-            CondExpr::Metric {
-                metric,
-                op,
-                threshold,
-            } => {
-                let value = self.eval_metric_cmp(ctx, metric, *op, *threshold);
+            CondExpr::Compare { lhs, op, rhs } => {
+                // Preserve legacy scalar predicates. Extended comparisons pay
+                // one word per operand, operator and final comparison.
+                let extended = !matches!((lhs,rhs),(Number::Metric(m),Number::Value(_)) if !m.starts_with("recent_probe_"));
+                let mut w = Work::default();
+                let start = Instant::now();
+                let value = self.numeric(ctx, lhs, &mut w, extended)?;
+                let threshold = self.numeric(ctx, rhs, &mut w, extended)?;
+                if extended {
+                    w.word_ops += 1;
+                    self.selector_cache.profile.bill(
+                        "arithmetic",
+                        &self.selector_cache.owner,
+                        w,
+                        &mut self.selector_ticks,
+                        false,
+                    );
+                    self.selectors += start.elapsed();
+                    if self.check_budget(ctx, spent) {
+                        return Ok(false);
+                    }
+                }
                 Ok(match op {
-                    CmpOp::Lt => value < *threshold,
-                    CmpOp::Gt => value > *threshold,
-                    CmpOp::Le => value <= *threshold,
-                    CmpOp::Ge => value >= *threshold,
-                    CmpOp::Eq => value == *threshold,
-                    CmpOp::Ne => value != *threshold,
+                    CmpOp::Lt => value < threshold,
+                    CmpOp::Gt => value > threshold,
+                    CmpOp::Le => value <= threshold,
+                    CmpOp::Ge => value >= threshold,
+                    CmpOp::Eq => value == threshold,
+                    CmpOp::Ne => value != threshold,
                 })
             }
             CondExpr::Has { sel, rank } => {
@@ -460,6 +537,17 @@ impl Program {
         }
     }
 
+    fn check_budget(&mut self, ctx: &Context, spent: &Work) -> bool {
+        if let Some(reason) = ctx.config.flight.stop(
+            ctx.limit,
+            spent.cache_ticks(),
+            ctx.prior.selectors.saturating_add(self.selector_ticks),
+        ) {
+            self.stopped = true;
+            self.stop_reason = Some(reason);
+        }
+        self.stopped
+    }
     fn begin_instruction(&mut self, ctx: &Context) -> Result<Option<Work>, String> {
         let mut spent = ctx.prior.work;
         spent += self.work;
@@ -572,16 +660,30 @@ impl Program {
                     if pos == 0 || pos + 2 != parts.len() {
                         return Err(usage.into());
                     }
-                    let raw_args = parts[..pos].join(" ");
-                    if op == "choicesplit"
-                        && (pos != 1
+                    let order = if op == "choicesplit" {
+                        if pos > 2
                             || !matches!(
-                                parse_selector_token(&raw_args)?.0,
+                                parse_selector_token(parts[0])?.0,
                                 "@smallest-eo" | "@tightest-eo"
-                            ))
-                    {
-                        return Err("choicesplit requires an exactly-one selector".into());
-                    }
+                            )
+                        {
+                            return Err("choicesplit requires an exactly-one selector".into());
+                        }
+                        match parts.get(1).copied(){
+                            Some("recurse"|"order=natural")=>"natural",
+                            Some("order=reverse")=>"reverse",
+                            Some("order=degree")=>"degree",
+                            Some("order=least-constraining")=>"least-constraining",
+                            _=>return Err("Expected choicesplit SELECTOR [order=natural|reverse|degree|least-constraining] recurse NAME".into())
+                        }
+                    } else {
+                        "natural"
+                    };
+                    let raw_args = if op == "choicesplit" {
+                        parts[0].into()
+                    } else {
+                        parts[..pos].join(" ")
+                    };
                     let name = parts[pos + 1];
                     if name.contains('(') {
                         params::bind(ctx.macros, name)?;
@@ -597,7 +699,7 @@ impl Program {
                         continue;
                     }
                     let start = Instant::now();
-                    let arg = resolve_seq_selectors_cached(
+                    let mut arg = resolve_seq_selectors_cached(
                         &self.formula,
                         ctx.config,
                         &op,
@@ -618,7 +720,30 @@ impl Program {
                         }
                     }
                     let kind = match op.as_str() {
-                        "choicesplit" => SplitKind::Choice(parse_assumptions(&arg, &self.formula)?),
+                        "choicesplit" => {
+                            let mut choices = parse_lits_in_range(&arg, self.formula.num_vars)?;
+                            if order != "natural" {
+                                let start = Instant::now();
+                                let w = adaptive::order(&self.formula, &mut choices, order);
+                                self.selector_cache.profile.bill(
+                                    &format!("order:{order}"),
+                                    &self.owner,
+                                    w,
+                                    &mut self.selector_ticks,
+                                    false,
+                                );
+                                self.selectors += start.elapsed();
+                                if self.check_budget(ctx, &spent) {
+                                    break;
+                                }
+                                arg = choices
+                                    .iter()
+                                    .map(|&l| lit_to_dimacs(l).to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                            }
+                            SplitKind::Choice(choices)
+                        }
                         "split" => {
                             let lits = parse_assumptions(&arg, &self.formula)?;
                             if lits.len() != 1 {
@@ -806,42 +931,63 @@ impl Program {
                         let start = Instant::now();
                         let mut work = Work::default();
                         let f = &self.formula;
+                        let scratch = &mut self.selector_cache.scratch;
+                        let hit;
                         if op == "measure-cone" {
                             let spec =
                                 parse_fl_local_spec(&format!("cone {expanded}"), f.num_vars)?;
-                            let (dist, mut selected, _) = flight::neighborhood(f, &spec, &mut work);
-                            let (vars, count) =
-                                flight::cone_counts(f, &spec, &mut work, &dist, &mut selected);
-                            self.metrics.insert(
-                                "cone_vars".into(),
-                                vars.iter().filter(|&&b| b).count() as f64,
-                            );
-                            self.metrics.insert("cone_clauses".into(), count as f64);
+                            hit = scratch
+                                .cone
+                                .as_ref()
+                                .is_some_and(|x| x.matches(&spec, &mut work));
+                            if !hit {
+                                scratch.cone =
+                                    Some(Arc::new(adaptive::Cone::build(f, &spec, &mut work)));
+                            }
+                            let cone = scratch.cone.as_ref().unwrap();
+                            self.metrics.insert("cone_vars".into(), cone.size as f64);
+                            self.metrics
+                                .insert("cone_clauses".into(), cone.clauses as f64);
                             self.metrics.insert(
                                 "cone_fraction".into(),
-                                count as f64 / f.num_clauses().max(1) as f64,
+                                cone.clauses as f64 / f.num_clauses().max(1) as f64,
                             );
+                            work.word_ops += 2;
+                            work.bytes_copied += 8 * spec.seeds.len() as u64;
                         } else {
-                            let lits = parse_assumptions(&expanded, f)?;
-                            if lits.is_empty() {
-                                return Err("measure-cut requires variables".into());
-                            }
+                            let lits = parse_lits_in_range(&expanded, f.num_vars)?;
                             let vars = lits.iter().map(|&l| lit_var(l)).collect::<Vec<_>>();
-                            let (_, after) = analyze_structural_cut(f, &vars);
+                            work.word_ops += 1 + 2 * vars.len() as u64;
+                            work.bytes_copied += 12 * vars.len() as u64;
+                            hit = scratch.cut.as_ref().is_some_and(|(v, _, _)| *v == vars);
+                            if !hit {
+                                parse_assumptions(&expanded, f)?;
+                                work.literal_reads += f.input_lits() as u64;
+                                let (_, after) = analyze_structural_cut(f, &vars);
+                                let largest =
+                                    after.components.iter().map(|c| c.vars).max().unwrap_or(0);
+                                work.word_ops += after.num_components as u64;
+                                work.scc_vertices = 2 * (f.num_vars + f.num_clauses()) as u64;
+                                work.scc_edges = 4 * f.input_lits() as u64;
+                                work.bytes_copied +=
+                                    2 * (f.num_vars + 1) as u64 + 8 * work.scc_vertices;
+                                scratch.cut = Some((vars, after.num_components, largest));
+                            }
+                            let (_, components, largest) = scratch.cut.as_ref().unwrap();
                             self.metrics
-                                .insert("cut_components".into(), after.num_components as f64);
-                            self.metrics.insert(
-                                "cut_largest_component".into(),
-                                after.components.iter().map(|c| c.vars).max().unwrap_or(0) as f64,
-                            );
-                            work.scc_vertices = 2 * (f.num_vars + f.num_clauses()) as u64;
-                            work.scc_edges = 4 * f.input_lits() as u64;
+                                .insert("cut_components".into(), *components as f64);
+                            self.metrics
+                                .insert("cut_largest_component".into(), *largest as f64);
                         }
-                        self.selector_ticks += work.cache_ticks();
                         self.selectors += start.elapsed();
-                        self.selector_cache
-                            .profile
-                            .charge(&op, &self.owner, work.cache_ticks());
+                        self.selector_cache.profile.bill(
+                            &op,
+                            &self.owner,
+                            work,
+                            &mut self.selector_ticks,
+                            hit,
+                        );
+                        self.check_budget(ctx, &spent);
                         self.steps.push(line);
                         continue;
                     }
@@ -849,6 +995,31 @@ impl Program {
                         || (matches!(op.as_str(), "add-clause" | "del-clause")
                             && expanded.split_whitespace().next() != Some("--rup"));
                     let mut probe = None;
+                    let mut cached = None;
+                    let mut local = None;
+                    if op == "fl-local" {
+                        let spec = parse_fl_local_spec(&expanded, self.formula.num_vars)?;
+                        if spec.mode == FlLocalMode::Cone {
+                            if let Some(cone) = &self.selector_cache.scratch.cone {
+                                let mut w = Work::default();
+                                let hit = cone.matches(&spec, &mut w);
+                                if hit {
+                                    cached = Some(cone.clone());
+                                }
+                                self.selector_cache.profile.bill(
+                                    "cone-lookup",
+                                    &self.owner,
+                                    w,
+                                    &mut self.selector_ticks,
+                                    hit,
+                                );
+                                if self.check_budget(ctx, &spent) {
+                                    break;
+                                }
+                            }
+                        }
+                        local = Some(spec);
+                    }
                     let outcome = apply_seq_step(
                         &self.formula,
                         ctx.frame,
@@ -858,6 +1029,8 @@ impl Program {
                         &mut self.undo,
                         &mut self.model,
                         &mut probe,
+                        local.as_ref(),
+                        cached.as_deref(),
                     )?;
                     let (delta, remaining, label) = match &outcome {
                         SeqStepOutcome::Next(f, w, label) => (*w, f.input_lits(), label),
@@ -879,7 +1052,22 @@ impl Program {
                     };
                     let profile = &mut self.selector_cache.profile;
                     profile.charge(name, &self.owner, cost);
+                    let unchanged = probe.as_ref().is_some_and(|s| s.unchanged);
                     if let Some(st) = probe {
+                        let sample = adaptive::Sample {
+                            conflicts: st.failed as u64,
+                            forced: st.units as u64,
+                            ticks: cost,
+                            removed: self.formula.input_lits().saturating_sub(remaining) as u64,
+                        };
+                        let w = self.probes.push(sample);
+                        profile.bill(
+                            "probe-history",
+                            &self.owner,
+                            w,
+                            &mut self.selector_ticks,
+                            false,
+                        );
                         for (key, v) in [
                             ("probe_ticks", cost),
                             ("probe_selected", st.cands_selected as u64),
@@ -907,7 +1095,10 @@ impl Program {
                                     self.formula.input_lits().saturating_sub(f.input_lits());
                             }
                             self.formula = f;
-                            self.selector_cache.values.clear();
+                            if !unchanged {
+                                self.selector_cache.values.clear();
+                                self.selector_cache.scratch = Default::default();
+                            }
                             self.work += w;
                             self.steps.push(label);
                         }
@@ -941,16 +1132,15 @@ enum CmpOp {
 }
 
 #[derive(Clone, Debug)]
+enum Number {
+    Value(f64),
+    Metric(String),
+    Binary(char, Box<Number>, Box<Number>),
+}
+#[derive(Clone, Debug)]
 enum CondExpr {
-    Metric {
-        metric: String,
-        op: CmpOp,
-        threshold: f64,
-    },
-    Has {
-        sel: String,
-        rank: usize,
-    },
+    Compare { lhs: Number, op: CmpOp, rhs: Number },
+    Has { sel: String, rank: usize },
     Not(Box<CondExpr>),
     And(Box<CondExpr>, Box<CondExpr>),
     Or(Box<CondExpr>, Box<CondExpr>),
@@ -1045,9 +1235,122 @@ impl CondParser {
         self.parse_primary(depth)
     }
 
+    // A parenthesized numeric operand must be followed by arithmetic or a comparator.
+    fn numeric_group(&self) -> bool {
+        let mut n = 0;
+        for (i, tok) in self.tokens[self.pos..].iter().enumerate() {
+            match tok.as_str() {
+                "(" => n += 1,
+                ")" => {
+                    n -= 1;
+                    if n == 0 {
+                        return self.tokens.get(self.pos + i + 1).is_some_and(|x| {
+                            matches!(
+                                x.as_str(),
+                                "+" | "-" | "*" | "/" | "%" | "<" | "<=" | "==" | "!=" | ">" | ">="
+                            )
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    fn number(&mut self, min: u8, depth: usize) -> Result<Number, String> {
+        if depth > 40 {
+            return Err("Arithmetic nesting exceeds limit".into());
+        }
+        let metric = self.next().ok_or("Expected numeric operand")?.to_owned();
+        let mut lhs = match metric.as_str() {
+            "(" => {
+                let value = self.number(0, depth + 1)?;
+                if self.next() != Some(")") {
+                    return Err("Expected ')' in arithmetic".into());
+                }
+                value
+            }
+            "-" => Number::Binary(
+                '-',
+                Box::new(Number::Value(0.)),
+                Box::new(self.number(3, depth + 1)?),
+            ),
+            _ => {
+                if let Ok(v) = metric.parse::<f64>() {
+                    if !v.is_finite() {
+                        return Err("Invalid threshold".into());
+                    }
+                    Number::Value(v)
+                } else {
+                    if !matches!(
+                        metric.as_str(),
+                        "recent_probe_calls"
+                            | "recent_probe_ticks"
+                            | "recent_probe_forced"
+                            | "recent_probe_conflicts"
+                            | "recent_probe_lits_removed"
+                            | "probe_candidates"
+                            | "probe_polarities"
+                            | "probe_forced"
+                            | "probe_conflicts"
+                            | "probe_bins"
+                            | "probe_ticks"
+                            | "probe_lits_removed"
+                            | "probe_equivs"
+                            | "probe_selected"
+                            | "probe_transient_bins"
+                            | "probe_published_bins"
+                            | "cone_vars"
+                            | "cone_clauses"
+                            | "cone_fraction"
+                            | "cut_components"
+                            | "cut_largest_component"
+                            | "selector_fraction"
+                            | "selector_ticks"
+                            | "solver_ticks"
+                            | "total_ticks"
+                            | "policy_nodes"
+                            | "recent_conflict_rate"
+                            | "recent_samples"
+                            | "depth"
+                            | "n"
+                            | "m"
+                            | "m2"
+                            | "m3"
+                            | "m4"
+                            | "lits"
+                            | "max_len"
+                            | "avg_len"
+                            | "a_tot"
+                            | "a2"
+                            | "fss_deficit"
+                            | "m2_eff"
+                            | "fl_gate"
+                    ) {
+                        return Err(format!("Unknown Pilot metric '{metric}'"));
+                    }
+                    Number::Metric(metric)
+                }
+            }
+        };
+        loop {
+            let power = match self.peek() {
+                Some("+" | "-") => 1,
+                Some("*" | "/" | "%") => 2,
+                _ => break,
+            };
+            if power < min {
+                break;
+            }
+            let op = self.next().unwrap().chars().next().unwrap();
+            let rhs = self.number(power + 1, depth + 1)?;
+            lhs = Number::Binary(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
     fn parse_primary(&mut self, depth: usize) -> Result<CondExpr, String> {
         match self.peek() {
-            Some("(") => {
+            Some("(") if !self.numeric_group() => {
                 self.next();
                 let expr = self.parse_or(depth + 1)?;
                 if self.next() != Some(")") {
@@ -1070,55 +1373,10 @@ impl CondParser {
                 })
             }
             Some(_) => {
-                let metric = self
-                    .next()
-                    .ok_or_else(|| "Expected metric in condition".to_string())?
-                    .to_string();
-                if !matches!(
-                    metric.as_str(),
-                    "probe_candidates"
-                        | "probe_polarities"
-                        | "probe_forced"
-                        | "probe_conflicts"
-                        | "probe_bins"
-                        | "probe_ticks"
-                        | "probe_lits_removed"
-                        | "probe_equivs"
-                        | "probe_selected"
-                        | "probe_transient_bins"
-                        | "probe_published_bins"
-                        | "cone_vars"
-                        | "cone_clauses"
-                        | "cone_fraction"
-                        | "cut_components"
-                        | "cut_largest_component"
-                        | "selector_fraction"
-                        | "selector_ticks"
-                        | "solver_ticks"
-                        | "total_ticks"
-                        | "policy_nodes"
-                        | "recent_conflict_rate"
-                        | "recent_samples"
-                        | "depth"
-                        | "n"
-                        | "m"
-                        | "m2"
-                        | "m3"
-                        | "m4"
-                        | "lits"
-                        | "max_len"
-                        | "avg_len"
-                        | "a_tot"
-                        | "a2"
-                        | "fss_deficit"
-                        | "m2_eff"
-                        | "fl_gate"
-                ) {
-                    return Err(format!("Unknown Pilot metric '{metric}'"));
-                }
+                let lhs = self.number(0, depth)?;
                 let op_str = self
                     .next()
-                    .ok_or_else(|| format!("Expected comparison operator after '{metric}'"))?
+                    .ok_or_else(|| "Expected comparison operator".to_string())?
                     .to_string();
                 let op = match op_str.as_str() {
                     "<" => CmpOp::Lt,
@@ -1129,23 +1387,18 @@ impl CondParser {
                     "!=" => CmpOp::Ne,
                     _ => return Err(format!("Unknown comparison '{op_str}'")),
                 };
-                let rhs = self
-                    .next()
-                    .ok_or_else(|| format!("Expected threshold after '{metric} {op_str}'"))?;
-                let threshold = match (metric.as_str(), rhs) {
-                    ("fl_gate", "OPEN") => 1.0,
-                    ("fl_gate", "CLOSED") => 0.0,
-                    _ => rhs
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite())
-                        .ok_or_else(|| "Invalid threshold".to_string())?,
+                let rhs = if matches!(&lhs, Number::Metric(m) if m=="fl_gate")
+                    && matches!(self.peek(), Some("OPEN" | "CLOSED"))
+                {
+                    Number::Value(if self.next() == Some("OPEN") {
+                        1.0
+                    } else {
+                        0.0
+                    })
+                } else {
+                    self.number(0, depth)?
                 };
-                Ok(CondExpr::Metric {
-                    metric,
-                    op,
-                    threshold,
-                })
+                Ok(CondExpr::Compare { lhs, op, rhs })
             }
             None => Err("Unexpected end of condition".into()),
         }
@@ -1154,6 +1407,9 @@ impl CondParser {
 
 fn parse_cond_expr(words: &[&str]) -> Result<CondExpr, String> {
     let tokens = tokenize_cond(words);
+    if tokens.len() > 512 {
+        return Err("Condition exceeds 512 tokens".into());
+    }
     if tokens.is_empty() {
         return Err("Expected condition before 'then'".into());
     }

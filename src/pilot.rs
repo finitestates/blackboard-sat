@@ -101,8 +101,10 @@ impl PilotCutoff {
     }
 }
 
-#[derive(Clone,Copy,Default)]
+#[derive(Clone, Default)]
 struct History {
+    carry: u64,
+    probes: adaptive::Window,
     work: Work,
     selectors: u64,
     nodes: u64,
@@ -1916,6 +1918,7 @@ enum SelectorValue {
     Lits(Vec<i64>),
 }
 
+mod adaptive;
 mod flight;
 type SelectorCache = flight::Cache;
 
@@ -2509,7 +2512,18 @@ fn probe_selector(
     let key = format!("{sel}#{rank}");
     if let Some(c) = cache.as_deref_mut() {
         if let Some(hit) = c.values.get(&(sel.to_string(), rank)) {
-            c.profile.charge(&key, &c.owner, 0);
+            if let Some(SelectorValue::Lits(xs)) = hit.as_ref()
+                .filter(|_| matches!(sel, "@smallest-eo" | "@tightest-eo"))
+            {
+                let w = Work {
+                    word_ops: 1,
+                    bytes_copied: 8 * xs.len() as u64,
+                    ..Default::default()
+                };
+                c.profile.bill(&key, &c.owner, w, ticks, false);
+            } else {
+                c.profile.charge(&key, &c.owner, 0);
+            }
             let row = c.profile.rows.get_mut(&key).unwrap();
             row.hits += 1;
             row.misses += u64::from(hit.is_none());
@@ -2517,6 +2531,23 @@ fn probe_selector(
         }
     }
     let idx = rank - 1;
+    if matches!(sel, "@top-amo-var" | "@top-eo-var" | "@smallest-eo" | "@tightest-eo") {
+        let mut w = Work::default();
+        if let Some(c) = cache {
+            let hit = sel != "@top-amo-var" && c.scratch.groups.is_some();
+            let value = flight::group(cur, sel, idx, &mut w, &mut c.scratch);
+            if let Some(SelectorValue::Lits(xs)) = &value {
+                w.bytes_copied += 8 * xs.len() as u64;
+            }
+            c.profile.bill(&key, &c.owner, w, ticks, hit);
+            c.profile.rows.get_mut(&key).unwrap().misses += u64::from(value.is_none());
+            c.values.insert((sel.to_owned(), rank), value.clone());
+            return Ok(value);
+        }
+        let value = flight::group(cur, sel, idx, &mut w, &mut Default::default());
+        *ticks += w.cache_ticks();
+        return Ok(value);
+    }
     let val = if let Some(rule_name) = sel.strip_prefix("@split:") {
         let rule = SplitRule::parse(rule_name).map_err(|e| format!("Unknown selector '{sel}': {e}"))?;
         let base_ticks = transform_work(cur, None).cache_ticks();
@@ -2564,7 +2595,7 @@ fn probe_selector(
                 let vars = discover_bve_vars(cur, true);
                 vars.get(idx).copied().map(SelectorValue::Var)
             }
-            "@top-amo-var" | "@top-eo-var" | "@smallest-eo" | "@tightest-eo" => flight::group(cur, sel, idx, ticks),
+
             "@top-cut-var" => {
                 let vars = discover_cut_vars(cur, ticks);
                 vars.get(idx).copied().map(SelectorValue::Var)
@@ -2754,6 +2785,7 @@ struct FlLocalSpec {
 
 #[derive(Clone, Debug, Default)]
 struct FlLocalStats {
+    unchanged: bool,
     mode: &'static str,
     hops: usize,
     seeds: usize,
@@ -2862,6 +2894,8 @@ fn finish_fl_local(
     undo: &mut crate::reduce::UndoStack, model: &mut Option<Vec<u8>>,
 ) -> Result<(SeqStepOutcome, FlLocalStats), String> {
     if bb.epoch() == 0 {
+        stats.unchanged = true;
+        work.bytes_copied += cur.payload_bytes();
         return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
     }
     let mut published = Vec::new();
@@ -2900,6 +2934,7 @@ fn run_fl_local(
     frame: &PilotFrame,
     cfg: &PilotConfig,
     spec: &FlLocalSpec,
+    cached: Option<&adaptive::Cone>,
     undo: &mut crate::reduce::UndoStack,
     model: &mut Option<Vec<u8>>,
 ) -> Result<(SeqStepOutcome, FlLocalStats), String> {
@@ -2920,6 +2955,8 @@ fn run_fl_local(
     }
     if n == 0 || m < 2 {
         let lbl = format!("fl-local:{}(h={},c=0)", spec.mode.as_str(), spec.hops);
+        stats.unchanged = true;
+        work.bytes_copied += cur.payload_bytes();
         return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
     }
 
@@ -2931,9 +2968,10 @@ fn run_fl_local(
         }
     }
 
-    let (var_dist, mut clause_in_cone, bin_deg) = flight::neighborhood(cur, spec, &mut work);
+    work.bytes_copied += (n + 1) as u64;
     match spec.mode {
         FlLocalMode::Cands => {
+            let (var_dist, _, bin_deg) = flight::neighborhood(cur, spec, &mut work);
             let max_d = spec.hops as u8;
             let mut cands: Vec<usize> = Vec::new();
             let mut cone_vars = 0usize;
@@ -2959,6 +2997,8 @@ fn run_fl_local(
             stats.cands_selected = cands.len();
             let lbl = format!("fl-local:cands(h={},c={})", spec.hops, cands.len());
             if cands.is_empty() {
+                stats.unchanged = true;
+                work.bytes_copied += cur.payload_bytes();
                 return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
             }
 
@@ -2985,7 +3025,17 @@ fn run_fl_local(
             finish_fl_local(cur, frame, cfg, bb, work, lbl, stats, undo, model)
         }
         FlLocalMode::Cone => {
-            let (orig_in_cone, cone_clauses) = flight::cone_counts(cur, spec, &mut work, &var_dist, &mut clause_in_cone);
+            let built;
+            let cone = if let Some(c) = cached {
+                c
+            } else {
+                built = adaptive::Cone::build(cur, spec, &mut work);
+                &built
+            };
+            let (orig_in_cone, cone_clauses) = (&cone.vars, cone.clauses);
+            let (var_dist, clause_in_cone) = (&cone.dist, &cone.selected);
+            work.bytes_copied += 8 * (n + 1) as u64 + 12 * (cone.size + 1) as u64;
+            work.word_ops += (n + m + cone.size) as u64;
             let mut orig_to_local = vec![0usize; n + 1];
             let mut local_to_orig = vec![0usize];
             for v in 1..=n {
@@ -3064,6 +3114,8 @@ fn run_fl_local(
                 local_cands.len()
             );
             if k == 0 || f_cone.num_clauses() < 2 || local_cands.is_empty() {
+                stats.unchanged = true;
+                work.bytes_copied += cur.payload_bytes();
                 return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
             }
 
@@ -3092,6 +3144,8 @@ fn run_fl_local(
                 ));
             }
             if bb_cone.epoch() == 0 {
+                stats.unchanged = true;
+                work.bytes_copied += cur.payload_bytes();
                 return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
             }
 
@@ -3154,6 +3208,8 @@ fn apply_seq_step(
     undo: &mut crate::reduce::UndoStack,
     model: &mut Option<Vec<u8>>,
     probe: &mut Option<FlLocalStats>,
+    local: Option<&FlLocalSpec>,
+    cached: Option<&adaptive::Cone>,
 ) -> Result<SeqStepOutcome, String> {
     match op {
         "def-or" | "def-and" | "def-or1" => {
@@ -3368,8 +3424,8 @@ fn apply_seq_step(
             }
         }
         "fl-local" => {
-            let spec = parse_fl_local_spec(rest, cur.num_vars)?;
-            let (outcome, stats) = run_fl_local(cur, frame, cfg, &spec, undo, model)?;
+            let spec = local.ok_or("Missing probe specification")?;
+            let (outcome, stats) = run_fl_local(cur, frame, cfg, spec, cached, undo, model)?;
             *probe = Some(stats);
             Ok(outcome)
         }
@@ -3733,6 +3789,8 @@ fn write_help<W: Write>(out: &mut W) {
          eval-bva <l1> <l2> [l3 ...]  Counterfactual: one-sided BVA biclique + autopilot\n  \
          model / verify-model / save-model FILE   Inspect the last verified policy witness\n  \
          portfolio CALL:TICKS ...    Restart policies under combined budgets\n  \
+         portfolio NAME P=1..5 budget=1000,5000   Restart a grid for each budget\n  \
+         choicesplit @smallest-eo [order=natural|reverse|degree|least-constraining] recurse NAME (in eval-seq)\n  \
          sweep-param NAME P=1..10:1   Evaluate numeric macro arguments\n  \
          cutoff-selector / cutoff-total TICKS|off, set-max-depth N\n  \
          checkpoints / checkpoint-info NAME / drop-checkpoint NAME\n  \
@@ -3761,7 +3819,7 @@ fn write_help<W: Write>(out: &mut W) {
          sweep-ops [K]                Broad operator discovery sweep: vars + eq/clause/xor3/def-or/def-xor\n  \
          explain [auto|<rank>|<op>]   Pass-cost & decisive-pass breakdown (compare sweep rank #<N> vs autopilot)\n  \
          apply <rank> [branch_idx]    Commit ranked move #<N> from last sweep/sweep-ops directly\n  \
-         autopilot                    Finish current formula with configured v37-g solver and report CacheTicks\n  \
+         autopilot                    Finish current formula with configured v37-h solver and report CacheTicks\n  \
          undo [N|all]                 Pop N frames (default 1, or all back to step 0)\n  \
          mark <name> | goto <name>    Save or restore a named formula snapshot (list with marks)\n  \
          save <path.cnf>              Write current formula to DIMACS file\n  \
@@ -4950,7 +5008,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 };
                 let mut undo = crate::reduce::UndoStack::default();
                 let mut model = None;
-                let (outcome, fls) = match run_fl_local(f, cur_frame, &cfg, &spec, &mut undo, &mut model) {
+                let (outcome, fls) = match run_fl_local(f, cur_frame, &cfg, &spec, None, &mut undo, &mut model) {
                     Ok(r) => r,
                     Err(e) => {
                         emit_error(&mut out, cfg.json_mode, "fl-local", &e);
@@ -7833,8 +7891,8 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     let outcome = terminal.unwrap_or("OPEN");
                     let metrics=result.metrics.iter().map(|(k,v)|format!(r#""{k}":{v}"#)).collect::<Vec<_>>().join(",");
                     if cfg.json_mode {
-                        let _ = writeln!(out, r#"{{"event":"expand_seq","expanded":{expanded},"steps":{},"outcome":"{outcome}","selector_ns":{selector_ns},"selector_ticks":{selector_ticks},"exploratory":{exploratory},"move_ticks":{},"metrics":{{{metrics}}}}}"#,
-                            json_str_slice(&step_labels), acc_work.cache_ticks());
+                        let _ = writeln!(out, r#"{{"event":"expand_seq","expanded":{expanded},"steps":{},"outcome":"{outcome}","selector_ns":{selector_ns},"selector_ticks":{selector_ticks},"exploratory":{exploratory},"move_ticks":{},"metrics":{{{metrics}}},"policy_profile":{}}}"#,
+                            json_str_slice(&step_labels), acc_work.cache_ticks(), result.selector_cache.profile.json());
                     } else {
                         let _ = writeln!(out, "expand-seq [{}] -> {outcome} {{{metrics}}}", result.expanded.join(" ; "));
                     }

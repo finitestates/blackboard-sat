@@ -80,6 +80,8 @@ pub(super) struct Search {
     depths: BTreeMap<usize, Depth>,
     stack: Vec<Edge>,
     branch: Option<Branch>,
+    probes: adaptive::Window,
+    carry: u64,
     recent: u32,
     samples: u32,
     pub paused: Option<Box<Search>>,
@@ -94,9 +96,11 @@ impl Search {
         let mut work = self.score.opening;
         work += self.score.downstream;
         History {
+            carry: self.carry,
             work,
             selectors: self.selector_ticks,
             nodes: self.policy_nodes,
+            probes: self.probes.clone(),
             bits: self.recent,
             samples: self.samples,
         }
@@ -140,6 +144,8 @@ impl Search {
         self.score.nodes += 1;
         r.nodes += 1;
         r.removed += p.removed;
+        self.carry = p.selector_cache.profile.carry;
+        self.probes = p.probes.clone();
         r.profile.merge(&p.selector_cache.profile);
         if !p.selector_cache.profile.last.is_empty() {
             self.last.clone_from(&p.selector_cache.profile.last);
@@ -480,7 +486,7 @@ impl Search {
                         siblings: Siblings::Empty,
                         explored_siblings: vec![],
                     };
-                    let prior = trail.prior;
+                    let prior = trail.prior.clone();
                     let mut p = Program::run_with_prior(&cf, cfg, macros, name, limit, prior)
                         .map_err(|e| format!("Policy {name} at depth {d}: {e}"))?;
                     if p.exploratory {
