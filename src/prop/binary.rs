@@ -164,6 +164,18 @@ impl BinaryGraph {
         cnf_offs: &[u32],
         bb: &GlobalBlackboard,
     ) -> PropResult {
+        self.scc_mode(trail, cnf_lit_slab, cnf_offs, bb, true, true)
+    }
+
+    pub(crate) fn scc_mode(
+        &mut self,
+        trail: &mut Trail,
+        cnf_lit_slab: &[Lit],
+        cnf_offs: &[u32],
+        bb: &GlobalBlackboard,
+        publish: bool,
+        solve: bool,
+    ) -> PropResult {
         self.scc_vertices = 0;
         self.scc_edges = 0;
         // Clear dynamic edges from previous run in O(touched).
@@ -339,7 +351,7 @@ impl BinaryGraph {
             if cp == cn {
                 return PropResult::Conflict;
             }
-            if at_root {
+            if at_root && publish {
                 let rep = self.comp_rep[cp as usize];
                 if lit_var(rep) < v {
                     let _ = bb.publish_equiv(lp, rep);
@@ -349,7 +361,7 @@ impl BinaryGraph {
 
         // If all active clauses are binary, Tarjan reverse-topological order gives a guaranteed 2-SAT model!
         // Note: Tarjan emits SCCs in reverse topological order, so `comp[lp] < comp[ln]` means `lp` is true.
-        if all_active_are_binary {
+        if all_active_are_binary && solve {
             let mut model = trail.extract_model();
             for v in 1..=self.num_vars {
                 if trail.vals[v] != 0 {

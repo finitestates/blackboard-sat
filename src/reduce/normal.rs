@@ -66,6 +66,41 @@ fn lift_cost(stats: &mut ReduceStats, n: usize, undo: &UndoStack) {
     stats.work.bytes_copied += n as u64 + 1;
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum SccMode {
+    Full,
+    Equiv,
+    Solve,
+}
+#[derive(Default)]
+pub(crate) struct ResidualCounts {
+    seen: Vec<bool>,
+    pub n: u64,
+    pub m2: u64,
+    pub m3: u64,
+    pub long: u64,
+}
+impl ResidualCounts {
+    pub(super) fn observe(&mut self, c: &[Lit], w: &mut Work) {
+        match c.len() {
+            2 => self.m2 += 1,
+            3 => self.m3 += 1,
+            _ => self.long += 1,
+        }
+        w.word_ops += 2;
+        for &l in c {
+            w.literal_reads += 1;
+            w.word_ops += 1;
+            let i = lit_var(l);
+            if !self.seen[i] {
+                self.seen[i] = true;
+                self.n += 1;
+                w.word_ops += 1;
+                w.bytes_copied += 1;
+            }
+        }
+    }
+}
 impl ReduceCtx<'_> {
     pub(crate) fn residual(&self) -> &Formula {
         &self.cur
@@ -80,7 +115,11 @@ impl ReduceCtx<'_> {
     pub(crate) fn epoch(&self) -> usize {
         self.bb.epoch()
     }
-    pub(crate) fn compact_once(&mut self, resolve: bool) -> Tier0Step {
+    pub(crate) fn compact_once(
+        &mut self,
+        resolve: bool,
+        mut counts: Option<&mut ResidualCounts>,
+    ) -> Tier0Step {
         let original_num_vars = self.orig_vars;
         let Self {
             cur,
@@ -92,7 +131,11 @@ impl ReduceCtx<'_> {
         } = self;
         stats.t0_runs += 1;
         stats.work.word_ops += 2; // read and test the epoch
-        match unit_and_equiv_reduce(cur, bb, scratch, stats, resolve) {
+        if let Some(c) = counts.as_deref_mut() {
+            c.seen.resize(original_num_vars + 1, false);
+            stats.work.bytes_copied += original_num_vars as u64 + 1 + 32;
+        }
+        match unit_and_equiv_reduce(cur, bb, scratch, stats, resolve, counts) {
             Ok(f) => *cur = f,
             Err(()) => {
                 bb.mark_unsat();
@@ -114,7 +157,7 @@ impl ReduceCtx<'_> {
         Tier0Step::Continue
     }
 
-    pub(crate) fn scc_once(&mut self) -> Tier0Step {
+    pub(crate) fn scc_once(&mut self, mode: SccMode, all_binary: Option<bool>) -> Tier0Step {
         let original_num_vars = self.orig_vars;
         let Self {
             cur,
@@ -125,6 +168,17 @@ impl ReduceCtx<'_> {
             ..
         } = self;
         stats.work.word_ops += 2;
+        if mode == SccMode::Solve {
+            stats.work.word_ops += 1;
+            if !all_binary.unwrap_or_else(|| {
+                (0..cur.num_clauses()).all(|i| {
+                    stats.work.clause_visits += 1;
+                    cur.clause(i).len() == 2
+                })
+            }) {
+                return Tier0Step::Continue;
+            }
+        }
         if !(0..cur.num_clauses()).any(|i| {
             stats.work.clause_visits += 1;
             cur.clause(i).len() == 2
@@ -156,7 +210,14 @@ impl ReduceCtx<'_> {
         // (1); resetting index, component and on_stack touches 9 more bytes.
         stats.work.bytes_copied += 2 * (n + 1) * 41 + 2 * n * 9;
         stats.work.word_ops += edges + 2 * n;
-        let result = bin.run_scc_exit(&mut scratch.trail, &cur.lit_slab, &cur.clause_offs, bb);
+        let result = bin.scc_mode(
+            &mut scratch.trail,
+            &cur.lit_slab,
+            &cur.clause_offs,
+            bb,
+            mode != SccMode::Solve,
+            mode != SccMode::Equiv,
+        );
         stats.work.scc_vertices += bin.scc_vertices;
         stats.work.scc_edges += bin.scc_edges;
         stats.work.trail_pushes += scratch.trail.lits.len() as u64;
@@ -189,12 +250,12 @@ impl ReduceCtx<'_> {
     pub(super) fn run_tier0_to_fixpoint(&mut self) -> Tier0Step {
         loop {
             let epoch = self.epoch();
-            match self.compact_once(true) {
+            match self.compact_once(true, None) {
                 Tier0Step::Continue if epoch == self.epoch() => {}
                 Tier0Step::Continue => continue,
                 done => return done,
             }
-            match self.scc_once() {
+            match self.scc_once(SccMode::Full, None) {
                 Tier0Step::Continue if epoch != self.epoch() => continue,
                 done => return done,
             }

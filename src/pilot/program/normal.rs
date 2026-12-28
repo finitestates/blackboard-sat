@@ -2,11 +2,12 @@
 //! Compile the entire recipe before executing it, including unreachable arms.
 use super::*;
 use crate::reduce::{normalize_with, ReduceCtx, Tier0Step};
+use crate::reduce::{ResidualCounts, SccMode};
 
 enum Op {
-    Guard(String, String, String, Box<Op>, Option<Box<Op>>),
+    Guard(CondExpr, Box<Op>, Option<Box<Op>>),
     Compact(bool),
-    Scc,
+    Scc(SccMode),
     Fixpoint(Box<Op>),
     Macro(String, Vec<Op>),
 }
@@ -22,26 +23,16 @@ impl Op {
         match text {
             "compact" => Ok(Self::Compact(true)),
             "compact plain" => Ok(Self::Compact(false)),
-            "scc" => Ok(Self::Scc),
+            "scc" => Ok(Self::Scc(SccMode::Full)),
+            "scc solve" => Ok(Self::Scc(SccMode::Solve)),
+            "scc equiv" => Ok(Self::Scc(SccMode::Equiv)),
             _ => {
                 if let Some(cond) = text.strip_prefix("if ") {
                     let (test, arms) = cond
                         .split_once(" then ")
                         .ok_or("Expected if METRIC OP VALUE then STEP")?;
-                    let parts: Vec<_> = test.split_whitespace().collect();
-                    if parts.len() != 3
-                        || !matches!(parts[1], "<" | ">" | "<=" | ">=" | "==" | "!=")
-                    {
-                        return Err("Expected a single comparison".into());
-                    }
-                    for x in [parts[0], parts[2]] {
-                        if !(known(x)
-                            || matches!(x, "m" | "m2" | "n" | "big_dual" | "big_acyclic")
-                            || x.parse::<u64>().is_ok())
-                        {
-                            return Err(format!("Unknown normalization operand {x}"));
-                        }
-                    }
+                    let expr = parse_cond_expr(&test.split_whitespace().collect::<Vec<_>>())?;
+                    validate(&expr)?;
                     let (yes, no) = arms
                         .split_once(" else ")
                         .map_or((arms, None), |(a, b)| (a, Some(b)));
@@ -49,13 +40,7 @@ impl Op {
                     let no = no
                         .map(|x| Self::parse(x, macros, depth + 1, left).map(Box::new))
                         .transpose()?;
-                    return Ok(Self::Guard(
-                        parts[0].into(),
-                        parts[1].into(),
-                        parts[2].into(),
-                        yes,
-                        no,
-                    ));
+                    return Ok(Self::Guard(expr, yes, no));
                 }
                 if let Some(body) = text.strip_prefix("fixpoint ") {
                     return Ok(Self::Fixpoint(Box::new(Self::parse(
@@ -87,6 +72,7 @@ struct Runner<'a> {
     metrics: &'a mut BTreeMap<String, f64>,
     history: &'a mut adaptive::Window,
     track: bool,
+    cached: bool,
     selectors: &'a mut u64,
     prior: u64,
     limits: FlightLimits,
@@ -136,29 +122,14 @@ impl Runner<'_> {
         }
         *self.fuel -= 1;
         match op {
-            Op::Guard(a, op, b, yes, no) => {
+            Op::Guard(expr, yes, no) => {
                 if !self.clean {
                     return Err("Normalization conditions require stable compaction".into());
                 }
-                let mut w = Work {
-                    word_ops: 3,
-                    ..Default::default()
-                };
-                let mut value =
-                    |x: &str| operand(x, ctx.residual(), self.metrics, self.history, &mut w);
-                let (l, r) = (value(a), value(b));
-                self.bill("normalize:guard", owner, w);
+                let ok = self.condition(ctx, expr, owner)?;
                 if self.stopped {
                     return Ok(None);
                 }
-                let ok = match op.as_str() {
-                    "==" => l == r,
-                    "!=" => l != r,
-                    ">" => l > r,
-                    "<" => l < r,
-                    ">=" => l >= r,
-                    _ => l <= r,
-                };
                 if ok {
                     return self.run(ctx, yes, owner);
                 }
@@ -182,7 +153,8 @@ impl Runner<'_> {
                     done => return Ok(done),
                 }
             },
-            Op::Compact(_) | Op::Scc => {
+            Op::Compact(_) | Op::Scc(_) => {
+                let mut counts = ResidualCounts::default();
                 let before = ctx.epoch();
                 let (u, e) = ctx.publications();
                 let old = ctx.residual().input_lits();
@@ -191,7 +163,7 @@ impl Runner<'_> {
                 let (label, result) = match op {
                     Op::Compact(resolve) => (
                         if *resolve { "compact" } else { "compact:plain" },
-                        ctx.compact_once(*resolve),
+                        ctx.compact_once(*resolve, self.cached.then_some(&mut counts)),
                     ),
                     _ => {
                         if !self.clean {
@@ -200,7 +172,14 @@ impl Runner<'_> {
                                     .into(),
                             );
                         }
-                        ("scc", ctx.scc_once())
+                        let Op::Scc(mode) = op else { unreachable!() };
+                        (
+                            "scc",
+                            ctx.scc_once(
+                                *mode,
+                                self.metrics.get("residual_all_binary").map(|v| *v == 1.),
+                            ),
+                        )
                     }
                 };
                 self.charge(label, owner, ctx.normal_work());
@@ -218,9 +197,19 @@ impl Runner<'_> {
                     add("scc_edges", delta.scc_edges);
                     add("scc_equivs", equivs as u64);
                     add("scc_units", units as u64);
+                    let (key, code) = match result {
+                        Tier0Step::Sat(_) => ("models", 2),
+                        Tier0Step::Unsat => ("conflicts", 1),
+                        _ if delta.scc_vertices == 0 => ("skipped", 3),
+                        _ if equivs + units == 0 => ("idle", 4),
+                        _ => ("productive", 5),
+                    };
+                    add(&format!("scc_{key}"), 1);
+                    *self.profile.probes.entry(format!("scc_{key}")).or_default() += 1;
+                    *self.profile.probes.entry("scc_equivs".into()).or_default() += equivs as u64;
                     if self.track {
                         let w = self.history.push(adaptive::Sample {
-                            conflicts: matches!(result, Tier0Step::Unsat) as u64,
+                            conflicts: code,
                             forced: units as u64,
                             removed: equivs as u64,
                             ticks: cost,
@@ -236,6 +225,17 @@ impl Runner<'_> {
                         "compact_removed",
                         old.saturating_sub(ctx.residual().input_lits()) as u64,
                     );
+                }
+                if self.cached && label != "scc" {
+                    for (k, v) in [
+                        ("residual_n", counts.n),
+                        ("residual_m2", counts.m2),
+                        ("residual_m3", counts.m3),
+                        ("residual_long", counts.long),
+                        ("residual_all_binary", (counts.m3 + counts.long == 0) as u64),
+                    ] {
+                        self.metrics.insert(k.into(), v as f64);
+                    }
                 }
                 // A publication invalidates earlier clauses even if none of
                 // their bytes changed. Never expose a dirty board to search.
@@ -259,10 +259,14 @@ impl Program {
         let (track, spec) = spec
             .strip_prefix("track ")
             .map_or((false, spec), |s| (true, s));
+        let (cached, spec) = spec
+            .strip_prefix("cached ")
+            .map_or((false, spec), |s| (true, s));
         self.metrics.retain(|k, _| !known(k));
         let op = Op::parse(spec, ctx.macros, depth + 1, &mut 4096)?;
         let mut runner = Runner {
             track,
+            cached,
             history: &mut self.scc_history,
             metrics: &mut self.metrics,
             selectors: &mut self.selector_ticks,
@@ -439,7 +443,21 @@ mod tests {
 pub(super) fn known(x: &str) -> bool {
     matches!(
         x,
-        "compact_rounds"
+        "residual_n"
+            | "residual_m2"
+            | "residual_m3"
+            | "residual_long"
+            | "residual_all_binary"
+            | "scc_models"
+            | "scc_conflicts"
+            | "scc_skipped"
+            | "scc_idle"
+            | "scc_productive"
+            | "recent_scc_models"
+            | "recent_scc_skipped"
+            | "recent_scc_idle"
+            | "recent_scc_productive"
+            | "compact_rounds"
             | "compact_units"
             | "compact_equivs"
             | "compact_removed"
@@ -463,7 +481,21 @@ pub(super) fn read(x: &str, m: &BTreeMap<String, f64>, h: &adaptive::Window, w: 
         "recent_scc_ticks" => "recent_probe_ticks",
         "recent_scc_units" => "recent_probe_forced",
         "recent_scc_equivs" => "recent_probe_lits_removed",
-        "recent_scc_conflicts" => "recent_probe_conflicts",
+        "recent_scc_conflicts"
+        | "recent_scc_models"
+        | "recent_scc_skipped"
+        | "recent_scc_idle"
+        | "recent_scc_productive" => {
+            let code = match x {
+                "recent_scc_conflicts" => 1,
+                "recent_scc_models" => 2,
+                "recent_scc_skipped" => 3,
+                "recent_scc_idle" => 4,
+                _ => 5,
+            };
+            w.word_ops += h.0.len() as u64;
+            return h.0.iter().filter(|s| s.conflicts == code).count() as f64;
+        }
         _ => return m.get(x).copied().unwrap_or(0.),
     };
     h.metric(key, w)
@@ -602,4 +634,88 @@ pub(in crate::pilot) fn compare(
     } else {
         rows.join("\n")
     })
+}
+
+fn validate(expr: &CondExpr) -> Result<(), String> {
+    fn valid(n: &Number) -> bool {
+        match n {
+            Number::Value(_) => true,
+            Number::Metric(x) => {
+                known(x) || matches!(x.as_str(), "m" | "m2" | "n" | "big_dual" | "big_acyclic")
+            }
+            Number::Binary(_, l, r) => valid(l) && valid(r),
+        }
+    }
+    match expr {
+        CondExpr::Compare { lhs, rhs, .. } if valid(lhs) && valid(rhs) => Ok(()),
+        CondExpr::Not(e) => validate(e),
+        CondExpr::And(a, b) | CondExpr::Or(a, b) => {
+            validate(a)?;
+            validate(b)
+        }
+        _ => Err("Unsupported normalization predicate".into()),
+    }
+}
+impl Runner<'_> {
+    fn number(&self, f: &Formula, n: &Number, w: &mut Work) -> Result<f64, String> {
+        w.word_ops += 1;
+        match n {
+            Number::Value(v) => Ok(*v),
+            Number::Metric(x) => {
+                if x.starts_with("residual_") && !self.cached {
+                    return Err("Residual counters require normalize cached".into());
+                }
+                Ok(operand(x, f, self.metrics, self.history, w))
+            }
+            Number::Binary(op, l, r) => {
+                let a = self.number(f, l, w)?;
+                let b = self.number(f, r, w)?;
+                let v = match op {
+                    '+' => a + b,
+                    '-' => a - b,
+                    '*' => a * b,
+                    '/' => a / b,
+                    '%' => a % b,
+                    _ => unreachable!(),
+                };
+                if v.is_finite() {
+                    Ok(v)
+                } else {
+                    Err("Invalid normalization arithmetic".into())
+                }
+            }
+        }
+    }
+    fn condition(&mut self, ctx: &ReduceCtx, e: &CondExpr, owner: &str) -> Result<bool, String> {
+        if self.stopped {
+            return Ok(false);
+        }
+        Ok(match e {
+            CondExpr::Not(a) => !self.condition(ctx, a, owner)?,
+            CondExpr::And(a, b) => {
+                self.condition(ctx, a, owner)? && self.condition(ctx, b, owner)?
+            }
+            CondExpr::Or(a, b) => {
+                self.condition(ctx, a, owner)? || self.condition(ctx, b, owner)?
+            }
+            CondExpr::Compare { lhs, op, rhs } => {
+                let mut w = Work {
+                    word_ops: 1,
+                    ..Default::default()
+                };
+                let a = self.number(ctx.residual(), lhs, &mut w)?;
+                let b = self.number(ctx.residual(), rhs, &mut w)?;
+                self.bill("normalize:guard", owner, w);
+                match op {
+                    CmpOp::Eq => a == b,
+                    CmpOp::Ne => a != b,
+                    CmpOp::Ge => a >= b,
+                    CmpOp::Gt => a > b,
+                    CmpOp::Lt => a < b,
+                    CmpOp::Le => a <= b,
+                }
+            }
+            _ => unreachable!(),
+        })
+    }
 }

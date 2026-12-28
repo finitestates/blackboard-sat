@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standard-library integration tests. Run with --binary pointing at the v37-p build."""
+"""Standard-library integration tests. Run with --binary pointing at the v37-q build."""
 import argparse
 import itertools
 import json
@@ -70,7 +70,7 @@ class CollectionTests(unittest.TestCase):
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
         self.assertEqual(trace["header"]["accounting_version"], "work-v6")
-        self.assertEqual(trace["header"]["solver_version"], "v37-p")
+        self.assertEqual(trace["header"]["solver_version"], "v37-q")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
         self.assertEqual(len(leaves), 1)
@@ -292,6 +292,71 @@ class PilotDiagnosticsTests(unittest.TestCase):
         for k in ("total_ticks", "logical_verdict", "policy_profile", "leaf_calls"):
             self.assertEqual(full[k], restored["resume"][0][k])
         self.assertTrue(restored["audit_work"][0]["consistent"])
+
+    def test_cached_residual_counts_and_cost(self):
+        self.cnf.write_text("p cnf 9 3\n1 2 0\n2 3 4 0\n1 2 3 5 0\n")
+        log = self.fly("eval-seq normalize fixpoint compact\n"
+                       "eval-seq normalize cached fixpoint compact\n"
+                       "eval-seq normalize cached fixpoint compact ; if residual_n == 5 and "
+                       "residual_m2 == 1 and residual_m3 == 1 and residual_long == 1 "
+                       "and residual_all_binary == 0 then solve-leaf\naudit-work")
+        plain, cached, guarded = log["eval_seq"]
+        self.assertGreater(cached["cache_ticks"], plain["cache_ticks"])
+        self.assertEqual(guarded["leaf_calls"], 1)
+        self.assertTrue(log["audit_work"][0]["consistent"])
+
+    def test_scc_modes(self):
+        cmds = ("macro g = fixpoint compact ; scc solve\n"
+                "macro h = fixpoint compact ; scc equiv\n"
+                "eval-seq normalize cached fixpoint g\neval-seq normalize cached fixpoint h")
+        solve, equiv = self.fly(cmds)["eval_seq"]
+        self.assertEqual(solve["verdict"], "SAT")
+        self.assertEqual(solve["policy_profile"]["probing"]["scc_models"], 1)
+        self.assertEqual(equiv["policy_profile"]["probing"]["scc_idle"], 1)
+        self.assertNotEqual(equiv["verdict"], "SAT")
+        self.cnf.write_text("p cnf 4 2\n1 2 0\n2 3 4 0\n")
+        solve = self.fly(cmds)["eval_seq"][0]
+        self.assertEqual(solve["policy_profile"]["probing"]["scc_skipped"], 1)
+        self.assertNotEqual(solve["verdict"], "SAT")
+
+    def test_normal_guard_short_circuit(self):
+        log = self.fly("macro g = fixpoint compact ; if residual_all_binary == 1 or "
+                       "1 / 0 > 0 then scc solve\nmacro h = fixpoint compact ; "
+                       "if residual_n == 0 and 1 / 0 > 0 then compact else scc solve\n"
+                       "eval-seq normalize cached fixpoint g\neval-seq normalize cached fixpoint h")
+        for row in log["eval_seq"]:
+            self.assertEqual(row["verdict"], "SAT")
+            self.assertEqual(row["selector_ticks"], 3)
+
+    def test_scc_arithmetic_history(self):
+        self.cnf.write_text("p cnf 6 5\n-1 2 0\n-2 3 0\n-3 1 0\n1 4 5 0\n-1 -4 6 0\n")
+        log = self.fly("macro g = fixpoint compact ; scc equiv\n"
+                       "eval-seq normalize track cached fixpoint g ; if recent_scc_productive == 1 "
+                       "and recent_scc_equivs * 10000 > recent_scc_ticks "
+                       "and recent_scc_skipped == 1 then solve-leaf\naudit-work")
+        self.assertEqual(log["eval_seq"][0]["leaf_calls"], 1)
+        self.assertTrue(log["audit_work"][0]["consistent"])
+
+    def test_policy_comparison_and_collection(self):
+        log = self.fly("macro a = pass t0\nmacro b = solve-leaf\neval-seq noop\naudit-work\n"
+                       "compare-policy a b\naudit-work")
+        self.assertEqual(*log["audit_work"])
+        result = log["compare_policy"][0]
+        self.assertTrue(result["agreement"])
+        a, b = result["rows"]
+        for row in (a, b):
+            self.assertTrue(row["verified"])
+            self.assertTrue(row["audit"]["consistent"])
+        self.assertAlmostEqual(b["ratio"], b["total_ticks"] / a["total_ticks"])
+        other = self.cnf.with_name("other.cnf")
+        other.write_text("p cnf 1 2\n1 0\n-1 0\n")
+        output = subprocess.check_output([
+            sys.executable, Path(__file__).with_name("compare_policies.py"),
+            "--binary", BINARY, "--macro", "a = pass t0", "--macro", "b = solve-leaf",
+            "--policies", "a b", self.cnf.parent], text=True)
+        collection = json.loads(output)
+        self.assertEqual(collection["summary"]["b"]["pairs"], 2)
+        self.assertEqual({c["rows"][0]["verdict"] for c in collection["cases"]}, {"SAT", "UNSAT"})
 
     def test_normalization_recipe_lift_and_recursive_replay(self):
         self.cnf.write_text("p cnf 6 5\n-1 2 0\n-2 3 0\n-3 1 0\n1 4 5 0\n-1 -4 6 0\n")

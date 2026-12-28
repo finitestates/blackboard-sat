@@ -2750,7 +2750,7 @@ fn blocked_clause_elim(f: &Formula, undo: &mut UndoStack) -> (Formula, usize) {
 
 mod normal;
 use normal::prepare_reduction;
-pub(crate) use normal::normalize_with;
+pub(crate) use normal::{normalize_with,ResidualCounts,SccMode};
 
 /// Tier 2: Cross-Algebraic Pure-Entailment Closure (`BlackboardSpec.v` Sections 6 & 7).
 fn run_tier2_cross_algebra(
@@ -3554,6 +3554,7 @@ fn unit_and_equiv_reduce(
     scratch: &mut ReduceScratch,
     stats: &mut ReduceStats,
     resolve: bool,
+    mut counts:Option<&mut ResidualCounts>,
 ) -> Result<Formula, ()> {
     let mut lit_slab = Vec::with_capacity(f.lit_slab.len());
     let mut clause_offs = Vec::with_capacity(f.num_clauses() + 1);
@@ -3637,6 +3638,7 @@ fn unit_and_equiv_reduce(
                         }
                     }
                     stats.work.literal_writes += buf.len() as u64;
+                    if let Some(c)=counts.as_deref_mut(){c.observe(buf,&mut stats.work);}
                     lit_slab.extend_from_slice(buf);
                     stats.work.bytes_copied += 4;
                     clause_offs.push(lit_slab.len() as u32);
@@ -3644,7 +3646,8 @@ fn unit_and_equiv_reduce(
             }
             _ => {
                 stats.work.literal_writes += buf.len() as u64;
-                lit_slab.extend_from_slice(buf);
+                if let Some(c)=counts.as_deref_mut(){c.observe(buf,&mut stats.work);}
+                    lit_slab.extend_from_slice(buf);
                 stats.work.bytes_copied += 4;
                 clause_offs.push(lit_slab.len() as u32);
             }
@@ -3717,6 +3720,7 @@ fn unit_and_equiv_reduce(
             }
             stats.work.literal_writes += 2;
             let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            if let Some(c)=counts.as_deref_mut(){c.observe(&[lo,hi],&mut stats.work);}
             lit_slab.push(lo);
             lit_slab.push(hi);
             stats.work.bytes_copied += 4;

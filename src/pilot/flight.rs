@@ -526,3 +526,80 @@ pub(super) fn cone_counts(
     }
     (orig_in_cone, cone_clauses)
 }
+
+/// Each entry starts with a fresh history and the same frame and limits.
+pub(super) fn compare_policy(
+    frame: &PilotFrame,
+    cfg: &PilotConfig,
+    macros: &program::Macros,
+    args: &str,
+    limit: Option<u64>,
+) -> Result<String, String> {
+    let names: Vec<_> = args.split_whitespace().collect();
+    if names.len() < 2 {
+        return Err("Expected compare-policy NAME NAME [...]".into());
+    }
+    let mut baseline = None;
+    let mut decided = BTreeSet::new();
+    let mut rows = vec![];
+    for (i, name) in names.iter().enumerate() {
+        if !macros.contains_key(*name) && !name.contains('(') {
+            return Err(format!("Expected a named policy: {name}"));
+        }
+        let p = program::Program::run(frame, cfg, macros, name, limit)?;
+        if p.exploratory {
+            return Err("Cannot compare exploratory policies".into());
+        }
+        let run = search::Search::evaluate(&p, frame, cfg, macros, limit, None, true)?;
+        let verdict = run.score.verdict();
+        let solver = run.score.ticks();
+        let selectors = run.selector_ticks;
+        let total = solver.saturating_add(selectors);
+        let complete = matches!(verdict, "SAT" | "UNSAT");
+        if complete {
+            decided.insert(verdict);
+        }
+        if i == 0 && complete && total > 0 {
+            baseline = Some(total)
+        }
+        let ratio = baseline
+            .filter(|_| complete)
+            .map_or("null".to_string(), |b| {
+                format!("{:.9}", total as f64 / b as f64)
+            });
+        let verified = if verdict == "SAT" {
+            if run.witness.is_some() {
+                "true"
+            } else {
+                "false"
+            }
+        } else {
+            "null"
+        };
+        let nodes = run.score.nodes;
+        let splits = run.score.splits;
+        if cfg.json_mode {
+            rows.push(format!(r#"{{"policy":"{}","verdict":"{verdict}","verified":{verified},"nodes":{nodes},"splits":{splits},"solver_ticks":{solver},"selector_ticks":{selectors},"total_ticks":{total},"ratio":{ratio},"native_calls":{},"profile":{},"audit":{}}}"#,json_escape(name),run.native_calls,run.profile_json(cfg,limit),run.audit_json(total)));
+        } else {
+            rows.push(format!("{name} {verdict} verified={verified} nodes={nodes} splits={splits} solver={solver} selectors={selectors} total={total} ratio={ratio}\n{}",run.profile_json(cfg,limit)))
+        }
+    }
+    let agree = if decided.len() > 1 {
+        "false"
+    } else if decided.is_empty() {
+        "null"
+    } else {
+        "true"
+    };
+    Ok(if cfg.json_mode {
+        format!(
+            r#"{{"event":"compare_policy","agreement":{agree},"rows":[{}]}}"#,
+            rows.join(",")
+        )
+    } else {
+        format!(
+            "Agreement among decided policies {agree}\n{}",
+            rows.join("\n")
+        )
+    })
+}
