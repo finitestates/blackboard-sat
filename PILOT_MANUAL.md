@@ -1,4 +1,4 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-d)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-e)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
 
@@ -25,6 +25,58 @@ The first evaluation satisfies the clause on the positive branch and stops. The 
 - `auto`, `autopilot`, explicit `solve`, `sweep`, `sweep-ops`, `explain` and other standalone native scoring commands are disabled. For example, use `eval-seq pass t0` in place of `eval-pass t0`. Inspection, manual transformations, named policies, `eval-all` and `solve-leaf` remain available.
 - Read `complete` and `logical_verdict` together. A model can establish SAT even when exhaustive evaluation is unfinished. An open child prevents an UNSAT conclusion. `open_branches` counts unfinished branches and `residual` describes one representative formula, with its depth and cumulative ticks at the boundary. Use the separate `checkpoint` command after a Solo tick cutoff.
 - Normal boundaries use `no_finish` or `eval_var_boundary`. A tick limit gives CUTOFF. Solo instruction or decision-depth exhaustion gives STOPPED. Use an absolute tick limit for a fresh Solo session because a relative cutoff needs a matching Autopilot baseline.
+
+## v37-e · Selector guards, structural recursion, and full selector suite
+
+Pilot policies can now probe whether a structural or heuristic target exists before acting, recurse across structural parity and clause splits, and address 15 built-in `@selectors` from the same portable macro.
+
+### Compound boolean predicates, `if has @SELECTOR`, and `else if`
+
+```text
+macro solve_any = pass t0 ; if n <= 18 then solve-leaf else if n >= 24 and selector_fraction < 0.15 and has @top-cut-var then split @top-cut-var recurse solve_any else if has @top-xor3-miss and not has @top-eq then clausesplit @top-xor3-miss recurse solve_any else if has @top-eq then eqsplit @top-eq recurse solve_any else split @split:sp-tau4 recurse solve_any
+eval-seq --model solve_any
+verify-model
+```
+
+- **Compound boolean expressions:** `if EXPR then STEP [else if EXPR then STEP ...] [else STEP]` supports `and`, `or`, `not` / `!`, and parentheses `( ... )` with standard precedence (`not`/`!` > `and` > `or`), mixing metric comparisons (`METRIC OP VALUE`) and selector probes (`has @SELECTOR` / `!has @SELECTOR`). Nested `if` inside a `then` arm still requires a named macro to prevent dangling-`else` ambiguity.
+- **Up-front validation & strict short-circuiting:** The entire condition AST before `then` is parsed and validated before evaluation (so malformed metrics, operators, or selectors on a short-circuited right-hand side always error cleanly). Evaluation short-circuits left-to-right: in `if selector_fraction < 0.15 and has @top-cut-var then ...`, a false left-hand side never probes `@top-cut-var` and bills `0` `selector_ticks`.
+- **No double counting, no zero counting:** Every executed `has @SELECTOR` atom bills its `work-v4` discovery cost into `selector_ticks` (even when empty) and immediately checks `cutoff-selector` / `cutoff-total` before evaluating subsequent atoms or arms. Results are cached per `(selector, rank)` for the current unchanged formula, so `if has @top-jw then split -@top-jw recurse go` reuses the cached lookup at zero extra `selector_ticks`. Any formula-mutating step clears the cache.
+- Leading `-` is rejected on `has` itself (write `if has @top-jw then split -@top-jw`, not `if has -@top-jw`) and on multi-token selectors (`@top-er`, `@top-bva`, `@top-bridge`, `@top-eq`, `@top-xor3`, `@top-xor3-miss`).
+
+### Recursive structural splits (`eqsplit`, `xorsplit`, `clausesplit` `recurse`)
+
+Recursive policies are no longer limited to single-literal `split LIT recurse NAME`. Any of these final instructions may end a macro inside `eval-seq`:
+
+| Instruction | Partition | Witness lifting & persistence |
+| --- | --- | --- |
+| `split LIT recurse NAME` | `F[+LIT]` \| `F[-LIT]` | Restores decision literal on SAT; checkpoints as `Lit`. |
+| `eqsplit V1 V2 recurse NAME` | `F[V2 := +V1]` \| `F[V2 := -V1]` | Lifts `model[V2]` from `model[V1]` (with parity); strictly reduces active `n` by 1 on both branches. |
+| `xorsplit V1 V2 [V3 ...] recurse NAME` | `V1 ^ ... == 0` \| `V1 ^ ... == 1` | Exact CNF clauses for `k = 2..4`, Tseitin 3-XOR chain for `k >= 5` (aux vars truncated on witness lift). |
+| `clausesplit L1 [L2 ...] recurse NAME` | `F /\ (L1 v ... v Lk)` \| `F[~L1, ..., ~Lk]` | Falsified-literal branch restores all `~Li`; clause-added branch preserves original variables. |
+
+All four split kinds require active, distinct variables, support symbolic selectors (`eqsplit @top-eq recurse ...`, `xorsplit @top-xor3 recurse ...`, `clausesplit @top-xor3-miss recurse ...`), share `set-max-depth`, `cutoff`, `cutoff-selector`, and `cutoff-total`, and serialize cleanly to disk in `.pilotcp` checkpoints (`Pilot-v37-e-work-v4`).
+
+### Complete `@selector` reference
+
+All selectors accept an optional 1-based `#k` rank suffix (e.g. `@top-cut-var#2`, `@split:sp-tau4#2`, or parameterized `@top-jw#K`). Single-literal selectors accept a leading `-` to negate the chosen literal after ranking and cache lookup.
+
+| Selector | Emits | `-`? | Ranking & semantics | `selector_ticks` billing |
+| --- | --- | --- | --- | --- |
+| `@top-var` | `v` | yes | Highest active total degree `(deg desc, var asc)` | Base formula scan |
+| `@top-jw` | `lit` | yes | Fixed-point Jeroslow–Wang signed literal `sum 2^(16 - min(len, 16))` `(score desc, var asc, + before -)` | Base formula scan |
+| `@top-bal-var` | `v` | yes | Weighted polarity product `pos_w[v] * neg_w[v]` `(prod desc, deg desc, var asc)`; skips pure vars | Base formula scan |
+| `@top-big-var` | `v` | yes | Binary implication graph degree `(bdeg desc, bpos*bneg desc, deg desc, var asc)`; empty when `m2 == 0` | Base formula scan |
+| `@top-bve-var` | `v` | yes | Lowest resolvent-product active variable `(pos*neg asc, pos+neg asc, var asc)` for `resolve @top-bve-var` | Base formula scan |
+| `@top-cut-var` | `v` | yes | Balanced articulation point via iterative Tarjan DFS on the clause-variable incidence graph `(min_side desc, pieces desc, deg desc, var asc)`; empty on biconnected graphs | Base scan + `Work { scc_vertices: n + m, scc_edges: 2 * lits }` |
+| `@top-wave` | `lit` | yes | Top literal by T0 `fss_deficit` drop (32-var shortlist) | Base scan + T0 probe work |
+| `@top-wave-var` | `v` | yes | Balanced cliff-crosser `(both_open, worst_deficit)` (32-var shortlist) | Base scan + both-polarity T0 probes |
+| `@split:<rule>` | `lit` | yes | Leading literal(s) from built-in `SplitRule` (`sp-cube4`, `sp-tau4`, `beam2-tau4`, `up-big`, `big-ms`, `polar-heavy`, `asymm-ms`, `sym-ms`, `vanilla-ms`) | `max(base_scan, estimate_split_work(cur, rule))` |
+| `@top-er` | `l1 l2` or `v1 v2` | no | Top 3..6-clause co-occurring pair; emits unsigned `v1 v2` for `def-xor`/`eqsplit`/`xorsplit` and signed `dom_l1 dom_l2` otherwise | Base formula scan |
+| `@top-bva` | `l1 l2 [l3]` | no | Top one-sided BVA biclique (128-pair shortlist) | Base scan + candidate BVA transforms |
+| `@top-bridge` | `l1 l2` | no | Top bipolar bridge pair ranked by `Delta m2_eff` (128-pair shortlist) | Base scan + candidate bridge checks |
+| `@top-eq` | `v1 v2` | no | Top non-adjacent binary-bridge pair ranked by shared binary neighbors (Zykov `eqsplit` target) | Base formula scan |
+| `@top-xor3` | `v1 v2 v3` | no | Top 2/4 or 3/4 partial XOR3 triple; skips triples whose XOR3 parity is already completely present in either polarity so recursive `xorsplit` always makes strict progress | Base formula scan |
+| `@top-xor3-miss` | `l1 l2 l3` | no | First missing 3-clause of the top unresolved partial XOR3 (`clausesplit @top-xor3-miss recurse ...`) | Base formula scan |
 
 ## v37-d · Adaptive Solo policies
 
@@ -98,7 +150,7 @@ resume restored 100000000
 
 Saving replaces the target file. Loading creates or replaces a named snapshot. Dropping a name leaves its file and any pending cutoff intact. Each resume increases every enabled saved tick cap by the supplied amount, measured from the greater of the cap and actual spend. With a single exhausted cap this grants the requested additional work even after an overshoot. Live session settings stay unchanged.
 
-The v37-d format stores the macros, Solo settings, counters, timing, history, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
+The `.pilotcp` format (updated to `Pilot-v37-e-work-v4` in v37-e to persist `eqsplit`/`xorsplit`/`clausesplit` branch steps alongside `split`) stores the macros, Solo settings, counters, timing, history, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
 
 ### Interpret resumed timing
 
@@ -383,7 +435,7 @@ Compare `CacheTicks` across `sweep`, `eval-split`, `eval-var`, `eval-branch`, `e
 | `resolve <v> [max_res]` | Commit manual single-variable Davis-Putnam / BVE elimination of `<v>` (default cap `2048` resolvents). |
 | `xorsplit <v1> <v2> [v3 ...]` | Generalized $k$-XOR parity partition ($k \ge 2$): exact clauses for $k=2,3,4$ (`WatchedXor`-compatible); Tseitin 3-XOR chain for $k \ge 5$. |
 | `card-split <l1..lk> <= <b>` | Cardinality partition ($\sum l_i \le b \mid \sum l_i \ge b+1$) using direct pairwise encoding for small `b=1` or triangular Sinz sequential counters. |
-| `seq <c1> ; <c2> [; ...]` | Commit a multi-step macro chain onto the undo stack (supports symbolic selectors `@top-var`, `@top-wave`, `@top-wave-var`, `@top-er`, `@top-bva`, `@top-bridge`, optionally `#k`). |
+| `seq <c1> ; <c2> [; ...]` | Commit a multi-step macro chain onto the undo stack (supports all 15 `@top-*` and `@split:<rule>` selectors, optionally `#k`; see [v37-e selector reference](#complete-selector-reference)). |
 
 ### Extended Counterfactuals, Live Knobs & Broad Sweeps
 | Command | What it does |
@@ -475,6 +527,7 @@ With JSON output, `expand_seq` and `eval_seq` include `expanded` (literal comman
 ### Control flow
 
 - `repeat N STEP` accepts 1 through 256 iterations. Use a macro name to repeat several actions. Each iteration reranks candidates on the current formula. The loop stops after an unchanged formula fingerprint, a terminal result, a cutoff or the bound. An unavailable selector is an error. There is a limit of 24 nesting levels and 4096 executed instructions per invocation, including control steps and macro calls.
+- `if [!]has @SELECTOR then STEP else STEP` probes whether a selector yields a candidate on the current formula (with per-formula caching; see [v37-e](#guard-steps-on-selector-availability-if-has-selector)).
 - `if METRIC OP VALUE then STEP else STEP` reads the intermediate formula at that point. The else arm is optional. Only the chosen arm executes. Use spaces around the operator. Choose from `<`, `<=`, `==`, `!=`, `>=`, `>`. See [adaptive policies](#v37-d--adaptive-solo-policies) for search history and cost metrics. Frame and formula metrics are `depth`, `n`, `m`, `m2`, `m3`, `a_tot`, `a2`, `m2_eff`, `fss_deficit` and `fl_gate`. Compare against finite numbers or use `fl_gate == OPEN` and `fl_gate == CLOSED`. Comparisons use unrounded values.
 - Each arm or loop body takes one step. A semicolon starts the next outer step. Wrap multi-step bodies and nested conditions in named macros.
 
@@ -531,7 +584,8 @@ At each node the policy runs T0. A terminal reduction ends that subtree. Otherwi
 
 | Instruction inside a program | Behavior |
 |---|---|
-| `split LITERAL recurse NAME` | Evaluate a complete two-way partition. Apply the named macro in each nonterminal child. Use a signed literal or a selector resolving to exactly one active literal. |
+| `split LITERAL recurse NAME` | Evaluate a complete two-way literal partition. Apply the named macro in each nonterminal child. Use a signed literal or a single-literal selector. |
+| `eqsplit` / `xorsplit` / `clausesplit ... recurse NAME` | Evaluate a complete two-way structural partition (equivalence, k-XOR parity, or semantic clause cut) and recurse into `NAME` on both children (see [v37-e](#recursive-structural-splits-eqsplit-xorsplit-clausesplit-recurse)). |
 | `solve-leaf` | Use the exact bit solver on up to 22 active variables. This explicit instruction works independently of the native solver's leaf threshold. Larger residuals produce an error. |
 | `solve` | Hand the current formula to the configured native solver. |
 | `eval-var LITERAL` | Make one partition and use the native solver on its children, as in section 8. |
@@ -617,7 +671,7 @@ The human output of `auto` and `eval-seq` includes a leaf summary. Their JSON re
 
 Check that `possible_blocks = tested_blocks + sieved_blocks + unvisited_blocks`. A SAT exit may leave valid blocks untouched. An UNSAT exit has no unvisited blocks.
 
-The current accounting version is `work-v4`. Partition checks stream eight-byte tuples and contribute to `bytes_copied` at one tick per 64 bytes. Each leaf call bills one word operation per four packed clause checks, rounded up. The counters still report the raw number of checks. T0 and instrumented reduction engines contribute their measured work directly. The fallback scan applies only when no instrumented writer contributed. These are modeled costs, not CPU cycles. The legacy leaf estimate is never charged. The analyzer validates work journals from v2 through v4 and suppresses ratios across accounting versions. Recompute older baselines before comparing them with v37-d.
+The current accounting version is `work-v4`. Partition checks stream eight-byte tuples and contribute to `bytes_copied` at one tick per 64 bytes. Each leaf call bills one word operation per four packed clause checks, rounded up. The counters still report the raw number of checks. T0 and instrumented reduction engines contribute their measured work directly. The fallback scan applies only when no instrumented writer contributed. These are modeled costs, not CPU cycles. The legacy leaf estimate is never charged. The analyzer validates work journals from v2 through v4 and suppresses ratios across accounting versions. Recompute older baselines before comparing them with v37-e.
 
 ### Experiment with adaptive limits
 

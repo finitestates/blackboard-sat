@@ -1453,8 +1453,15 @@ fn discover_motifs(f: &Formula, k: usize) -> (Vec<PartialXor3>, usize, usize) {
         }
     }
 
+    const EVEN_MASK: u8 = (1 << 0) | (1 << 3) | (1 << 5) | (1 << 6);
+    const ODD_MASK: u8 = !EVEN_MASK;
     let mut partials: Vec<PartialXor3> = Vec::new();
     for (vs, bits) in groups3 {
+        // Skip triples whose XOR3 parity is already completely enforced in either polarity,
+        // so `if has @top-xor3 then xorsplit @top-xor3 recurse ...` always makes strict progress.
+        if (bits & EVEN_MASK) == EVEN_MASK || (bits & ODD_MASK) == ODD_MASK {
+            continue;
+        }
         for (rhs, parity_bit) in [(1u8, 0u32), (0u8, 1u32)] {
             let mut present = 0usize;
             let mut missing = Vec::new();
@@ -1895,6 +1902,453 @@ fn format_components_text(rep: &ComponentsReport) -> String {
     s
 }
 
+#[derive(Clone)]
+enum SelectorValue {
+    Var(usize),
+    Lit(i64),
+    ErPair {
+        v1: usize,
+        v2: usize,
+        dom_l1: i64,
+        dom_l2: i64,
+    },
+    Lits(Vec<i64>),
+}
+
+type SelectorCache = BTreeMap<(String, usize), Option<SelectorValue>>;
+
+const SUPPORTED_SELECTORS: &str = "@top-var, @top-jw, @top-bal-var, @top-big-var, @top-bve-var, @top-cut-var, @top-wave, @top-wave-var, @top-er, @top-eq, @top-xor3, @top-xor3-miss, @top-bva, @top-bridge, @split:<rule>";
+
+fn is_single_lit_selector(sel: &str) -> bool {
+    matches!(
+        sel,
+        "@top-var"
+            | "@top-jw"
+            | "@top-bal-var"
+            | "@top-big-var"
+            | "@top-bve-var"
+            | "@top-cut-var"
+            | "@top-wave"
+            | "@top-wave-var"
+    ) || sel.starts_with("@split:")
+}
+
+fn parse_selector_token(tok: &str) -> Result<(&str, usize, bool), String> {
+    let negate = tok.starts_with("-@");
+    let raw = if negate { &tok[1..] } else { tok };
+    if !raw.starts_with('@') {
+        return Err(format!("Expected a @selector (got '{tok}')"));
+    }
+    let (sel, rank): (&str, usize) = match raw.split_once('#') {
+        Some((name, rk)) => {
+            let n = rk
+                .parse::<usize>()
+                .map_err(|_| format!("Invalid selector rank in '{raw}'"))?;
+            if n == 0 {
+                return Err(format!("Selector rank is 1-based in '{raw}'"));
+            }
+            (name, n)
+        }
+        None => (raw, 1),
+    };
+    if let Some(rule_name) = sel.strip_prefix("@split:") {
+        SplitRule::parse(rule_name).map_err(|e| format!("Unknown selector '{sel}': {e}"))?;
+    } else if !matches!(
+        sel,
+        "@top-var"
+            | "@top-jw"
+            | "@top-bal-var"
+            | "@top-big-var"
+            | "@top-bve-var"
+            | "@top-cut-var"
+            | "@top-wave"
+            | "@top-wave-var"
+            | "@top-er"
+            | "@top-eq"
+            | "@top-xor3"
+            | "@top-xor3-miss"
+            | "@top-bva"
+            | "@top-bridge"
+    ) {
+        return Err(format!(
+            "Unknown selector '{sel}' (supported: {SUPPORTED_SELECTORS}; append #k for 1-based rank)"
+        ));
+    }
+    if negate && !is_single_lit_selector(sel) {
+        return Err("Only single-literal selectors accept a minus sign".into());
+    }
+    Ok((sel, rank, negate))
+}
+
+fn discover_jw_lits(f: &Formula) -> Vec<i64> {
+    let n = f.num_vars;
+    let mut pos_w = vec![0u64; n + 1];
+    let mut neg_w = vec![0u64; n + 1];
+    for cid in 0..f.num_clauses() {
+        let cl = f.clause(cid);
+        let w = 1u64 << 16usize.saturating_sub(cl.len().min(16));
+        for &l in cl {
+            let v = lit_var(l);
+            if v > 0 && v <= n {
+                if lit_is_neg(l) {
+                    neg_w[v] = neg_w[v].saturating_add(w);
+                } else {
+                    pos_w[v] = pos_w[v].saturating_add(w);
+                }
+            }
+        }
+    }
+    for &l in &f.unit_lits {
+        let v = lit_var(l);
+        if v > 0 && v <= n {
+            let w = 1u64 << 16;
+            if lit_is_neg(l) {
+                neg_w[v] = neg_w[v].saturating_add(w);
+            } else {
+                pos_w[v] = pos_w[v].saturating_add(w);
+            }
+        }
+    }
+    let mut cands: Vec<(u64, usize, bool, i64)> = Vec::new();
+    for v in 1..=n {
+        if pos_w[v] > 0 {
+            cands.push((pos_w[v], v, false, v as i64));
+        }
+        if neg_w[v] > 0 {
+            cands.push((neg_w[v], v, true, -(v as i64)));
+        }
+    }
+    cands.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    cands.into_iter().map(|c| c.3).collect()
+}
+
+fn discover_bal_vars(f: &Formula) -> Vec<usize> {
+    let n = f.num_vars;
+    let mut pos_w = vec![0u64; n + 1];
+    let mut neg_w = vec![0u64; n + 1];
+    let mut deg = vec![0usize; n + 1];
+    for cid in 0..f.num_clauses() {
+        let cl = f.clause(cid);
+        let w = 1u64 << 16usize.saturating_sub(cl.len().min(16));
+        for &l in cl {
+            let v = lit_var(l);
+            if v > 0 && v <= n {
+                deg[v] += 1;
+                if lit_is_neg(l) {
+                    neg_w[v] = neg_w[v].saturating_add(w);
+                } else {
+                    pos_w[v] = pos_w[v].saturating_add(w);
+                }
+            }
+        }
+    }
+    for &l in &f.unit_lits {
+        let v = lit_var(l);
+        if v > 0 && v <= n {
+            deg[v] += 1;
+        }
+    }
+    let mut cands: Vec<(u128, usize, usize)> = (1..=n)
+        .filter(|&v| deg[v] > 0)
+        .map(|v| ((pos_w[v] as u128) * (neg_w[v] as u128), deg[v], v))
+        .collect();
+    cands.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    cands.into_iter().map(|c| c.2).collect()
+}
+
+fn discover_big_vars(f: &Formula) -> Vec<usize> {
+    let n = f.num_vars;
+    let mut bpos = vec![0usize; n + 1];
+    let mut bneg = vec![0usize; n + 1];
+    let mut deg = vec![0usize; n + 1];
+    for cid in 0..f.num_clauses() {
+        let cl = f.clause(cid);
+        let is_bin = cl.len() == 2;
+        for &l in cl {
+            let v = lit_var(l);
+            if v > 0 && v <= n {
+                deg[v] += 1;
+                if is_bin {
+                    if lit_is_neg(l) {
+                        bneg[v] += 1;
+                    } else {
+                        bpos[v] += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut cands: Vec<(usize, usize, usize, usize)> = (1..=n)
+        .filter(|&v| bpos[v] + bneg[v] > 0)
+        .map(|v| (bpos[v] + bneg[v], bpos[v] * bneg[v], deg[v], v))
+        .collect();
+    cands.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then(b.2.cmp(&a.2))
+            .then(a.3.cmp(&b.3))
+    });
+    cands.into_iter().map(|c| c.3).collect()
+}
+
+fn discover_bve_vars(f: &Formula) -> Vec<usize> {
+    let n = f.num_vars;
+    let mut pos = vec![0usize; n + 1];
+    let mut neg = vec![0usize; n + 1];
+    for cid in 0..f.num_clauses() {
+        for &l in f.clause(cid) {
+            let v = lit_var(l);
+            if v > 0 && v <= n {
+                if lit_is_neg(l) {
+                    neg[v] += 1;
+                } else {
+                    pos[v] += 1;
+                }
+            }
+        }
+    }
+    let mut cands: Vec<(usize, usize, usize)> = (1..=n)
+        .filter(|&v| pos[v] + neg[v] > 0)
+        .map(|v| (pos[v].saturating_mul(neg[v]), pos[v] + neg[v], v))
+        .collect();
+    cands.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    cands.into_iter().map(|c| c.2).collect()
+}
+
+fn discover_cut_vars(f: &Formula, ticks: &mut u64) -> Vec<usize> {
+    let n = f.num_vars;
+    let m = f.num_clauses();
+    let total = n + m;
+    if n < 3 || m == 0 {
+        return Vec::new();
+    }
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); total];
+    let mut seen_cl = Vec::new();
+    for cid in 0..m {
+        seen_cl.clear();
+        for &l in f.clause(cid) {
+            let v = lit_var(l);
+            if v > 0 && v <= n {
+                seen_cl.push(v - 1);
+            }
+        }
+        seen_cl.sort_unstable();
+        seen_cl.dedup();
+        let cnode = n + cid;
+        for &u in &seen_cl {
+            adj[u].push(cnode);
+            adj[cnode].push(u);
+        }
+    }
+    let w = Work {
+        scc_vertices: total as u64,
+        scc_edges: (f.input_lits() as u64).saturating_mul(2),
+        ..Work::default()
+    };
+    *ticks += w.cache_ticks();
+
+    let mut disc = vec![0usize; total];
+    let mut low = vec![0usize; total];
+    let mut parent = vec![usize::MAX; total];
+    let mut var_sub = vec![0usize; total];
+    let mut child_pieces: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut timer = 0usize;
+    let mut results: Vec<(usize, usize, usize, usize)> = Vec::new();
+
+    for root in 0..n {
+        if disc[root] != 0 || adj[root].is_empty() {
+            continue;
+        }
+        let mut comp_var_nodes = Vec::new();
+        let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+        timer += 1;
+        disc[root] = timer;
+        low[root] = timer;
+        var_sub[root] = 1;
+        comp_var_nodes.push(root);
+
+        while let Some((u, idx)) = stack.last_mut() {
+            let u = *u;
+            if *idx < adj[u].len() {
+                let nb = adj[u][*idx];
+                *idx += 1;
+                if disc[nb] == 0 {
+                    parent[nb] = u;
+                    timer += 1;
+                    disc[nb] = timer;
+                    low[nb] = timer;
+                    var_sub[nb] = usize::from(nb < n);
+                    if nb < n {
+                        comp_var_nodes.push(nb);
+                    }
+                    stack.push((nb, 0));
+                } else if nb != parent[u] && disc[nb] < low[u] {
+                    low[u] = disc[nb];
+                }
+            } else {
+                stack.pop();
+                let p = parent[u];
+                if p != usize::MAX {
+                    var_sub[p] += var_sub[u];
+                    if low[u] < low[p] {
+                        low[p] = low[u];
+                    }
+                    if p < n && var_sub[u] > 0 && (p == root || low[u] >= disc[p]) {
+                        child_pieces[p].push(var_sub[u]);
+                    }
+                }
+            }
+        }
+
+        let comp_vars = var_sub[root];
+        for u in comp_var_nodes {
+            let mut pieces = std::mem::take(&mut child_pieces[u]);
+            if u != root && !pieces.is_empty() {
+                let sum: usize = pieces.iter().sum();
+                let rem = comp_vars.saturating_sub(1 + sum);
+                if rem > 0 {
+                    pieces.push(rem);
+                }
+            }
+            if pieces.len() >= 2 {
+                let min_side = *pieces.iter().min().unwrap();
+                results.push((min_side, pieces.len(), adj[u].len(), u + 1));
+            }
+        }
+    }
+    results.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then(b.2.cmp(&a.2))
+            .then(a.3.cmp(&b.3))
+    });
+    results.into_iter().map(|r| r.3).collect()
+}
+
+fn probe_selector(
+    cur: &Formula,
+    cfg: &PilotConfig,
+    sel: &str,
+    rank: usize,
+    ticks: &mut u64,
+    cache: Option<&mut SelectorCache>,
+) -> Result<Option<SelectorValue>, String> {
+    if let Some(c) = cache.as_deref() {
+        if let Some(hit) = c.get(&(sel.to_string(), rank)) {
+            return Ok(hit.clone());
+        }
+    }
+    let idx = rank - 1;
+    let val = if let Some(rule_name) = sel.strip_prefix("@split:") {
+        let rule = SplitRule::parse(rule_name).map_err(|e| format!("Unknown selector '{sel}': {e}"))?;
+        let base_ticks = transform_work(cur, None).cache_ticks();
+        let rule_ticks = crate::rfs::estimate_split_work(cur, rule).cache_ticks();
+        *ticks += rule_ticks.max(base_ticks);
+        if cur.unsat_on_load || cur.input_lits() == 0 {
+            None
+        } else {
+            let mut seen = BTreeSet::new();
+            let mut lits = Vec::new();
+            for cube in split_cubes(cur, rule).take(64) {
+                if let Some(&l) = cube.first() {
+                    let d = lit_to_dimacs(l) as i64;
+                    if seen.insert(d) {
+                        lits.push(d);
+                    }
+                }
+            }
+            lits.get(idx).copied().map(SelectorValue::Lit)
+        }
+    } else {
+        *ticks += transform_work(cur, None).cache_ticks();
+        match sel {
+            "@top-var" => {
+                let (vars, _, _) = top_degree_vars(cur, rank);
+                vars.get(idx).copied().map(SelectorValue::Var)
+            }
+            "@top-jw" => {
+                let lits = discover_jw_lits(cur);
+                lits.get(idx).copied().map(SelectorValue::Lit)
+            }
+            "@top-bal-var" => {
+                let vars = discover_bal_vars(cur);
+                vars.get(idx).copied().map(SelectorValue::Var)
+            }
+            "@top-big-var" => {
+                let vars = discover_big_vars(cur);
+                vars.get(idx).copied().map(SelectorValue::Var)
+            }
+            "@top-bve-var" => {
+                let vars = discover_bve_vars(cur);
+                vars.get(idx).copied().map(SelectorValue::Var)
+            }
+            "@top-cut-var" => {
+                let vars = discover_cut_vars(cur, ticks);
+                vars.get(idx).copied().map(SelectorValue::Var)
+            }
+            "@top-wave" => {
+                let entries = discover_wave(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, ticks);
+                entries.get(idx).map(|e| SelectorValue::Lit(e.lit as i64))
+            }
+            "@top-wave-var" => {
+                let entries = discover_wave_vars(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, ticks);
+                entries.get(idx).map(|e| SelectorValue::Var(e.var))
+            }
+            "@top-er" => {
+                let (co_pairs, _) = discover_pairs(cur, rank);
+                co_pairs.get(idx).map(|cp| SelectorValue::ErPair {
+                    v1: cp.v1,
+                    v2: cp.v2,
+                    dom_l1: cp.dom_l1 as i64,
+                    dom_l2: cp.dom_l2 as i64,
+                })
+            }
+            "@top-eq" => {
+                let (_, bridge_pairs) = discover_pairs(cur, rank);
+                bridge_pairs
+                    .get(idx)
+                    .map(|bp| SelectorValue::Lits(vec![bp.v1 as i64, bp.v2 as i64]))
+            }
+            "@top-xor3" => {
+                let (partials, _, _) = discover_motifs(cur, rank);
+                partials
+                    .get(idx)
+                    .map(|p| SelectorValue::Lits(vec![p.v1 as i64, p.v2 as i64, p.v3 as i64]))
+            }
+            "@top-xor3-miss" => {
+                let (partials, _, _) = discover_motifs(cur, rank);
+                partials.get(idx).and_then(|p| {
+                    p.missing
+                        .first()
+                        .map(|m| SelectorValue::Lits(vec![m[0] as i64, m[1] as i64, m[2] as i64]))
+                })
+            }
+            "@top-bva" => {
+                let entries =
+                    discover_bva_previews(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, ticks);
+                entries.get(idx).map(|e| {
+                    SelectorValue::Lits(e.lits.iter().map(|&l| lit_to_dimacs(l) as i64).collect())
+                })
+            }
+            "@top-bridge" => {
+                let entries = discover_bridges(cur, rank);
+                entries.get(idx).map(|e| {
+                    SelectorValue::Lits(vec![lit_to_dimacs(e.l1) as i64, lit_to_dimacs(e.l2) as i64])
+                })
+            }
+            other => {
+                return Err(format!(
+                    "Unknown selector '{other}' (supported: {SUPPORTED_SELECTORS}; append #k for 1-based rank)"
+                ));
+            }
+        }
+    };
+    if let Some(c) = cache {
+        c.insert((sel.to_string(), rank), val.clone());
+    }
+    Ok(val)
+}
+
 fn resolve_seq_selectors(
     cur: &Formula,
     cfg: &PilotConfig,
@@ -1902,91 +2356,51 @@ fn resolve_seq_selectors(
     rest: &str,
     ticks: &mut u64,
 ) -> Result<String, String> {
+    resolve_seq_selectors_cached(cur, cfg, op, rest, ticks, None)
+}
+
+fn resolve_seq_selectors_cached(
+    cur: &Formula,
+    cfg: &PilotConfig,
+    op: &str,
+    rest: &str,
+    ticks: &mut u64,
+    mut cache: Option<&mut SelectorCache>,
+) -> Result<String, String> {
     if !rest.contains('@') {
         return Ok(rest.to_string());
     }
     let mut out_tokens: Vec<String> = Vec::new();
     for tok in rest.split_whitespace() {
-        let negate = tok.starts_with("-@");
-        let tok = if negate { &tok[1..] } else { tok };
-        if !tok.starts_with('@') {
+        let raw = tok.strip_prefix('-').unwrap_or(tok);
+        if !raw.starts_with('@') {
             out_tokens.push(tok.to_string());
             continue;
         }
-        let (sel, rank): (&str, usize) = match tok.split_once('#') {
-            Some((name, rk)) => {
-                let n = rk
-                    .parse::<usize>()
-                    .map_err(|_| format!("Invalid selector rank in '{tok}'"))?;
-                if n == 0 {
-                    return Err(format!("Selector rank is 1-based in '{tok}'"));
-                }
-                (name, n)
-            }
-            None => (tok, 1),
-        };
-        if negate && !matches!(sel, "@top-var" | "@top-wave" | "@top-wave-var") {
-            return Err("Only single-literal selectors accept a minus sign".into());
-        }
-        *ticks += transform_work(cur, None).cache_ticks();
-        let idx = rank - 1;
-        match sel {
-            "@top-var" => {
-                let (vars, _, _) = top_degree_vars(cur, rank);
-                let v = vars
-                    .get(idx)
-                    .ok_or_else(|| format!("Selector '{tok}' found no candidate"))?;
-                out_tokens.push(v.to_string());
-            }
-            "@top-wave" => {
-                let entries = discover_wave(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, ticks);
-                let e = entries
-                    .get(idx)
-                    .ok_or_else(|| format!("Selector '{tok}' found no candidate"))?;
-                out_tokens.push(e.lit.to_string());
-            }
-            "@top-wave-var" => {
-                let entries = discover_wave_vars(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, ticks);
-                let e = entries
-                    .get(idx)
-                    .ok_or_else(|| format!("Selector '{tok}' found no candidate"))?;
-                out_tokens.push(e.var.to_string());
-            }
-            "@top-er" => {
-                let (co_pairs, _) = discover_pairs(cur, rank);
-                let cp = co_pairs
-                    .get(idx)
-                    .ok_or_else(|| format!("Selector '{tok}' found no candidate"))?;
-                if op == "def-xor" {
-                    out_tokens.push(cp.v1.to_string());
-                    out_tokens.push(cp.v2.to_string());
+        let (sel, rank, negate) = parse_selector_token(tok)?;
+        let val = probe_selector(cur, cfg, sel, rank, ticks, cache.as_deref_mut())?
+            .ok_or_else(|| format!("Selector '{raw}' found no candidate"))?;
+        match val {
+            SelectorValue::Var(v) => out_tokens.push(v.to_string()),
+            SelectorValue::Lit(l) => out_tokens.push(l.to_string()),
+            SelectorValue::ErPair {
+                v1,
+                v2,
+                dom_l1,
+                dom_l2,
+            } => {
+                if matches!(op, "def-xor" | "eqsplit" | "xorsplit") {
+                    out_tokens.push(v1.to_string());
+                    out_tokens.push(v2.to_string());
                 } else {
-                    out_tokens.push(cp.dom_l1.to_string());
-                    out_tokens.push(cp.dom_l2.to_string());
+                    out_tokens.push(dom_l1.to_string());
+                    out_tokens.push(dom_l2.to_string());
                 }
             }
-            "@top-bva" => {
-                let entries =
-                    discover_bva_previews(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, ticks);
-                let e = entries
-                    .get(idx)
-                    .ok_or_else(|| format!("Selector '{tok}' found no candidate"))?;
-                for &l in &e.lits {
-                    out_tokens.push(lit_to_dimacs(l).to_string());
+            SelectorValue::Lits(lits) => {
+                for l in lits {
+                    out_tokens.push(l.to_string());
                 }
-            }
-            "@top-bridge" => {
-                let entries = discover_bridges(cur, rank);
-                let e = entries
-                    .get(idx)
-                    .ok_or_else(|| format!("Selector '{tok}' found no candidate"))?;
-                out_tokens.push(lit_to_dimacs(e.l1).to_string());
-                out_tokens.push(lit_to_dimacs(e.l2).to_string());
-            }
-            other => {
-                return Err(format!(
-                    "Unknown selector '{other}' (supported: @top-var, @top-wave, @top-wave-var, @top-er, @top-bva, @top-bridge; append #k for 1-based rank)"
-                ));
             }
         }
         if negate {
@@ -2571,14 +2985,15 @@ fn write_help<W: Write>(out: &mut W) {
          xorsplit <v1> <v2> [v3 ...]  Commit generalized k-XOR parity partition (even | odd; k>=2)\n  \
          card-split <l1..lk> <= <b>   Commit cardinality partition (sum<=b | sum>=b+1)\n  \
          clausesplit <l1> [l2 ...]    Commit semantic clause cut (F /\\ (l1 v ... v lk) | F[~l1 ... ~lk])\n  \
-         split LIT recurse NAME       End a policy with a recursive two-way split (inside eval-seq)\n  \
+         split LIT recurse NAME       End a policy with a recursive two-way literal split (inside eval-seq)\n  \
+         eqsplit/xorsplit/clausesplit ... recurse NAME  Recursive structural split (parity, k-XOR, or clause cut)\n  \
          solve-leaf | solve           Finish with the bit solver (up to 22 variables) or native solver\n  \
          solo [on|off]                Disable native search and expose open branches\n  \
          macro NAME = STEPS | macros  Define or list session programs\n  \
          expand-seq STEPS             Preview concrete steps without committing or searching\n  \
          repeat N STEP                Commit up to N iterations, stopping on convergence\n  \
-         if METRIC OP X then A else B Conditional sequence step. End eval-seq with eval-var LIT to split\n  \
-         seq <c1> ; <c2> [; ...]      Commit multi-step rewrite/pass macro (supports @top-* selectors)\n  \
+         if EXPR then A [else if ... else B] Compound predicates: and, or, not/!, (...), [!]has @SEL, METRIC OP X\n  \
+         seq <c1> ; <c2> [; ...]      Commit multi-step rewrite/pass macro (@top-var|jw|bal-var|big-var|bve-var|cut-var|wave|wave-var|er|bva|bridge|eq|xor3|xor3-miss, @split:<rule>)\n  \
          next                         Switch to next saved sibling branch on current frame\n  \
          ascend                       Walk up to nearest ancestor with remaining siblings and enter its next sibling\n  \
          path                         Show full ancestry stack from root to current frame\n  \
@@ -2627,7 +3042,7 @@ fn write_help<W: Write>(out: &mut W) {
          sweep-ops [K]                Broad operator discovery sweep: vars + eq/clause/xor3/def-or/def-xor\n  \
          explain [auto|<rank>|<op>]   Pass-cost & decisive-pass breakdown (compare sweep rank #<N> vs autopilot)\n  \
          apply <rank> [branch_idx]    Commit ranked move #<N> from last sweep/sweep-ops directly\n  \
-         autopilot                    Finish current formula with configured v37-a solver and report CacheTicks\n  \
+         autopilot                    Finish current formula with configured v37-e solver and report CacheTicks\n  \
          undo [N|all]                 Pop N frames (default 1, or all back to step 0)\n  \
          mark <name> | goto <name>    Save or restore a named formula snapshot (list with marks)\n  \
          save <path.cnf>              Write current formula to DIMACS file\n  \
@@ -6581,7 +6996,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     }
                 };
                 let recursive = result.recurse.is_some() || result.finish.is_some();
-                let branch = result.branch;
+                let branch = result.branch.clone();
                 let acc_work = result.work;
                 let step_labels = &result.steps;
                 let terminal = result.terminal;
@@ -6641,8 +7056,8 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     }
                     let event = if solo_var { "eval_var" } else if saved.is_some() { "resume" } else { "eval_seq" };
                     if solo_var {
-                        if let Some(lit) = branch {
-                            stats.push_str(&format!(r#","var":{}"#, lit_var(lit)));
+                        if let Some(program::SplitKind::Lit(lit)) = &branch {
+                            stats.push_str(&format!(r#","var":{}"#, lit_var(*lit)));
                         }
                     }
                     let extra = if branch.is_some() {

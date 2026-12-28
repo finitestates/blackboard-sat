@@ -1,6 +1,6 @@
 //! Iterative policy DFS. Pending siblings share their parent and reconstruction trail.
 mod checkpoint;
-use super::program::{Finish, Macros, Program};
+use super::program::{BranchStep, Finish, Macros, Program, SplitKind};
 use super::*;
 use crate::reduce::UndoStack;
 use crate::rfs::measured_leaf;
@@ -8,7 +8,7 @@ use crate::rfs::measured_leaf;
 #[derive(Clone)]
 struct Trail {
     prior: History,
-    previous: Option<(Arc<Trail>, Lit)>,
+    previous: Option<(Arc<Trail>, BranchStep)>,
     undo: UndoStack,
 }
 
@@ -17,10 +17,10 @@ impl Trail {
         let mut current = self;
         loop {
             current.undo.reconstruct_self(model);
-            let Some((parent, lit)) = &current.previous else {
+            let Some((parent, step)) = &current.previous else {
                 break;
             };
-            model[lit_var(*lit)] = u8::from(!lit_is_neg(*lit));
+            step.lift(model);
             current = parent;
         }
     }
@@ -30,7 +30,7 @@ impl Trail {
 struct Edge {
     parent: Arc<Formula>,
     trail: Arc<Trail>,
-    lit: Lit,
+    step: BranchStep,
     policy: Option<String>,
     depth: usize,
     ready: Option<Formula>,
@@ -54,7 +54,7 @@ struct Depth {
 
 #[derive(Clone, Default)]
 struct Branch {
-    lit: Lit,
+    step: BranchStep,
     ticks: u64,
     nodes: u64,
     splits: u64,
@@ -132,7 +132,7 @@ impl Search {
     fn split(
         &mut self,
         formula: Formula,
-        choice: Lit,
+        choice: SplitKind,
         policy: Option<String>,
         d: usize,
         trail: Arc<Trail>,
@@ -141,11 +141,12 @@ impl Search {
         self.score.splits += 1;
         self.depths.entry(d).or_default().splits += 1;
         let parent = Arc::new(formula);
-        for lit in [lit_neg(choice), choice] {
+        let [first, second] = choice.children();
+        for step in [second, first] {
             self.stack.push(Edge {
                 parent: parent.clone(),
                 trail: trail.clone(),
-                lit,
+                step,
                 depth: d + 1,
                 policy: policy.clone(),
                 ready: None,
@@ -208,7 +209,7 @@ impl Search {
         if let Some(b) = self.branch.take() {
             let s = &mut self.score;
             s.branches.push((
-                format!("[{:+}]", lit_to_dimacs(b.lit)),
+                b.step.label(),
                 s.verdict().into(),
                 s.nodes - b.nodes,
                 s.splits - b.splits,
@@ -300,7 +301,7 @@ impl Search {
                     );
                     s.capture(&trail);
                 }
-            } else if let Some(choice) = root.branch {
+            } else if let Some(choice) = root.branch.clone() {
                 s.split(root.formula.clone(), choice, root.recurse.clone(), 0, trail);
                 if !cfg.solo && root.recurse.is_none() {
                     s.score.splits = 0;
@@ -359,7 +360,7 @@ impl Search {
             }
             if d == 1 && self.branch.is_none() {
                 self.branch = Some(Branch {
-                    lit: edge.lit,
+                    step: edge.step.clone(),
                     ticks: self.score.ticks(),
                     nodes: self.score.nodes,
                     splits: self.score.splits,
@@ -371,7 +372,7 @@ impl Search {
             let child = if edge.ready.is_some() {
                 edge.ready.take()
             } else {
-                let child = restrict_formula_lits(&edge.parent, &[edge.lit]);
+                let child = edge.step.apply(&edge.parent)?;
                 let cost = transform_work(&edge.parent, child.as_ref());
                 if d == 1 {
                     self.score.opening += cost;
@@ -395,7 +396,7 @@ impl Search {
             if let Some(formula) = child {
                 let mut trail = Trail {
                     prior: self.prior(),
-                    previous: Some((edge.trail.clone(), edge.lit)),
+                    previous: Some((edge.trail.clone(), edge.step.clone())),
                     undo: Default::default(),
                 };
                 if formula.input_lits() == 0 && (cfg.solo || edge.policy.is_some() || d > 1) {

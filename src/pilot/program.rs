@@ -3,6 +3,145 @@ use super::*;
 
 pub(super) type Macros = BTreeMap<String, String>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SplitKind {
+    Lit(Lit),
+    Eq(usize, usize),
+    Xor(Vec<usize>),
+    Clause(Vec<Lit>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum BranchStep {
+    Lit(Lit),
+    Eq { v1: usize, v2: usize, neg: bool },
+    Xor { vars: Vec<usize>, odd: bool },
+    Clause { lits: Vec<Lit>, add_clause: bool },
+}
+
+impl Default for BranchStep {
+    fn default() -> Self {
+        Self::Lit(0)
+    }
+}
+
+impl SplitKind {
+    pub(super) fn children(&self) -> [BranchStep; 2] {
+        match self {
+            Self::Lit(l) => [BranchStep::Lit(*l), BranchStep::Lit(lit_neg(*l))],
+            Self::Eq(v1, v2) => [
+                BranchStep::Eq {
+                    v1: *v1,
+                    v2: *v2,
+                    neg: false,
+                },
+                BranchStep::Eq {
+                    v1: *v1,
+                    v2: *v2,
+                    neg: true,
+                },
+            ],
+            Self::Xor(vars) => [
+                BranchStep::Xor {
+                    vars: vars.clone(),
+                    odd: false,
+                },
+                BranchStep::Xor {
+                    vars: vars.clone(),
+                    odd: true,
+                },
+            ],
+            Self::Clause(lits) => [
+                BranchStep::Clause {
+                    lits: lits.clone(),
+                    add_clause: true,
+                },
+                BranchStep::Clause {
+                    lits: lits.clone(),
+                    add_clause: false,
+                },
+            ],
+        }
+    }
+}
+
+impl BranchStep {
+    pub(super) fn label(&self) -> String {
+        match self {
+            Self::Lit(l) => format!("[{:+}]", lit_to_dimacs(*l)),
+            Self::Eq { v1, v2, neg } => {
+                if *neg {
+                    format!("eq({v1}!={v2})")
+                } else {
+                    format!("eq({v1}=={v2})")
+                }
+            }
+            Self::Xor { vars, odd } => {
+                let p = u8::from(*odd);
+                if vars.len() == 3 {
+                    format!("xor3({}^{}^{}=={p})", vars[0], vars[1], vars[2])
+                } else {
+                    let vstr = vars
+                        .iter()
+                        .map(|v| v.to_string())
+                        .collect::<Vec<_>>()
+                        .join("^");
+                    format!("xor({vstr}=={p})")
+                }
+            }
+            Self::Clause { lits, add_clause } => {
+                if *add_clause {
+                    format!("clause{}", format_cube(lits))
+                } else {
+                    let neg: Vec<Lit> = lits.iter().map(|&l| lit_neg(l)).collect();
+                    format!("clause_neg{}", format_cube(&neg))
+                }
+            }
+        }
+    }
+
+    pub(super) fn apply(&self, parent: &Formula) -> Result<Option<Formula>, String> {
+        match self {
+            Self::Lit(l) => Ok(restrict_formula_lits(parent, &[*l])),
+            Self::Eq { v1, v2, neg } => Ok(substitute_equiv(parent, *v1, *v2, *neg)),
+            Self::Xor { vars, odd } => {
+                if vars.len() == 3 {
+                    Ok(add_xor3_parity(parent, vars[0], vars[1], vars[2], *odd))
+                } else {
+                    add_xor_parity(parent, vars, *odd).map(|opt| opt.map(|(f, _, _)| f))
+                }
+            }
+            Self::Clause { lits, add_clause } => {
+                if *add_clause {
+                    Ok(add_clause_to_formula(parent, lits))
+                } else {
+                    let neg: Vec<Lit> = lits.iter().map(|&l| lit_neg(l)).collect();
+                    Ok(restrict_formula_lits(parent, &neg))
+                }
+            }
+        }
+    }
+
+    pub(super) fn lift(&self, model: &mut [u8]) {
+        match self {
+            Self::Lit(l) => {
+                model[lit_var(*l)] = u8::from(!lit_is_neg(*l));
+            }
+            Self::Eq { v1, v2, neg } => {
+                model[*v2] = if *neg { 1 - model[*v1] } else { model[*v1] };
+            }
+            Self::Xor { .. } => {}
+            Self::Clause { lits, add_clause } => {
+                if !*add_clause {
+                    for &l in lits {
+                        model[lit_var(l)] = u8::from(lit_is_neg(l));
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> {
     let (name, body) = text.split_once('=').ok_or("Expected macro NAME = STEPS")?;
     let signature = name.trim();
@@ -19,9 +158,16 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
                 | "if"
                 | "else"
                 | "then"
+                | "has"
+                | "and"
+                | "or"
+                | "not"
                 | "eval-var"
                 | "pass"
                 | "split"
+                | "eqsplit"
+                | "xorsplit"
+                | "clausesplit"
                 | "solve-leaf"
                 | "solve"
                 | "recurse"
@@ -48,7 +194,7 @@ pub(super) struct Program {
     pub steps: Vec<String>,
     pub expanded: Vec<String>,
     pub terminal: Option<&'static str>,
-    pub branch: Option<Lit>,
+    pub branch: Option<SplitKind>,
     pub recurse: Option<String>,
     pub finish: Option<Finish>,
     pub selectors: std::time::Duration,
@@ -56,6 +202,7 @@ pub(super) struct Program {
     pub stop_reason: Option<&'static str>,
     pub exploratory: bool,
     fuel: usize,
+    selector_cache: SelectorCache,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -70,6 +217,44 @@ struct Context<'a> {
     config: &'a PilotConfig,
     macros: &'a Macros,
     limit: Option<u64>,
+}
+
+fn parse_active_distinct_vars(
+    spec: &str,
+    f: &Formula,
+    min_vars: usize,
+    exact_vars: Option<usize>,
+    usage: &str,
+) -> Result<Vec<usize>, String> {
+    let mut active = vec![false; f.num_vars + 1];
+    for &l in f.unit_lits.iter().chain(&f.lit_slab) {
+        active[lit_var(l)] = true;
+    }
+    let mut vars = Vec::new();
+    let mut seen = BTreeSet::new();
+    for tok in spec.split_whitespace() {
+        let v = tok.parse::<usize>().map_err(|_| usage.to_string())?;
+        if v == 0 || v > f.num_vars {
+            return Err(format!("Variable {v} out of range 1..={}", f.num_vars));
+        }
+        if !active[v] {
+            return Err(format!(
+                "Variable {v} is inactive in this formula. Undo or apply assumptions together before reduction."
+            ));
+        }
+        if !seen.insert(v) {
+            return Err(format!("Expected distinct variables (duplicate {v})"));
+        }
+        vars.push(v);
+    }
+    if let Some(exact) = exact_vars {
+        if vars.len() != exact {
+            return Err(usage.to_string());
+        }
+    } else if vars.len() < min_vars {
+        return Err(usage.to_string());
+    }
+    Ok(vars)
 }
 
 impl Program {
@@ -109,6 +294,7 @@ impl Program {
             stop_reason: None,
             exploratory: false,
             fuel: 4096,
+            selector_cache: SelectorCache::new(),
         };
         let ctx = Context {
             frame,
@@ -121,7 +307,7 @@ impl Program {
         Ok(state)
     }
 
-    fn condition(&self, ctx: &Context, metric: &str, op: &str, rhs: &str) -> Result<bool, String> {
+    fn eval_metric_cmp(&self, ctx: &Context, metric: &str, op: CmpOp, threshold: f64) -> f64 {
         let (s, density, a2, deficit, open, effective) = formula_metrics(
             &self.formula,
             ctx.config.fl_fss_reach,
@@ -151,26 +337,75 @@ impl Program {
             "fss_deficit" => deficit,
             "m2_eff" => effective,
             "fl_gate" => u8::from(open) as f64,
-            _ => return Err(format!("Unknown Pilot metric '{metric}'")),
+            _ => unreachable!("metric validated at parse time"),
         };
-        let threshold = match (metric, rhs) {
-            ("fl_gate", "OPEN") => 1.0,
-            ("fl_gate", "CLOSED") => 0.0,
-            _ => rhs
-                .parse::<f64>()
-                .ok()
-                .filter(|v| v.is_finite())
-                .ok_or("Invalid threshold")?,
-        };
-        Ok(match op {
-            "<" => value < threshold,
-            ">" => value > threshold,
-            "<=" => value <= threshold,
-            ">=" => value >= threshold,
-            "==" => value == threshold,
-            "!=" => value != threshold,
-            _ => return Err(format!("Unknown comparison '{op}'")),
-        })
+        let _ = (op, threshold);
+        value
+    }
+
+    fn eval_cond(
+        &mut self,
+        ctx: &Context,
+        spent: &Work,
+        expr: &CondExpr,
+    ) -> Result<bool, String> {
+        match expr {
+            CondExpr::Metric { metric, op, threshold } => {
+                let value = self.eval_metric_cmp(ctx, metric, *op, *threshold);
+                Ok(match op {
+                    CmpOp::Lt => value < *threshold,
+                    CmpOp::Gt => value > *threshold,
+                    CmpOp::Le => value <= *threshold,
+                    CmpOp::Ge => value >= *threshold,
+                    CmpOp::Eq => value == *threshold,
+                    CmpOp::Ne => value != *threshold,
+                })
+            }
+            CondExpr::Has { sel, rank } => {
+                let start = Instant::now();
+                let found = probe_selector(
+                    &self.formula,
+                    ctx.config,
+                    sel,
+                    *rank,
+                    &mut self.selector_ticks,
+                    Some(&mut self.selector_cache),
+                )?
+                .is_some();
+                self.selectors += start.elapsed();
+                if let Some(reason) = ctx.config.flight.stop(
+                    ctx.limit,
+                    spent.cache_ticks(),
+                    ctx.prior.selectors.saturating_add(self.selector_ticks),
+                ) {
+                    self.stopped = true;
+                    self.stop_reason = Some(reason);
+                    return Ok(false);
+                }
+                Ok(found)
+            }
+            CondExpr::Not(inner) => {
+                let v = self.eval_cond(ctx, spent, inner)?;
+                if self.stopped {
+                    return Ok(false);
+                }
+                Ok(!v)
+            }
+            CondExpr::And(lhs, rhs) => {
+                let v = self.eval_cond(ctx, spent, lhs)?;
+                if self.stopped || !v {
+                    return Ok(false);
+                }
+                self.eval_cond(ctx, spent, rhs)
+            }
+            CondExpr::Or(lhs, rhs) => {
+                let v = self.eval_cond(ctx, spent, lhs)?;
+                if self.stopped || v {
+                    return Ok(v);
+                }
+                self.eval_cond(ctx, spent, rhs)
+            }
+        }
     }
 
     fn execute(&mut self, ctx: &Context, text: &str, depth: usize) -> Result<(), String> {
@@ -241,14 +476,31 @@ impl Program {
                     self.expanded.push(op.clone());
                     self.steps.push(op);
                 }
-                "split" => {
-                    let parts: Vec<_> = args.split_whitespace().collect();
-                    let [selector, "recurse", name] = parts.as_slice() else {
-                        return Err("Expected split LITERAL recurse NAME".into());
+                "split" | "eqsplit" | "xorsplit" | "clausesplit" => {
+                    let usage = match op.as_str() {
+                        "split" => "Expected split LITERAL recurse NAME",
+                        "eqsplit" => "Expected eqsplit V1 V2 recurse NAME",
+                        "xorsplit" => "Expected xorsplit V1 V2 [V3 ...] recurse NAME",
+                        _ => "Expected clausesplit L1 [L2 ...] recurse NAME",
                     };
+                    let parts: Vec<_> = args.split_whitespace().collect();
+                    let recurse_positions: Vec<usize> = parts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &w)| (w == "recurse").then_some(i))
+                        .collect();
+                    if recurse_positions.len() != 1 {
+                        return Err(usage.into());
+                    }
+                    let pos = recurse_positions[0];
+                    if pos == 0 || pos + 2 != parts.len() {
+                        return Err(usage.into());
+                    }
+                    let raw_args = parts[..pos].join(" ");
+                    let name = parts[pos + 1];
                     if name.contains('(') {
                         params::bind(ctx.macros, name)?;
-                    } else if !ctx.macros.contains_key(*name) {
+                    } else if !ctx.macros.contains_key(name) {
                         return Err(format!("Unknown recursive policy '{name}'"));
                     }
                     if self.formula.unsat_on_load || self.formula.input_lits() == 0 {
@@ -260,14 +512,15 @@ impl Program {
                         continue;
                     }
                     let start = Instant::now();
-                    let arg = resolve_seq_selectors(
+                    let arg = resolve_seq_selectors_cached(
                         &self.formula,
                         ctx.config,
                         &op,
-                        selector,
+                        &raw_args,
                         &mut self.selector_ticks,
+                        Some(&mut self.selector_cache),
                     )?;
-                    if selector.contains('@') {
+                    if raw_args.contains('@') {
                         self.selectors += start.elapsed();
                         if let Some(reason) = ctx.config.flight.stop(
                             ctx.limit,
@@ -279,13 +532,40 @@ impl Program {
                             break;
                         }
                     }
-                    let lits = parse_assumptions(&arg, &self.formula)?;
-                    if lits.len() != 1 {
-                        return Err("Expected one split literal".into());
-                    }
-                    self.branch = Some(lits[0]);
+                    let kind = match op.as_str() {
+                        "split" => {
+                            let lits = parse_assumptions(&arg, &self.formula)?;
+                            if lits.len() != 1 {
+                                return Err("Expected one split literal".into());
+                            }
+                            SplitKind::Lit(lits[0])
+                        }
+                        "eqsplit" => {
+                            let vars = parse_active_distinct_vars(
+                                &arg,
+                                &self.formula,
+                                2,
+                                Some(2),
+                                usage,
+                            )?;
+                            SplitKind::Eq(vars[0], vars[1])
+                        }
+                        "xorsplit" => {
+                            let vars =
+                                parse_active_distinct_vars(&arg, &self.formula, 2, None, usage)?;
+                            SplitKind::Xor(vars)
+                        }
+                        _ => {
+                            let lits = parse_assumptions(&arg, &self.formula)?;
+                            if lits.is_empty() {
+                                return Err(usage.into());
+                            }
+                            SplitKind::Clause(lits)
+                        }
+                    };
+                    self.branch = Some(kind);
                     self.recurse = Some(name.to_string());
-                    let line = format!("split {arg} recurse {name}");
+                    let line = format!("{op} {arg} recurse {name}");
                     self.steps.push(line.clone());
                     self.expanded.push(line);
                 }
@@ -314,37 +594,48 @@ impl Program {
                 }
                 "if" => {
                     let words: Vec<_> = args.split_whitespace().collect();
-                    if words.len() < 5 || words[3] != "then" {
-                        return Err("Expected if METRIC OP VALUE then STEP [else STEP]".into());
+                    let then_pos = words
+                        .iter()
+                        .position(|&w| w == "then")
+                        .ok_or_else(|| "Expected if CONDITION then STEP [else STEP]".to_string())?;
+                    if then_pos == 0 {
+                        return Err("Expected condition before 'then'".into());
                     }
-                    let mut arms = words[4..].split(|w| *w == "else");
-                    let yes = arms.next().unwrap();
-                    let no = arms.next();
-                    if yes.is_empty()
-                        || no.is_some_and(|a| a.is_empty())
-                        || arms.next().is_some()
-                        || yes[0] == "if"
-                        || no.is_some_and(|a| a[0] == "if")
+                    let cond = parse_cond_expr(&words[..then_pos])?;
+                    let rest = &words[then_pos + 1..];
+                    let (yes, no) = match rest.iter().position(|&w| w == "else") {
+                        Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
+                        None => (rest, None),
+                    };
+                    if yes.is_empty() || no.is_some_and(|a| a.is_empty()) {
+                        return Err("Expected step after 'then' and 'else'".into());
+                    }
+                    if yes[0] == "if"
+                        || yes.contains(&"then")
+                        || no.is_some_and(|a| {
+                            a[0] != "if" && (a.contains(&"else") || a.contains(&"then"))
+                        })
                     {
                         return Err("Use named macros for nested conditionals".into());
                     }
-                    let arm = if self.condition(ctx, words[0], words[1], words[2])? {
-                        Some(yes)
-                    } else {
-                        no
-                    };
+                    let cond_true = self.eval_cond(ctx, &spent, &cond)?;
+                    if self.stopped {
+                        break;
+                    }
+                    let arm = if cond_true { Some(yes) } else { no };
                     if let Some(arm) = arm {
                         self.execute(ctx, &arm.join(" "), depth + 1)?;
                     }
                 }
                 _ => {
                     let start = Instant::now();
-                    let expanded = resolve_seq_selectors(
+                    let expanded = resolve_seq_selectors_cached(
                         &self.formula,
                         ctx.config,
                         &op,
                         args,
                         &mut self.selector_ticks,
+                        Some(&mut self.selector_cache),
                     )?;
                     if args.contains('@') {
                         self.selectors += start.elapsed();
@@ -365,7 +656,7 @@ impl Program {
                         if lits.len() != 1 {
                             return Err("Expected eval-var LITERAL".into());
                         }
-                        self.branch = Some(lits[0]);
+                        self.branch = Some(SplitKind::Lit(lits[0]));
                         self.steps.push(line);
                         continue;
                     }
@@ -387,6 +678,7 @@ impl Program {
                                     self.formula.input_lits().saturating_sub(f.input_lits());
                             }
                             self.formula = f;
+                            self.selector_cache.clear();
                             self.work += w;
                             self.steps.push(label);
                         }
@@ -407,4 +699,219 @@ impl Program {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CmpOp {
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    Eq,
+    Ne,
+}
+
+#[derive(Clone, Debug)]
+enum CondExpr {
+    Metric {
+        metric: String,
+        op: CmpOp,
+        threshold: f64,
+    },
+    Has {
+        sel: String,
+        rank: usize,
+    },
+    Not(Box<CondExpr>),
+    And(Box<CondExpr>, Box<CondExpr>),
+    Or(Box<CondExpr>, Box<CondExpr>),
+}
+
+fn tokenize_cond(words: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(words.len() + 4);
+    for &w in words {
+        let mut cur = w;
+        while !cur.is_empty() {
+            if let Some(rest) = cur.strip_prefix('(') {
+                out.push("(".into());
+                cur = rest;
+                continue;
+            }
+            if cur == "!has" {
+                out.push("!".into());
+                out.push("has".into());
+                break;
+            }
+            if cur.starts_with("!(") {
+                out.push("!".into());
+                out.push("(".into());
+                cur = &cur[2..];
+                continue;
+            }
+            if cur.starts_with('!') && cur != "!=" && cur.len() > 1 {
+                out.push("!".into());
+                cur = &cur[1..];
+                continue;
+            }
+            if let Some(idx) = cur.find(|c| c == '(' || c == ')') {
+                if idx > 0 {
+                    out.push(cur[..idx].into());
+                }
+                out.push(cur[idx..idx + 1].into());
+                cur = &cur[idx + 1..];
+            } else {
+                out.push(cur.into());
+                break;
+            }
+        }
+    }
+    out
+}
+
+struct CondParser {
+    tokens: Vec<String>,
+    pos: usize,
+}
+
+impl CondParser {
+    fn peek(&self) -> Option<&str> {
+        self.tokens.get(self.pos).map(String::as_str)
+    }
+
+    fn next(&mut self) -> Option<&str> {
+        let tok = self.tokens.get(self.pos).map(String::as_str)?;
+        self.pos += 1;
+        Some(tok)
+    }
+
+    fn parse_or(&mut self, depth: usize) -> Result<CondExpr, String> {
+        let mut lhs = self.parse_and(depth)?;
+        while self.peek() == Some("or") {
+            self.next();
+            let rhs = self.parse_and(depth)?;
+            lhs = CondExpr::Or(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self, depth: usize) -> Result<CondExpr, String> {
+        let mut lhs = self.parse_unary(depth)?;
+        while self.peek() == Some("and") {
+            self.next();
+            let rhs = self.parse_unary(depth)?;
+            lhs = CondExpr::And(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self, depth: usize) -> Result<CondExpr, String> {
+        if depth > 32 {
+            return Err("Condition nesting exceeds 32 levels".into());
+        }
+        if matches!(self.peek(), Some("not" | "!")) {
+            self.next();
+            let inner = self.parse_unary(depth + 1)?;
+            return Ok(CondExpr::Not(Box::new(inner)));
+        }
+        self.parse_primary(depth)
+    }
+
+    fn parse_primary(&mut self, depth: usize) -> Result<CondExpr, String> {
+        match self.peek() {
+            Some("(") => {
+                self.next();
+                let expr = self.parse_or(depth + 1)?;
+                if self.next() != Some(")") {
+                    return Err("Expected closing ')' in condition".into());
+                }
+                Ok(expr)
+            }
+            Some("has") => {
+                self.next();
+                let tok = self
+                    .next()
+                    .ok_or_else(|| "Expected @SELECTOR after 'has'".to_string())?;
+                let (sel, rank, neg) = parse_selector_token(tok)?;
+                if neg {
+                    return Err("Selector negation is not allowed in has @SELECTOR".into());
+                }
+                Ok(CondExpr::Has {
+                    sel: sel.to_string(),
+                    rank,
+                })
+            }
+            Some(_) => {
+                let metric = self
+                    .next()
+                    .ok_or_else(|| "Expected metric in condition".to_string())?
+                    .to_string();
+                if !matches!(
+                    metric.as_str(),
+                    "selector_fraction"
+                        | "selector_ticks"
+                        | "solver_ticks"
+                        | "total_ticks"
+                        | "policy_nodes"
+                        | "recent_conflict_rate"
+                        | "recent_samples"
+                        | "depth"
+                        | "n"
+                        | "m"
+                        | "m2"
+                        | "m3"
+                        | "a_tot"
+                        | "a2"
+                        | "fss_deficit"
+                        | "m2_eff"
+                        | "fl_gate"
+                ) {
+                    return Err(format!("Unknown Pilot metric '{metric}'"));
+                }
+                let op_str = self
+                    .next()
+                    .ok_or_else(|| format!("Expected comparison operator after '{metric}'"))?
+                    .to_string();
+                let op = match op_str.as_str() {
+                    "<" => CmpOp::Lt,
+                    ">" => CmpOp::Gt,
+                    "<=" => CmpOp::Le,
+                    ">=" => CmpOp::Ge,
+                    "==" => CmpOp::Eq,
+                    "!=" => CmpOp::Ne,
+                    _ => return Err(format!("Unknown comparison '{op_str}'")),
+                };
+                let rhs = self
+                    .next()
+                    .ok_or_else(|| format!("Expected threshold after '{metric} {op_str}'"))?;
+                let threshold = match (metric.as_str(), rhs) {
+                    ("fl_gate", "OPEN") => 1.0,
+                    ("fl_gate", "CLOSED") => 0.0,
+                    _ => rhs
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .ok_or_else(|| "Invalid threshold".to_string())?,
+                };
+                Ok(CondExpr::Metric {
+                    metric,
+                    op,
+                    threshold,
+                })
+            }
+            None => Err("Unexpected end of condition".into()),
+        }
+    }
+}
+
+fn parse_cond_expr(words: &[&str]) -> Result<CondExpr, String> {
+    let tokens = tokenize_cond(words);
+    if tokens.is_empty() {
+        return Err("Expected condition before 'then'".into());
+    }
+    let mut parser = CondParser { tokens, pos: 0 };
+    let expr = parser.parse_or(0)?;
+    if let Some(extra) = parser.peek() {
+        return Err(format!("Unexpected token '{extra}' in condition"));
+    }
+    Ok(expr)
 }

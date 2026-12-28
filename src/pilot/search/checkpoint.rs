@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v37-d-work-v4-1";
+const VERSION: &str = "Pilot-v37-e-work-v4";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -72,6 +72,51 @@ impl Disk for [u64; 3] {
     }
     fn get(l: &mut Lines<'_>) -> Result<Self> {
         Ok([u64::get(l)?, u64::get(l)?, u64::get(l)?])
+    }
+}
+impl Disk for BranchStep {
+    fn put(&self, s: &mut String) {
+        match self {
+            Self::Lit(l) => {
+                0u8.put(s);
+                l.put(s);
+            }
+            Self::Eq { v1, v2, neg } => {
+                1u8.put(s);
+                v1.put(s);
+                v2.put(s);
+                neg.put(s);
+            }
+            Self::Xor { vars, odd } => {
+                2u8.put(s);
+                vars.put(s);
+                odd.put(s);
+            }
+            Self::Clause { lits, add_clause } => {
+                3u8.put(s);
+                lits.put(s);
+                add_clause.put(s);
+            }
+        }
+    }
+    fn get(l: &mut Lines<'_>) -> Result<Self> {
+        match u8::get(l)? {
+            0 => Ok(Self::Lit(Lit::get(l)?)),
+            1 => Ok(Self::Eq {
+                v1: usize::get(l)?,
+                v2: usize::get(l)?,
+                neg: bool::get(l)?,
+            }),
+            2 => Ok(Self::Xor {
+                vars: Vec::get(l)?,
+                odd: bool::get(l)?,
+            }),
+            3 => Ok(Self::Clause {
+                lits: Vec::get(l)?,
+                add_clause: bool::get(l)?,
+            }),
+            _ => Err("Invalid checkpoint branch".into()),
+        }
     }
 }
 impl Disk for BranchRow {
@@ -163,7 +208,7 @@ fields!(
     Depth, nodes, splits, conflicts, sat, unsat, t0_sat, t0_unsat, removed, leaves, pairs,
     imbalance, first_size
 );
-fields!(Branch, lit, ticks, nodes, splits, sat, incomplete);
+fields!(Branch, step, ticks, nodes, splits, sat, incomplete);
 fields!(
     Score,
     leaf,
@@ -204,17 +249,17 @@ impl Search {
         self.stack.len().put(s);
         for edge in &self.stack {
             edge.depth.put(s);
-            edge.lit.put(s);
+            edge.step.put(s);
             edge.ready.is_some().put(s);
         }
         let mut trail = &self.stack.last().unwrap().trail;
         let mut path = Vec::new();
-        while let Some((parent, lit)) = &trail.previous {
-            path.push((*lit, trail.prior));
+        while let Some((parent, step)) = &trail.previous {
+            path.push((step.clone(), trail.prior));
             trail = parent;
         }
-        for (lit, h) in path.into_iter().rev() {
-            lit.put(s);
+        for (step, h) in path.into_iter().rev() {
+            step.put(s);
             h.put(s);
         }
     }
@@ -234,7 +279,7 @@ impl Search {
         }
         let mut edges = Vec::new();
         for _ in 0..n {
-            edges.push((usize::get(l)?, Lit::get(l)?, bool::get(l)?));
+            edges.push((usize::get(l)?, BranchStep::get(l)?, bool::get(l)?));
         }
         let depth = edges.last().unwrap().0;
         if depth == 0 || depth > cfg.flight.max_depth {
@@ -248,16 +293,17 @@ impl Search {
             undo: std::mem::take(&mut p.undo),
         });
         for d in 1..=depth {
-            let first = p.branch.ok_or("Missing checkpoint decision")?;
+            let split = p.branch.clone().ok_or("Missing checkpoint decision")?;
+            let [b0, b1] = split.children();
             let formula = Arc::new(p.formula);
             while edges.peek().is_some_and(|e| e.0 == d) {
-                let (_, lit, ready) = edges.next().unwrap();
-                if lit != first && lit != lit_neg(first) {
-                    return Err("Invalid pending literal".into());
+                let (_, step, ready) = edges.next().unwrap();
+                if step != b0 && step != b1 {
+                    return Err("Invalid pending branch".into());
                 }
                 let ready = if ready {
                     Some(
-                        restrict_formula_lits(&formula, &[lit])
+                        step.apply(&formula)?
                             .ok_or("Invalid pending restriction")?,
                     )
                 } else {
@@ -266,7 +312,7 @@ impl Search {
                 search.stack.push(Edge {
                     parent: formula.clone(),
                     trail: trail.clone(),
-                    lit,
+                    step,
                     policy: p.recurse.clone(),
                     depth: d,
                     ready,
@@ -275,13 +321,13 @@ impl Search {
             if d == depth {
                 break;
             }
-            let lit = Lit::get(l)?;
-            if lit != first && lit != lit_neg(first) {
+            let step = BranchStep::get(l)?;
+            if step != b0 && step != b1 {
                 return Err("Invalid path decision".into());
             }
             let prior = History::get(l)?;
             let child = PilotFrame {
-                formula: restrict_formula_lits(&formula, &[lit]).ok_or("Invalid decision")?,
+                formula: step.apply(&formula)?.ok_or("Invalid decision")?,
                 depth: frame.depth + d,
                 subtree_flags: frame.subtree_flags,
                 label: String::new(),
@@ -299,7 +345,7 @@ impl Search {
             )?;
             trail = Arc::new(Trail {
                 prior,
-                previous: Some((trail, lit)),
+                previous: Some((trail, step)),
                 undo: std::mem::take(&mut p.undo),
             });
         }

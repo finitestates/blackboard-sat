@@ -1,4 +1,4 @@
-# `blackboard_sat` (v37-d)
+# `blackboard_sat` (v37-e)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `CacheTicks` (`work-v4`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
@@ -209,11 +209,18 @@ python3 scripts/audit_v36.py --trials 100
 python3 scripts/test_eval_collection.py -v
 ```
 
-Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_primitives.rs`, `pilot_solo.rs`, `pilot_flight.rs`, `pilot_adaptive.rs`, `pilot_v37a.rs`, `pilot_v37b.rs`, `pilot_v37c.rs`, `pilot_v37d.rs`, `reduction_and_soundness.rs`.
+Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_primitives.rs`, `pilot_solo.rs`, `pilot_flight.rs`, `pilot_adaptive.rs`, `pilot_has_and_splits.rs`, `pilot_predicates.rs`, `pilot_selectors.rs`, `pilot_v37a.rs`, `pilot_v37b.rs`, `pilot_v37c.rs`, `pilot_v37d.rs`, `reduction_and_soundness.rs`.
 
 ## Changelog
 
-### v37-d · Adaptive Solo policies (current branch)
+### v37-e · Portable Selector Guards, Structural Recursion & Full Selector Suite (current branch)
+
+- Added compound boolean predicates (`and`, `or`, `not`/`!`, parentheses), inline `else if` chains, and selector availability guards (`has @SELECTOR` / `!has @SELECTOR`) with up-front AST validation, left-to-right short-circuiting, with per-formula selector caching (invalidated on formula mutation) so guarded probes never double-count or zero-count `selector_ticks`.
+- Generalized recursive policy branching to structural splits: `eqsplit <v1> <v2> recurse NAME`, `xorsplit <v1> <v2> [v3 ...] recurse NAME`, and `clausesplit <l1> [l2 ...] recurse NAME`, with full witness lifting and `.pilotcp` (`Pilot-v37-e-work-v4`) checkpoint persistence.
+- Added 9 new symbolic selectors (`@top-jw`, `@top-bal-var`, `@top-big-var`, `@top-bve-var`, `@top-cut-var`, `@top-eq`, `@top-xor3`, `@top-xor3-miss`, `@split:<rule>`) with proportional `work-v4` discovery billing and strict progress filtering on complete XOR3 triples.
+- See the [Pilot manual](PILOT_MANUAL.md#v37-e--selector-guards-structural-recursion-and-full-selector-suite) for full syntax, billing rules, and portable Solo macro examples.
+
+### v37-d · Adaptive Solo policies
 
 - Parameterize recursive policies and compare combinations with `sweep-param`.
 - Budget selector and combined work, change decision depth, and branch on recent conflicts or cumulative costs.
