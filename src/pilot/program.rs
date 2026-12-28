@@ -256,6 +256,8 @@ fn live(f: &Formula, targets: &[i64], w: &mut Work) -> bool {
 pub(super) struct Program {
     pub limits: FlightLimits,
     pub solver_limit: Option<u64>,
+    pub graph_node: u64,
+    pub graph_ticks: u64,
     pub scc_history: adaptive::Window,
     pub probes: adaptive::Window,
     pub undo: crate::reduce::UndoStack,
@@ -358,6 +360,8 @@ impl Program {
         let mut state = Self {
             limits: config.flight,
             solver_limit: limit,
+            graph_node: prior.graph_node,
+            graph_ticks: prior.graph_ticks,
             scc_history: prior.scc_history.clone(),
             probes: prior.probes.clone(),
             undo: Default::default(),
@@ -555,7 +559,24 @@ impl Program {
         }
         match x {
             Number::Value(v) => Ok(*v),
-            Number::Metric(m) => Ok(self.metric(ctx, m, w, extended)),
+            Number::Metric(m) => {
+                normal::require(m, &self.metrics)?;
+                if m == "nodes_since_scc" {
+                    w.word_ops += 1;
+                    return Ok(ctx.prior.nodes.saturating_sub(self.graph_node) as f64);
+                }
+                if m == "ticks_since_scc" {
+                    let mut work = ctx.prior.work;
+                    work += self.work;
+                    w.word_ops += 3;
+                    return Ok(work
+                        .cache_ticks()
+                        .saturating_add(ctx.prior.selectors)
+                        .saturating_add(self.selector_ticks)
+                        .saturating_sub(self.graph_ticks) as f64);
+                }
+                Ok(self.metric(ctx, m, w, extended))
+            }
             Number::Binary(op, l, r) => {
                 let a = self.numeric(ctx, l, w, true)?;
                 let b = self.numeric(ctx, r, w, true)?;
@@ -587,6 +608,7 @@ impl Program {
                 let start = Instant::now();
                 let value = self.numeric(ctx, lhs, &mut w, extended)?;
                 let threshold = self.numeric(ctx, rhs, &mut w, extended)?;
+                let before = self.selector_ticks;
                 if extended {
                     w.word_ops += 1;
                     self.selector_cache.profile.bill(
@@ -597,6 +619,13 @@ impl Program {
                         false,
                     );
                     self.selectors += start.elapsed();
+                    trace::record(
+                        ctx.prior.nodes,
+                        ctx.frame.depth,
+                        "policy_guard",
+                        self.selector_ticks - before,
+                        || format!("{lhs:?}={value} {op:?} {rhs:?}={threshold}"),
+                    );
                     if self.check_budget(ctx, spent) {
                         return Ok(false);
                     }
@@ -654,6 +683,11 @@ impl Program {
             }
             CondExpr::And(lhs, rhs) => {
                 let v = self.eval_cond(ctx, spent, lhs)?;
+                if !v {
+                    trace::record(ctx.prior.nodes, ctx.frame.depth, "short_circuit", 0, || {
+                        "and".into()
+                    });
+                }
                 if self.stopped || !v {
                     return Ok(false);
                 }
@@ -661,6 +695,11 @@ impl Program {
             }
             CondExpr::Or(lhs, rhs) => {
                 let v = self.eval_cond(ctx, spent, lhs)?;
+                if v {
+                    trace::record(ctx.prior.nodes, ctx.frame.depth, "short_circuit", 0, || {
+                        "or".into()
+                    });
+                }
                 if self.stopped || v {
                     return Ok(v);
                 }

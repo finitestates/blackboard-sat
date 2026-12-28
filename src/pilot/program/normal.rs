@@ -68,11 +68,53 @@ impl Op {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Cache {
+    active: bool,
+    lengths: bool,
+    binary: bool,
+}
+impl Cache {
+    fn parse(spec: &str) -> Result<(Self, &str), String> {
+        let mut c = Self::default();
+        let Some((head, tail)) = spec.split_once(' ') else {
+            return Ok((c, spec));
+        };
+        let fields = if head == "cached" {
+            "active,lengths"
+        } else if let Some(v) = head.strip_prefix("cached=") {
+            v
+        } else {
+            return Ok((c, spec));
+        };
+        for field in fields.split(',') {
+            match field {
+                "active" => c.active = true,
+                "lengths" => c.lengths = true,
+                "binary" => c.binary = true,
+                _ => return Err(format!("Unknown residual cache field '{field}'")),
+            }
+        }
+        Ok((c, tail))
+    }
+}
+pub(super) fn require(x: &str, m: &BTreeMap<String, f64>) -> Result<(), String> {
+    if x.starts_with("residual_") && !m.contains_key(x) {
+        return Err(format!(
+            "{x} unavailable. Use normalize cached with the required fields"
+        ));
+    }
+    Ok(())
+}
 struct Runner<'a> {
     metrics: &'a mut BTreeMap<String, f64>,
     history: &'a mut adaptive::Window,
     track: bool,
-    cached: bool,
+    cached: Cache,
+    node: u64,
+    depth: usize,
+    graph_node: &'a mut u64,
+    graph_ticks: &'a mut u64,
     selectors: &'a mut u64,
     prior: u64,
     limits: FlightLimits,
@@ -127,6 +169,18 @@ impl Runner<'_> {
                     return Err("Normalization conditions require stable compaction".into());
                 }
                 let ok = self.condition(ctx, expr, owner)?;
+                trace::record(self.node, self.depth, "branch", 0, || {
+                    if self.stopped {
+                        "budget"
+                    } else if ok {
+                        "then"
+                    } else if no.is_some() {
+                        "else"
+                    } else {
+                        "skip"
+                    }
+                    .into()
+                });
                 if self.stopped {
                     return Ok(None);
                 }
@@ -155,6 +209,9 @@ impl Runner<'_> {
             },
             Op::Compact(_) | Op::Scc(_) => {
                 let mut counts = ResidualCounts::default();
+                counts.active = self.cached.active;
+                counts.binary = self.cached.binary;
+                counts.lengths = self.cached.lengths;
                 let before = ctx.epoch();
                 let (u, e) = ctx.publications();
                 let old = ctx.residual().input_lits();
@@ -163,7 +220,11 @@ impl Runner<'_> {
                 let (label, result) = match op {
                     Op::Compact(resolve) => (
                         if *resolve { "compact" } else { "compact:plain" },
-                        ctx.compact_once(*resolve, self.cached.then_some(&mut counts)),
+                        ctx.compact_once(
+                            *resolve,
+                            (counts.active || counts.binary || counts.lengths)
+                                .then_some(&mut counts),
+                        ),
                     ),
                     _ => {
                         if !self.clean {
@@ -186,6 +247,19 @@ impl Runner<'_> {
                 let (nu, ne) = ctx.publications();
                 let delta = ctx.normal_work().delta(&prev);
                 let cost = self.ticks - prior_ticks;
+                trace::record(self.node, self.depth, "primitive", cost, || {
+                    let step = match op {
+                        Op::Scc(SccMode::Equiv) => "scc equiv",
+                        Op::Scc(SccMode::Solve) => "scc solve",
+                        _ => label,
+                    };
+                    format!(
+                        "{step} units={} equivs={} clauses={}",
+                        nu - u,
+                        ne - e,
+                        ctx.residual().num_clauses()
+                    )
+                });
                 let units = nu - u;
                 let equivs = ne - e;
                 let mut add =
@@ -204,17 +278,36 @@ impl Runner<'_> {
                         _ if equivs + units == 0 => ("idle", 4),
                         _ => ("productive", 5),
                     };
+                    trace::record(self.node, self.depth, "outcome", 0, || key.into());
                     add(&format!("scc_{key}"), 1);
                     *self.profile.probes.entry(format!("scc_{key}")).or_default() += 1;
                     *self.profile.probes.entry("scc_equivs".into()).or_default() += equivs as u64;
                     if self.track {
-                        let w = self.history.push(adaptive::Sample {
+                        let mut w = self.history.push(adaptive::Sample {
                             conflicts: code,
                             forced: units as u64,
                             removed: equivs as u64,
                             ticks: cost,
                         });
+                        w.word_ops += 1;
+                        if code != 3 {
+                            *self.graph_node = self.node;
+                            *self.graph_ticks = self
+                                .ticks
+                                .saturating_add(self.prior)
+                                .saturating_add(*self.selectors);
+                            w.word_ops += 2;
+                            w.bytes_copied += 16;
+                        }
+                        let before = *self.selectors;
                         self.bill("scc-history", owner, w);
+                        trace::record(
+                            self.node,
+                            self.depth,
+                            "history",
+                            *self.selectors - before,
+                            || format!("push {key} samples={}", self.history.0.len()),
+                        );
                     }
                 } else {
                     add("compact_rounds", 1);
@@ -226,15 +319,23 @@ impl Runner<'_> {
                         old.saturating_sub(ctx.residual().input_lits()) as u64,
                     );
                 }
-                if self.cached && label != "scc" {
-                    for (k, v) in [
-                        ("residual_n", counts.n),
-                        ("residual_m2", counts.m2),
-                        ("residual_m3", counts.m3),
-                        ("residual_long", counts.long),
-                        ("residual_all_binary", (counts.m3 + counts.long == 0) as u64),
-                    ] {
-                        self.metrics.insert(k.into(), v as f64);
+                if label != "scc" {
+                    if counts.active {
+                        self.metrics.insert("residual_n".into(), counts.n as f64);
+                    }
+                    if counts.binary && !counts.lengths {
+                        self.metrics
+                            .insert("residual_all_binary".into(), (!counts.mixed) as u8 as f64);
+                    }
+                    if counts.lengths {
+                        for (k, v) in [
+                            ("residual_m2", counts.m2),
+                            ("residual_m3", counts.m3),
+                            ("residual_long", counts.long),
+                            ("residual_all_binary", (counts.m3 + counts.long == 0) as u64),
+                        ] {
+                            self.metrics.insert(k.into(), v as f64);
+                        }
                     }
                 }
                 // A publication invalidates earlier clauses even if none of
@@ -259,14 +360,16 @@ impl Program {
         let (track, spec) = spec
             .strip_prefix("track ")
             .map_or((false, spec), |s| (true, s));
-        let (cached, spec) = spec
-            .strip_prefix("cached ")
-            .map_or((false, spec), |s| (true, s));
+        let (cached, spec) = Cache::parse(spec)?;
         self.metrics.retain(|k, _| !known(k));
         let op = Op::parse(spec, ctx.macros, depth + 1, &mut 4096)?;
         let mut runner = Runner {
             track,
             cached,
+            node: ctx.prior.nodes,
+            depth: ctx.frame.depth,
+            graph_node: &mut self.graph_node,
+            graph_ticks: &mut self.graph_ticks,
             history: &mut self.scc_history,
             metrics: &mut self.metrics,
             selectors: &mut self.selector_ticks,
@@ -284,6 +387,13 @@ impl Program {
         let (outcome, work) = normalize_with(&self.formula, |session| {
             started = true;
             runner.charge("normalize:init", &self.owner, session.normal_work());
+            trace::record(
+                runner.node,
+                runner.depth,
+                "init",
+                runner.ticks - spent.cache_ticks(),
+                || "normalize".into(),
+            );
             let result = runner.run(session, &op, &self.owner)?;
             if matches!(result, Some(Tier0Step::Continue)) && !runner.clean {
                 if runner.stopped {
@@ -295,6 +405,13 @@ impl Program {
         })?;
         if !started {
             runner.charge("normalize:init", &self.owner, work);
+            trace::record(
+                runner.node,
+                runner.depth,
+                "init",
+                runner.ticks - spent.cache_ticks(),
+                || "terminal UNSAT".into(),
+            );
         }
 
         Ok(Some(match outcome {
@@ -443,7 +560,12 @@ mod tests {
 pub(super) fn known(x: &str) -> bool {
     matches!(
         x,
-        "residual_n"
+        "nodes_since_scc"
+            | "ticks_since_scc"
+            | "recent_scc_graphs"
+            | "recent_scc_attempts"
+            | "recent_scc_graph_ticks"
+            | "residual_n"
             | "residual_m2"
             | "residual_m3"
             | "residual_long"
@@ -477,7 +599,22 @@ pub(super) fn known(x: &str) -> bool {
 }
 pub(super) fn read(x: &str, m: &BTreeMap<String, f64>, h: &adaptive::Window, w: &mut Work) -> f64 {
     let key = match x {
-        "recent_scc_calls" => "recent_probe_calls",
+        "recent_scc_calls" | "recent_scc_attempts" => "recent_probe_calls",
+        "recent_scc_graphs" | "recent_scc_graph_ticks" => {
+            w.word_ops += 2 * h.0.len() as u64;
+            return h
+                .0
+                .iter()
+                .filter(|s| s.conflicts != 3)
+                .map(|s| {
+                    if x == "recent_scc_graphs" {
+                        1.
+                    } else {
+                        s.ticks as f64
+                    }
+                })
+                .sum();
+        }
         "recent_scc_ticks" => "recent_probe_ticks",
         "recent_scc_units" => "recent_probe_forced",
         "recent_scc_equivs" => "recent_probe_lits_removed",
@@ -662,8 +799,18 @@ impl Runner<'_> {
         match n {
             Number::Value(v) => Ok(*v),
             Number::Metric(x) => {
-                if x.starts_with("residual_") && !self.cached {
-                    return Err("Residual counters require normalize cached".into());
+                require(x, self.metrics)?;
+                if x == "nodes_since_scc" {
+                    w.word_ops += 1;
+                    return Ok(self.node.saturating_sub(*self.graph_node) as f64);
+                }
+                if x == "ticks_since_scc" {
+                    w.word_ops += 3;
+                    return Ok(self
+                        .ticks
+                        .saturating_add(self.prior)
+                        .saturating_add(*self.selectors)
+                        .saturating_sub(*self.graph_ticks) as f64);
                 }
                 Ok(operand(x, f, self.metrics, self.history, w))
             }
@@ -693,10 +840,20 @@ impl Runner<'_> {
         Ok(match e {
             CondExpr::Not(a) => !self.condition(ctx, a, owner)?,
             CondExpr::And(a, b) => {
-                self.condition(ctx, a, owner)? && self.condition(ctx, b, owner)?
+                if self.condition(ctx, a, owner)? {
+                    self.condition(ctx, b, owner)?
+                } else {
+                    trace::record(self.node, self.depth, "short_circuit", 0, || "and".into());
+                    false
+                }
             }
             CondExpr::Or(a, b) => {
-                self.condition(ctx, a, owner)? || self.condition(ctx, b, owner)?
+                if self.condition(ctx, a, owner)? {
+                    trace::record(self.node, self.depth, "short_circuit", 0, || "or".into());
+                    true
+                } else {
+                    self.condition(ctx, b, owner)?
+                }
             }
             CondExpr::Compare { lhs, op, rhs } => {
                 let mut w = Work {
@@ -705,7 +862,15 @@ impl Runner<'_> {
                 };
                 let a = self.number(ctx.residual(), lhs, &mut w)?;
                 let b = self.number(ctx.residual(), rhs, &mut w)?;
+                let before = *self.selectors;
                 self.bill("normalize:guard", owner, w);
+                trace::record(
+                    self.node,
+                    self.depth,
+                    "guard",
+                    *self.selectors - before,
+                    || format!("{lhs:?}={a} {op:?} {rhs:?}={b}"),
+                );
                 match op {
                     CmpOp::Eq => a == b,
                     CmpOp::Ne => a != b,

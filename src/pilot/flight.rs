@@ -541,6 +541,8 @@ pub(super) fn compare_policy(
     }
     let mut baseline = None;
     let mut decided = BTreeSet::new();
+    let mut completed = 0;
+    let mut base_nodes = None;
     let mut rows = vec![];
     for (i, name) in names.iter().enumerate() {
         if !macros.contains_key(*name) && !name.contains('(') {
@@ -557,6 +559,7 @@ pub(super) fn compare_policy(
         let total = solver.saturating_add(selectors);
         let complete = matches!(verdict, "SAT" | "UNSAT");
         if complete {
+            completed += 1;
             decided.insert(verdict);
         }
         if i == 0 && complete && total > 0 {
@@ -578,12 +581,21 @@ pub(super) fn compare_policy(
         };
         let nodes = run.score.nodes;
         let splits = run.score.splits;
+        if i == 0 && complete && nodes > 0 {
+            base_nodes = Some(nodes);
+        }
+        let node_ratio = base_nodes
+            .filter(|_| complete)
+            .map_or("null".to_string(), |b| {
+                format!("{:.9}", nodes as f64 / b as f64)
+            });
         if cfg.json_mode {
-            rows.push(format!(r#"{{"policy":"{}","verdict":"{verdict}","verified":{verified},"nodes":{nodes},"splits":{splits},"solver_ticks":{solver},"selector_ticks":{selectors},"total_ticks":{total},"ratio":{ratio},"native_calls":{},"profile":{},"audit":{}}}"#,json_escape(name),run.native_calls,run.profile_json(cfg,limit),run.audit_json(total)));
+            rows.push(format!(r#"{{"policy":"{}","verdict":"{verdict}","verified":{verified},"nodes":{nodes},"splits":{splits},"solver_ticks":{solver},"selector_ticks":{selectors},"total_ticks":{total},"ratio":{ratio},"node_ratio":{node_ratio},"native_calls":{},"profile":{},"audit":{}}}"#,json_escape(name),run.native_calls,run.profile_json(cfg,limit),run.audit_json(total)));
         } else {
-            rows.push(format!("{name} {verdict} verified={verified} nodes={nodes} splits={splits} solver={solver} selectors={selectors} total={total} ratio={ratio}\n{}",run.profile_json(cfg,limit)))
+            rows.push(format!("{name} {verdict} verified={verified} nodes={nodes} splits={splits} solver={solver} selectors={selectors} total={total} ratio={ratio} node_ratio={node_ratio}\n{}",run.profile_json(cfg,limit)))
         }
     }
+    let complete_agreement = completed == names.len() && decided.len() == 1;
     let agree = if decided.len() > 1 {
         "false"
     } else if decided.is_empty() {
@@ -593,12 +605,12 @@ pub(super) fn compare_policy(
     };
     Ok(if cfg.json_mode {
         format!(
-            r#"{{"event":"compare_policy","agreement":{agree},"rows":[{}]}}"#,
+            r#"{{"event":"compare_policy","agreement":{agree},"complete_agreement":{complete_agreement},"completed":{completed},"rows":[{}]}}"#,
             rows.join(",")
         )
     } else {
         format!(
-            "Agreement among decided policies {agree}\n{}",
+            "Agreement among decided policies {agree} complete_agreement={complete_agreement} completed={completed}\n{}",
             rows.join("\n")
         )
     })

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standard-library integration tests. Run with --binary pointing at the v37-q build."""
+"""Standard-library integration tests. Run with --binary pointing at the v37-r build."""
 import argparse
 import itertools
 import json
@@ -70,7 +70,7 @@ class CollectionTests(unittest.TestCase):
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
         self.assertEqual(trace["header"]["accounting_version"], "work-v6")
-        self.assertEqual(trace["header"]["solver_version"], "v37-q")
+        self.assertEqual(trace["header"]["solver_version"], "v37-r")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
         self.assertEqual(len(leaves), 1)
@@ -281,7 +281,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         self.cnf.write_text("p cnf 6 5\n-1 2 0\n-2 3 0\n-3 1 0\n1 4 5 0\n-1 -4 6 0\n")
         path = self.cnf.with_suffix(".pilotcp")
         policy = ("macro round = fixpoint compact ; scc\n"
-                  "macro child = if recent_scc_equivs == 2 then solve-leaf else noop\n"
+                  "macro child = if recent_scc_equivs == 2 and recent_scc_graphs == 1 and nodes_since_scc == 1 and ticks_since_scc > 0 then solve-leaf else noop\n"
                   "macro rootstep = normalize track fixpoint round ; split 4 recurse child\n")
         full = self.fly(policy + "eval-seq rootstep")["eval_seq"][0]
         self.assertGreater(full["leaf_calls"], 0)
@@ -292,6 +292,99 @@ class PilotDiagnosticsTests(unittest.TestCase):
         for k in ("total_ticks", "logical_verdict", "policy_profile", "leaf_calls"):
             self.assertEqual(full[k], restored["resume"][0][k])
         self.assertTrue(restored["audit_work"][0]["consistent"])
+
+    def test_missing_residual_is_not_zero(self):
+        for cmd in ("normalize fixpoint compact ; if residual_n == 0 then solve-leaf",
+                    "normalize cached=binary fixpoint compact ; if residual_m2 > 0 then noop",
+                    "normalize cached fixpoint compact ; normalize fixpoint compact ; "
+                    "if 0 == residual_n + 0 then noop",
+                    "normalize cached=active fixpoint bad"):
+            proc = subprocess.run([BINARY, "--pilot-solo", "--json", self.cnf],
+                                  input="macro bad = fixpoint compact ; if residual_m3 == 0 then scc\n"
+                                  "eval-seq " + cmd + "\nquit\n", capture_output=True, check=True,
+                                  text=True, timeout=15)
+            errors = [e["message"] for e in map(json.loads, proc.stdout.splitlines())
+                      if e["event"] == "error"]
+            self.assertEqual(len(errors), 1)
+            self.assertIn("unavailable", errors[0])
+        log = self.fly("eval-seq if n > 0 or residual_n == 0 then solve-leaf")
+        self.assertEqual(log["eval_seq"][0]["verdict"], "SAT")
+
+    def test_resample_after_idle_and_skip(self):
+        log = self.fly("macro g = fixpoint compact ; scc equiv\n"
+                       "macro h = fixpoint compact ; if nodes_since_scc >= 1 and "
+                       "ticks_since_scc > 0 then scc solve\n"
+                       "macro child = normalize track fixpoint h\n"
+                       "macro p = normalize track fixpoint g ; split 4 recurse child\n"
+                       "trace-policy 1 p\neval-seq p\naudit-work")
+        self.assertTrue(log["trace_policy"][0]["truncated"])
+        self.assertEqual({e["node"] for e in log["trace_policy"][0]["trace"]}, {0})
+        row = log["eval_seq"][0]
+        self.assertEqual(row["policy_profile"]["probing"]["scc_models"], 1)
+        self.assertEqual(row["total_ticks"], log["trace_policy"][0]["total_ticks"])
+        self.assertTrue(log["audit_work"][0]["consistent"])
+        self.cnf.write_text("p cnf 4 2\n1 2 0\n2 3 4 0\n")
+        log = self.fly("macro skip = fixpoint compact ; scc solve\n"
+                       "macro sample = fixpoint compact ; if recent_scc_graphs == 0 then scc equiv\n"
+                       "eval-seq normalize track fixpoint skip ; normalize track fixpoint sample ; "
+                       "if recent_scc_graphs == 1 and recent_scc_attempts == 2 and "
+                       "recent_scc_graph_ticks < recent_scc_ticks and recent_scc_graph_ticks > 0 "
+                       "then solve-leaf")
+        self.assertEqual(log["eval_seq"][0]["leaf_calls"], 1)
+
+    def test_selective_cache_cost_and_fields(self):
+        modes = ["", " cached=binary", " cached=lengths", " cached=active",
+                 " cached=active,lengths", " cached"]
+        log = self.fly("\n".join("eval-seq normalize" + mode + " fixpoint compact"
+                                 for mode in modes))
+        plain, binary, lengths, active, combined, full = [
+            r["cache_ticks"] for r in log["eval_seq"]]
+        self.assertEqual(full, combined)
+        for partial in (binary, lengths, active):
+            self.assertGreater(partial, plain)
+            self.assertLess(partial, full)
+        self.cnf.write_text("p cnf 8 3\n1 2 0\n1 3 4 0\n1 2 3 5 0\n")
+        for mode, guard in [("binary", "residual_all_binary == 0"),
+                            ("active", "residual_n == 5"),
+                            ("lengths", "residual_m2 == 1 and residual_m3 == 1 and "
+                             "residual_long == 1 and residual_all_binary == 0")]:
+            log = self.fly(f"eval-seq normalize cached={mode} fixpoint compact ; "
+                           f"if {guard} then solve-leaf\naudit-work")
+            self.assertEqual(log["eval_seq"][0]["leaf_calls"], 1)
+            self.assertTrue(log["audit_work"][0]["consistent"])
+
+    def test_trace_is_bounded_and_cost_neutral(self):
+        log = self.fly("macro g = fixpoint compact ; if residual_all_binary == 1 or "
+                       "1 / 0 > 0 then scc solve\nmacro fly = normalize track cached=binary fixpoint g\n"
+                       "eval-seq fly\naudit-work\ntrace-policy 1 fly\naudit-work\ncompare-policy fly fly")
+        trace = log["trace_policy"][0]
+        self.assertEqual(*log["audit_work"])
+        self.assertTrue(trace["audit"]["consistent"])
+        self.assertFalse(trace["truncated"])
+        self.assertEqual(sum(e["ticks"] for e in trace["trace"]), trace["total_ticks"])
+        self.assertTrue({"guard", "short_circuit", "branch", "primitive", "history", "outcome"}
+                        <= {e["kind"] for e in trace["trace"]})
+        for row in log["compare_policy"][0]["rows"]:
+            for field in ("solver_ticks", "selector_ticks", "total_ticks", "verdict"):
+                self.assertEqual(trace[field], row[field])
+
+    def test_collection_completion_and_penalty(self):
+        output = subprocess.check_output([
+            sys.executable, Path(__file__).with_name("compare_policies.py"),
+            "--binary", BINARY, "--macro", "a = solve-leaf", "--macro", "b = solve-leaf",
+            "--macro", "c = normalize fixpoint compact ; solve-leaf", "--policies", "a b c",
+            "--cutoff-total", "200", "--penalty", "3", self.cnf], text=True)
+        report = json.loads(output)
+        case = report["cases"][0]
+        self.assertTrue(case["agreement"])
+        self.assertFalse(case["complete_agreement"])
+        self.assertFalse(report["complete_agreement"])
+        self.assertEqual(case["completed"], 2)
+        b, c = (report["summary"][x] for x in ("b", "c"))
+        self.assertEqual((b["sat"], b["ties"], b["pairs"], b["common_pairs"]), (1, 1, 1, 0))
+        self.assertEqual(b["geomean_node_ratio"], 1)
+        self.assertIsNone(c["geomean_ratio"])
+        self.assertEqual((c["cutoff"], c["penalized_mean_ticks"]), (1, 600))
 
     def test_cached_residual_counts_and_cost(self):
         self.cnf.write_text("p cnf 9 3\n1 2 0\n2 3 4 0\n1 2 3 5 0\n")

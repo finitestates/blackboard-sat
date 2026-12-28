@@ -93,6 +93,8 @@ pub(super) struct Search {
     depths: BTreeMap<usize, Depth>,
     stack: Vec<Edge>,
     branch: Option<Branch>,
+    graph_node: u64,
+    graph_ticks: u64,
     scc_history:adaptive::Window,
     probes: adaptive::Window,
     carry: u64,
@@ -117,6 +119,8 @@ impl Search {
             work,
             selectors: self.selector_ticks,
             nodes: self.policy_nodes,
+            graph_node: self.graph_node,
+            graph_ticks: self.graph_ticks,
             scc_history:self.scc_history.clone(),
             probes: self.probes.clone(),
             bits: self.recent,
@@ -188,6 +192,8 @@ impl Search {
         r.nodes += 1;
         r.removed += p.removed;
         self.carry = p.selector_cache.profile.carry;
+        self.graph_node = p.graph_node;
+        self.graph_ticks = p.graph_ticks;
         self.scc_history=p.scc_history.clone();
         self.probes = p.probes.clone();
         r.profile.merge(&p.selector_cache.profile);

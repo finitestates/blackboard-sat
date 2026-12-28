@@ -8,6 +8,50 @@ import subprocess
 from eval_collection import DEFAULT_BINARY
 
 
+def geomean(values):
+    return math.exp(math.fsum(map(math.log, values)) / len(values)) if values else None
+
+
+def summarize(cases, names, penalty_ticks):
+    summary = {}
+    for i, name in enumerate(names):
+        stats = dict(sat=0, unsat=0, cutoff=0, incomplete=0, wins=0, ties=0, losses=0)
+        paired, nodes, common, common_nodes = [], [], [], []
+        score = 0
+        for case in cases:
+            rows = case["rows"]
+            base, row = rows[0], rows[i]
+            status = row["verdict"].lower()
+            stats[status if status in ("sat", "unsat", "cutoff") else "incomplete"] += 1
+            if status not in ("sat", "unsat"):
+                score += penalty_ticks or 0
+                continue
+            ticks = row["total_ticks"]
+            score += ticks
+            if base["verdict"] not in ("SAT", "UNSAT"):
+                continue
+            baseline = base["total_ticks"]
+            stats["wins" if ticks < baseline else "losses" if ticks > baseline else "ties"] += 1
+            if ticks and baseline:
+                paired.append(ticks / baseline)
+            if row["nodes"] and base["nodes"]:
+                nodes.append(row["nodes"] / base["nodes"])
+            if case["complete_agreement"]:
+                if all(r["total_ticks"] for r in rows):
+                    common.append(ticks / baseline)
+                if all(r["nodes"] for r in rows):
+                    common_nodes.append(row["nodes"] / base["nodes"])
+        stats.update(pairs=len(paired), geomean_ratio=geomean(paired),
+                     node_pairs=len(nodes), geomean_node_ratio=geomean(nodes),
+                     common_pairs=len(common), common_geomean_ratio=geomean(common),
+                     common_node_pairs=len(common_nodes),
+                     common_geomean_node_ratio=geomean(common_nodes))
+        if penalty_ticks is not None:
+            stats["penalized_mean_ticks"] = score / len(cases)
+        summary[name] = stats
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inputs", nargs="+", type=Path)
@@ -15,7 +59,14 @@ def main():
     parser.add_argument("--macro", action="append", default=[])
     parser.add_argument("--policies", required=True)
     parser.add_argument("--cutoff-total", type=int)
+    parser.add_argument("--penalty", type=int, metavar="K",
+                        help="score undecided cases at K times --cutoff-total")
     args = parser.parse_args()
+    penalty_ticks = None
+    if args.penalty is not None:
+        if args.penalty < 1 or args.cutoff_total is None:
+            parser.error("--penalty needs a positive multiplier and --cutoff-total")
+        penalty_ticks = args.penalty * args.cutoff_total
     names = args.policies.split()
     if len(names) < 2 or len(set(names)) != len(names):
         parser.error("supply two or more distinct policies")
@@ -33,7 +84,6 @@ def main():
     if not files:
         parser.error("no inputs")
     results = []
-    ratios = {name: [] for name in names}
     failed = False
     for path in files:
         proc = subprocess.run([args.binary, "--pilot-solo", "--json", path],
@@ -51,12 +101,9 @@ def main():
             parser.error(f"{path} unexpected policy order")
         for row in rows:
             failed |= row["verified"] is False or not row["audit"]["consistent"]
-            if row["ratio"] is not None and row["total_ticks"] > 0:
-                ratios[row["policy"]].append(row["total_ticks"] / rows[0]["total_ticks"])
-    summary = {name: dict(pairs=len(xs), geomean_ratio=(
-        math.exp(math.fsum(map(math.log, xs)) / len(xs)) if xs else None))
-        for name, xs in ratios.items()}
-    print(json.dumps(dict(summary=summary, cases=results)))
+    summary = summarize(results, names, penalty_ticks)
+    print(json.dumps(dict(summary=summary, cases=results, penalty_ticks=penalty_ticks,
+                          complete_agreement=all(c["complete_agreement"] for c in results))))
     return int(failed)
 
 

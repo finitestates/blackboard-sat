@@ -74,6 +74,10 @@ pub(crate) enum SccMode {
 }
 #[derive(Default)]
 pub(crate) struct ResidualCounts {
+    pub active: bool,
+    pub lengths: bool,
+    pub binary: bool,
+    pub mixed: bool,
     seen: Vec<bool>,
     pub n: u64,
     pub m2: u64,
@@ -82,12 +86,20 @@ pub(crate) struct ResidualCounts {
 }
 impl ResidualCounts {
     pub(super) fn observe(&mut self, c: &[Lit], w: &mut Work) {
-        match c.len() {
-            2 => self.m2 += 1,
-            3 => self.m3 += 1,
-            _ => self.long += 1,
+        if self.lengths {
+            match c.len() {
+                2 => self.m2 += 1,
+                3 => self.m3 += 1,
+                _ => self.long += 1,
+            }
+            w.word_ops += 2;
+        } else if self.binary {
+            self.mixed |= c.len() != 2;
+            w.word_ops += 2;
         }
-        w.word_ops += 2;
+        if !self.active {
+            return;
+        }
         for &l in c {
             w.literal_reads += 1;
             w.word_ops += 1;
@@ -132,8 +144,15 @@ impl ReduceCtx<'_> {
         stats.t0_runs += 1;
         stats.work.word_ops += 2; // read and test the epoch
         if let Some(c) = counts.as_deref_mut() {
-            c.seen.resize(original_num_vars + 1, false);
-            stats.work.bytes_copied += original_num_vars as u64 + 1 + 32;
+            if c.lengths {
+                stats.work.bytes_copied += 24;
+            } else if c.binary {
+                stats.work.bytes_copied += 1;
+            }
+            if c.active {
+                c.seen.resize(original_num_vars + 1, false);
+                stats.work.bytes_copied += original_num_vars as u64 + 1 + 8;
+            }
         }
         match unit_and_equiv_reduce(cur, bb, scratch, stats, resolve, counts) {
             Ok(f) => *cur = f,
