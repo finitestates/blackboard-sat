@@ -153,13 +153,15 @@ pub fn sweep<W: Write>(
         if cfg.json_mode {
             let _ = writeln!(
                 out,
-                r#"{{"event":"sweep_param","call":"{call}","verdict":"{}","cache_ticks":{ticks},"selector_ticks":{},"total_ticks":{total},"native_calls":{},"policy_nodes":{},"selector_ns":{},"wall_ms":{:.3},{}}}"#,
+                r#"{{"event":"sweep_param","call":"{call}","verdict":"{}","cache_ticks":{ticks},"selector_ticks":{},"total_ticks":{total},"native_calls":{},"policy_nodes":{},"selector_ns":{},"wall_ms":{:.3},"policy_profile":{},"by_depth":{},{}}}"#,
                 s.verdict(),
                 run.selector_ticks,
                 run.native_calls,
                 run.policy_nodes,
                 run.selector_ns,
                 start.elapsed().as_secs_f64() * 1000.,
+                run.profile_json(cfg, limit),
+                run.telemetry(),
                 s.details()
             );
         } else {

@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v37-f-work-v4";
+const VERSION: &str = "Pilot-v37-g-work-v4";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -205,9 +205,11 @@ fields!(
     ticks
 );
 fields!(
-    Depth, nodes, splits, conflicts, sat, unsat, t0_sat, t0_unsat, removed, leaves, pairs,
-    imbalance, first_size
+    Depth, profile, owner, split_name, nodes, splits, conflicts, sat, unsat, t0_sat, t0_unsat,
+    removed, leaves, pairs, imbalance, first_size
 );
+fields!(flight::Counter, calls, ticks, hits, misses);
+fields!(flight::Profile, rows, invocations, probes, last);
 fields!(Branch, step, ticks, nodes, splits, sat, incomplete);
 fields!(
     Score,
@@ -228,6 +230,7 @@ fields!(
 // The stack is rebuilt separately. A live frontier has no nested paused search.
 fields!(
     Search,
+    last,
     score,
     selector_ns,
     selector_ticks,
@@ -273,8 +276,7 @@ impl Search {
     ) -> Result<Self> {
         let mut search = Self::get(l)?;
         let n = usize::get(l)?;
-        if n == 0 || n > cfg.flight.max_depth + 1 || search.native_calls != 0 || search.samples > 32
-        {
+        if n == 0 || n > 1_000_000 || search.native_calls != 0 || search.samples > 32 {
             return Err("Invalid frontier".into());
         }
         let mut edges = Vec::new();
@@ -294,18 +296,16 @@ impl Search {
         });
         for d in 1..=depth {
             let split = p.branch.clone().ok_or("Missing checkpoint decision")?;
-            let [b0, b1] = split.children();
+            let children = split.children();
             let formula = Arc::new(p.formula);
+            let mut pending = children.iter().rev();
             while edges.peek().is_some_and(|e| e.0 == d) {
                 let (_, step, ready) = edges.next().unwrap();
-                if step != b0 && step != b1 {
+                if pending.next() != Some(&step) {
                     return Err("Invalid pending branch".into());
                 }
                 let ready = if ready {
-                    Some(
-                        step.apply(&formula)?
-                            .ok_or("Invalid pending restriction")?,
-                    )
+                    Some(step.apply(&formula)?.ok_or("Invalid pending restriction")?)
                 } else {
                     None
                 };
@@ -322,7 +322,7 @@ impl Search {
                 break;
             }
             let step = BranchStep::get(l)?;
-            if step != b0 && step != b1 {
+            if pending.next() != Some(&step) {
                 return Err("Invalid path decision".into());
             }
             let prior = History::get(l)?;

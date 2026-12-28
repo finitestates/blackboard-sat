@@ -9,6 +9,7 @@ pub(super) enum SplitKind {
     Eq(usize, usize),
     Xor(Vec<usize>),
     Clause(Vec<Lit>),
+    Choice(Vec<Lit>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,8 +27,9 @@ impl Default for BranchStep {
 }
 
 impl SplitKind {
-    pub(super) fn children(&self) -> [BranchStep; 2] {
+    pub(super) fn children(&self) -> Vec<BranchStep> {
         match self {
+            Self::Choice(g) => return g.iter().copied().map(BranchStep::Lit).collect(),
             Self::Lit(l) => [BranchStep::Lit(*l), BranchStep::Lit(lit_neg(*l))],
             Self::Eq(v1, v2) => [
                 BranchStep::Eq {
@@ -62,6 +64,7 @@ impl SplitKind {
                 },
             ],
         }
+        .into()
     }
 }
 
@@ -168,6 +171,10 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
                 | "eval-var"
                 | "pass"
                 | "fl-local"
+                | "measure-cone"
+                | "measure-cut"
+                | "choicesplit"
+                | "portfolio"
                 | "split"
                 | "eqsplit"
                 | "xorsplit"
@@ -206,7 +213,9 @@ pub(super) struct Program {
     pub stop_reason: Option<&'static str>,
     pub exploratory: bool,
     fuel: usize,
-    selector_cache: SelectorCache,
+    pub selector_cache: SelectorCache,
+    pub owner: String,
+    pub metrics: BTreeMap<String, f64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -298,7 +307,12 @@ impl Program {
             stop_reason: None,
             exploratory: false,
             fuel: 4096,
-            selector_cache: SelectorCache::new(),
+            selector_cache: SelectorCache {
+                owner: "root".into(),
+                ..Default::default()
+            },
+            owner: "root".into(),
+            metrics: Default::default(),
         };
         let ctx = Context {
             frame,
@@ -312,6 +326,9 @@ impl Program {
     }
 
     fn eval_metric_cmp(&self, ctx: &Context, metric: &str, op: CmpOp, threshold: f64) -> f64 {
+        if let Some(v) = self.metrics.get(metric) {
+            return *v;
+        }
         let (s, density, a2, deficit, open, effective) = formula_metrics(
             &self.formula,
             ctx.config.fl_fss_reach,
@@ -343,7 +360,8 @@ impl Program {
             "max_len" => (0..self.formula.num_clauses())
                 .map(|cid| self.formula.clause(cid).len())
                 .max()
-                .unwrap_or_else(|| usize::from(!self.formula.unit_lits.is_empty())) as f64,
+                .unwrap_or_else(|| usize::from(!self.formula.unit_lits.is_empty()))
+                as f64,
             "avg_len" => {
                 if s.clauses > 0 {
                     self.formula.input_lits() as f64 / s.clauses as f64
@@ -356,20 +374,35 @@ impl Program {
             "fss_deficit" => deficit,
             "m2_eff" => effective,
             "fl_gate" => u8::from(open) as f64,
+            "probe_candidates"
+            | "probe_polarities"
+            | "probe_forced"
+            | "probe_conflicts"
+            | "probe_bins"
+            | "probe_ticks"
+            | "probe_lits_removed"
+            | "probe_equivs"
+            | "probe_selected"
+            | "probe_transient_bins"
+            | "probe_published_bins"
+            | "cone_vars"
+            | "cone_clauses"
+            | "cone_fraction"
+            | "cut_components"
+            | "cut_largest_component" => 0.0,
             _ => unreachable!("metric validated at parse time"),
         };
         let _ = (op, threshold);
         value
     }
 
-    fn eval_cond(
-        &mut self,
-        ctx: &Context,
-        spent: &Work,
-        expr: &CondExpr,
-    ) -> Result<bool, String> {
+    fn eval_cond(&mut self, ctx: &Context, spent: &Work, expr: &CondExpr) -> Result<bool, String> {
         match expr {
-            CondExpr::Metric { metric, op, threshold } => {
+            CondExpr::Metric {
+                metric,
+                op,
+                threshold,
+            } => {
                 let value = self.eval_metric_cmp(ctx, metric, *op, *threshold);
                 Ok(match op {
                     CmpOp::Lt => value < *threshold,
@@ -467,19 +500,38 @@ impl Program {
             if self.finish.is_some() {
                 return Err("A solve instruction must be last".into());
             }
-            let Some(spent) = self.begin_instruction(ctx)? else { break };
+            let Some(spent) = self.begin_instruction(ctx)? else {
+                break;
+            };
             if let Some(body) = ctx.macros.get(step).filter(|_| !step.contains('(')) {
+                *self
+                    .selector_cache
+                    .profile
+                    .invocations
+                    .entry(step.into())
+                    .or_default() += 1;
+                let prior = std::mem::replace(&mut self.selector_cache.owner, step.into());
                 self.execute(ctx, body, depth + 1)?;
+                self.selector_cache.owner = prior;
                 continue;
             }
             if step.contains('(') && !step.contains(char::is_whitespace) {
                 let body = params::bind(ctx.macros, step)?;
+                *self
+                    .selector_cache
+                    .profile
+                    .invocations
+                    .entry(step.into())
+                    .or_default() += 1;
+                let prior = std::mem::replace(&mut self.selector_cache.owner, step.into());
                 self.execute(ctx, &body, depth + 1)?;
+                self.selector_cache.owner = prior;
                 continue;
             }
             let (op, args) = step.split_once(char::is_whitespace).unwrap_or((step, ""));
             let args = args.trim();
             let op = op.to_ascii_lowercase();
+            self.owner.clone_from(&self.selector_cache.owner);
             match op.as_str() {
                 "solve" | "solve-leaf" => {
                     if !args.is_empty() {
@@ -500,7 +552,7 @@ impl Program {
                     self.expanded.push(op.clone());
                     self.steps.push(op);
                 }
-                "split" | "eqsplit" | "xorsplit" | "clausesplit" => {
+                "choicesplit" | "split" | "eqsplit" | "xorsplit" | "clausesplit" => {
                     let usage = match op.as_str() {
                         "split" => "Expected split LITERAL recurse NAME",
                         "eqsplit" => "Expected eqsplit V1 V2 recurse NAME",
@@ -521,6 +573,15 @@ impl Program {
                         return Err(usage.into());
                     }
                     let raw_args = parts[..pos].join(" ");
+                    if op == "choicesplit"
+                        && (pos != 1
+                            || !matches!(
+                                parse_selector_token(&raw_args)?.0,
+                                "@smallest-eo" | "@tightest-eo"
+                            ))
+                    {
+                        return Err("choicesplit requires an exactly-one selector".into());
+                    }
                     let name = parts[pos + 1];
                     if name.contains('(') {
                         params::bind(ctx.macros, name)?;
@@ -557,6 +618,7 @@ impl Program {
                         }
                     }
                     let kind = match op.as_str() {
+                        "choicesplit" => SplitKind::Choice(parse_assumptions(&arg, &self.formula)?),
                         "split" => {
                             let lits = parse_assumptions(&arg, &self.formula)?;
                             if lits.len() != 1 {
@@ -565,13 +627,8 @@ impl Program {
                             SplitKind::Lit(lits[0])
                         }
                         "eqsplit" => {
-                            let vars = parse_active_distinct_vars(
-                                &arg,
-                                &self.formula,
-                                2,
-                                Some(2),
-                                usage,
-                            )?;
+                            let vars =
+                                parse_active_distinct_vars(&arg, &self.formula, 2, Some(2), usage)?;
                             SplitKind::Eq(vars[0], vars[1])
                         }
                         "xorsplit" => {
@@ -585,7 +642,9 @@ impl Program {
                             for &lit in &lits {
                                 let v = lit_var(lit);
                                 if !seen.insert(v) {
-                                    return Err(format!("Expected distinct variables (duplicate {v})"));
+                                    return Err(format!(
+                                        "Expected distinct variables (duplicate {v})"
+                                    ));
                                 }
                             }
                             SplitKind::Clause(lits)
@@ -743,10 +802,54 @@ impl Program {
                         self.steps.push(line);
                         continue;
                     }
+                    if matches!(op.as_str(), "measure-cone" | "measure-cut") {
+                        let start = Instant::now();
+                        let mut work = Work::default();
+                        let f = &self.formula;
+                        if op == "measure-cone" {
+                            let spec =
+                                parse_fl_local_spec(&format!("cone {expanded}"), f.num_vars)?;
+                            let (dist, mut selected, _) = flight::neighborhood(f, &spec, &mut work);
+                            let (vars, count) =
+                                flight::cone_counts(f, &spec, &mut work, &dist, &mut selected);
+                            self.metrics.insert(
+                                "cone_vars".into(),
+                                vars.iter().filter(|&&b| b).count() as f64,
+                            );
+                            self.metrics.insert("cone_clauses".into(), count as f64);
+                            self.metrics.insert(
+                                "cone_fraction".into(),
+                                count as f64 / f.num_clauses().max(1) as f64,
+                            );
+                        } else {
+                            let lits = parse_assumptions(&expanded, f)?;
+                            if lits.is_empty() {
+                                return Err("measure-cut requires variables".into());
+                            }
+                            let vars = lits.iter().map(|&l| lit_var(l)).collect::<Vec<_>>();
+                            let (_, after) = analyze_structural_cut(f, &vars);
+                            self.metrics
+                                .insert("cut_components".into(), after.num_components as f64);
+                            self.metrics.insert(
+                                "cut_largest_component".into(),
+                                after.components.iter().map(|c| c.vars).max().unwrap_or(0) as f64,
+                            );
+                            work.scc_vertices = 2 * (f.num_vars + f.num_clauses()) as u64;
+                            work.scc_edges = 4 * f.input_lits() as u64;
+                        }
+                        self.selector_ticks += work.cache_ticks();
+                        self.selectors += start.elapsed();
+                        self.selector_cache
+                            .profile
+                            .charge(&op, &self.owner, work.cache_ticks());
+                        self.steps.push(line);
+                        continue;
+                    }
                     self.exploratory |= matches!(op.as_str(), "assume" | "subst")
                         || (matches!(op.as_str(), "add-clause" | "del-clause")
                             && expanded.split_whitespace().next() != Some("--rup"));
-                    match apply_seq_step(
+                    let mut probe = None;
+                    let outcome = apply_seq_step(
                         &self.formula,
                         ctx.frame,
                         ctx.config,
@@ -754,14 +857,57 @@ impl Program {
                         &expanded,
                         &mut self.undo,
                         &mut self.model,
-                    )? {
+                        &mut probe,
+                    )?;
+                    let (delta, remaining, label) = match &outcome {
+                        SeqStepOutcome::Next(f, w, label) => (*w, f.input_lits(), label),
+                        SeqStepOutcome::Terminal(_, w, label) => (*w, 0, label),
+                    };
+                    let mut after = spent;
+                    after += delta;
+                    let cost = after.cache_ticks() - spent.cache_ticks();
+                    let name = match op.as_str() {
+                        "pass" => label.as_str(),
+                        "fl-local" => {
+                            if probe.as_ref().unwrap().mode == "cone" {
+                                "fl-local:cone"
+                            } else {
+                                "fl-local:cands"
+                            }
+                        }
+                        _ => &op,
+                    };
+                    let profile = &mut self.selector_cache.profile;
+                    profile.charge(name, &self.owner, cost);
+                    if let Some(st) = probe {
+                        for (key, v) in [
+                            ("probe_ticks", cost),
+                            ("probe_selected", st.cands_selected as u64),
+                            ("probe_candidates", st.cands_probed as u64),
+                            ("probe_polarities", st.polarities_probed as u64),
+                            ("probe_forced", st.units as u64),
+                            ("probe_conflicts", st.failed as u64),
+                            ("probe_equivs", st.equivs as u64),
+                            ("probe_bins", st.materialized_bins as u64),
+                            ("probe_transient_bins", st.transient_bins as u64),
+                            ("probe_published_bins", st.published_bins as u64),
+                            (
+                                "probe_lits_removed",
+                                self.formula.input_lits().saturating_sub(remaining) as u64,
+                            ),
+                        ] {
+                            self.metrics.insert(key.into(), v as f64);
+                            *profile.probes.entry(key.into()).or_default() += v;
+                        }
+                    }
+                    match outcome {
                         SeqStepOutcome::Next(f, w, label) => {
                             if op == "pass" {
                                 self.removed +=
                                     self.formula.input_lits().saturating_sub(f.input_lits());
                             }
                             self.formula = f;
-                            self.selector_cache.clear();
+                            self.selector_cache.values.clear();
                             self.work += w;
                             self.steps.push(label);
                         }
@@ -930,7 +1076,23 @@ impl CondParser {
                     .to_string();
                 if !matches!(
                     metric.as_str(),
-                    "selector_fraction"
+                    "probe_candidates"
+                        | "probe_polarities"
+                        | "probe_forced"
+                        | "probe_conflicts"
+                        | "probe_bins"
+                        | "probe_ticks"
+                        | "probe_lits_removed"
+                        | "probe_equivs"
+                        | "probe_selected"
+                        | "probe_transient_bins"
+                        | "probe_published_bins"
+                        | "cone_vars"
+                        | "cone_clauses"
+                        | "cone_fraction"
+                        | "cut_components"
+                        | "cut_largest_component"
+                        | "selector_fraction"
                         | "selector_ticks"
                         | "solver_ticks"
                         | "total_ticks"

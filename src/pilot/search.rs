@@ -38,6 +38,9 @@ struct Edge {
 
 #[derive(Default, Clone)]
 struct Depth {
+    profile: flight::Profile,
+    owner: String,
+    split_name: String,
     nodes: u64,
     splits: u64,
     conflicts: u64,
@@ -65,6 +68,7 @@ struct Branch {
 #[derive(Default, Clone)]
 pub(super) struct Search {
     pub score: Score,
+    last: String,
     pub selector_ns: u128,
     pub selector_ticks: u64,
     pub policy_nodes: u64,
@@ -98,10 +102,33 @@ impl Search {
         }
     }
 
+    pub fn profile_json(&self, cfg: &PilotConfig, limit: Option<u64>) -> String {
+        let mut all = flight::Profile::default();
+        for r in self.depths.values() {
+            all.merge(&r.profile);
+        }
+        all.last.clone_from(&self.last);
+        let solver = self.score.ticks();
+        let excess = solver
+            .saturating_sub(limit.unwrap_or(u64::MAX))
+            .max(
+                self.selector_ticks
+                    .saturating_sub(cfg.flight.selector.unwrap_or(u64::MAX)),
+            )
+            .max(
+                solver
+                    .saturating_add(self.selector_ticks)
+                    .saturating_sub(cfg.flight.total.unwrap_or(u64::MAX)),
+            );
+        let mut json = all.json();
+        json.pop();
+        json.push_str(&format!(r#","overshoot_ticks":{excess}}}"#));
+        json
+    }
     pub fn telemetry(&self) -> String {
         let rows=self.depths.iter().map(|(d,r)|{
             let hist=r.leaves.iter().map(|(n,k)|format!(r#""{n}":{k}"#)).collect::<Vec<_>>().join(",");
-            format!(r#"{{"depth":{d},"policy_nodes":{},"splits":{},"immediate_conflicts":{},"terminal_sat":{},"terminal_unsat":{},"t0_sat":{},"t0_unsat":{},"pass_lits_removed":{},"leaf_sizes":{{{hist}}},"sibling_pairs":{},"sibling_lit_gap_sum":{}}}"#,r.nodes,r.splits,r.conflicts,r.sat,r.unsat,r.t0_sat,r.t0_unsat,r.removed,r.pairs,r.imbalance)
+            format!(r#"{{"depth":{d},"policy_nodes":{},"splits":{},"immediate_conflicts":{},"terminal_sat":{},"terminal_unsat":{},"t0_sat":{},"t0_unsat":{},"pass_lits_removed":{},"leaf_sizes":{{{hist}}},"sibling_pairs":{},"sibling_lit_gap_sum":{},"profile":{}}}"#,r.nodes,r.splits,r.conflicts,r.sat,r.unsat,r.t0_sat,r.t0_unsat,r.removed,r.pairs,r.imbalance,r.profile.json())
         }).collect::<Vec<_>>().join(",");
         format!(r#"[{rows}]"#)
     }
@@ -113,6 +140,19 @@ impl Search {
         self.score.nodes += 1;
         r.nodes += 1;
         r.removed += p.removed;
+        r.profile.merge(&p.selector_cache.profile);
+        if !p.selector_cache.profile.last.is_empty() {
+            self.last.clone_from(&p.selector_cache.profile.last);
+        }
+        r.owner.clone_from(&p.owner);
+        if p.branch.is_some() {
+            r.split_name = p
+                .steps
+                .last()
+                .and_then(|s| s.split_whitespace().next())
+                .unwrap_or("split")
+                .into();
+        }
         self.selector_ns += p.selectors.as_nanos();
         self.selector_ticks += p.selector_ticks;
         let t0 = u64::from(p.steps.last().is_some_and(|s| s == "pass:t0"));
@@ -141,8 +181,8 @@ impl Search {
         self.score.splits += 1;
         self.depths.entry(d).or_default().splits += 1;
         let parent = Arc::new(formula);
-        let [first, second] = choice.children();
-        for step in [second, first] {
+        self.depths.entry(d + 1).or_default().first_size = None;
+        for step in choice.children().into_iter().rev() {
             self.stack.push(Edge {
                 parent: parent.clone(),
                 trail: trail.clone(),
@@ -174,6 +214,7 @@ impl Search {
         d: usize,
         base: usize,
     ) {
+        let before = self.score.ticks();
         if mode == Some(Finish::Leaf) {
             self.leaf_calls += 1;
             *self
@@ -193,6 +234,17 @@ impl Search {
         } else {
             self.native_calls += 1;
             self.score.solve(f, config);
+        }
+        if mode == Some(Finish::Leaf) || !solo {
+            let r = self.depths.entry(d).or_default();
+            let name = if mode == Some(Finish::Leaf) {
+                "solve-leaf"
+            } else {
+                "solve"
+            };
+            r.profile
+                .charge(name, &r.owner, self.score.ticks() - before);
+            self.last = name.into();
         }
     }
 
@@ -373,13 +425,19 @@ impl Search {
                 edge.ready.take()
             } else {
                 let child = edge.step.apply(&edge.parent)?;
+                let before = self.score.ticks();
                 let cost = transform_work(&edge.parent, child.as_ref());
                 if d == 1 {
                     self.score.opening += cost;
                 } else {
                     self.score.downstream += cost;
                 }
+                let parent = &self.depths[&(d - 1)];
+                let (name, owner) = (parent.split_name.clone(), parent.owner.clone());
                 let row = self.depths.entry(d).or_default();
+                row.profile
+                    .charge(&name, &owner, self.score.ticks() - before);
+                self.last = name;
                 let size = child.as_ref().map_or(0, Formula::input_lits);
                 if let Some(first) = row.first_size.take() {
                     row.pairs += 1;

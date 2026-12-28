@@ -1,4 +1,4 @@
-# `blackboard_sat` (v37-f)
+# `blackboard_sat` (v37-g)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `CacheTicks` (`work-v4`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
@@ -213,7 +213,11 @@ Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_pri
 
 ## Changelog
 
-### v37-f · Locally-Scoped Failed-Literal Probing (`fl-local`) & Multi-Level FL Caching (current branch)
+### v37-g · Adaptive Solo search
+
+See the [Pilot manual](PILOT_MANUAL.md#v37-g--adaptive-solo-search) for budgeted portfolios, probing metrics, cone and cut measurements, group selectors, multiway `choicesplit`, and cost profiles. Use v37-g to create new checkpoints. The disk format changed to preserve multiway frontiers and profiling counters.
+
+### v37-f · Locally-Scoped Failed-Literal Probing (`fl-local`) & Multi-Level FL Caching
 
 - Added `fl-local [cands|cone] [hops=0..4] [limit=1..64] <var|lit|@selector> [...]` for locally-scoped depth-1 failed-literal probing in both REPL and `seq`/`eval-seq`/Solo/`while` policies:
   - **`cands` mode (default):** restricts candidate variables to the `hops`-radius neighborhood around seed variables while running full-formula 2WL UP (catching global cascades triggered by local seeds).

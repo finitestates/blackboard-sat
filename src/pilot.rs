@@ -1916,9 +1916,10 @@ enum SelectorValue {
     Lits(Vec<i64>),
 }
 
-type SelectorCache = BTreeMap<(String, usize), Option<SelectorValue>>;
+mod flight;
+type SelectorCache = flight::Cache;
 
-const SUPPORTED_SELECTORS: &str = "@top-var, @top-jw, @top-bal-var, @top-big-var, @top-bve-var, @top-bve-shrink, @top-cut-var, @top-wave, @top-wave-var, @top-er, @top-eq, @top-sim-eq, @top-xor3, @top-xor3-miss, @top-bva, @top-bridge, @split:<rule>";
+const SUPPORTED_SELECTORS: &str = "@top-amo-var, @top-eo-var, @smallest-eo, @tightest-eo, @top-var, @top-jw, @top-bal-var, @top-big-var, @top-bve-var, @top-bve-shrink, @top-cut-var, @top-wave, @top-wave-var, @top-er, @top-eq, @top-sim-eq, @top-xor3, @top-xor3-miss, @top-bva, @top-bridge, @split:<rule>";
 
 fn is_single_lit_selector(sel: &str) -> bool {
     matches!(
@@ -1929,7 +1930,7 @@ fn is_single_lit_selector(sel: &str) -> bool {
             | "@top-big-var"
             | "@top-bve-var"
             | "@top-bve-shrink"
-            | "@top-cut-var"
+            | "@top-amo-var" | "@top-eo-var" | "@top-cut-var"
             | "@top-wave"
             | "@top-wave-var"
     ) || sel.starts_with("@split:")
@@ -1963,9 +1964,10 @@ fn parse_selector_token(tok: &str) -> Result<(&str, usize, bool), String> {
             | "@top-big-var"
             | "@top-bve-var"
             | "@top-bve-shrink"
-            | "@top-cut-var"
+            | "@top-amo-var" | "@top-eo-var" | "@top-cut-var"
             | "@top-wave"
             | "@top-wave-var"
+            | "@smallest-eo" | "@tightest-eo"
             | "@top-er"
             | "@top-eq"
             | "@top-sim-eq"
@@ -2501,10 +2503,16 @@ fn probe_selector(
     sel: &str,
     rank: usize,
     ticks: &mut u64,
-    cache: Option<&mut SelectorCache>,
+    mut cache: Option<&mut SelectorCache>,
 ) -> Result<Option<SelectorValue>, String> {
-    if let Some(c) = cache.as_deref() {
-        if let Some(hit) = c.get(&(sel.to_string(), rank)) {
+    let before = *ticks;
+    let key = format!("{sel}#{rank}");
+    if let Some(c) = cache.as_deref_mut() {
+        if let Some(hit) = c.values.get(&(sel.to_string(), rank)) {
+            c.profile.charge(&key, &c.owner, 0);
+            let row = c.profile.rows.get_mut(&key).unwrap();
+            row.hits += 1;
+            row.misses += u64::from(hit.is_none());
             return Ok(hit.clone());
         }
     }
@@ -2556,6 +2564,7 @@ fn probe_selector(
                 let vars = discover_bve_vars(cur, true);
                 vars.get(idx).copied().map(SelectorValue::Var)
             }
+            "@top-amo-var" | "@top-eo-var" | "@smallest-eo" | "@tightest-eo" => flight::group(cur, sel, idx, ticks),
             "@top-cut-var" => {
                 let vars = discover_cut_vars(cur, ticks);
                 vars.get(idx).copied().map(SelectorValue::Var)
@@ -2624,7 +2633,9 @@ fn probe_selector(
         }
     };
     if let Some(c) = cache {
-        c.insert((sel.to_string(), rank), val.clone());
+        c.profile.charge(&key, &c.owner, *ticks - before);
+        c.profile.rows.get_mut(&key).unwrap().misses += u64::from(val.is_none());
+        c.values.insert((sel.to_string(), rank), val.clone());
     }
     Ok(val)
 }
@@ -2751,6 +2762,7 @@ struct FlLocalStats {
     cands_selected: usize,
     cands_probed: usize,
     polarities_probed: usize,
+    failed: usize,
     units: usize,
     equivs: usize,
     transient_bins: usize,
@@ -2762,6 +2774,7 @@ impl FlLocalStats {
     fn observe(&mut self, res: &crate::fl_probe::FlProbeResult) {
         self.cands_probed = res.cands_probed;
         self.polarities_probed = res.polarities_probed;
+        self.failed = res.failed_lits;
         self.units = res.failed_lits + res.backbone_units + res.cpr_units;
         self.equivs = res.equivs;
         self.transient_bins = res.hbr_bins + res.c3_bins;
@@ -2918,75 +2931,7 @@ fn run_fl_local(
         }
     }
 
-    let mut var_dist = vec![u8::MAX; n + 1];
-    for &s in &spec.seeds {
-        if s <= n {
-            var_dist[s] = 0;
-        }
-    }
-    let mut clause_in_cone = vec![false; m];
-    let mut bin_deg = vec![0u32; n + 1];
-
-    if spec.mode == FlLocalMode::Cands && spec.hops == 0 {
-        for cid in 0..m {
-            let cl = cur.clause(cid);
-            work.clause_visits += 1;
-            work.literal_reads += cl.len() as u64;
-            if cl.len() == 2 {
-                let v0 = lit_var(cl[0]);
-                let v1 = lit_var(cl[1]);
-                if v0 <= n {
-                    bin_deg[v0] += 1;
-                }
-                if v1 <= n {
-                    bin_deg[v1] += 1;
-                }
-            }
-        }
-    } else {
-        let passes = if spec.hops == 0 { 1 } else { spec.hops };
-        let mut newly_reached: Vec<usize> = Vec::new();
-        for hop in 0..passes {
-            newly_reached.clear();
-            let frontier_max = hop as u8;
-            for cid in 0..m {
-                let cl = cur.clause(cid);
-                work.clause_visits += 1;
-                work.literal_reads += cl.len() as u64;
-                if hop == 0 && cl.len() == 2 {
-                    let v0 = lit_var(cl[0]);
-                    let v1 = lit_var(cl[1]);
-                    if v0 <= n {
-                        bin_deg[v0] += 1;
-                    }
-                    if v1 <= n {
-                        bin_deg[v1] += 1;
-                    }
-                }
-                if !clause_in_cone[cid]
-                    && cl.iter().any(|&l| {
-                        let v = lit_var(l);
-                        v <= n && var_dist[v] <= frontier_max
-                    })
-                {
-                    clause_in_cone[cid] = true;
-                    for &l in cl {
-                        let v = lit_var(l);
-                        if v <= n && var_dist[v] == u8::MAX {
-                            newly_reached.push(v);
-                        }
-                    }
-                }
-            }
-            let next_dist = (hop + 1) as u8;
-            for &v in &newly_reached {
-                if var_dist[v] == u8::MAX {
-                    var_dist[v] = next_dist;
-                }
-            }
-        }
-    }
-
+    let (var_dist, mut clause_in_cone, bin_deg) = flight::neighborhood(cur, spec, &mut work);
     match spec.mode {
         FlLocalMode::Cands => {
             let max_d = spec.hops as u8;
@@ -3040,41 +2985,7 @@ fn run_fl_local(
             finish_fl_local(cur, frame, cfg, bb, work, lbl, stats, undo, model)
         }
         FlLocalMode::Cone => {
-            // Induced H-hop subgraph closure: include any clause whose variables are all
-            // within distance <= hops (e.g., catches 1-hop triangle contradictions (-2, -3)
-            // between two 1-hop neighbors of seed 1 without expanding to hop H+1).
-            if spec.hops >= 1 {
-                let max_d = spec.hops as u8;
-                for cid in 0..m {
-                    if clause_in_cone[cid] {
-                        continue;
-                    }
-                    let cl = cur.clause(cid);
-                    work.clause_visits += 1;
-                    work.literal_reads += cl.len() as u64;
-                    if !cl.is_empty()
-                        && cl.iter().all(|&l| {
-                            let v = lit_var(l);
-                            v <= n && var_dist[v] <= max_d
-                        })
-                    {
-                        clause_in_cone[cid] = true;
-                    }
-                }
-            }
-            let mut orig_in_cone = vec![false; n + 1];
-            let mut cone_clauses = 0usize;
-            for cid in 0..m {
-                if clause_in_cone[cid] {
-                    cone_clauses += 1;
-                    for &l in cur.clause(cid) {
-                        let v = lit_var(l);
-                        if v <= n {
-                            orig_in_cone[v] = true;
-                        }
-                    }
-                }
-            }
+            let (orig_in_cone, cone_clauses) = flight::cone_counts(cur, spec, &mut work, &var_dist, &mut clause_in_cone);
             let mut orig_to_local = vec![0usize; n + 1];
             let mut local_to_orig = vec![0usize];
             for v in 1..=n {
@@ -3242,6 +3153,7 @@ fn apply_seq_step(
     rest: &str,
     undo: &mut crate::reduce::UndoStack,
     model: &mut Option<Vec<u8>>,
+    probe: &mut Option<FlLocalStats>,
 ) -> Result<SeqStepOutcome, String> {
     match op {
         "def-or" | "def-and" | "def-or1" => {
@@ -3457,7 +3369,8 @@ fn apply_seq_step(
         }
         "fl-local" => {
             let spec = parse_fl_local_spec(rest, cur.num_vars)?;
-            let (outcome, _stats) = run_fl_local(cur, frame, cfg, &spec, undo, model)?;
+            let (outcome, stats) = run_fl_local(cur, frame, cfg, &spec, undo, model)?;
+            *probe = Some(stats);
             Ok(outcome)
         }
         other => Err(format!(
@@ -3819,6 +3732,7 @@ fn write_help<W: Write>(out: &mut W) {
          eval-def-ite <c> <t> <e>     Counterfactual: 3-input ER ITE + autopilot\n  \
          eval-bva <l1> <l2> [l3 ...]  Counterfactual: one-sided BVA biclique + autopilot\n  \
          model / verify-model / save-model FILE   Inspect the last verified policy witness\n  \
+         portfolio CALL:TICKS ...    Restart policies under combined budgets\n  \
          sweep-param NAME P=1..10:1   Evaluate numeric macro arguments\n  \
          cutoff-selector / cutoff-total TICKS|off, set-max-depth N\n  \
          checkpoints / checkpoint-info NAME / drop-checkpoint NAME\n  \
@@ -3847,7 +3761,7 @@ fn write_help<W: Write>(out: &mut W) {
          sweep-ops [K]                Broad operator discovery sweep: vars + eq/clause/xor3/def-or/def-xor\n  \
          explain [auto|<rank>|<op>]   Pass-cost & decisive-pass breakdown (compare sweep rank #<N> vs autopilot)\n  \
          apply <rank> [branch_idx]    Commit ranked move #<N> from last sweep/sweep-ops directly\n  \
-         autopilot                    Finish current formula with configured v37-f solver and report CacheTicks\n  \
+         autopilot                    Finish current formula with configured v37-g solver and report CacheTicks\n  \
          undo [N|all]                 Pop N frames (default 1, or all back to step 0)\n  \
          mark <name> | goto <name>    Save or restore a named formula snapshot (list with marks)\n  \
          save <path.cnf>              Write current formula to DIMACS file\n  \
@@ -3998,7 +3912,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         &mut out,
                         true,
                         "help",
-                        "commands: sweep-param, set-max-depth, cutoff-selector, cutoff-total, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: portfolio, sweep-param, set-max-depth, cutoff-selector, cutoff-total, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                 } else {
                     write_help(&mut out);
@@ -7759,6 +7673,14 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     }
                 }
             }
+            "portfolio" => {
+                pending = None;
+                witness = None;
+                match flight::portfolio(&mut out,frame,&cfg,&macros,cutoff.resolve(active_baseline_ticks),rest) {
+                    Ok(model)=>witness=model.map(|m|(hash.clone(),m)),
+                    Err(e)=>emit_error(&mut out,cfg.json_mode,&cmd,&e),
+                }
+            }
             "sweep-param" => {
                 if let Err(e) = params::sweep(&mut out,frame,&cfg,&macros,cutoff.resolve(active_baseline_ticks),rest) {
                     emit_error(&mut out,cfg.json_mode,&cmd,&e);
@@ -7909,11 +7831,12 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 let exploratory = result.exploratory;
                 if cmd == "expand-seq" {
                     let outcome = terminal.unwrap_or("OPEN");
+                    let metrics=result.metrics.iter().map(|(k,v)|format!(r#""{k}":{v}"#)).collect::<Vec<_>>().join(",");
                     if cfg.json_mode {
-                        let _ = writeln!(out, r#"{{"event":"expand_seq","expanded":{expanded},"steps":{},"outcome":"{outcome}","selector_ns":{selector_ns},"selector_ticks":{selector_ticks},"exploratory":{exploratory},"move_ticks":{}}}"#,
+                        let _ = writeln!(out, r#"{{"event":"expand_seq","expanded":{expanded},"steps":{},"outcome":"{outcome}","selector_ns":{selector_ns},"selector_ticks":{selector_ticks},"exploratory":{exploratory},"move_ticks":{},"metrics":{{{metrics}}}}}"#,
                             json_str_slice(&step_labels), acc_work.cache_ticks());
                     } else {
-                        let _ = writeln!(out, "expand-seq [{}] -> {outcome}", result.expanded.join(" ; "));
+                        let _ = writeln!(out, "expand-seq [{}] -> {outcome} {{{metrics}}}", result.expanded.join(" ; "));
                     }
                     break 'cmd;
                 }
@@ -7936,6 +7859,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     let wall_ns = saved.map_or(0,|cp|cp.wall_ns).saturating_add(command_wall_ns);
                     let selector_ticks = run.selector_ticks;
                     let telemetry = run.telemetry();
+                    let profile = run.profile_json(&cfg, lim);
                     if cfg.solo && run.score.stop_reason.is_some_and(|r|r.ends_with("cutoff")) {
                         pending = Some(Arc::new(Checkpoint {
                             hash: hash.clone(), depth: frame.depth, flags: frame.subtree_flags,
@@ -7949,7 +7873,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     let mut stats = format!(r#","policy_nodes":{},"policy_splits":{},"leaf_calls":{},"native_calls":{},"max_policy_depth":{}"#,
                         run.policy_nodes, run.policy_splits, run.leaf_calls, run.native_calls, run.max_depth);
                     let score = run.score;
-                    stats.push_str(&format!(r#","selector_ticks":{selector_ticks},"by_depth":{telemetry},"model_available":{}"#,witness.is_some()));
+                    stats.push_str(&format!(r#","selector_ticks":{selector_ticks},"by_depth":{telemetry},"policy_profile":{profile},"model_available":{}"#,witness.is_some()));
                     if rest.starts_with("--model ") {
                         if let Some((_,m)) = &witness {
                             let lits = signed_model(m);
@@ -7979,7 +7903,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     } else {
                         let _ = writeln!(out, "eval-seq [{}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
                             step_labels.join(" ; "));
-                        let _ = writeln!(out, "  SelectorTicks={selector_ticks} TotalTicks={total_ticks} CommandWall={command_wall_ms:.3}ms SelectorNs={selector_ns} CommandSelectorNs={command_selector_ns} by_depth={telemetry}");
+                        let _ = writeln!(out, "  SelectorTicks={selector_ticks} TotalTicks={total_ticks} CommandWall={command_wall_ms:.3}ms SelectorNs={selector_ns} CommandSelectorNs={command_selector_ns} by_depth={telemetry} profile={profile}");
                         let _ = writeln!(out, "  {}", score.leaf.summary());
                         if let Some(ref res) = score.residual {
                             let reason = score.stop_reason.unwrap_or("incomplete");

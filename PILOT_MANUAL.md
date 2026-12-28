@@ -1,6 +1,87 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-f)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-g)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
+
+## v37-g · Adaptive Solo search
+
+Each line below is one Pilot command. Run these examples from a fresh Solo session. Macros may call one another and use the same parameters in recursive calls.
+
+### Restart a portfolio from the current frame
+
+```text
+macro place(R) = pass t0 ; if n <= 22 then solve-leaf else if has @top-bve-var#R then split @top-bve-var#R recurse place(R) else split @top-var recurse place(R)
+portfolio place(1):100000000 place(2):200000000 place(3):100000000
+```
+
+`portfolio CALL:TICKS [CALL:TICKS ...]` tries named policies in order. Each positive integer is a combined solver and selector budget for that attempt. The session's solver, selector and combined limits also apply across the entire command. Each attempt starts with the same formula, fresh history and fresh selector cache. Pilot charges actual work, including any excess from the final atomic operation. A stopped or incomplete attempt allows the next attempt while budget remains.
+
+The first definitive SAT or UNSAT ends the portfolio. Use `verify-model` after SAT. Otherwise the command reports the last attempt's status, or CUTOFF when a session limit blocks another attempt. JSON includes cumulative `cache_ticks`, `selector_ticks`, `total_ticks`, `native_calls` and ordered `attempts` with effective budgets, costs, verdicts and profiles. Policy errors abort the command. Use problem-preserving steps. Each attempted policy obeys the current Solo setting. Portfolios do not create checkpoints. Use `eval-seq` on an individual call for resumable search.
+
+### Inspect a neighborhood before probing
+
+```text
+macro local = measure-cone hops=1 @top-cut-var ; measure-cut @top-cut-var ; if cone_fraction < 0.25 and cut_components >= 2 then fl-local cone hops=1 limit=4 @top-cut-var else fl-local cands hops=1 limit=4 @top-cut-var
+macro fly = pass t0 ; if has @top-cut-var then local ; if n <= 16 then solve-leaf else split @top-var recurse fly
+eval-seq fly
+```
+
+Both measurements preserve the formula and charge selector ticks. The subsequent probe pays for its own neighborhood scan. Repeated selector lookups can reuse cached candidates.
+
+| Step | Values available in conditions |
+|---|---|
+| `measure-cone [hops=0..4] SEED ...` | `cone_vars` counts distinct variables in selected clauses. `cone_clauses` counts selected non-unit clauses. `cone_fraction` divides that count by all non-unit clauses, with zero for an empty denominator. |
+| `measure-cut LIT ...` | `cut_components` counts components after structural removal. `cut_largest_component` counts variables in the largest remaining component. |
+
+Cone selection follows the same incidence expansion and induced closure as `fl-local cone`, defaulting to one hop. A zero-hop cone includes clauses incident to the seeds. A structural cut uses the same analysis as `cut-check` without T0. Either step accepts selectors. Use `expand-seq measure-cone hops=1 @top-var` to inspect values directly in `metrics`.
+
+### React to probing yield
+
+```text
+macro probe = fl-local cands hops=1 limit=8 @top-big-var ; if probe_conflicts > 0 and has @top-big-var then fl-local cands hops=2 limit=32 @top-big-var
+macro adaptive = pass t0 ; if has @top-big-var then probe ; if n <= 16 then solve-leaf else split @top-var recurse adaptive
+eval-seq adaptive
+```
+
+The following values describe the last completed `fl-local` in the current policy node. Nested macros share that node. Probe and measurement values start at zero in each child. Values are snapshots and persist across intervening steps. Measure again after changing the formula when current coverage matters.
+
+| Metric | Meaning |
+|---|---|
+| `probe_selected`, `probe_candidates`, `probe_polarities` | Candidates selected, actually probed, and polarities attempted |
+| `probe_forced`, `probe_conflicts`, `probe_equivs` | Unit deductions, failed literals, and equivalences |
+| `probe_transient_bins`, `probe_published_bins`, `probe_bins` | Temporary, published and materialized binaries |
+| `probe_ticks` | Solver ticks charged by the operation, excluding seed selection |
+| `probe_lits_removed` | Nonnegative drop in input literals, counting all remaining literals on terminal results |
+
+### Split on an explicit exactly-one group
+
+```text
+macro choose = pass t0 ; if n <= 14 then solve-leaf else if has @smallest-eo then choicesplit @smallest-eo recurse choose else split @top-var recurse choose
+eval-seq --model choose
+```
+
+A group requires a clause of at least two distinct variables and a binary exclusion for every pair of its signed literals. For example, the clause `1 -2 3` requires `-1 2`, `-1 -3` and `2 -3`. Duplicate groups count once. Auxiliary encodings without those explicit edges may go undetected.
+
+| Selector | Ranking |
+|---|---|
+| `@top-amo-var` | Most signed exclusion triangles containing the variable, across both signs |
+| `@top-eo-var` | Most distinct exactly-one groups containing the variable |
+| `@smallest-eo` | Fewest choices first |
+| `@tightest-eo` | Fewest choices first, then highest summed variable occurrence count |
+
+Use `#k` for one-based ranks. Remaining ties use ascending variable ID or lexicographic internal literal order. Only the variable selectors support a minus prefix. Detection charges a formula scan and the pair checks used for recognition.
+
+`choicesplit @smallest-eo[#k] recurse NAME` and its `@tightest-eo` form create one child per signed choice. Every model selects exactly one of these children. Pilot rejects arbitrary lists and unverified groups. As with other splits, use `if has` for a fallback. `eval-all on` visits all children, subject to limits. The decision counts as one split regardless of group size.
+
+### Read a policy profile
+
+JSON for `eval-seq`, `resume` and `sweep-param` includes `policy_profile`. Each `by_depth` row and portfolio attempt has its own `profile` object. The existing top-level solver profile name stays intact.
+
+* `costs` reports calls and ticks by operation and ranked selector. Selector rows include `cache_hits` and `no_candidate`. A cached negative lookup increments both and costs zero ticks. Child restriction costs appear at the child depth under the split name.
+* `macro:NAME` rows group the same charges by the innermost macro, with `macro:root` for direct steps. Count either operations or macro rows when summing ticks. `macro_calls` counts actual macro entries separately.
+* `probing` sums probe metrics over all probes in scope. Read the depth rows to see where larger candidate limits pay off.
+* `last_operation` identifies the final profiled operation. Run-level `overshoot_ticks` gives the largest excess over an active tick limit. Limits are checked between atomic operations, so a terminal result may also report an excess.
+
+The checkpoint format is now `Pilot-v37-g-work-v4`. It preserves pending multiway decisions and profile counters. Finish older checkpoints using their original Pilot version. The accounting version remains `work-v4`.
 
 ## Solo flight in v37-b
 
@@ -101,7 +182,7 @@ Recursive policies are no longer limited to single-literal `split LIT recurse NA
 
 Recursive `clausesplit` checks variable identity after selector expansion. Both `1 1` and `1 -1` fail this check. A single literal is valid.
 
-All four split kinds require active, distinct variables, support symbolic selectors (`eqsplit @top-eq recurse ...`, `xorsplit @top-xor3 recurse ...`, `clausesplit @top-xor3-miss recurse ...`), share `set-max-depth`, `cutoff`, `cutoff-selector`, and `cutoff-total`, and serialize cleanly to disk in `.pilotcp` checkpoints (`Pilot-v37-f-work-v4`).
+These four binary split kinds require active, distinct variables, support symbolic selectors (`eqsplit @top-eq recurse ...`, `xorsplit @top-xor3 recurse ...`, `clausesplit @top-xor3-miss recurse ...`), share `set-max-depth`, `cutoff`, `cutoff-selector`, and `cutoff-total`, and serialize cleanly to disk in `.pilotcp` checkpoints (`Pilot-v37-g-work-v4`).
 
 ### Complete `@selector` reference
 
@@ -199,7 +280,7 @@ resume restored 100000000
 
 Saving replaces the target file. Loading creates or replaces a named snapshot. Dropping a name leaves its file and any pending cutoff intact. Each resume increases every enabled saved tick cap by the supplied amount, measured from the greater of the cap and actual spend. With a single exhausted cap this grants the requested additional work even after an overshoot. Live session settings stay unchanged.
 
-The `.pilotcp` format (updated to `Pilot-v37-f-work-v4` in v37-e to persist `eqsplit`/`xorsplit`/`clausesplit` branch steps alongside `split`) stores the macros, Solo settings, counters, timing, history, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
+The `.pilotcp` format (`Pilot-v37-g-work-v4`) stores the macros, Solo settings, counters, timing, history, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
 
 ### Interpret resumed timing
 
@@ -721,7 +802,7 @@ The human output of `auto` and `eval-seq` includes a leaf summary. Their JSON re
 
 Check that `possible_blocks = tested_blocks + sieved_blocks + unvisited_blocks`. A SAT exit may leave valid blocks untouched. An UNSAT exit has no unvisited blocks.
 
-The current accounting version is `work-v4`. Partition checks stream eight-byte tuples and contribute to `bytes_copied` at one tick per 64 bytes. Each leaf call bills one word operation per four packed clause checks, rounded up. The counters still report the raw number of checks. T0 and instrumented reduction engines contribute their measured work directly. The fallback scan applies only when no instrumented writer contributed. These are modeled costs, not CPU cycles. The legacy leaf estimate is never charged. The analyzer validates work journals from v2 through v4 and suppresses ratios across accounting versions. Recompute older baselines before comparing them with v37-f.
+The current accounting version is `work-v4`. Partition checks stream eight-byte tuples and contribute to `bytes_copied` at one tick per 64 bytes. Each leaf call bills one word operation per four packed clause checks, rounded up. The counters still report the raw number of checks. T0 and instrumented reduction engines contribute their measured work directly. The fallback scan applies only when no instrumented writer contributed. These are modeled costs, not CPU cycles. The legacy leaf estimate is never charged. The analyzer validates work journals from v2 through v4 and suppresses ratios across accounting versions. Recompute older baselines before comparing them with v37-g.
 
 ### Experiment with adaptive limits
 
