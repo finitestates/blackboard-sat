@@ -247,19 +247,20 @@ impl Runner<'_> {
                 let (nu, ne) = ctx.publications();
                 let delta = ctx.normal_work().delta(&prev);
                 let cost = self.ticks - prior_ticks;
-                trace::record(self.node, self.depth, "primitive", cost, || {
-                    let step = match op {
-                        Op::Scc(SccMode::Equiv) => "scc equiv",
-                        Op::Scc(SccMode::Solve) => "scc solve",
-                        _ => label,
-                    };
-                    format!(
-                        "{step} units={} equivs={} clauses={}",
-                        nu - u,
-                        ne - e,
-                        ctx.residual().num_clauses()
-                    )
-                });
+                let step = match op {
+                    Op::Scc(SccMode::Equiv) => "scc equiv",
+                    Op::Scc(SccMode::Solve) => "scc solve",
+                    _ => label,
+                };
+                trace::primitive(
+                    self.node,
+                    self.depth,
+                    step,
+                    cost,
+                    nu - u,
+                    ne - e,
+                    ctx.residual().num_clauses(),
+                );
                 let units = nu - u;
                 let equivs = ne - e;
                 let mut add =
@@ -318,6 +319,38 @@ impl Runner<'_> {
                         "compact_removed",
                         old.saturating_sub(ctx.residual().input_lits()) as u64,
                     );
+                }
+                // As for cumulative profile counters, expose the already observed
+                // deltas. Reading the resulting metric is a charged operation.
+                let last: &[(&str, u64)] = if label == "scc" {
+                    &[
+                        ("last_scc_ticks", cost),
+                        ("last_scc_equivs", equivs as u64),
+                        ("last_scc_units", units as u64),
+                        ("last_scc_vertices", delta.scc_vertices),
+                        ("last_scc_edges", delta.scc_edges),
+                        (
+                            "last_scc_productive",
+                            u64::from(
+                                matches!(result, Tier0Step::Continue)
+                                    && delta.scc_vertices > 0
+                                    && equivs + units > 0,
+                            ),
+                        ),
+                    ]
+                } else {
+                    &[
+                        ("last_compact_ticks", cost),
+                        (
+                            "last_compact_removed",
+                            old.saturating_sub(ctx.residual().input_lits()) as u64,
+                        ),
+                        ("last_compact_units", units as u64),
+                        ("last_compact_equivs", equivs as u64),
+                    ]
+                };
+                for &(key, v) in last {
+                    self.metrics.insert(key.into(), v as f64);
                 }
                 if label != "scc" {
                     if counts.active {
@@ -467,6 +500,52 @@ mod tests {
         ]);
         Program::run(&frame, &cfg, &macros, step, None)
     }
+    #[test]
+    fn bounded_active_is_exact_and_charges_the_prefix() {
+        let f = Formula::parse_dimacs("p cnf 50 5\n1 0\n-2 0\n1 3 0\n-3 4 0\n4 5 0\n").unwrap();
+        for k in 0..=51 {
+            let mut w = Work::default();
+            assert_eq!(active_at_most(&f, k, &mut w), f.active_vars() <= k);
+            if k == 0 {
+                assert_eq!(w.literal_reads, 1);
+                assert_eq!(w.bytes_copied, 52);
+                assert!(w.word_ops >= 6);
+            }
+            if k >= 50 {
+                assert_eq!(w.literal_reads, 0);
+                assert_eq!(w.bytes_copied, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn suffix_uses_newest_attempts_after_wrap() {
+        let mut h = adaptive::Window::default();
+        for i in 1..=69 {
+            h.push(adaptive::Sample {
+                ticks: i,
+                removed: i,
+                conflicts: if i % 2 == 0 { 3 } else { 5 },
+                forced: 1,
+            });
+            for k in [1, 4, 16, 32] {
+                let mut w = Work::default();
+                let n = i.min(k);
+                let ticks = read(
+                    &format!("recent_scc_graph_ticks({k})"),
+                    &BTreeMap::new(),
+                    &h,
+                    &mut w,
+                );
+                assert_eq!(
+                    ticks,
+                    (i + 1 - n..=i).filter(|v| v % 2 == 1).sum::<u64>() as f64
+                );
+                assert_eq!(w.word_ops, 2 + 6 * n);
+            }
+        }
+    }
+
     fn compare(cnf: &str) {
         let native = run(cnf, "pass t0").unwrap();
         let recipe = run(cnf, "mine").unwrap();
@@ -557,10 +636,28 @@ mod tests {
     }
 }
 
+fn suffix(x: &str) -> Option<(&str, usize)> {
+    let (name, k) = x.strip_suffix(')')?.split_once('(')?;
+    if !name.starts_with("recent_scc_") {
+        return None;
+    }
+    Some((name, k.parse().ok()?))
+}
 pub(super) fn known(x: &str) -> bool {
+    let x = suffix(x).map_or(x, |v| v.0);
     matches!(
         x,
-        "nodes_since_scc"
+        "last_scc_ticks"
+            | "last_scc_equivs"
+            | "last_scc_units"
+            | "last_scc_vertices"
+            | "last_scc_edges"
+            | "last_scc_productive"
+            | "last_compact_ticks"
+            | "last_compact_removed"
+            | "last_compact_units"
+            | "last_compact_equivs"
+            | "nodes_since_scc"
             | "ticks_since_scc"
             | "recent_scc_graphs"
             | "recent_scc_attempts"
@@ -598,6 +695,41 @@ pub(super) fn known(x: &str) -> bool {
     )
 }
 pub(super) fn read(x: &str, m: &BTreeMap<String, f64>, h: &adaptive::Window, w: &mut Work) -> f64 {
+    if let Some((name, k)) = suffix(x) {
+        let len = h.0.len();
+        let n = len.min(k);
+        w.word_ops += 2;
+        if matches!(name, "recent_scc_calls" | "recent_scc_attempts") {
+            return n as f64;
+        }
+        // Cursor is zero before the first wrap, otherwise points to oldest.
+        let mut sum = 0.;
+        for i in 0..n {
+            let sample = &h.0[(h.1 + len - 1 - i) % len];
+            w.word_ops += 6;
+            let code = sample.conflicts;
+            sum += match name {
+                "recent_scc_equivs" => sample.removed,
+                "recent_scc_units" => sample.forced,
+                "recent_scc_ticks" => sample.ticks,
+                "recent_scc_graph_ticks" => {
+                    if code != 3 {
+                        sample.ticks
+                    } else {
+                        0
+                    }
+                }
+                "recent_scc_graphs" => u64::from(code != 3),
+                "recent_scc_conflicts" => u64::from(code == 1),
+                "recent_scc_models" => u64::from(code == 2),
+                "recent_scc_skipped" => u64::from(code == 3),
+                "recent_scc_idle" => u64::from(code == 4),
+                "recent_scc_productive" => u64::from(code == 5),
+                _ => unreachable!(),
+            } as f64;
+        }
+        return sum;
+    }
     let key = match x {
         "recent_scc_calls" | "recent_scc_attempts" => "recent_probe_calls",
         "recent_scc_graphs" | "recent_scc_graph_ticks" => {
@@ -785,6 +917,7 @@ fn validate(expr: &CondExpr) -> Result<(), String> {
     }
     match expr {
         CondExpr::Compare { lhs, rhs, .. } if valid(lhs) && valid(rhs) => Ok(()),
+        CondExpr::AtMost(_) => Ok(()),
         CondExpr::Not(e) => validate(e),
         CondExpr::And(a, b) | CondExpr::Or(a, b) => {
             validate(a)?;
@@ -838,6 +971,20 @@ impl Runner<'_> {
             return Ok(false);
         }
         Ok(match e {
+            CondExpr::AtMost(k) => {
+                let mut w = Work::default();
+                let ok = active_at_most(ctx.residual(), *k, &mut w);
+                let before = *self.selectors;
+                self.bill("normalize:guard", owner, w);
+                trace::record(
+                    self.node,
+                    self.depth,
+                    "guard",
+                    *self.selectors - before,
+                    || format!("active-at-most {k} = {ok} reads={}", w.literal_reads),
+                );
+                ok
+            }
             CondExpr::Not(a) => !self.condition(ctx, a, owner)?,
             CondExpr::And(a, b) => {
                 if self.condition(ctx, a, owner)? {

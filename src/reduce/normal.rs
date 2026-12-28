@@ -266,15 +266,50 @@ impl ReduceCtx<'_> {
 
         Tier0Step::Continue
     }
+    // Observe the actual native loop only during an explicitly traced Pilot pass.
+    fn native_step(&mut self, scc: bool) -> Tier0Step {
+        let snapshot = crate::pilot::trace::native_position()
+            .map(|pos| (pos, self.normal_work(), self.publications()));
+        let result = if scc {
+            self.scc_once(SccMode::Full, None)
+        } else {
+            self.compact_once(true, None)
+        };
+        if let Some(((node, depth), before, (u, e))) = snapshot {
+            let now = self.normal_work();
+            let (nu, ne) = self.publications();
+            let action = if scc { "scc" } else { "compact" };
+            crate::pilot::trace::primitive(
+                node,
+                depth,
+                action,
+                now.cache_ticks() - before.cache_ticks(),
+                nu - u,
+                ne - e,
+                self.cur.num_clauses(),
+            );
+            if scc {
+                let key = match result {
+                    Tier0Step::Sat(_) => "models",
+                    Tier0Step::Unsat => "conflicts",
+                    _ if now.scc_vertices == before.scc_vertices => "skipped",
+                    _ if nu == u && ne == e => "idle",
+                    _ => "productive",
+                };
+                crate::pilot::trace::record(node, depth, "outcome", 0, || key.into());
+            }
+        }
+        result
+    }
     pub(super) fn run_tier0_to_fixpoint(&mut self) -> Tier0Step {
         loop {
             let epoch = self.epoch();
-            match self.compact_once(true, None) {
+            match self.native_step(false) {
                 Tier0Step::Continue if epoch == self.epoch() => {}
                 Tier0Step::Continue => continue,
                 done => return done,
             }
-            match self.scc_once(SccMode::Full, None) {
+            match self.native_step(true) {
                 Tier0Step::Continue if epoch != self.epoch() => continue,
                 done => return done,
             }

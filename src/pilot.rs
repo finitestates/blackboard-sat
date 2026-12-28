@@ -1992,7 +1992,7 @@ impl SelectorValue {
 }
 
 mod adaptive;
-mod trace;
+pub(crate) mod trace;
 mod flight;
 type SelectorCache = flight::Cache;
 
@@ -3517,6 +3517,7 @@ fn apply_seq_step(
             let pass_name = rest.to_ascii_lowercase();
             let rcfg = make_reduce_cfg(frame, cfg, &pass_name)?;
             let bb = Arc::new(GlobalBlackboard::new(cur.num_vars));
+            let _native = trace::native_scope(pass_name=="t0");
             let (out_res, rstats) = reduce_with_config(cur, &bb, rcfg);
             let work = rstats.work;
             match out_res {
@@ -3895,7 +3896,8 @@ fn write_help<W: Write>(out: &mut W) {
          portfolio --stats --keep=I:NAME ...   Retain one Solo cutoff\n  \
          int NAME = EXPR              Bind a checked integer in a sequence\n  \
          for I = A..B do STEP         Loop over inclusive bounds, up to 256 iterations\n  \
-         trace-policy N NAME            Trace normalization decisions\n  \
+         diff-policy A B [count=N]       Compare search prefixes\n  \
+         trace-policy [N] NAME [from=I count=N only=FILTER tail=N]\n  \
          compare-policy NAME NAME ...   Independent matched searches\n  \
          compare-normalize [plain compact full]   Compare isolated reductions\n  \
          normalize STEP               Shared-board compact, scc and fixpoint macros\n  \
@@ -3933,7 +3935,7 @@ fn write_help<W: Write>(out: &mut W) {
          sweep-ops [K]                Broad operator discovery sweep: vars + eq/clause/xor3/def-or/def-xor\n  \
          explain [auto|<rank>|<op>]   Pass-cost & decisive-pass breakdown (compare sweep rank #<N> vs autopilot)\n  \
          apply <rank> [branch_idx]    Commit ranked move #<N> from last sweep/sweep-ops directly\n  \
-         autopilot                    Finish current formula with configured v37-r solver and report CacheTicks\n  \
+         autopilot                    Finish current formula with configured v37-s solver and report CacheTicks\n  \
          undo [N|all]                 Pop N frames (default 1, or all back to step 0)\n  \
          mark <name> | goto <name>    Save or restore a named formula snapshot (list with marks)\n  \
          save <path.cnf>              Write current formula to DIMACS file\n  \
@@ -4086,7 +4088,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         &mut out,
                         true,
                         "help",
-                        "commands: trace-policy, compare-policy, compare-normalize, sample-total, sym-break, sym-chain, normalize, int, for (in seq), fallbacks, audit-work, portfolio, sweep-param, set-max-depth, cutoff-selector, cutoff-total, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: diff-policy, trace-policy, compare-policy, compare-normalize, sample-total, sym-break, sym-chain, normalize, int, for (in seq), fallbacks, audit-work, portfolio, sweep-param, set-max-depth, cutoff-selector, cutoff-total, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                 } else {
                     write_help(&mut out);
@@ -7860,6 +7862,12 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 }
                 let msg=cfg.flight.sample.map_or_else(||"off".to_string(),|v|v.to_string());
                 emit_info(&mut out,cfg.json_mode,"sample_total",&msg);
+            }
+            "diff-policy" => {
+                match trace::diff(frame,&cfg,&macros,rest,cutoff.resolve(active_baseline_ticks)){
+                    Ok(report)=>{let _=writeln!(out,"{report}");}
+                    Err(e)=>emit_error(&mut out,cfg.json_mode,&cmd,&e)
+                }
             }
             "trace-policy" => {
                 match trace::run(frame,&cfg,&macros,rest,cutoff.resolve(active_baseline_ticks)){

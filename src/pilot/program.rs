@@ -414,7 +414,14 @@ impl Program {
                     .sum::<u64>(),
             );
         }
+        trace::begin(
+            ctx.prior.nodes,
+            frame.depth,
+            &ctx.prior.work,
+            ctx.prior.selectors,
+        );
         state.execute(&ctx, text, 0)?;
+        trace::end(&state);
         state.integers.clear();
         state.validated.clear();
         // A retained root/checkpoint needs the counters, never the scratch.
@@ -662,6 +669,28 @@ impl Program {
                     return Ok(false);
                 }
                 Ok(found)
+            }
+            CondExpr::AtMost(k) => {
+                let start = Instant::now();
+                let mut w = Work::default();
+                let ok = active_at_most(&self.formula, *k, &mut w);
+                let before = self.selector_ticks;
+                self.selector_cache.profile.bill(
+                    "active-at-most",
+                    &self.selector_cache.owner,
+                    w,
+                    &mut self.selector_ticks,
+                    false,
+                );
+                self.selectors += start.elapsed();
+                trace::record(
+                    ctx.prior.nodes,
+                    ctx.frame.depth,
+                    "policy_guard",
+                    self.selector_ticks - before,
+                    || format!("active-at-most {k} = {ok} reads={}", w.literal_reads),
+                );
+                Ok(!self.check_budget(ctx, spent) && ok)
             }
             CondExpr::Active { target } => {
                 let start = Instant::now();
@@ -1737,9 +1766,36 @@ enum CondExpr {
     Compare { lhs: Number, op: CmpOp, rhs: Number },
     Has { sel: String, rank: usize },
     Active { target: String },
+    AtMost(usize),
     Not(Box<CondExpr>),
     And(Box<CondExpr>, Box<CondExpr>),
     Or(Box<CondExpr>, Box<CondExpr>),
+}
+
+// Match Formula::active_vars, including pending units. Charge only visited literals.
+fn active_at_most(f: &Formula, k: usize, w: &mut Work) -> bool {
+    w.word_ops += 2;
+    if f.num_vars <= k {
+        return true;
+    }
+    let mut seen = vec![false; f.num_vars + 1];
+    w.bytes_copied += seen.len() as u64;
+    let mut count = 0;
+    for &lit in f.unit_lits.iter().chain(&f.lit_slab) {
+        w.literal_reads += 1;
+        w.word_ops += 2;
+        let v = lit_var(lit);
+        if !seen[v] {
+            seen[v] = true;
+            w.bytes_copied += 1;
+            count += 1;
+            w.word_ops += 2;
+            if count > k {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn tokenize_cond(words: &[&str]) -> Vec<String> {
@@ -1859,6 +1915,21 @@ impl CondParser {
         }
         let metric = self.next().ok_or("Expected numeric operand")?.to_owned();
         let mut lhs = match metric.as_str() {
+            name if name.starts_with("recent_scc_")
+                && normal::known(name)
+                && self.peek() == Some("(") =>
+            {
+                self.next();
+                let k = self
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|k| (1..=32).contains(k))
+                    .ok_or("Expected SCC history window of 1..32 attempts")?;
+                if self.next() != Some(")") {
+                    return Err("Expected ')' after SCC window".into());
+                }
+                Number::Metric(format!("{name}({k})"))
+            }
             "misses" | "fallback_rate" => {
                 if self.next() != Some("(") {
                     return Err("Expected counter argument".into());
@@ -1992,6 +2063,14 @@ impl CondParser {
                     sel: sel.to_string(),
                     rank,
                 })
+            }
+            Some("active-at-most") => {
+                self.next();
+                Ok(CondExpr::AtMost(
+                    self.next()
+                        .and_then(|s| s.parse().ok())
+                        .ok_or("Expected nonnegative active variable bound")?,
+                ))
             }
             Some("active") => {
                 self.next();

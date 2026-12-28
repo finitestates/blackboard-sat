@@ -1,23 +1,156 @@
 //! Scoped diagnostics for synchronous Pilot DFS. No trace state enters a search
 //! checkpoint, a Work counter or a policy decision.
 use super::*;
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::VecDeque};
 
+#[derive(Default)]
+struct Node {
+    depth: usize,
+    before: u64,
+    steps: Vec<&'static str>,
+    residual: String,
+    branch: String,
+}
+#[derive(Default)]
 struct Log {
-    limit: u64,
-    rows: Vec<String>,
+    from: u64,
+    count: u64,
+    tail: usize,
+    filter: String,
+    rows: VecDeque<String>,
     truncated: bool,
+    node: u64,
+    depth: usize,
+    native: bool,
+    compare: bool,
+    nodes: Vec<Node>,
+    scc: u64,
+    scc_ticks: u64,
+    productive: u64,
+    equivs: u64,
+    conflicts: u64,
 }
-thread_local! {
-    static LOG:RefCell<Option<Log>>=const {RefCell::new(None)};
-}
+thread_local! {static LOG:RefCell<Option<Log>>=const{RefCell::new(None)};}
 struct Reset;
 impl Drop for Reset {
     fn drop(&mut self) {
-        LOG.with(|log| log.replace(None));
+        LOG.with(|l| l.replace(None));
     }
 }
-pub(super) fn record(
+pub(super) fn begin(node: u64, depth: usize, work: &Work, selectors: u64) {
+    LOG.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(l) = slot.as_mut() else { return };
+        l.node = node;
+        l.depth = depth;
+        if l.compare && node < l.count {
+            l.nodes.push(Node {
+                depth,
+                before: work.cache_ticks().saturating_add(selectors),
+                ..Default::default()
+            });
+        }
+    })
+}
+pub(super) fn end(p: &program::Program) {
+    LOG.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(l) = slot.as_mut() else { return };
+        if !l.compare || l.node >= l.count {
+            return;
+        }
+        let n = l.nodes.last_mut().unwrap();
+        n.residual = p
+            .terminal
+            .map(str::to_owned)
+            .unwrap_or_else(|| formula_fingerprint(&p.formula));
+        n.branch = if p.stopped {
+            "cutoff".into()
+        } else if let Some(split) = &p.branch {
+            // Preserve ordered split arguments. Literal indices are displayed in DIMACS.
+            match split {
+                program::SplitKind::Lit(x) => format!("literal {}", lit_to_dimacs(*x)),
+                program::SplitKind::Choice(xs) | program::SplitKind::Clause(xs) => {
+                    let label = if matches!(split, program::SplitKind::Choice(_)) {
+                        "choice"
+                    } else {
+                        "clause"
+                    };
+                    format!(
+                        "{label} {:?}",
+                        xs.iter().copied().map(lit_to_dimacs).collect::<Vec<_>>()
+                    )
+                }
+                _ => format!("{split:?}"),
+            }
+        } else {
+            match p.finish {
+                Some(program::Finish::Leaf) => "leaf",
+                Some(program::Finish::Native) => "native",
+                None => p.terminal.unwrap_or("open"),
+            }
+            .into()
+        };
+    })
+}
+pub(super) struct Native;
+impl Drop for Native {
+    fn drop(&mut self) {
+        LOG.with(|c| {
+            if let Some(l) = c.borrow_mut().as_mut() {
+                l.native = false
+            }
+        })
+    }
+}
+pub(super) fn native_scope(on: bool) -> Option<Native> {
+    LOG.with(|c| {
+        let mut slot = c.borrow_mut();
+        let l = slot.as_mut()?;
+        l.native = on;
+        Some(Native)
+    })
+}
+pub(crate) fn native_position() -> Option<(u64, usize)> {
+    LOG.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|l| l.native)
+            .map(|l| (l.node, l.depth))
+    })
+}
+pub(crate) fn primitive(
+    node: u64,
+    depth: usize,
+    step: &'static str,
+    ticks: u64,
+    units: usize,
+    equivs: usize,
+    clauses: usize,
+) {
+    let compare = LOG.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(l) = slot.as_mut() else { return true };
+        if !l.compare {
+            return false;
+        }
+        if step.starts_with("scc") {
+            l.scc += 1;
+            l.scc_ticks += ticks;
+            l.equivs += equivs as u64;
+        }
+        if node < l.count {
+            l.nodes.last_mut().unwrap().steps.push(step)
+        }
+        true
+    });
+    if !compare {
+        record(node, depth, "primitive", ticks, || {
+            format!("{step} units={units} equivs={equivs} clauses={clauses}")
+        })
+    }
+}
+pub(crate) fn record(
     node: u64,
     depth: usize,
     kind: &str,
@@ -26,12 +159,44 @@ pub(super) fn record(
 ) {
     LOG.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let Some(log) = slot.as_mut() else { return };
-        if node >= log.limit || log.rows.len() >= 4096 {
-            log.truncated = true;
+        let Some(l) = slot.as_mut() else { return };
+        if l.compare {
+            if kind == "outcome" {
+                match detail().as_str() {
+                    "productive" => l.productive += 1,
+                    "conflicts" => l.conflicts += 1,
+                    _ => (),
+                }
+            }
+            return;
+        }
+        if node < l.from || node - l.from >= l.count {
+            l.truncated = true;
             return;
         }
         let mut msg = detail();
+        let keep = match l.filter.as_str() {
+            "scc" => {
+                kind == "outcome"
+                    || kind == "history"
+                    || kind == "primitive" && msg.starts_with("scc")
+            }
+            "productive" => kind == "outcome" && msg == "productive",
+            "guard" => matches!(kind, "guard" | "policy_guard" | "short_circuit" | "branch"),
+            "all" => true,
+            other => kind == other,
+        };
+        if !keep {
+            return;
+        }
+        if l.tail == 0 && l.rows.len() >= 4096 {
+            l.truncated = true;
+            return;
+        }
+        if l.tail > 0 && l.rows.len() == l.tail {
+            l.rows.pop_front();
+            l.truncated = true;
+        }
         if msg.len() > 512 {
             let mut i = 512;
             while !msg.is_char_boundary(i) {
@@ -39,15 +204,40 @@ pub(super) fn record(
             }
             msg.truncate(i);
             msg.push_str("…");
-            log.truncated = true;
+            l.truncated = true;
         }
-        log.rows.push(format!(
+        l.rows.push_back(format!(
             r#"{{"node":{node},"depth":{depth},"kind":"{kind}","ticks":{ticks},"detail":"{}"}}"#,
             json_escape(&msg)
         ));
     })
 }
-
+fn evaluate(
+    frame: &PilotFrame,
+    cfg: &PilotConfig,
+    macros: &program::Macros,
+    name: &str,
+    limit: Option<u64>,
+    log: Log,
+) -> Result<(search::Search, Log), String> {
+    if !macros.contains_key(name) && !name.contains('(') {
+        return Err("Expected a named policy".into());
+    }
+    LOG.with(|c| c.replace(Some(log)));
+    let _reset = Reset;
+    let p = program::Program::run(frame, cfg, macros, name, limit)?;
+    if p.exploratory {
+        return Err("Cannot trace exploratory policies".into());
+    }
+    let run = search::Search::evaluate(&p, frame, cfg, macros, limit, None, true)?;
+    Ok((run, LOG.with(|c| c.take().unwrap())))
+}
+fn count(s: &str) -> Result<u64, String> {
+    s.parse()
+        .ok()
+        .filter(|v| (1..=1024).contains(v))
+        .ok_or_else(|| "Expected 1..1024 policy nodes".into())
+}
 pub(super) fn run(
     frame: &PilotFrame,
     cfg: &PilotConfig,
@@ -55,47 +245,196 @@ pub(super) fn run(
     args: &str,
     limit: Option<u64>,
 ) -> Result<String, String> {
-    let mut parts = args.split_whitespace();
-    let n = parts
-        .next()
-        .and_then(|x| x.parse::<u64>().ok())
-        .filter(|n| (1..=1024).contains(n))
-        .ok_or("Expected trace-policy N NAME (1..1024)")?;
+    let mut parts = args.split_whitespace().peekable();
+    let mut n = None;
+    if parts
+        .peek()
+        .is_some_and(|x| x.bytes().all(|b| b.is_ascii_digit()))
+    {
+        n = Some(count(parts.next().unwrap())?)
+    }
     let name = parts.next().ok_or("Missing policy")?;
-    if parts.next().is_some() || (!macros.contains_key(name) && !name.contains('(')) {
-        return Err("Expected one named policy".into());
+    let mut log = Log {
+        filter: "all".into(),
+        ..Default::default()
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for opt in parts {
+        let (key, v) = opt.split_once('=').ok_or("Expected trace option")?;
+        if !seen.insert(key) {
+            return Err("Duplicate trace option".into());
+        }
+        match key {
+            "from" => log.from = v.parse().map_err(|_| "Expected zero-based node index")?,
+            "count" if n.is_none() => n = Some(count(v)?),
+            "tail" => {
+                log.tail = v
+                    .parse()
+                    .ok()
+                    .filter(|v| (1..=4096).contains(v))
+                    .ok_or("Expected 1..4096 tail events")?
+            }
+            "only"
+                if matches!(
+                    v,
+                    "all"
+                        | "scc"
+                        | "productive"
+                        | "guard"
+                        | "primitive"
+                        | "history"
+                        | "outcome"
+                        | "branch"
+                        | "init"
+                        | "short_circuit"
+                        | "policy_guard"
+                ) =>
+            {
+                log.filter = v.into()
+            }
+            _ => return Err(format!("Invalid trace option {opt}")),
+        }
     }
-    LOG.with(|log| {
-        log.replace(Some(Log {
-            limit: n,
-            rows: vec![],
-            truncated: false,
-        }))
-    });
-    let _reset = Reset;
-    let p = program::Program::run(frame, cfg, macros, name, limit)?;
-    if p.exploratory {
-        return Err("Cannot trace exploratory policies".into());
-    }
-    let run = search::Search::evaluate(&p, frame, cfg, macros, limit, None, true)?;
-    let log = LOG.with(|log| log.take().unwrap());
-    let truncated = log.truncated || run.policy_nodes > n;
+    log.count = n.unwrap_or(if log.tail > 0 { u64::MAX } else { 1024 });
+    let (run, log) = evaluate(frame, cfg, macros, name, limit, log)?;
+    let truncated = log.truncated || run.policy_nodes > log.from.saturating_add(log.count);
     let verdict = run.score.verdict();
     let solver = run.score.ticks();
     let selectors = run.selector_ticks;
     let total = solver.saturating_add(selectors);
     let nodes = run.policy_nodes;
+    let rows = log.rows.into_iter().collect::<Vec<_>>();
     Ok(if cfg.json_mode {
         format!(
             r#"{{"event":"trace_policy","policy":"{}","verdict":"{verdict}","policy_nodes":{nodes},"solver_ticks":{solver},"selector_ticks":{selectors},"total_ticks":{total},"truncated":{truncated},"audit":{},"trace":[{}]}}"#,
             json_escape(name),
             run.audit_json(total),
-            log.rows.join(",")
+            rows.join(",")
         )
     } else {
         format!(
             "{name} {verdict} ticks={total} policy_nodes={nodes} truncated={truncated}\n{}",
-            log.rows.join("\n")
+            rows.join("\n")
         )
     })
+}
+
+fn quote(s: &str) -> String {
+    format!(r#""{}""#, json_escape(s))
+}
+fn first(a: &Log, b: &Log, field: &str) -> (Option<usize>, String) {
+    for (i, (x, y)) in a.nodes.iter().zip(&b.nodes).enumerate() {
+        let (left, right) = match field {
+            "normalization" => {
+                if x.steps == y.steps {
+                    continue;
+                }
+                let pos = x
+                    .steps
+                    .iter()
+                    .zip(&y.steps)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let step =
+                    |n: &Node| format!("step {pos} {}", n.steps.get(pos).copied().unwrap_or("end"));
+                (step(x), step(y))
+            }
+            "residual" if x.residual != y.residual => (x.residual.clone(), y.residual.clone()),
+            "branch" if x.branch != y.branch || x.depth != y.depth => {
+                (x.branch.clone(), y.branch.clone())
+            }
+            _ => continue,
+        };
+        return (
+            Some(i),
+            format!(
+                r#"{{"node":{i},"left_depth":{},"right_depth":{},"left":{},"right":{}}}"#,
+                x.depth,
+                y.depth,
+                quote(&left),
+                quote(&right)
+            ),
+        );
+    }
+    (None, "null".into())
+}
+pub(super) fn diff(
+    frame: &PilotFrame,
+    cfg: &PilotConfig,
+    macros: &program::Macros,
+    args: &str,
+    limit: Option<u64>,
+) -> Result<String, String> {
+    let mut parts = args.split_whitespace();
+    let (Some(a), Some(b)) = (parts.next(), parts.next()) else {
+        return Err("Expected diff-policy LEFT RIGHT [count=N]".into());
+    };
+    let n = match parts.next() {
+        None => 1024,
+        Some(s) => count(s.strip_prefix("count=").ok_or("Expected count=N")?)?,
+    };
+    if parts.next().is_some() {
+        return Err("Unexpected diff-policy argument".into());
+    }
+    let fly = |name| {
+        evaluate(
+            frame,
+            cfg,
+            macros,
+            name,
+            limit,
+            Log {
+                compare: true,
+                count: n,
+                ..Default::default()
+            },
+        )
+    };
+    let (ra, la) = fly(a)?;
+    let (rb, lb) = fly(b)?;
+    let (i, normal) = first(&la, &lb, "normalization");
+    let (j, residual) = first(&la, &lb, "residual");
+    let (k, branch) = first(&la, &lb, "branch");
+    let paired = la.nodes.len().min(lb.nodes.len());
+    let truncated = ra.policy_nodes > n || rb.policy_nodes > n;
+    let divergence = [i, j, k].into_iter().flatten().min();
+    let same = if k.is_some() {
+        "false"
+    } else if truncated
+        || ![ra.score.verdict(), rb.score.verdict()]
+            .iter()
+            .all(|v| matches!(*v, "SAT" | "UNSAT"))
+    {
+        "null"
+    } else if ra.policy_nodes != rb.policy_nodes {
+        "false"
+    } else {
+        "true"
+    };
+    let side = |name: &str, r: &search::Search, l: &Log| {
+        let total = r.score.ticks().saturating_add(r.selector_ticks);
+        let (before, after) = divergence.map_or(("null".into(), "null".into()), |idx| {
+            let t = l.nodes[idx].before;
+            (t.to_string(), total.saturating_sub(t).to_string())
+        });
+        format!(
+            r#"{{"policy":{},"verdict":"{}","policy_nodes":{},"total_ticks":{total},"before_ticks":{before},"from_divergence_ticks":{after},"scc_calls":{},"scc_ticks":{},"scc_productive":{},"scc_equivs":{},"scc_conflicts":{},"leaf_calls":{},"leaf_ticks":{},"audit":{}}}"#,
+            quote(name),
+            r.score.verdict(),
+            r.policy_nodes,
+            l.scc,
+            l.scc_ticks,
+            l.productive,
+            l.equivs,
+            l.conflicts,
+            r.leaf_calls,
+            r.score.leaf.work.cache_ticks(),
+            r.audit_json(total)
+        )
+    };
+    Ok(format!(
+        r#"{{"event":"diff_policy","paired_nodes":{paired},"truncated":{truncated},"same_decisions":{same},"first_normalization":{normal},"first_residual":{residual},"first_branch":{branch},"left":{},"right":{}}}"#,
+        side(a, &ra, &la),
+        side(b, &rb, &lb)
+    ))
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standard-library integration tests. Run with --binary pointing at the v37-r build."""
+"""Standard-library integration tests. Run with --binary pointing at the v37-s build."""
 import argparse
 import itertools
 import json
@@ -70,7 +70,7 @@ class CollectionTests(unittest.TestCase):
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
         self.assertEqual(trace["header"]["accounting_version"], "work-v6")
-        self.assertEqual(trace["header"]["solver_version"], "v37-r")
+        self.assertEqual(trace["header"]["solver_version"], "v37-s")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
         self.assertEqual(len(leaves), 1)
@@ -292,6 +292,99 @@ class PilotDiagnosticsTests(unittest.TestCase):
         for k in ("total_ticks", "logical_verdict", "policy_profile", "leaf_calls"):
             self.assertEqual(full[k], restored["resume"][0][k])
         self.assertTrue(restored["audit_work"][0]["consistent"])
+
+    def test_last_step_is_not_scope_total(self):
+        self.cnf.write_text("p cnf 6 5\n-1 2 0\n-2 3 0\n-3 1 0\n1 4 5 0\n-1 -4 6 0\n")
+        log = self.fly("macro once = fixpoint compact ; if scc_calls == 0 or "
+                       "last_scc_equivs >= 8 then scc\n"
+                       "macro allsteps = fixpoint compact ; scc\n"
+                       "eval-seq normalize fixpoint once ; if last_scc_equivs == 2 and "
+                       "last_scc_ticks == scc_ticks and last_scc_vertices > 0 and "
+                       "last_scc_edges > 0 and last_scc_productive == 1 and last_scc_units == 0 "
+                       "and last_compact_ticks > 0 and last_compact_removed == 6 then solve-leaf\n"
+                       "eval-seq normalize fixpoint allsteps ; if scc_equivs == 2 and "
+                       "last_scc_equivs == 0 and last_scc_ticks < scc_ticks and "
+                       "last_scc_productive == 0 then solve-leaf\n"
+                       "eval-seq normalize fixpoint once ; normalize fixpoint compact ; "
+                       "if last_scc_ticks == 0 then solve-leaf\naudit-work")
+        self.assertEqual([r["leaf_calls"] for r in log["eval_seq"]], [1, 1, 1])
+        self.assertTrue(log["audit_work"][0]["consistent"])
+
+    def test_active_at_most_charged_shortcut(self):
+        log = self.fly("macro small = if active-at-most 2 then noop else solve-leaf\n"
+                       "trace-policy 1 small\neval-seq small\naudit-work\n"
+                       "macro g = fixpoint compact ; if active-at-most 8 then scc solve\n"
+                       "eval-seq normalize fixpoint g\ncutoff-selector 1\neval-seq small")
+        trace = log["trace_policy"][0]
+        self.assertIn("reads=4", trace["trace"][0]["detail"])
+        leaf, solved, cut = log["eval_seq"]
+        self.assertEqual(leaf["leaf_calls"], 1)
+        self.assertEqual(leaf["total_ticks"], trace["total_ticks"])
+        self.assertGreater(leaf["policy_profile"]["costs"]["active-at-most"]["ticks"], 0)
+        self.assertTrue(log["audit_work"][0]["consistent"])
+        self.assertEqual(solved["verdict"], "SAT")
+        self.assertEqual((cut["verdict"], cut["leaf_calls"]), ("CUTOFF", 0))
+
+    def test_scc_suffix_attempt_order_and_limits(self):
+        self.cnf.write_text("p cnf 4 2\n1 2 0\n2 3 4 0\n")
+        log = self.fly("macro g = fixpoint compact ; scc equiv\n"
+                       "macro h = fixpoint compact ; if recent_scc_idle(1) == 1 then scc solve\n"
+                       "eval-seq for i = 1..34 do normalize track g ; normalize track h ; "
+                       "if recent_scc_attempts(1) == 1 and recent_scc_graphs(1) == 0 and "
+                       "recent_scc_idle(4) == 3 and recent_scc_skipped(2) == 1 and "
+                       "recent_scc_ticks(32) == recent_scc_ticks then solve-leaf\naudit-work")
+        self.assertEqual(log["eval_seq"][0]["leaf_calls"], 1)
+        self.assertTrue(log["audit_work"][0]["consistent"])
+        for k in (0, 33, -1):
+            error = subprocess.check_output([BINARY, "--pilot-solo", "--json", self.cnf],
+                                            text=True, input=f"eval-seq if recent_scc_calls({k}) == 0 then noop\n")
+            self.assertIn("1..32", error)
+
+    def test_trace_ranges_filters_tail_and_native(self):
+        self.cnf.write_text("p cnf 6 5\n-1 2 0\n-2 3 0\n-3 1 0\n1 4 5 0\n-1 -4 6 0\n")
+        log = self.fly("macro a = pass t0 ; solve-leaf\neval-seq a\ntrace-policy 1 a\n"
+                       "trace-policy a only=productive\ntrace-policy a tail=2\n"
+                       "macro child = if active-at-most 6 then solve-leaf\n"
+                       "macro rootstep = split 4 recurse child\n"
+                       "trace-policy rootstep from=1 count=1 only=guard")
+        all_rows, prod, tail, child = log["trace_policy"]
+        self.assertEqual([e["detail"] for e in prod["trace"]], ["productive"])
+        self.assertEqual(tail["trace"], all_rows["trace"][-2:])
+        self.assertTrue(tail["truncated"])
+        self.assertEqual({e["node"] for e in child["trace"]}, {1})
+        for row in (all_rows, prod, tail):
+            self.assertTrue(row["audit"]["consistent"])
+            self.assertEqual(row["total_ticks"], log["eval_seq"][0]["total_ticks"])
+
+    def test_diff_policy_separates_normalization_residual_and_branch(self):
+        self.cnf.write_text("p cnf 6 5\n-1 2 0\n-2 3 0\n-3 1 0\n1 4 5 0\n-1 -4 6 0\n")
+        log = self.fly("macro a = pass t0 ; solve-leaf\n"
+                       "macro g = fixpoint compact ; if scc_calls == 0 then scc\n"
+                       "macro b = normalize fixpoint g ; solve-leaf\n"
+                       "macro c = normalize fixpoint compact ; solve-leaf\n"
+                       "macro left = split 4 recurse a\nmacro right = split -4 recurse a\n"
+                       "macro alt = split 4 recurse c\neval-seq a\naudit-work\n"
+                       "diff-policy a a\ndiff-policy a b\ndiff-policy a c\n"
+                       "diff-policy left right\ndiff-policy left alt count=1\n"
+                       "diff-policy left alt\naudit-work\ncompare-policy a b")
+        same, steps, residual, branch, short, deep = log["diff_policy"]
+        self.assertEqual(*log["audit_work"])
+        self.assertIsNone(same["first_normalization"])
+        self.assertTrue(steps["same_decisions"])
+        self.assertEqual(steps["first_normalization"]["node"], 0)
+        self.assertIsNone(steps["first_residual"])
+        self.assertEqual(residual["first_residual"]["node"], 0)
+        self.assertEqual(branch["first_branch"]["node"], 0)
+        self.assertFalse(branch["same_decisions"])
+        self.assertTrue(short["truncated"])
+        self.assertIsNone(short["same_decisions"])
+        self.assertEqual(deep["first_normalization"]["node"], 1)
+        for key, row in zip(("left", "right"), log["compare_policy"][0]["rows"]):
+            self.assertTrue(steps[key]["audit"]["consistent"])
+            self.assertEqual(steps[key]["total_ticks"], row["total_ticks"])
+            self.assertGreater(deep[key]["before_ticks"], 0)
+            self.assertEqual(deep[key]["before_ticks"] + deep[key]["from_divergence_ticks"],
+                             deep[key]["total_ticks"])
 
     def test_missing_residual_is_not_zero(self):
         for cmd in ("normalize fixpoint compact ; if residual_n == 0 then solve-leaf",
