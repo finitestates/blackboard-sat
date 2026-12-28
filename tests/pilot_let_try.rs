@@ -387,3 +387,54 @@ fn duplicate_auto_modes_are_invalid() {
         ));
     }
 }
+
+#[test]
+fn integer_controls_reject_overflow_and_unbounded_expansion() {
+    for bad in [
+        "int a = 9223372036854775807 + 1",
+        "int a = 1 / 0",
+        "for i = 0..256 do noop",
+        "for i = 2..1 do noop",
+        "for i = 1..2 do noop ; int j = i",
+        "sym-chain blocks=1x4 1..18446744073709551615",
+        "sym-chain blocks=1x4 1:2:3:1",
+    ] {
+        rejected(&format!("eval-seq try {bad} else solve-leaf"));
+    }
+}
+
+#[test]
+fn loop_uses_enclosing_integer_and_releases_index() {
+    let log = flight("macro mark = int last = i * width - 1\neval-seq int width = 2 ; for i = 1..2 do mark ; for i = 1..1 do def-or {i} {last} ; solve-leaf");
+    assert!(log.contains("def-or 1 3"), "{log}");
+    assert_audit_ok(&log);
+}
+
+#[test]
+fn compact_chain_never_skips_verification() {
+    let log = flight("eval-seq try sym-chain blocks=1x4 1..4 else solve-leaf\nfallbacks");
+    assert!(log.contains(r#""reasons":{"permutation":1}"#), "{log}");
+    assert!(log.contains(r#""sym-break":{"calls":1"#), "{log}");
+    assert_audit_ok(&log);
+}
+
+#[test]
+fn fallback_report_distinguishes_missing_exclusions() {
+    let log = run_log(
+        "p cnf 3 1\n1 2 3 0\n",
+        "eval-seq try sym-break mode=compact 1:2 else solve-leaf\nfallbacks\naudit-work\nquit\n",
+    );
+    assert!(log.contains(r#""missing_exclusion":1"#), "{log}");
+    assert_audit_ok(&log);
+}
+
+#[test]
+fn counter_scope_is_per_evaluation_and_rank() {
+    let log=flight("eval-seq let p = @top-xor3#2 ; let q = @top-xor3#2 ; if misses(@top-xor3#2) == 2 and misses(@top-xor3) == 0 then solve-leaf\neval-seq if misses(@top-xor3#2) == 0 and fallback_rate(root) == 0 then solve-leaf");
+    assert_eq!(
+        log.matches(r#""logical_verdict":"SAT""#).count(),
+        2,
+        "{log}"
+    );
+    assert_audit_ok(&log);
+}

@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v37-m-work-v5";
+const VERSION: &str = "Pilot-v37-n-work-v5";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -215,6 +215,7 @@ impl Disk for adaptive::Window {
 }
 fields!(
     History,
+    counts,
     limits,
     solver_limit,
     carry,
@@ -283,6 +284,7 @@ fields!(
 // The stack is rebuilt separately. A live frontier has no nested paused search.
 fields!(
     Search,
+    counts,
     last,
     last_ticks,
     last_depth,

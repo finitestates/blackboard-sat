@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standard-library integration tests. Run with --binary pointing at the v37-m build."""
+"""Standard-library integration tests. Run with --binary pointing at the v37-n build."""
 import argparse
 import itertools
 import json
@@ -70,7 +70,7 @@ class CollectionTests(unittest.TestCase):
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
         self.assertEqual(trace["header"]["accounting_version"], "work-v5")
-        self.assertEqual(trace["header"]["solver_version"], "v37-m")
+        self.assertEqual(trace["header"]["solver_version"], "v37-n")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
         self.assertEqual(len(leaves), 1)
@@ -222,6 +222,88 @@ class PilotDiagnosticsTests(unittest.TestCase):
             self.assertNotEqual(row["event"], "error", row)
             events.setdefault(row["event"], []).append(row)
         return events
+
+    def test_integer_loop_targets_and_metering(self):
+        rows = self.fly("macro add = int sum = sum + i * 2\n"
+                        "eval-seq int sum = 0 ; for i = 1..2 do add ; "
+                        "if {sum} == 6 then def-or {sum-1} {sum} ; solve-leaf\naudit-work")
+        e = rows["eval_seq"][0]
+        self.assertIn("def-or 5 6", e["expanded"])
+        self.assertTrue(rows["audit_work"][0]["consistent"])
+        costs = e["policy_profile"]["costs"]
+        for key in ("for", "int", "integer", "interpolate"):
+            self.assertGreater(costs[key]["ticks"], 0)
+        self.assertEqual(costs["int"]["calls"], 3)
+        cut = self.fly("cutoff-selector 12\neval-seq for i = 1..256 do noop ; solve-leaf\naudit-work")
+        self.assertEqual(cut["eval_seq"][0]["verdict"], "CUTOFF")
+        self.assertTrue(cut["audit_work"][0]["consistent"])
+
+    def test_php_compact_chain_matches_explicit_steps(self):
+        from itertools import combinations
+        k = 10
+        rows = [[i*k+j+1 for j in range(k)] for i in range(k+1)]
+        clauses = list(rows)
+        for group in rows + list(zip(*rows)):
+            clauses.extend([-a, -b] for a, b in combinations(group, 2))
+        self.cnf.write_text(f"p cnf {k*(k+1)} {len(clauses)}\n" +
+                            "".join(" ".join(map(str, c))+" 0\n" for c in clauses))
+        chain = "sym-chain mode=compact blocks=11x10 " + ":".join(map(str, rows[0]))
+        log = self.fly(f"eval-seq {chain} ; solve-leaf\naudit-work")
+        e = log["eval_seq"][0]
+        self.assertEqual((e["logical_verdict"], e["splits"], e["leaf_calls"]), ("UNSAT", 0, 1))
+        self.assertEqual(e["steps"].count("sym-break"), 8)
+        self.assertGreater(e["policy_profile"]["costs"]["sym-chain"]["ticks"], 0)
+        self.assertTrue(log["audit_work"][0]["consistent"])
+        explicit = self.fly("eval-seq " + " ; ".join(e["expanded"]))["eval_seq"][0]
+        self.assertEqual(e["cache_ticks"], explicit["cache_ticks"])
+        self.assertGreater(e["selector_ticks"], explicit["selector_ticks"])
+        cut = self.fly(f"cutoff-total 500\neval-seq {chain} ; solve-leaf\naudit-work")
+        self.assertEqual(cut["eval_seq"][0]["verdict"], "CUTOFF")
+        self.assertTrue(cut["audit_work"][0]["consistent"])
+
+    def test_fallback_breakdown_and_reset(self):
+        rows = self.fly("macro leaf = solve-leaf\neval-seq let p = @top-xor3 ; "
+                        "try split p recurse leaf else noop ; try sym-break 1:2 else noop ; "
+                        "let q = 1 ; try choicesplit q recurse leaf else solve-leaf\n"
+                        "fallbacks\naudit-work\neval-seq solve-leaf\nfallbacks")
+        first, second = rows["fallbacks"]
+        self.assertEqual(first["reasons"], {"missing_candidate": 1, "permutation": 1, "non_eo": 1})
+        self.assertEqual(first["total"], 3)
+        self.assertEqual(second["total"], 0)
+        self.assertTrue(rows["audit_work"][0]["consistent"])
+
+    def test_validation_cache_rebind_and_move(self):
+        self.cnf.write_text("p cnf 4 5\n1 2 3 0\n-1 -2 0\n-1 -3 0\n-2 -3 0\n-1 4 0\n")
+        rows = self.fly("macro leaf = solve-leaf\neval-seq let g = @smallest-eo ; "
+                        "if active g then choicesplit g recurse leaf\naudit-work\n"
+                        "eval-seq let p = 1 ; if active p then noop ; let p = 2 ; "
+                        "if active p then def-or 1 2 ; if active p then solve-leaf\naudit-work")
+        a, b = [e["policy_profile"]["costs"] for e in rows["eval_seq"]]
+        self.assertEqual((a["active"]["calls"], a["active"]["cache_hits"]), (2, 1))
+        self.assertEqual((b["active"]["calls"], b["active"]["cache_hits"]), (3, 0))
+        self.assertEqual(b["invalidate"]["calls"], 2)
+        self.assertTrue(all(r["consistent"] for r in rows["audit_work"]))
+
+    def test_policy_counters_across_nodes_and_disk_resume(self):
+        path = self.cnf.with_suffix(".pilotcp")
+        policy = ("eval-all on\nmacro leaf = solve-leaf\n"
+                  "macro child = if misses(@top-xor3) >= 1 and fallback_rate(go) == 50 "
+                  "then solve-leaf else split 3 recurse leaf\n"
+                  "macro go = let p = @top-xor3 ; try noop else noop ; "
+                  "try split p recurse leaf else split 1 recurse child\n")
+        rows = self.fly(policy + "eval-seq go\nfallbacks\naudit-work")
+        full = rows["eval_seq"][0]
+        self.assertEqual(full["splits"], 1)
+        self.assertEqual(rows["fallbacks"][0]["total"], 1)
+        self.assertTrue(rows["audit_work"][0]["consistent"])
+        limit = full["total_ticks"] // 2
+        cut = self.fly(policy + f"cutoff-total {limit}\neval-seq go\ncheckpoint c\nsave-checkpoint c {path}")
+        self.assertEqual(cut["eval_seq"][0]["verdict"], "CUTOFF")
+        disk = self.fly(f"load-checkpoint d {path}\nresume d 100000\nfallbacks\naudit-work")
+        for key in ("total_ticks", "policy_profile", "branches", "logical_verdict"):
+            self.assertEqual(disk["resume"][0][key], full[key])
+        self.assertEqual(rows["fallbacks"], disk["fallbacks"])
+        self.assertTrue(disk["audit_work"][0]["consistent"])
 
     def test_wave_interrupt_is_billed_without_using_partial_rank(self):
         for sel in ("@top-wave", "@top-wave-var"):

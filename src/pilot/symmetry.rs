@@ -244,6 +244,7 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
     w.word_ops += 2 * perm.len() as u64;
     if perm.iter().zip(active).any(|(&v, seen)| v != 0 && !seen) {
         return Err(StepError::Target(
+            "inactive",
             "sym-break requires active variables".into(),
         ));
     }
@@ -253,10 +254,13 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
     for (a, b) in original.iter().zip(&image) {
         w.clause_visits += 2;
         if !clause(a, b, w).is_eq() {
-            return Err(StepError::Target(format!(
-                "sym-break permutation does not preserve the formula (verification work {})",
-                w.to_json_object()
-            )));
+            return Err(StepError::Target(
+                "permutation",
+                format!(
+                    "sym-break permutation does not preserve the formula (verification work {})",
+                    w.to_json_object()
+                ),
+            ));
         }
     }
     // Truncate only AFTER checking the full permutation. Comparing just a
@@ -324,6 +328,7 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
     }
     if compact {
         return Err(StepError::Target(
+            "missing_exclusion",
             "sym-break mode=compact requires binary exclusions for every compared pair".into(),
         ));
     }

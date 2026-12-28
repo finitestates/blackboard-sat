@@ -70,6 +70,7 @@ struct Branch {
 
 #[derive(Default, Clone)]
 pub(super) struct Search {
+    counts: BTreeMap<String, u64>,
     pub score: Score,
     last: String,
     last_ticks: u64,
@@ -108,6 +109,7 @@ impl Search {
         let mut work = self.score.opening;
         work += self.score.downstream;
         History {
+            counts: self.counts.clone(),
             limits,
             solver_limit,
             carry: self.carry,
@@ -117,6 +119,23 @@ impl Search {
             probes: self.probes.clone(),
             bits: self.recent,
             samples: self.samples,
+        }
+    }
+
+    pub fn fallback_report(&self, json: bool) -> String {
+        let mut total = 0;
+        let mut reasons = Vec::new();
+        for (key, row) in self.combined_profile().rows {
+            if let Some(reason) = key.strip_prefix("reason:") {
+                total += row.calls;
+                reasons.push(format!(r#""{}":{}"#, json_escape(reason), row.calls));
+            }
+        }
+        let rows = reasons.join(",");
+        if json {
+            format!(r#"{{"event":"fallbacks","total":{total},"reasons":{{{rows}}}}}"#)
+        } else {
+            format!("Fallbacks {total}  {rows}")
         }
     }
 
@@ -169,6 +188,18 @@ impl Search {
         self.carry = p.selector_cache.profile.carry;
         self.probes = p.probes.clone();
         r.profile.merge(&p.selector_cache.profile);
+        for (key, row) in &p.selector_cache.profile.rows {
+            let delta = if key.starts_with('@') {
+                row.misses
+            } else if key.starts_with("attempt:") || key.starts_with("recovered:") {
+                row.calls
+            } else {
+                continue;
+            };
+            if delta > 0 {
+                *self.counts.entry(key.clone()).or_default() += delta;
+            }
+        }
         if !p.selector_cache.profile.last.is_empty() {
             self.last.clone_from(&p.selector_cache.profile.last);
             self.last_ticks = p.selector_cache.profile.last_ticks;

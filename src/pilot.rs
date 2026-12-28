@@ -103,6 +103,7 @@ impl PilotCutoff {
 
 #[derive(Clone, Default)]
 struct History {
+    counts: BTreeMap<String, u64>,
     limits: FlightLimits,
     solver_limit: Option<u64>,
     carry: u64,
@@ -551,7 +552,7 @@ fn policy_assumptions(spec: &str, f: &Formula) -> Result<Vec<Lit>, StepError> {
     for &l in &lits {
         let v = lit_var(l);
         if !active[v] {
-            return Err(StepError::Target(format!("Variable {v} is inactive in this formula. Undo or apply assumptions together before reduction.")));
+            return Err(StepError::Target("inactive", format!("Variable {v} is inactive in this formula. Undo or apply assumptions together before reduction.")));
         }
     }
     Ok(lits)
@@ -573,7 +574,7 @@ fn policy_lits(spec: &str, num_vars: usize) -> Result<Vec<Lit>, StepError> {
         if d == i32::MIN { return Err("Invalid literal magnitude".into()); }
         let l = lit_from_dimacs(d);
         if lit_var(l) == 0 || lit_var(l) > num_vars {
-            return Err(StepError::Target(format!("Literal {d} out of range 1..={num_vars}")));
+            return Err(StepError::Target("out_of_range", format!("Literal {d} out of range 1..={num_vars}")));
         }
         lits.push(l);
     }
@@ -1957,7 +1958,7 @@ enum SelectorValue {
 // internal errors default to fatal even when nested inside a try.
 #[derive(Debug)]
 enum StepError {
-    Target(String),
+    Target(&'static str, String),
     Fatal(String),
 }
 impl From<String> for StepError {
@@ -1968,7 +1969,7 @@ impl From<&str> for StepError {
 }
 impl From<StepError> for String {
     fn from(e: StepError) -> Self {
-        match e { StepError::Fatal(s) | StepError::Target(s) => s }
+        match e { StepError::Fatal(s) | StepError::Target(_, s) => s }
     }
 }
 
@@ -2798,7 +2799,7 @@ fn resolve_seq_selectors_cached(
             // Caller checks the budget before interpreting the arguments.
             return Ok(String::new());
         }
-        let val = val.ok_or_else(|| StepError::Target(format!("Selector '{raw}' found no candidate")))?;
+        let val = val.ok_or_else(|| StepError::Target("missing_candidate", format!("Selector '{raw}' found no candidate")))?;
         out_tokens.extend(val.operands(op).into_iter().map(|v| v.to_string()));
         if negate {
             let last = out_tokens.last_mut().unwrap();
@@ -3888,6 +3889,10 @@ fn write_help<W: Write>(out: &mut W) {
          sample-total N|off           Sample cumulative work at DFS boundaries\n  \
          sym-break A:B [C:D ...]      Verify permutation and break symmetry in seq\n  \
          portfolio --stats --keep=I:NAME ...   Retain one Solo cutoff\n  \
+         int NAME = EXPR              Bind a checked integer in a sequence\n  \
+         for I = A..B do STEP         Loop over inclusive bounds, up to 256 iterations\n  \
+         sym-chain blocks=RxS A..B    Verify compact cycles and run t0 after each stage\n  \
+         fallbacks                    Last policy fallback reasons\n  \
          audit-work                   Reconcile the last individual policy score\n  \
          portfolio [--stats] CALL:TICKS ...    Restart policies under combined budgets\n  \
          portfolio NAME P=1..5 budget=1000,5000   Restart a grid for each budget\n  \
@@ -3920,7 +3925,7 @@ fn write_help<W: Write>(out: &mut W) {
          sweep-ops [K]                Broad operator discovery sweep: vars + eq/clause/xor3/def-or/def-xor\n  \
          explain [auto|<rank>|<op>]   Pass-cost & decisive-pass breakdown (compare sweep rank #<N> vs autopilot)\n  \
          apply <rank> [branch_idx]    Commit ranked move #<N> from last sweep/sweep-ops directly\n  \
-         autopilot                    Finish current formula with configured v37-m solver and report CacheTicks\n  \
+         autopilot                    Finish current formula with configured v37-n solver and report CacheTicks\n  \
          undo [N|all]                 Pop N frames (default 1, or all back to step 0)\n  \
          mark <name> | goto <name>    Save or restore a named formula snapshot (list with marks)\n  \
          save <path.cnf>              Write current formula to DIMACS file\n  \
@@ -3984,6 +3989,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
     let mut baselines: BTreeMap<String, u64> = BTreeMap::new();
     let mut last_sweep: Option<(String, Vec<(String, ExplainMove)>)> = None;
 
+    let mut last_fallbacks = None;
     let mut last_audit: Option<String> = None;
     let mut pending: Option<Arc<Checkpoint>> = None;
     let mut checkpoints = BTreeMap::<String, Arc<Checkpoint>>::new();
@@ -4072,7 +4078,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         &mut out,
                         true,
                         "help",
-                        "commands: sample-total, sym-break (in seq), audit-work, portfolio, sweep-param, set-max-depth, cutoff-selector, cutoff-total, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: sample-total, sym-break, sym-chain, int, for (in seq), fallbacks, audit-work, portfolio, sweep-param, set-max-depth, cutoff-selector, cutoff-total, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                 } else {
                     write_help(&mut out);
@@ -7847,6 +7853,10 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 let msg=cfg.flight.sample.map_or_else(||"off".to_string(),|v|v.to_string());
                 emit_info(&mut out,cfg.json_mode,"sample_total",&msg);
             }
+            "fallbacks" => match &last_fallbacks {
+                Some(report) => { let _ = writeln!(out,"{report}"); }
+                None => emit_error(&mut out,cfg.json_mode,&cmd,"Run eval-seq or resume first"),
+            },
             "audit-work" => {
                 match &last_audit {
                     Some(report) => { let _ = writeln!(out,"{report}"); }
@@ -8047,6 +8057,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     let telemetry = run.telemetry();
                     let profile = run.profile_json(&cfg, lim);
                     let total_ticks = run.score.ticks().saturating_add(selector_ticks);
+                    last_fallbacks = Some(run.fallback_report(cfg.json_mode));
                     last_audit = Some(run.audit_json(total_ticks));
                     let mut diagnostics = run.cutoff_json(&cfg,lim);
                     diagnostics.push_str(&run.samples_json(cfg.flight.sample));

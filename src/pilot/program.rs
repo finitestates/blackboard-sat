@@ -1,5 +1,6 @@
 //! Session-local Pilot programs. Expansion and evaluation use the same scratch frame.
 use super::*;
+mod control;
 
 pub(super) type Macros = BTreeMap<String, String>;
 
@@ -158,6 +159,9 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
         || matches!(
             name,
             "repeat"
+                | "int"
+                | "for"
+                | "sym-chain"
                 | "if"
                 | "else"
                 | "then"
@@ -269,6 +273,8 @@ pub(super) struct Program {
     pub metrics: BTreeMap<String, f64>,
     bindings: BTreeMap<String, Binding>,
     binding_writes: u64,
+    integers: BTreeMap<String, i64>,
+    validated: BTreeMap<String, bool>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -304,7 +310,7 @@ fn parse_active_distinct_vars(
             return Err(format!("Variable {v} out of range 1..={}", f.num_vars).into());
         }
         if !active[v] {
-            return Err(StepError::Target(format!(
+            return Err(StepError::Target("inactive", format!(
                 "Variable {v} is inactive in this formula. Undo or apply assumptions together before reduction."
             )));
         }
@@ -371,6 +377,8 @@ impl Program {
             metrics: Default::default(),
             bindings: Default::default(),
             binding_writes: 0,
+            integers: Default::default(),
+            validated: Default::default(),
         };
         state.selector_cache.profile.carry = prior.carry;
         let ctx = Context {
@@ -380,7 +388,23 @@ impl Program {
             limit,
             prior,
         };
+        if !ctx.prior.counts.is_empty() {
+            let n = ctx.prior.counts.len() as u64;
+            state.control_bill(
+                &ctx,
+                "history",
+                2 * n,
+                2 * ctx
+                    .prior
+                    .counts
+                    .keys()
+                    .map(|s| s.len() as u64 + 8)
+                    .sum::<u64>(),
+            );
+        }
         state.execute(&ctx, text, 0)?;
+        state.integers.clear();
+        state.validated.clear();
         // A retained root/checkpoint needs the counters, never the scratch.
         state.selector_cache.scratch = Default::default();
         state.selector_cache.values.clear();
@@ -389,6 +413,15 @@ impl Program {
     }
 
     fn metric(&self, ctx: &Context, metric: &str, bill: &mut Work, extended: bool) -> f64 {
+        if let Some(key) = metric.strip_prefix("misses:") {
+            return self.count(ctx, key, bill) as f64;
+        }
+        if let Some(owner) = metric.strip_prefix("fallback_rate:") {
+            let tries = self.count(ctx, &format!("attempt:{owner}"), bill);
+            let hits = self.count(ctx, &format!("recovered:{owner}"), bill);
+            bill.word_ops += 3;
+            return hits as f64 * 100. / tries.max(1) as f64;
+        }
         if metric.starts_with("recent_probe_") {
             return self.probes.metric(metric, bill);
         }
@@ -585,24 +618,7 @@ impl Program {
                 let start = Instant::now();
                 let mut w = Work::default();
                 w.word_ops += 1;
-                let targets = if let Some(b) = self.bindings.get(target) {
-                    b.value.as_ref().map(|v| v.operands("active"))
-                } else {
-                    Some(vec![target.parse::<i64>().map_err(|_| {
-                        format!("Unknown binding '{target}' in active check")
-                    })?])
-                };
-                let alive = targets.is_some_and(|ls| {
-                    w.bytes_copied += 8 * ls.len() as u64;
-                    live(&self.formula, &ls, &mut w)
-                });
-                self.selector_cache.profile.bill(
-                    "active",
-                    &self.selector_cache.owner,
-                    w,
-                    &mut self.selector_ticks,
-                    false,
-                );
+                let alive = self.validate(target, &mut w)?;
                 self.selectors += start.elapsed();
                 if self.check_budget(ctx, spent) {
                     return Ok(false);
@@ -708,17 +724,19 @@ impl Program {
         if neg {
             let d = match &b.value {
                 None => {
-                    return Err(StepError::Target(format!(
-                        "Binding '{key}' has no candidate"
-                    )))
+                    return Err(StepError::Target(
+                        "missing_candidate",
+                        format!("Binding '{key}' has no candidate"),
+                    ))
                 }
                 Some(SelectorValue::Var(v)) => *v as i64,
                 Some(SelectorValue::Lit(l)) => *l,
                 Some(SelectorValue::Lits(ls)) if ls.len() == 1 => ls[0],
                 _ => {
-                    return Err(StepError::Target(format!(
-                        "Cannot negate multi-token binding '{key}'"
-                    )))
+                    return Err(StepError::Target(
+                        "negation",
+                        format!("Cannot negate multi-token binding '{key}'"),
+                    ))
                 }
             };
             b.value = Some(SelectorValue::Lit(
@@ -747,7 +765,10 @@ impl Program {
                     return Ok(String::new());
                 }
                 let value = b.value.ok_or_else(|| {
-                    StepError::Target(format!("Binding '{key}' has no candidate"))
+                    StepError::Target(
+                        "missing_candidate",
+                        format!("Binding '{key}' has no candidate"),
+                    )
                 })?;
                 out.extend(value.operands(op).into_iter().map(|x| x.to_string()));
             } else {
@@ -775,6 +796,20 @@ impl Program {
             }
             let Some(spent) = self.begin_instruction(ctx)? else {
                 break;
+            };
+            // Defer interpolation inside control-flow bodies until dispatch.
+            let expanded;
+            let head = step.split_whitespace().next().unwrap();
+            let step = if step.contains('{')
+                && !matches!(head, "for" | "if" | "try" | "while" | "repeat")
+            {
+                expanded = self.interpolate(ctx, step)?;
+                if self.stopped {
+                    break;
+                }
+                expanded.as_str()
+            } else {
+                step
             };
             if let Some(body) = ctx.macros.get(step).filter(|_| !step.contains('(')) {
                 *self
@@ -814,6 +849,10 @@ impl Program {
             let op = op.to_ascii_lowercase();
             self.owner.clone_from(&self.selector_cache.owner);
             match op.as_str() {
+                "int" | "for" | "sym-chain" => {
+                    self.control(ctx, &op, args, depth)?;
+                    continue;
+                }
                 "solve" | "solve-leaf" => {
                     if !args.is_empty() {
                         return Err(format!("{op} takes no arguments").into());
@@ -864,6 +903,7 @@ impl Program {
                             );
                         if !valid_sel && self.bindings.contains_key(parts[0]) {
                             return Err(StepError::Target(
+                                "non_eo",
                                 "choicesplit requires a bound exactly-one group".into(),
                             ));
                         }
@@ -929,26 +969,13 @@ impl Program {
                         "choicesplit" => {
                             let mut choices = if cs_is_bound_eo {
                                 let lits = parse_lits_in_range(&arg, self.formula.num_vars)?;
-                                let targets: Vec<_> =
-                                    lits.iter().map(|&l| lit_to_dimacs(l) as i64).collect();
-                                let mut w = Work {
-                                    word_ops: 1,
-                                    bytes_copied: 8 * targets.len() as u64,
-                                    ..Work::default()
-                                };
-                                let alive = live(&self.formula, &targets, &mut w);
-                                self.selector_cache.profile.bill(
-                                    "active",
-                                    &self.owner,
-                                    w,
-                                    &mut self.selector_ticks,
-                                    false,
-                                );
+                                let alive = self.validate(parts[0], &mut Work::default())?;
                                 if self.check_budget(ctx, &spent) {
                                     break;
                                 }
                                 if !alive {
                                     return Err(StepError::Target(
+                                        "inactive",
                                         "Inactive exactly-one binding".into(),
                                     ));
                                 }
@@ -1147,6 +1174,10 @@ impl Program {
                         &mut self.selector_ticks,
                         false,
                     );
+                    if !self.validated.is_empty() {
+                        self.validated.remove(name);
+                        self.control_bill(ctx, "invalidate", 1, 1);
+                    }
                     self.bindings.insert(name.into(), binding);
                     self.binding_writes += 1;
                     self.check_budget(ctx, &spent);
@@ -1169,6 +1200,7 @@ impl Program {
                     let saved_expanded = self.expanded.len();
                     let writes = self.binding_writes;
                     let owner = self.selector_cache.owner.clone();
+                    let scope = owner.split('(').next().unwrap().to_owned();
                     let result = self.execute(ctx, &primary, depth + 1);
                     if self.stopped {
                         break;
@@ -1176,7 +1208,7 @@ impl Program {
                     if let Err(err) = result {
                         // A completed move, binding or search decision commits
                         // the primary. Never hide its effects behind a fallback.
-                        if !matches!(err, StepError::Target(_))
+                        if !matches!(err, StepError::Target(..))
                             || self.steps.len() != saved_steps
                             || self.binding_writes != writes
                             || self.branch.is_some()
@@ -1192,12 +1224,29 @@ impl Program {
                         if self.check_budget(ctx, &spent) {
                             break;
                         }
-                        let mut fw = Work::default();
-                        fw.word_ops += 1;
-                        self.selector_cache.profile.bill(
+                        let StepError::Target(reason, _) = err else {
+                            unreachable!()
+                        };
+
+                        // The three counters and the fallback dispatch form one
+                        // accounting event. No cutoff can split the numerator
+                        // from its denominator or leave a partial report.
+                        let profile = &mut self.selector_cache.profile;
+                        for key in [
+                            format!("attempt:{scope}"),
+                            format!("reason:{reason}"),
+                            format!("recovered:{scope}"),
+                        ] {
+                            profile.rows.entry(key).or_default().calls += 1;
+                        }
+                        profile.bill(
                             "try:fallback",
                             &self.owner,
-                            fw,
+                            Work {
+                                word_ops: 7,
+                                bytes_copied: 24 + 2 * scope.len() as u64 + reason.len() as u64,
+                                ..Default::default()
+                            },
                             &mut self.selector_ticks,
                             false,
                         );
@@ -1205,6 +1254,13 @@ impl Program {
                             break;
                         }
                         self.execute(ctx, &fallback, depth + 1)?;
+                    } else {
+                        self.control_bill(
+                            ctx,
+                            &format!("attempt:{scope}"),
+                            2,
+                            8 + scope.len() as u64,
+                        );
                     }
                     continue;
                 }
@@ -1272,7 +1328,16 @@ impl Program {
                     if then_pos == 0 {
                         return Err("Expected condition before 'then'".into());
                     }
-                    let cond = parse_cond_expr(&words[..then_pos])?;
+                    let cond_src = words[..then_pos].join(" ");
+                    let cond_src = if cond_src.contains('{') {
+                        self.interpolate(ctx, &cond_src)?
+                    } else {
+                        cond_src
+                    };
+                    if self.stopped {
+                        break;
+                    }
+                    let cond = parse_cond_expr(&cond_src.split_whitespace().collect::<Vec<_>>())?;
                     let rest = &words[then_pos + 1..];
                     let (yes, no) = match rest.iter().position(|&w| w == "else") {
                         Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
@@ -1537,6 +1602,21 @@ impl Program {
                             }
                             self.formula = f;
                             if !unchanged {
+                                if !self.validated.is_empty() {
+                                    let n = self.validated.len() as u64;
+                                    self.validated.clear();
+                                    self.selector_cache.profile.bill(
+                                        "invalidate",
+                                        &self.owner,
+                                        Work {
+                                            word_ops: n,
+                                            bytes_copied: n,
+                                            ..Default::default()
+                                        },
+                                        &mut self.selector_ticks,
+                                        false,
+                                    );
+                                }
                                 self.selector_cache.values.clear();
                                 self.selector_cache.scratch = Default::default();
                             }
@@ -1705,6 +1785,24 @@ impl CondParser {
         }
         let metric = self.next().ok_or("Expected numeric operand")?.to_owned();
         let mut lhs = match metric.as_str() {
+            "misses" | "fallback_rate" => {
+                if self.next() != Some("(") {
+                    return Err("Expected counter argument".into());
+                }
+                let key = self.next().ok_or("Missing counter argument")?.to_owned();
+                if self.next() != Some(")") {
+                    return Err("Expected ')' after counter".into());
+                }
+                if metric == "misses" {
+                    let (sel, rank, _) = parse_selector_token(&key)?;
+                    Number::Metric(format!("misses:{sel}#{rank}"))
+                } else {
+                    if !control::identifier(&key.replace('-', "_")) {
+                        return Err("Expected macro name or root".into());
+                    }
+                    Number::Metric(format!("fallback_rate:{key}"))
+                }
+            }
             "(" => {
                 let value = self.number(0, depth + 1)?;
                 if self.next() != Some(")") {

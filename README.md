@@ -1,4 +1,4 @@
-# `blackboard_sat` (v37-m)
+# `blackboard_sat` (v37-n)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `CacheTicks` (`work-v5`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
@@ -213,17 +213,21 @@ Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_pri
 
 ## Changelog
 
+### v37-n · Bounded programs and compact symmetry chains
+
+The [Pilot manual](PILOT_MANUAL.md#v37-n--bounded-programs-and-compact-symmetry-chains) covers checked integer bindings, bounded loops, verified compact symmetry chains, cached liveness, fallback diagnostics and adaptive policy counters. Accounting remains `work-v5`. Use `Pilot-v37-n-work-v5` checkpoints with this release.
+
 ### v37-m · Compact & block-strided `sym-break`
 
-The [Pilot manual](PILOT_MANUAL.md#v37-m--compact-and-block-strided-sym-break) adds `blocks=COUNTxSTRIDE [skip=K]` template expansion, `mode=compact` (enforcing zero helper variables, auto-capping to at most 8 comparisons, and failing cleanly when binary exclusions are absent), and fail-fast `prefix=K` bounds validation before multiset sorting. Pilot validates block bounds before expansion. Only recoverable target or verification failures before any move or binding write in the attempted step can trigger `else`. Accounting remains `work-v5`. Use `Pilot-v37-m-work-v5` checkpoints with this release.
+The [Pilot manual](PILOT_MANUAL.md#v37-m--compact-and-block-strided-sym-break) adds `blocks=COUNTxSTRIDE [skip=K]` template expansion, `mode=compact` (enforcing zero helper variables, auto-capping to at most 8 comparisons, and failing cleanly when binary exclusions are absent), and fail-fast `prefix=K` bounds validation before multiset sorting. Pilot validates block bounds before expansion. Only recoverable target or verification failures before any move or binding write in the attempted step can trigger `else`. Accounting remains `work-v5`. Use `Pilot-v37-n-work-v5` checkpoints with this release.
 
 ### v37-l · Lexical bindings, liveness checks and pre-commit `try`
 
-The [Pilot manual](PILOT_MANUAL.md#v37-l--lexical-bindings-liveness-checks-and-pre-commit-try) adds `let NAME = EXPR`, the `active NAME_OR_ID` condition predicate, `try STEP else FALLBACK`, and `choicesplit` support for bound exactly-one handles (`@smallest-eo`, `@tightest-eo`). Bindings are lexically scoped per node, failed pre-commit attempts keep all spent `work-v5` ticks without refunds, and tick/depth cutoffs always punch through `try`. Use `Pilot-v37-m-work-v5` checkpoints with this release.
+The [Pilot manual](PILOT_MANUAL.md#v37-l--lexical-bindings-liveness-checks-and-pre-commit-try) adds `let NAME = EXPR`, the `active NAME_OR_ID` condition predicate, `try STEP else FALLBACK`, and `choicesplit` support for bound exactly-one handles (`@smallest-eo`, `@tightest-eo`). Bindings are lexically scoped per node, failed pre-commit attempts keep all spent `work-v5` ticks without refunds, and tick/depth cutoffs always punch through `try`. Use `Pilot-v37-n-work-v5` checkpoints with this release.
 
 ### v37-k · Adaptive Solo search
 
-The [Pilot manual](PILOT_MANUAL.md#v37-k--adaptive-budgets-portfolios-and-verified-symmetry) covers remaining-budget predicates, open residual statistics, `portfolio --stats --keep=INDEX:NAME`, `sample-total` and `sym-break`. Pilot verifies proposed variable cycles against the current CNF before applying a lexicographic symmetry constraint. Search accounting remains `work-v5`. Use `Pilot-v37-m-work-v5` checkpoints with this release.
+The [Pilot manual](PILOT_MANUAL.md#v37-k--adaptive-budgets-portfolios-and-verified-symmetry) covers remaining-budget predicates, open residual statistics, `portfolio --stats --keep=INDEX:NAME`, `sample-total` and `sym-break`. Pilot verifies proposed variable cycles against the current CNF before applying a lexicographic symmetry constraint. Search accounting remains `work-v5`. Use `Pilot-v37-n-work-v5` checkpoints with this release.
 
 ### v37-j · Budgeted discovery and flight diagnostics
 

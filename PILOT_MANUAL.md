@@ -1,10 +1,65 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-m)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-n)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
 
+## v37-n · Bounded programs and compact symmetry chains
+
+The accounting version remains `work-v5`. Disk checkpoints use `Pilot-v37-n-work-v5`. Resume earlier checkpoints with the build that created them. New policy work can change tick totals, so measure a fresh baseline.
+
+### Integer bindings and bounded iteration
+
+`int NAME = EXPR` stores a checked integer in the current node. Assign the same name again to update it. This namespace is separate from `let` handles. Integers persist through macro calls at that node and start empty at each recursive child and each new evaluation.
+
+```text
+macro add = int total = total + i * 2
+eval-seq int total = 0 ; for i = 1..2 do add ; if {total} == 6 then def-or {total-1} {total} ; solve-leaf
+audit-work
+```
+
+This example needs variables 5 and 6. Use bare names inside integer expressions and `{expression}` to insert a decimal result in a target, selector rank, macro call, symmetry option or `if` condition. For example, `blocks={k+1}x{k}` with `k = 10` produces `blocks=11x10`. Arithmetic uses checked signed 64-bit operations, parentheses, unary minus and the usual precedence for `+ - * / %`. Division truncates toward zero. Overflow, undefined names and division by zero are program errors. Ordinary numeric policy comparisons still use the existing numeric evaluator.
+
+`for NAME = LOW..HIGH do STEP` evaluates both bounds once. Use an ascending inclusive range of 1 to 256 values and a fresh index name. The index goes out of scope after the loop. Put multiple steps in a macro. A split, solve, terminal outcome or budget stop ends iteration. Nested calls share the 4096-instruction fuel limit. A completed integer write inside a `try` primary commits that primary, just as a `let` write does.
+
+### Compact symmetry chains
+
+For the standard pigeonhole CNF with exactly one hole per pigeon and pairwise exclusions down each column, number variables in row-major order starting at 1. For 31 pigeons and 30 holes run the following in Solo.
+
+```text
+eval-seq int k = 30 ; sym-chain mode=compact blocks={k+1}x{k} 1..{k} ; solve-leaf
+audit-work
+```
+
+`sym-chain [mode=compact] blocks=ROWSxSTRIDE [leave=N] CYCLE` accepts one ordered list of distinct first-block IDs, such as `1:2:3:4`, or an inclusive contiguous range such as `1..10`. A cycle contains at most 4096 IDs. The default leaves three columns. Choose a positive leave count smaller than the cycle length.
+
+Each stage uses the first remaining ID as an anchor. While more than eight alternatives remain, Pilot verifies single swaps with prefix 1. It then verifies one cycle through the remaining alternatives with a prefix of at most eight and runs `pass t0`. The next stage advances by one block and drops the leading ID. The final residual still needs a decision policy such as `solve-leaf` if it fits the leaf limit.
+
+Every permutation is checked against the current formula. Pilot also checks explicit binary exclusions and uses no helper variables. A mismatch before any committed step can enter `try` recovery. A later failure propagates, since preceding transformations have already committed. A cutoff or fuel stop cannot turn partial work into a proof. Inspect `expanded` for the concrete instructions.
+
+### Adaptive counters and fallback diagnostics
+
+```text
+macro pick = let g = @smallest-eo ; try choicesplit g recurse fly else split @top-var recurse fly
+macro choose = if misses(@smallest-eo) >= 8 and fallback_rate(pick) > 80 then split @top-var recurse fly else pick
+macro fly = pass t0 ; if n <= 16 then solve-leaf else choose
+eval-seq --model fly
+fallbacks
+audit-work
+```
+
+* `misses(@selector#R)` counts no-candidate results for that selector and rank, including cached negative results. The default rank is 1. A successful lookup that had to discover its target contributes zero.
+* `fallback_rate(NAME)` is the percentage of completed `try` decisions owned by that macro that chose recovery. Zero decisions give zero. Parameterized calls share the base macro's counter. Use `root` for top-level decisions.
+* These counters include the current node and earlier nodes in deterministic traversal order, including completed siblings. They reset for a new evaluation. Checkpoints preserve cumulative totals and historical inputs for replay of each pending decision.
+* `fallbacks` reports the latest individual evaluation or resume. JSON includes `total` and `reasons`. The reason keys are `missing_candidate`, `inactive`, `out_of_range`, `non_eo`, `negation`, `permutation` and `missing_exclusion`. Fatal program errors and stops do not count as recoveries.
+
+### Liveness and work accounting
+
+`if active g then choicesplit g recurse fly` can reuse the liveness result for the same bound group. Positive and negative checks are cached by name within a formula revision. Rebinding evicts that name. Changing the formula clears the cache. Look at `active.cache_hits` in `policy_profile.costs`. A hit still pays for lookup.
+
+The selector clock includes integer arithmetic, loop control, substitution, chain construction, validation and invalidation, counter access, history copies and their scratch traffic. Profile rows include `integer`, `int`, `for`, `interpolate`, `sym-chain`, `active`, `invalidate` and `history`. Recovery counter updates are billed together in `try:fallback`. The reason and owner rows count events without duplicating those ticks. Actual verification and reduction stay on the solver clock. Use `audit-work` to reconcile both clocks.
+
 ## v37-m · Compact and block-strided `sym-break`
 
-Accounting remains `work-v5`. Checkpoints start with `Pilot-v37-m-work-v5`. Resume older checkpoints with their original build.
+Accounting remains `work-v5`. Checkpoints start with `Pilot-v37-n-work-v5`. Resume older checkpoints with their original build.
 
 ### Block-strided permutations and `mode=compact`
 
@@ -30,7 +85,7 @@ macro start = sym-break mode=compact blocks=9x1 1:10:19:28:37:46:55:64:73:82 ; e
 
 ## v37-l · Lexical bindings, liveness checks and pre-commit `try`
 
-Accounting remains `work-v5`. Checkpoints start with `Pilot-v37-m-work-v5`. Resume older checkpoints with their original build.
+Accounting remains `work-v5`. Checkpoints start with `Pilot-v37-n-work-v5`. Resume older checkpoints with their original build.
 
 ### Bind a selector or target once with `let`
 
@@ -73,7 +128,7 @@ audit-work
 
 ## v37-k · Adaptive budgets, portfolios and verified symmetry
 
-Accounting remains `work-v5`. Checkpoints start with `Pilot-v37-m-work-v5` and store the limits that governed earlier decisions. Resume older checkpoints with their original build.
+Accounting remains `work-v5`. Checkpoints start with `Pilot-v37-n-work-v5` and store the limits that governed earlier decisions. Resume older checkpoints with their original build.
 
 ### Keep one attempt and measure open residuals
 
@@ -234,7 +289,7 @@ All five differences must be zero for consistency. This checks reconciliation. A
 
 ## v37-i · Reconciling work-v5
 
-Use a fresh baseline when comparing against earlier releases. The solver version is `v37-m`, the accounting version is `work-v5`, and saved checkpoints start with `Pilot-v37-m-work-v5`. Resume older files with the build that wrote them.
+Use a fresh baseline when comparing against earlier releases. The solver version is `v37-n`, the accounting version is `work-v5`, and saved checkpoints start with `Pilot-v37-n-work-v5`. Resume older files with the build that wrote them.
 
 ### Check a policy's costs
 
@@ -352,7 +407,7 @@ Use the work-v5 accounting rules above for all policies.
 * `policy_profile.policy_work` reports the metered policy counters. They are already included in `selector_ticks`. Use `billed_policy_ticks` for a depth's actual contribution because a cache line may span two depths. At run level the metered counters reconcile with that contribution. Macro rows and operation rows are two views of the same costs.
 * `cutoff-selector` and `cutoff-total` apply to this work. Wave and BVA discovery also check between trials. `expand-seq` reports the local profile without launching children. Use `eval-seq` for the full search.
 
-Disk checkpoints use `Pilot-v37-m-work-v5`. They preserve the history window, accounting carry, ordered pending branches and profile. Scratch is rebuilt during path reconstruction. Finish older checkpoints with the version that wrote them.
+Disk checkpoints use `Pilot-v37-n-work-v5`. They preserve the history window, accounting carry, ordered pending branches and profile. Scratch is rebuilt during path reconstruction. Finish older checkpoints with the version that wrote them.
 
 ## v37-g · Adaptive Solo search
 
@@ -433,7 +488,7 @@ JSON for `eval-seq`, `resume` and `sweep-param` includes `policy_profile`. Each 
 * `probing` sums probe metrics over all probes in scope. Read the depth rows to see where larger candidate limits pay off.
 * `last_operation` identifies the final profiled operation. Run-level `overshoot_ticks` gives the largest excess over an active tick limit. Limits are checked between atomic operations, so a terminal result may also report an excess.
 
-The checkpoint format is now `Pilot-v37-m-work-v5`. It preserves pending multiway decisions and profile counters. Finish older checkpoints using their original Pilot version. The accounting version is `work-v5`.
+The checkpoint format is now `Pilot-v37-n-work-v5`. It preserves pending multiway decisions and profile counters. Finish older checkpoints using their original Pilot version. The accounting version is `work-v5`.
 
 ## Solo flight in v37-b
 
@@ -534,7 +589,7 @@ Recursive policies are no longer limited to single-literal `split LIT recurse NA
 
 Recursive `clausesplit` checks variable identity after selector expansion. Both `1 1` and `1 -1` fail this check. A single literal is valid.
 
-These four binary split kinds require active, distinct variables, support symbolic selectors (`eqsplit @top-eq recurse ...`, `xorsplit @top-xor3 recurse ...`, `clausesplit @top-xor3-miss recurse ...`), share `set-max-depth`, `cutoff`, `cutoff-selector`, and `cutoff-total`, and serialize cleanly to disk in `.pilotcp` checkpoints (`Pilot-v37-m-work-v5`).
+These four binary split kinds require active, distinct variables, support symbolic selectors (`eqsplit @top-eq recurse ...`, `xorsplit @top-xor3 recurse ...`, `clausesplit @top-xor3-miss recurse ...`), share `set-max-depth`, `cutoff`, `cutoff-selector`, and `cutoff-total`, and serialize cleanly to disk in `.pilotcp` checkpoints (`Pilot-v37-n-work-v5`).
 
 ### Complete `@selector` reference
 
@@ -633,7 +688,7 @@ resume restored 100000000
 
 Saving replaces the target file. Loading creates or replaces a named snapshot. Dropping a name leaves its file and any pending cutoff intact. Each resume increases every enabled saved tick cap by the supplied amount, measured from the greater of the cap and actual spend. With a single exhausted cap this grants the requested additional work even after an overshoot. Live session settings stay unchanged.
 
-The `.pilotcp` format (`Pilot-v37-m-work-v5`) stores the macros, Solo settings, counters, timing, history, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
+The `.pilotcp` format (`Pilot-v37-n-work-v5`) stores the macros, Solo settings, counters, timing, history, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
 
 ### Interpret resumed timing
 
