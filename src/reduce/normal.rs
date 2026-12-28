@@ -67,6 +67,13 @@ fn lift_cost(stats: &mut ReduceStats, n: usize, undo: &UndoStack) {
 }
 
 impl ReduceCtx<'_> {
+    pub(crate) fn residual(&self) -> &Formula {
+        &self.cur
+    }
+    pub(crate) fn publications(&self) -> (usize, usize) {
+        let (u, _, e, _, _) = self.bb.stats_summary();
+        (u, e)
+    }
     pub(crate) fn normal_work(&self) -> Work {
         self.stats.work
     }

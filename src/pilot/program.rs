@@ -2,6 +2,7 @@
 use super::*;
 mod control;
 mod normal;
+pub(super) use normal::compare;
 
 pub(super) type Macros = BTreeMap<String, String>;
 
@@ -255,6 +256,7 @@ fn live(f: &Formula, targets: &[i64], w: &mut Work) -> bool {
 pub(super) struct Program {
     pub limits: FlightLimits,
     pub solver_limit: Option<u64>,
+    pub scc_history: adaptive::Window,
     pub probes: adaptive::Window,
     pub undo: crate::reduce::UndoStack,
     pub model: Option<Vec<u8>>,
@@ -356,6 +358,7 @@ impl Program {
         let mut state = Self {
             limits: config.flight,
             solver_limit: limit,
+            scc_history: prior.scc_history.clone(),
             probes: prior.probes.clone(),
             undo: Default::default(),
             model: None,
@@ -426,6 +429,18 @@ impl Program {
             let hits = self.count(ctx, &format!("recovered:{owner}"), bill);
             bill.word_ops += 3;
             return hits as f64 * 100. / tries.max(1) as f64;
+        }
+        if matches!(metric, "big_dual" | "big_acyclic") {
+            return normal::operand(
+                metric,
+                &self.formula,
+                &self.metrics,
+                &self.scc_history,
+                bill,
+            );
+        }
+        if normal::known(metric) {
+            return normal::read(metric, &self.metrics, &self.scc_history, bill);
         }
         if metric.starts_with("recent_probe_") {
             return self.probes.metric(metric, bill);
@@ -1842,54 +1857,58 @@ impl CondParser {
                     }
                     Number::Value(v)
                 } else {
-                    if !matches!(
-                        metric.as_str(),
-                        "recent_probe_calls"
-                            | "recent_probe_ticks"
-                            | "recent_probe_forced"
-                            | "recent_probe_conflicts"
-                            | "recent_probe_lits_removed"
-                            | "probe_candidates"
-                            | "probe_polarities"
-                            | "probe_forced"
-                            | "probe_conflicts"
-                            | "probe_bins"
-                            | "probe_ticks"
-                            | "probe_lits_removed"
-                            | "probe_equivs"
-                            | "probe_selected"
-                            | "probe_transient_bins"
-                            | "probe_published_bins"
-                            | "cone_vars"
-                            | "cone_clauses"
-                            | "cone_fraction"
-                            | "cut_components"
-                            | "cut_largest_component"
-                            | "remaining_solver_ticks"
-                            | "remaining_selector_ticks"
-                            | "remaining_total_ticks"
-                            | "selector_fraction"
-                            | "selector_ticks"
-                            | "solver_ticks"
-                            | "total_ticks"
-                            | "policy_nodes"
-                            | "recent_conflict_rate"
-                            | "recent_samples"
-                            | "depth"
-                            | "n"
-                            | "m"
-                            | "m2"
-                            | "m3"
-                            | "m4"
-                            | "lits"
-                            | "max_len"
-                            | "avg_len"
-                            | "a_tot"
-                            | "a2"
-                            | "fss_deficit"
-                            | "m2_eff"
-                            | "fl_gate"
-                    ) {
+                    if !normal::known(&metric)
+                        && !matches!(
+                            metric.as_str(),
+                            "big_dual"
+                                | "big_acyclic"
+                                | "recent_probe_calls"
+                                | "recent_probe_ticks"
+                                | "recent_probe_forced"
+                                | "recent_probe_conflicts"
+                                | "recent_probe_lits_removed"
+                                | "probe_candidates"
+                                | "probe_polarities"
+                                | "probe_forced"
+                                | "probe_conflicts"
+                                | "probe_bins"
+                                | "probe_ticks"
+                                | "probe_lits_removed"
+                                | "probe_equivs"
+                                | "probe_selected"
+                                | "probe_transient_bins"
+                                | "probe_published_bins"
+                                | "cone_vars"
+                                | "cone_clauses"
+                                | "cone_fraction"
+                                | "cut_components"
+                                | "cut_largest_component"
+                                | "remaining_solver_ticks"
+                                | "remaining_selector_ticks"
+                                | "remaining_total_ticks"
+                                | "selector_fraction"
+                                | "selector_ticks"
+                                | "solver_ticks"
+                                | "total_ticks"
+                                | "policy_nodes"
+                                | "recent_conflict_rate"
+                                | "recent_samples"
+                                | "depth"
+                                | "n"
+                                | "m"
+                                | "m2"
+                                | "m3"
+                                | "m4"
+                                | "lits"
+                                | "max_len"
+                                | "avg_len"
+                                | "a_tot"
+                                | "a2"
+                                | "fss_deficit"
+                                | "m2_eff"
+                                | "fl_gate"
+                        )
+                    {
                         return Err(format!("Unknown Pilot metric '{metric}'"));
                     }
                     Number::Metric(metric)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standard-library integration tests. Run with --binary pointing at the v37-o build."""
+"""Standard-library integration tests. Run with --binary pointing at the v37-p build."""
 import argparse
 import itertools
 import json
@@ -70,7 +70,7 @@ class CollectionTests(unittest.TestCase):
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
         self.assertEqual(trace["header"]["accounting_version"], "work-v6")
-        self.assertEqual(trace["header"]["solver_version"], "v37-o")
+        self.assertEqual(trace["header"]["solver_version"], "v37-p")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
         self.assertEqual(len(leaves), 1)
@@ -221,6 +221,77 @@ class PilotDiagnosticsTests(unittest.TestCase):
             self.assertNotEqual(row["event"], "error", row)
             events.setdefault(row["event"], []).append(row)
         return events
+
+    def test_normalization_scope_metrics_reset(self):
+        self.cnf.write_text("p cnf 6 5\n-1 2 0\n-2 3 0\n-3 1 0\n1 4 5 0\n-1 -4 6 0\n")
+        log = self.fly("macro round = fixpoint compact ; scc\n"
+                       "eval-seq normalize fixpoint round ; if scc_equivs == 2 and "
+                       "scc_calls == 2 and compact_rounds == 2 and compact_removed == 6 "
+                       "and scc_vertices > 0 and scc_edges > 0 and scc_ticks > 0 then solve-leaf\n"
+                       "audit-work\neval-seq normalize fixpoint round ; normalize fixpoint compact ; "
+                       "if scc_calls == 0 and compact_rounds == 1 then solve-leaf")
+        self.assertEqual([e["leaf_calls"] for e in log["eval_seq"]], [1, 1])
+        self.assertTrue(log["audit_work"][0]["consistent"])
+
+    def test_post_compact_guard_and_cutoff(self):
+        self.cnf.write_text("p cnf 4 3\n-1 0\n1 2 3 0\n1 3 4 0\n")
+        policy = "macro g = fixpoint compact ; if m2 == m then scc else compact plain\n"
+        log = self.fly(policy + "eval-seq normalize fixpoint g\naudit-work\n"
+                       "cutoff-selector 1\neval-seq normalize fixpoint g\naudit-work")
+        solved, cut = log["eval_seq"]
+        self.assertEqual(solved["verdict"], "SAT")
+        self.assertIn("scc", solved["policy_profile"]["costs"])
+        self.assertNotIn("scc", cut["policy_profile"]["costs"])
+        self.assertEqual(cut["verdict"], "CUTOFF")
+        self.assertTrue(all(a["consistent"] for a in log["audit_work"]))
+
+    def test_binary_viability_one_sided_certificate(self):
+        policy = ("macro g = fixpoint compact ; if big_acyclic == 0 then scc\n"
+                  "eval-seq normalize fixpoint g ; if big_dual == 0 then solve-leaf\naudit-work")
+        log = self.fly(policy)
+        self.assertNotIn("scc", log["eval_seq"][0]["policy_profile"]["costs"])
+        self.assertGreater(log["eval_seq"][0]["selector_ticks"], 0)
+        self.cnf.write_text("p cnf 3 3\n-1 2 0\n-2 3 0\n-3 1 0\n")
+        log = self.fly(policy)
+        self.assertIn("scc", log["eval_seq"][0]["policy_profile"]["costs"])
+        self.assertTrue(log["audit_work"][0]["consistent"])
+
+    def test_rolling_scc_window_and_reset(self):
+        self.cnf.write_text("p cnf 4 2\n1 2 0\n2 3 4 0\n")
+        log = self.fly("macro g = fixpoint compact ; scc\n"
+                       "eval-seq for i = 1..35 do normalize track g ; if recent_scc_calls == 32 "
+                       "and recent_scc_equivs == 0 and recent_scc_ticks > 0 then solve-leaf\n"
+                       "audit-work\neval-seq if recent_scc_calls == 0 then solve-leaf")
+        a, b = log["eval_seq"]
+        self.assertEqual(a["policy_profile"]["costs"]["scc-history"]["calls"], 35)
+        self.assertEqual((a["leaf_calls"], b["leaf_calls"]), (1, 1))
+        self.assertTrue(log["audit_work"][0]["consistent"])
+
+    def test_compare_normalize_preserves_score(self):
+        log = self.fly("eval-seq noop\naudit-work\ncompare-normalize plain compact full\naudit-work")
+        rows = log["compare_normalize"][0]["rows"]
+        self.assertEqual([r["name"] for r in rows], ["plain", "compact", "full"])
+        self.assertEqual(rows[0]["residual"], rows[1]["residual"])
+        self.assertEqual(rows[2]["verdict"], "SAT")
+        self.assertIsNone(rows[2]["residual"])
+        self.assertEqual(rows[2]["metrics"]["scc_calls"], 1)
+        self.assertEqual(log["audit_work"][0], log["audit_work"][1])
+
+    def test_scc_history_controls_child_after_disk_resume(self):
+        self.cnf.write_text("p cnf 6 5\n-1 2 0\n-2 3 0\n-3 1 0\n1 4 5 0\n-1 -4 6 0\n")
+        path = self.cnf.with_suffix(".pilotcp")
+        policy = ("macro round = fixpoint compact ; scc\n"
+                  "macro child = if recent_scc_equivs == 2 then solve-leaf else noop\n"
+                  "macro rootstep = normalize track fixpoint round ; split 4 recurse child\n")
+        full = self.fly(policy + "eval-seq rootstep")["eval_seq"][0]
+        self.assertGreater(full["leaf_calls"], 0)
+        limit = full["move_ticks"] + full["selector_ticks"] - 1
+        cut = self.fly(policy + f"cutoff-total {limit}\neval-seq rootstep\ncheckpoint c\nsave-checkpoint c {path}")
+        self.assertEqual(cut["eval_seq"][0]["verdict"], "CUTOFF")
+        restored = self.fly(f"load-checkpoint d {path}\nresume d 100000\naudit-work")
+        for k in ("total_ticks", "logical_verdict", "policy_profile", "leaf_calls"):
+            self.assertEqual(full[k], restored["resume"][0][k])
+        self.assertTrue(restored["audit_work"][0]["consistent"])
 
     def test_normalization_recipe_lift_and_recursive_replay(self):
         self.cnf.write_text("p cnf 6 5\n-1 2 0\n-2 3 0\n-3 1 0\n1 4 5 0\n-1 -4 6 0\n")

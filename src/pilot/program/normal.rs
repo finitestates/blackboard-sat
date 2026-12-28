@@ -4,6 +4,7 @@ use super::*;
 use crate::reduce::{normalize_with, ReduceCtx, Tier0Step};
 
 enum Op {
+    Guard(String, String, String, Box<Op>, Option<Box<Op>>),
     Compact(bool),
     Scc,
     Fixpoint(Box<Op>),
@@ -23,6 +24,39 @@ impl Op {
             "compact plain" => Ok(Self::Compact(false)),
             "scc" => Ok(Self::Scc),
             _ => {
+                if let Some(cond) = text.strip_prefix("if ") {
+                    let (test, arms) = cond
+                        .split_once(" then ")
+                        .ok_or("Expected if METRIC OP VALUE then STEP")?;
+                    let parts: Vec<_> = test.split_whitespace().collect();
+                    if parts.len() != 3
+                        || !matches!(parts[1], "<" | ">" | "<=" | ">=" | "==" | "!=")
+                    {
+                        return Err("Expected a single comparison".into());
+                    }
+                    for x in [parts[0], parts[2]] {
+                        if !(known(x)
+                            || matches!(x, "m" | "m2" | "n" | "big_dual" | "big_acyclic")
+                            || x.parse::<u64>().is_ok())
+                        {
+                            return Err(format!("Unknown normalization operand {x}"));
+                        }
+                    }
+                    let (yes, no) = arms
+                        .split_once(" else ")
+                        .map_or((arms, None), |(a, b)| (a, Some(b)));
+                    let yes = Box::new(Self::parse(yes, macros, depth + 1, left)?);
+                    let no = no
+                        .map(|x| Self::parse(x, macros, depth + 1, left).map(Box::new))
+                        .transpose()?;
+                    return Ok(Self::Guard(
+                        parts[0].into(),
+                        parts[1].into(),
+                        parts[2].into(),
+                        yes,
+                        no,
+                    ));
+                }
                 if let Some(body) = text.strip_prefix("fixpoint ") {
                     return Ok(Self::Fixpoint(Box::new(Self::parse(
                         body,
@@ -50,6 +84,12 @@ impl Op {
 }
 
 struct Runner<'a> {
+    metrics: &'a mut BTreeMap<String, f64>,
+    history: &'a mut adaptive::Window,
+    track: bool,
+    selectors: &'a mut u64,
+    prior: u64,
+    limits: FlightLimits,
     profile: &'a mut flight::Profile,
     fuel: &'a mut usize,
     spent: Work,
@@ -65,7 +105,25 @@ impl Runner<'_> {
         let ticks = sum.cache_ticks();
         self.profile.charge(label, owner, ticks - self.ticks);
         self.ticks = ticks;
-        self.stopped = self.limit.is_some_and(|cap| ticks >= cap);
+        self.stopped = self
+            .limits
+            .stop(
+                self.limit,
+                ticks,
+                self.prior.saturating_add(*self.selectors),
+            )
+            .is_some();
+    }
+    fn bill(&mut self, label: &str, owner: &str, w: Work) {
+        self.profile.bill(label, owner, w, self.selectors, false);
+        self.stopped = self
+            .limits
+            .stop(
+                self.limit,
+                self.ticks,
+                self.prior.saturating_add(*self.selectors),
+            )
+            .is_some();
     }
     fn run(
         &mut self,
@@ -78,6 +136,36 @@ impl Runner<'_> {
         }
         *self.fuel -= 1;
         match op {
+            Op::Guard(a, op, b, yes, no) => {
+                if !self.clean {
+                    return Err("Normalization conditions require stable compaction".into());
+                }
+                let mut w = Work {
+                    word_ops: 3,
+                    ..Default::default()
+                };
+                let mut value =
+                    |x: &str| operand(x, ctx.residual(), self.metrics, self.history, &mut w);
+                let (l, r) = (value(a), value(b));
+                self.bill("normalize:guard", owner, w);
+                if self.stopped {
+                    return Ok(None);
+                }
+                let ok = match op.as_str() {
+                    "==" => l == r,
+                    "!=" => l != r,
+                    ">" => l > r,
+                    "<" => l < r,
+                    ">=" => l >= r,
+                    _ => l <= r,
+                };
+                if ok {
+                    return self.run(ctx, yes, owner);
+                }
+                if let Some(other) = no {
+                    return self.run(ctx, other, owner);
+                }
+            }
             Op::Macro(name, body) => {
                 *self.profile.invocations.entry(name.clone()).or_default() += 1;
                 for step in body {
@@ -96,6 +184,10 @@ impl Runner<'_> {
             },
             Op::Compact(_) | Op::Scc => {
                 let before = ctx.epoch();
+                let (u, e) = ctx.publications();
+                let old = ctx.residual().input_lits();
+                let prev = ctx.normal_work();
+                let prior_ticks = self.ticks;
                 let (label, result) = match op {
                     Op::Compact(resolve) => (
                         if *resolve { "compact" } else { "compact:plain" },
@@ -112,6 +204,39 @@ impl Runner<'_> {
                     }
                 };
                 self.charge(label, owner, ctx.normal_work());
+                let (nu, ne) = ctx.publications();
+                let delta = ctx.normal_work().delta(&prev);
+                let cost = self.ticks - prior_ticks;
+                let units = nu - u;
+                let equivs = ne - e;
+                let mut add =
+                    |k: &str, v: u64| *self.metrics.entry(k.into()).or_default() += v as f64;
+                if label == "scc" {
+                    add("scc_calls", 1);
+                    add("scc_ticks", cost);
+                    add("scc_vertices", delta.scc_vertices);
+                    add("scc_edges", delta.scc_edges);
+                    add("scc_equivs", equivs as u64);
+                    add("scc_units", units as u64);
+                    if self.track {
+                        let w = self.history.push(adaptive::Sample {
+                            conflicts: matches!(result, Tier0Step::Unsat) as u64,
+                            forced: units as u64,
+                            removed: equivs as u64,
+                            ticks: cost,
+                        });
+                        self.bill("scc-history", owner, w);
+                    }
+                } else {
+                    add("compact_rounds", 1);
+                    add("compact_ticks", cost);
+                    add("compact_units", units as u64);
+                    add("compact_equivs", equivs as u64);
+                    add(
+                        "compact_removed",
+                        old.saturating_sub(ctx.residual().input_lits()) as u64,
+                    );
+                }
                 // A publication invalidates earlier clauses even if none of
                 // their bytes changed. Never expose a dirty board to search.
                 self.clean = before == ctx.epoch();
@@ -130,15 +255,23 @@ impl Program {
         spent: Work,
         depth: usize,
     ) -> Result<Option<SeqStepOutcome>, String> {
+        let label = format!("normalize {spec}");
+        let (track, spec) = spec
+            .strip_prefix("track ")
+            .map_or((false, spec), |s| (true, s));
+        self.metrics.retain(|k, _| !known(k));
         let op = Op::parse(spec, ctx.macros, depth + 1, &mut 4096)?;
         let mut runner = Runner {
+            track,
+            history: &mut self.scc_history,
+            metrics: &mut self.metrics,
+            selectors: &mut self.selector_ticks,
+            prior: ctx.prior.selectors,
+            limits: ctx.config.flight,
             profile: &mut self.selector_cache.profile,
             fuel: &mut self.fuel,
             spent,
-            limit: ctx.config.flight.solver_limit(
-                ctx.limit,
-                ctx.prior.selectors.saturating_add(self.selector_ticks),
-            ),
+            limit: ctx.limit,
             stopped: false,
             clean: false,
             ticks: spent.cache_ticks(),
@@ -159,7 +292,7 @@ impl Program {
         if !started {
             runner.charge("normalize:init", &self.owner, work);
         }
-        let label = format!("normalize {spec}");
+
         Ok(Some(match outcome {
             None => {
                 self.work += work;
@@ -301,4 +434,172 @@ mod tests {
             compare(&cnf)
         }
     }
+}
+
+pub(super) fn known(x: &str) -> bool {
+    matches!(
+        x,
+        "compact_rounds"
+            | "compact_units"
+            | "compact_equivs"
+            | "compact_removed"
+            | "compact_ticks"
+            | "scc_calls"
+            | "scc_units"
+            | "scc_equivs"
+            | "scc_ticks"
+            | "scc_vertices"
+            | "scc_edges"
+            | "recent_scc_calls"
+            | "recent_scc_ticks"
+            | "recent_scc_units"
+            | "recent_scc_equivs"
+            | "recent_scc_conflicts"
+    )
+}
+pub(super) fn read(x: &str, m: &BTreeMap<String, f64>, h: &adaptive::Window, w: &mut Work) -> f64 {
+    let key = match x {
+        "recent_scc_calls" => "recent_probe_calls",
+        "recent_scc_ticks" => "recent_probe_ticks",
+        "recent_scc_units" => "recent_probe_forced",
+        "recent_scc_equivs" => "recent_probe_lits_removed",
+        "recent_scc_conflicts" => "recent_probe_conflicts",
+        _ => return m.get(x).copied().unwrap_or(0.),
+    };
+    h.metric(key, w)
+}
+
+pub(super) fn operand(
+    x: &str,
+    f: &Formula,
+    m: &BTreeMap<String, f64>,
+    h: &adaptive::Window,
+    w: &mut Work,
+) -> f64 {
+    if let Ok(v) = x.parse::<u64>() {
+        return v as f64;
+    }
+    if known(x) {
+        return read(x, m, h, w);
+    }
+    let count = f.num_clauses();
+    if x == "m" {
+        return count as f64;
+    }
+    if x == "n" {
+        w.literal_reads += f.input_lits() as u64;
+        w.word_ops += (f.num_vars + f.input_lits()) as u64;
+        w.bytes_copied += (f.num_vars + 1 + f.input_lits()) as u64;
+        return f.active_vars() as f64;
+    }
+    let graph = x != "m2";
+    let mut bins = 0;
+    let mut dual = 0;
+    let mut flags = if graph {
+        w.bytes_copied += f.num_vars as u64 + 1;
+        vec![0u8; f.num_vars + 1]
+    } else {
+        vec![]
+    };
+    for i in 0..count {
+        w.clause_visits += 1;
+        let c = f.clause(i);
+        if c.len() != 2 {
+            continue;
+        }
+        bins += 1;
+        w.word_ops += 1;
+        if graph {
+            for &l in c {
+                w.literal_reads += 1;
+                w.word_ops += 4;
+                w.bytes_copied += 1;
+                let slot = &mut flags[lit_var(l)];
+                let before = *slot;
+                *slot |= 1 << (l & 1);
+                if before != 3 && *slot == 3 {
+                    // A directed cycle needs an incoming and outgoing edge at
+                    // every participating literal, hence both signs of its variable.
+                    if x == "big_acyclic" {
+                        return 0.;
+                    }
+                    dual += 1;
+                }
+            }
+        }
+    }
+    match x {
+        "big_acyclic" => 1.,
+        "big_dual" => dual as f64,
+        _ => bins as f64,
+    }
+}
+
+pub(in crate::pilot) fn compare(
+    frame: &PilotFrame,
+    cfg: &PilotConfig,
+    args: &str,
+) -> Result<String, String> {
+    let mut rows = vec![];
+    let macros = Macros::from([("round".into(), "fixpoint compact ; scc".into())]);
+    let mut config = cfg.clone();
+    config.flight = Default::default();
+    let args = if args.is_empty() {
+        "plain compact full"
+    } else {
+        args
+    };
+    for name in args.split_whitespace() {
+        let spec = match name {
+            "plain" => "normalize fixpoint compact plain",
+            "compact" => "normalize fixpoint compact",
+            "full" => "normalize fixpoint round",
+            _ => return Err("Expected plain, compact or full".into()),
+        };
+        let p = Program::run(frame, &config, &macros, spec, None)?;
+        if p.stopped {
+            return Err("Normalization comparison stopped".into());
+        }
+        let sum = |k: &str| {
+            ["compact", "scc"]
+                .iter()
+                .map(|s| p.metrics.get(&format!("{s}_{k}")).copied().unwrap_or(0.) as u64)
+                .sum::<u64>()
+        };
+        let residual = if p.terminal.is_some() {
+            "null".into()
+        } else {
+            format!(
+                r#"{{"n":{},"lits":{},"hash":"{}"}}"#,
+                p.formula.active_vars(),
+                p.formula.input_lits(),
+                formula_fingerprint(&p.formula)
+            )
+        };
+        let verdict = p.terminal.unwrap_or("OPEN");
+        if cfg.json_mode {
+            let metrics = p
+                .metrics
+                .iter()
+                .map(|(k, v)| format!(r#""{k}":{v}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            rows.push(format!(r#"{{"name":"{name}","verdict":"{verdict}","units":{},"equivs":{},"residual":{residual},"metrics":{{{metrics}}},"ticks":{},"work":{}}}"#,sum("units"),sum("equivs"),p.work.cache_ticks(),p.work.to_json_object()))
+        } else {
+            rows.push(format!(
+                "{name} {verdict}  {} ticks  {} units  {} equivalences  residual {residual}",
+                p.work.cache_ticks(),
+                sum("units"),
+                sum("equivs")
+            ))
+        }
+    }
+    Ok(if cfg.json_mode {
+        format!(
+            r#"{{"event":"compare_normalize","rows":[{}]}}"#,
+            rows.join(",")
+        )
+    } else {
+        rows.join("\n")
+    })
 }
