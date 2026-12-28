@@ -15,7 +15,7 @@ pub struct BinaryGraph {
     num_vars: usize,
     /// Static + blackboard-added implication adjacency: `impl_adj[a]` contains `b` meaning `a -> b`.
     impl_adj: Vec<Vec<Lit>>,
-    static_edges: usize,
+    pub(crate) static_edges: usize,
     learned_bins: usize,
     learned_bin_cap: usize,
     cursor: usize,

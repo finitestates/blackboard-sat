@@ -1,6 +1,7 @@
 //! Session-local Pilot programs. Expansion and evaluation use the same scratch frame.
 use super::*;
 mod control;
+mod normal;
 
 pub(super) type Macros = BTreeMap<String, String>;
 
@@ -161,6 +162,10 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
             "repeat"
                 | "int"
                 | "for"
+                | "normalize"
+                | "compact"
+                | "scc"
+                | "fixpoint"
                 | "sym-chain"
                 | "if"
                 | "else"
@@ -560,7 +565,7 @@ impl Program {
     fn eval_cond(&mut self, ctx: &Context, spent: &Work, expr: &CondExpr) -> Result<bool, String> {
         match expr {
             CondExpr::Compare { lhs, op, rhs } => {
-                // work-v5: apply uniform physical-cost billing to all comparisons
+                // work-v6: apply uniform physical-cost billing to all comparisons
                 // (operand word_ops, comparison word_op, and full metric scan work).
                 let extended = true;
                 let mut w = Work::default();
@@ -1366,7 +1371,15 @@ impl Program {
                 _ => {
                     let start = Instant::now();
                     self.discovery_limit(ctx, spent.cache_ticks());
-                    let bound_args = self.resolve_bindings(ctx, &spent, &op, args)?;
+                    // A recipe names macros and instructions, never literal handles.
+                    let bound_args = if op == "normalize" {
+                        if args.contains('@') {
+                            return Err("Selectors cannot name normalization steps".into());
+                        }
+                        args.to_owned()
+                    } else {
+                        self.resolve_bindings(ctx, &spent, &op, args)?
+                    };
                     if self.stopped {
                         break;
                     }
@@ -1494,7 +1507,12 @@ impl Program {
                         }
                         local = Some(spec);
                     }
-                    let outcome = if op == "sym-break" {
+                    let outcome = if op == "normalize" {
+                        let Some(outcome) = self.normalize(ctx, &expanded, spent, depth)? else {
+                            break;
+                        };
+                        outcome
+                    } else if op == "sym-break" {
                         let (res, sym_work) = symmetry::apply_with_work(&self.formula, &expanded);
                         match res {
                             Ok(ok) => ok,
@@ -1542,7 +1560,9 @@ impl Program {
                         _ => &op,
                     };
                     let profile = &mut self.selector_cache.profile;
-                    profile.charge(name, &self.owner, cost);
+                    if op != "normalize" {
+                        profile.charge(name, &self.owner, cost);
+                    }
                     let unchanged = probe.as_ref().is_some_and(|s| s.unchanged);
                     if let Some(st) = probe {
                         let sample = adaptive::Sample {
@@ -1596,7 +1616,7 @@ impl Program {
                     }
                     match outcome {
                         SeqStepOutcome::Next(f, w, label) => {
-                            if op == "pass" {
+                            if op == "pass" || op == "normalize" {
                                 self.removed +=
                                     self.formula.input_lits().saturating_sub(f.input_lits());
                             }
@@ -1624,7 +1644,7 @@ impl Program {
                             self.steps.push(label);
                         }
                         SeqStepOutcome::Terminal(v, w, label) => {
-                            if op == "pass" {
+                            if op == "pass" || op == "normalize" {
                                 self.removed += self.formula.input_lits();
                             }
                             self.terminal = Some(v);

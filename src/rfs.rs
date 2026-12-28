@@ -206,7 +206,7 @@ pub struct RfsStats {
     pub peak_queue_len: usize,
     /// Aggregated pass counters across all descendant (`depth > 0`) reductions.
     pub tree_reduce: ReduceStats,
-    /// Total machine-independent computational work vector (`work-v5`).
+    /// Total machine-independent computational work vector (`work-v6`).
     pub work: Work,
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standard-library integration tests. Run with --binary pointing at the v37-n build."""
+"""Standard-library integration tests. Run with --binary pointing at the v37-o build."""
 import argparse
 import itertools
 import json
@@ -69,8 +69,8 @@ class CollectionTests(unittest.TestCase):
                                "--observe", path], capture_output=True, text=True)
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
-        self.assertEqual(trace["header"]["accounting_version"], "work-v5")
-        self.assertEqual(trace["header"]["solver_version"], "v37-n")
+        self.assertEqual(trace["header"]["accounting_version"], "work-v6")
+        self.assertEqual(trace["header"]["solver_version"], "v37-o")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
         self.assertEqual(len(leaves), 1)
@@ -80,7 +80,7 @@ class CollectionTests(unittest.TestCase):
         import analyze_observatory as analyzer
         _, path = self.trace()
         trace = analyzer.load_trace(path)
-        self.assertEqual(trace["header"]["accounting_version"], "work-v5")
+        self.assertEqual(trace["header"]["accounting_version"], "work-v6")
         self.assertEqual(analyzer.extract_clock_series(trace)[-1][0],
                          trace["footer"]["total_work"]["ticks"])
         records = [json.loads(line) for line in path.read_text().splitlines()]
@@ -176,12 +176,11 @@ class CollectionTests(unittest.TestCase):
         self.assertGreater(len(expected), 1)
         result = self.batch("--policy", "pass t0", "--depth", "1", "--replay", cnf, trace)
         self.assertEqual([r["node"] for r in result["rows"]], expected)
-        # The last MS child contains opposite units. Its T0 preflight
-        # terminates at zero modeled ticks and cannot enter a log mean.
-        self.assertEqual(result["summary"]["counts"],
-                         {"compared": len(expected) - 1, "zero_cost": 1})
-        self.assertEqual(result["rows"][-1]["policy"]["cache_ticks"], 0)
-        self.assertIsNone(result["rows"][-1]["ratio"])
+        # The last MS child has opposite units. v6 charges each inspected
+        # input unit and publication, including the one that conflicts.
+        self.assertEqual(result["summary"]["counts"], {"compared": len(expected)})
+        self.assertGreaterEqual(result["rows"][-1]["policy"]["cache_ticks"], 4)
+        self.assertIsNotNone(result["rows"][-1]["ratio"])
         # A different source CNF must fail before a score can enter the statistics.
         bad = self.batch("--policy", "pass t0", "--replay", self.small, trace, code=1)
         self.assertEqual(bad["summary"]["counts"], {"error": len(expected)})
@@ -222,6 +221,46 @@ class PilotDiagnosticsTests(unittest.TestCase):
             self.assertNotEqual(row["event"], "error", row)
             events.setdefault(row["event"], []).append(row)
         return events
+
+    def test_normalization_recipe_lift_and_recursive_replay(self):
+        self.cnf.write_text("p cnf 6 5\n-1 2 0\n-2 3 0\n-3 1 0\n1 4 5 0\n-1 -4 6 0\n")
+        path = self.cnf.with_suffix(".pilotcp")
+        policy = ("macro round = fixpoint compact ; scc\n"
+                  "macro norm = normalize fixpoint round\n"
+                  "macro fly = norm ; if n <= 3 then solve-leaf else split @top-var recurse fly\n"
+                  "macro direct = pass t0 ; if n <= 3 then solve-leaf else split @top-var recurse direct\n")
+        rows = self.fly(policy + "eval-seq --model direct\naudit-work\neval-seq --model fly\naudit-work\n"
+                        "cutoff-total 50\neval-seq --model fly\naudit-work\ncheckpoint a\n"
+                        f"save-checkpoint a {path}")
+        native, recipe, cut = rows["eval_seq"]
+        for key in ("total_ticks", "cache_ticks", "selector_ticks", "logical_verdict", "model", "splits"):
+            self.assertEqual(native[key], recipe[key])
+        self.assertEqual(recipe["native_calls"], 0)
+        self.assertGreater(recipe["splits"], 0)
+        model = set(recipe["model"])
+        for clause in [(-1, 2), (-2, 3), (-3, 1), (1, 4, 5), (-1, -4, 6)]:
+            self.assertTrue(model.intersection(clause))
+        self.assertTrue(all(a["consistent"] for a in rows["audit_work"]))
+        self.assertEqual(cut["verdict"], "CUTOFF")
+        self.assertIn("compact", cut["policy_profile"]["costs"])
+        self.assertNotIn("scc", cut["policy_profile"]["costs"])
+        restored = self.fly(f"load-checkpoint b {path}\nresume b 100000\naudit-work")
+        for key in ("total_ticks", "logical_verdict", "policy_profile", "by_depth"):
+            self.assertEqual(recipe[key], restored["resume"][0][key])
+        self.assertTrue(restored["audit_work"][0]["consistent"])
+
+    def test_normalization_primitives_share_work_and_respect_cache_carry(self):
+        self.cnf.write_text("p cnf 4 3\n1 2 0\n2 3 0\n3 4 0\n")
+        rows = self.fly("macro round = fixpoint compact ; scc\n"
+                        "eval-seq let round = 1 ; if active round then pass t0\naudit-work\n"
+                        "eval-seq let round = 1 ; if active round then normalize fixpoint round\naudit-work")
+        native, macro = rows["eval_seq"]
+        self.assertEqual(native["total_ticks"], macro["total_ticks"])
+        self.assertEqual(macro["cache_ticks"], 228)
+        costs = macro["policy_profile"]["costs"]
+        self.assertEqual(sum(costs[k]["ticks"] for k in ("normalize:init", "compact", "scc")), 228)
+        self.assertNotIn("pass:t0", costs)
+        self.assertTrue(all(a["consistent"] for a in rows["audit_work"]))
 
     def test_integer_loop_targets_and_metering(self):
         rows = self.fly("macro add = int sum = sum + i * 2\n"
@@ -356,7 +395,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         rows = self.fly("eval-seq if n + 1 > 2 then solve-leaf\ncutoff 1\naudit-work\naudit-work")
         first, second = rows["audit_work"]
         self.assertEqual(first, second)
-        self.assertEqual(first["accounting_version"], "work-v5")
+        self.assertEqual(first["accounting_version"], "work-v6")
         self.assertEqual(first["total_ticks"], rows["eval_seq"][0]["total_ticks"])
         for key in ("total", "operation", "macro", "policy", "depth"):
             self.assertEqual(first[key + "_delta"], 0)

@@ -1,4 +1,4 @@
-//! Machine-independent computational accounting (`work-v5`).
+//! Machine-independent computational accounting (`work-v6`).
 //!
 //! Collects modeled work counters locally per worker (zero atomics on the hot path)
 //! so offline analyzers can evaluate multiple abstract-machine cost models (`Uniform`, `CacheTicks`,
@@ -6,7 +6,7 @@
 
 use std::ops::AddAssign;
 
-pub const ACCOUNTING_VERSION: &str = "work-v5";
+pub const ACCOUNTING_VERSION: &str = "work-v6";
 
 /// Built-in abstract-machine cost models over the raw `Work` vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,8 +31,8 @@ pub enum CostModel {
 /// - `clause_visits`: clause headers/bodies dereferenced (proxy for scattered cache lines).
 /// - `scc_vertices` / `scc_edges`: Tarjan SCC graph traversals.
 /// - `trail_pushes` / `trail_pops`: assignments made and unwound (permanent + speculative).
-/// - `word_ops`: fixed-width 64/128-bit bitset, SWAR, and GF(2) RREF word operations.
-/// - `bytes_copied`: bulk memory copies (logical payload of clones, restrictions and remaps).
+/// - `word_ops`: modeled integer, comparison, bitset, SWAR and GF(2) operations.
+/// - `bytes_copied`: logical payload of copies, remaps and metered scratch writes.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Work {
     pub literal_reads: u64,

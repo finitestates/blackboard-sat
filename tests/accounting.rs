@@ -61,7 +61,10 @@ fn xor_exit_and_copy_cost_are_independent_of_allocation() {
     };
     let (_, before, rs) = solve_rfs(&f, cfg);
     assert_eq!(rs.solved_by, Some("t1_xor_sat"));
-    assert_eq!(before.work.word_ops, x.rref_word_ops);
+    // Isolate GF(2) work from the mandatory v6 normalization.
+    let t0 = reduce_with_config(&f, &Arc::new(GlobalBlackboard::new(4)),
+        ReduceConfig::full().with_ladder(LadderSpec::parse("none").unwrap())).1;
+    assert_eq!(before.work.word_ops, t0.work.word_ops + x.rref_word_ops);
     let hash = formula_fingerprint(&f);
     f.lit_slab.reserve_exact(4096);
     f.unit_lits.reserve(2048);
@@ -84,7 +87,7 @@ fn pending_t0_counts_the_same_work_as_a_normal_terminal_pass() {
     assert_eq!(flushed.final_bins, 1);
     assert_eq!(flushed.work.scc_vertices, 4);
     assert_eq!(flushed.work.scc_edges, 2);
-    assert_eq!(flushed.work.literal_reads, 2);
+    assert_eq!(flushed.work.literal_reads, 4); // compact + graph construction
 }
 
 #[test]
@@ -402,11 +405,13 @@ fn tier0_up_scc_does_not_double_count_clause_scan() {
     let f = parse("p cnf 4 3\n1 2 0\n2 3 0\n3 4 0\n");
     let cfg = ReduceConfig::full().with_ladder(LadderSpec::parse("none").unwrap());
     let (_, stats) = reduce_with_config(&f, &Arc::new(GlobalBlackboard::new(4)), cfg);
-    // Exactly one pass of `unit_and_equiv_reduce` over 3 binary clauses (6 lits)
-    // plus one Tarjan SCC pass — no extra fallback 1x (pre_clauses, pre_lits) scan.
+    // Compaction, existence test, adjacency construction and dynamic
+    // scan. A fourth full scan from the fallback would add 3 visits.
     assert_eq!(stats.t0_runs, 1);
-    assert_eq!(stats.work.clause_visits, 3);
-    assert_eq!(stats.work.literal_reads, 6);
+    assert_eq!(stats.work.clause_visits, 3 + 1 + 3 + 3);
+    assert_eq!(stats.work.literal_reads, 6 + 6);
+    assert_eq!(stats.work.literal_writes, 6 + 6);
+    assert_eq!(stats.work.cache_ticks(), 228);
     assert_eq!(stats.work.scc_vertices, 8);
     assert_eq!(stats.work.scc_edges, 6);
 }
@@ -545,13 +550,13 @@ fn fl_local_bills_two_watchlist_build_scans() {
 }
 
 #[test]
-fn work_v5_version_and_checkpoint_header() {
-    assert_eq!(blackboard_sat::work::ACCOUNTING_VERSION, "work-v5");
+fn work_v6_version_and_checkpoint_header() {
+    assert_eq!(blackboard_sat::work::ACCOUNTING_VERSION, "work-v6");
     let f = parse("p cnf 3 1\n1 2 3 0\n");
     let log = pilot(f, "solo on\neval-seq noop\n");
     assert!(
-        log.contains("\"accounting_version\":\"work-v5\""),
-        "expected work-v5 in eval_seq JSON: {log}"
+        log.contains("\"accounting_version\":\"work-v6\""),
+        "expected work-v6 in eval_seq JSON: {log}"
     );
     let path = std::env::temp_dir().join(format!("v37i-{}.pilotcp", std::process::id()));
     let log = pilot(parse("p cnf 3 2\n1 2 0\n2 3 0\n"), &format!(
@@ -559,7 +564,7 @@ fn work_v5_version_and_checkpoint_header() {
     assert!(!log.contains(r#""event":"error""#), "{log}");
     let bytes = std::fs::read(&path).unwrap();
     std::fs::remove_file(path).unwrap();
-    assert!(bytes.starts_with(b"Pilot-v37-n-work-v5\n"));
+    assert!(bytes.starts_with(b"Pilot-v37-o-work-v6\n"));
 }
 
 #[test]
@@ -613,4 +618,29 @@ fn work_v5_legacy_selectors_bill_streaming_cache_hits() {
         twice > once && twice < once * 2,
         "expected unified streaming cache-hit cost (once={once}, twice={twice})"
     );
+}
+
+#[test]
+fn v6_board_binary_output_is_charged_once() {
+    use blackboard_sat::lit::lit_pos;
+    let f = parse("p cnf 3 1\n1 2 3 0\n");
+    let bb = Arc::new(GlobalBlackboard::new(3));
+    bb.publish_bin(lit_pos(1), lit_pos(2));
+    let (out, stats) = reduce_with_config(&f, &bb,
+        ReduceConfig::full().with_ladder(LadderSpec::parse("none").unwrap()));
+    let blackboard_sat::reduce::ReduceOutcome::Reduced(residual, _) = out else {panic!("expected residual")};
+    assert_eq!(residual.input_lits(), 5);
+    assert_eq!(stats.work.literal_writes, 3 + 2 + 2); // clause, published pair, adjacency
+    assert_eq!(stats.work.literal_reads, 3 + 2 + 2 + 3);
+}
+
+#[test]
+fn v6_conflicting_input_units_bill_the_visited_prefix() {
+    use blackboard_sat::lit::{lit_neg,lit_pos};
+    let mut f=parse("p cnf 3 0\n");
+    f.unit_lits=vec![lit_pos(1),lit_neg(lit_pos(1)),lit_pos(3)];
+    let (_,stats)=reduce_with_config(&f,&Arc::new(GlobalBlackboard::new(3)),ReduceConfig::full());
+    assert_eq!(stats.solved_by,Some("init_unit_unsat"));
+    assert_eq!(stats.work.literal_reads,2);
+    assert_eq!(stats.work.cache_ticks(),4);
 }

@@ -99,14 +99,14 @@ fn all_wave_trials_stream_bytes_before_cutoff() {
     for sel in ["@top-wave", "@top-wave-var"] {
         let r = run(
             &chain(5),
-            &format!("cutoff-selector 1125\neval-seq if has {sel} then solve-leaf\n"),
+            &format!("cutoff-selector 2305\neval-seq if has {sel} then solve-leaf\n"),
         );
-        // Ten T0 probes accumulate 720 bytes. Independent rounding lost four ticks.
+        // Ten v6 probes stream graph, compaction and lifting scratch together.
         assert_eq!(
             val(after(after(&r, "policy_profile"), "policy_work"), "bytes"),
-            720
+            6676
         );
-        assert_eq!(val(&r, "selector_ticks"), 1116 + 720 / 64);
+        assert_eq!(val(&r, "selector_ticks"), 2202 + 6676 / 64);
         assert_eq!(val(&r, "leaf_calls"), 0);
         assert!(r.contains("\"verdict\":\"CUTOFF\""));
         reconcile(&r);

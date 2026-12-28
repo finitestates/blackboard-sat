@@ -1,0 +1,6 @@
+macro round = fixpoint compact ; scc
+macro norm = normalize fixpoint round
+macro core = norm ; split @top-var recurse core
+eval-seq --model core
+audit-work
+quit
