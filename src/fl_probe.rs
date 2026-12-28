@@ -1080,6 +1080,19 @@ pub fn fl_probe_depth1(
     bb: &GlobalBlackboard,
     scratch: &mut FlProbeScratch,
 ) -> FlProbeResult {
+    fl_probe_depth1_with_cands(f, bb, scratch, None, MAX_FL_PROPS)
+}
+
+/// Depth-1 failed-literal probing with an optional caller-supplied candidate list
+/// (preserving caller priority order, filtered to active variables with binary degree > 0)
+/// and explicit propagation budget.
+pub fn fl_probe_depth1_with_cands(
+    f: &Formula,
+    bb: &GlobalBlackboard,
+    scratch: &mut FlProbeScratch,
+    explicit_cands: Option<&[usize]>,
+    max_props: usize,
+) -> FlProbeResult {
     scratch.cache_state = FlCacheState::NoBinsOrDerived;
     scratch.captured_sat_model = None;
     scratch.captured_sat_kind = None;
@@ -1113,23 +1126,34 @@ pub fn fl_probe_depth1(
         return res;
     }
 
-    // Collect and rank variables by binary degree descending (highest-connectivity 2-clause hubs first).
+    // Collect and rank variables by binary degree descending (or use explicit caller candidates).
     scratch.cands.clear();
-    for v in 1..=n {
-        if scratch.bin_deg[v] > 0 {
-            scratch.cands.push(v);
+    if let Some(cands) = explicit_cands {
+        for &v in cands {
+            if v >= 1 && v <= n && scratch.bin_deg[v] > 0 && !scratch.cands.contains(&v) {
+                scratch.cands.push(v);
+            }
         }
-    }
-    if scratch.cands.is_empty() {
-        return res;
-    }
-    scratch.cands.sort_unstable_by(|&a, &b| {
-        scratch.bin_deg[b]
-            .cmp(&scratch.bin_deg[a])
-            .then_with(|| a.cmp(&b))
-    });
-    if scratch.cands.len() > MAX_FL_CANDS {
-        scratch.cands.truncate(MAX_FL_CANDS);
+        if scratch.cands.is_empty() {
+            return res;
+        }
+    } else {
+        for v in 1..=n {
+            if scratch.bin_deg[v] > 0 {
+                scratch.cands.push(v);
+            }
+        }
+        if scratch.cands.is_empty() {
+            return res;
+        }
+        scratch.cands.sort_unstable_by(|&a, &b| {
+            scratch.bin_deg[b]
+                .cmp(&scratch.bin_deg[a])
+                .then_with(|| a.cmp(&b))
+        });
+        if scratch.cands.len() > MAX_FL_CANDS {
+            scratch.cands.truncate(MAX_FL_CANDS);
+        }
     }
 
     // Populate reusable binary adjacency & 2WL watches.
@@ -1170,7 +1194,7 @@ pub fn fl_probe_depth1(
 
     let num_cands = scratch.cands.len();
     for ci in 0..num_cands {
-        if props >= MAX_FL_PROPS {
+        if props >= max_props {
             break;
         }
         let v = scratch.cands[ci];

@@ -2,7 +2,8 @@ use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::blackboard::GlobalBlackboard;
+use crate::blackboard::{GlobalBlackboard, PublishRes};
+use crate::fl_probe::{fl_probe_depth1_with_cands, FlProbeScratch};
 use crate::lit::{lit_from_dimacs, lit_is_neg, lit_neg, lit_pos, lit_to_dimacs, lit_var, Formula, Lit};
 use crate::observatory::{formula_fingerprint, json_escape, FormulaSnap, ObsLevel, Observatory};
 use crate::reduce::{
@@ -1917,7 +1918,7 @@ enum SelectorValue {
 
 type SelectorCache = BTreeMap<(String, usize), Option<SelectorValue>>;
 
-const SUPPORTED_SELECTORS: &str = "@top-var, @top-jw, @top-bal-var, @top-big-var, @top-bve-var, @top-cut-var, @top-wave, @top-wave-var, @top-er, @top-eq, @top-xor3, @top-xor3-miss, @top-bva, @top-bridge, @split:<rule>";
+const SUPPORTED_SELECTORS: &str = "@top-var, @top-jw, @top-bal-var, @top-big-var, @top-bve-var, @top-bve-shrink, @top-cut-var, @top-wave, @top-wave-var, @top-er, @top-eq, @top-sim-eq, @top-xor3, @top-xor3-miss, @top-bva, @top-bridge, @split:<rule>";
 
 fn is_single_lit_selector(sel: &str) -> bool {
     matches!(
@@ -1927,6 +1928,7 @@ fn is_single_lit_selector(sel: &str) -> bool {
             | "@top-bal-var"
             | "@top-big-var"
             | "@top-bve-var"
+            | "@top-bve-shrink"
             | "@top-cut-var"
             | "@top-wave"
             | "@top-wave-var"
@@ -1960,11 +1962,13 @@ fn parse_selector_token(tok: &str) -> Result<(&str, usize, bool), String> {
             | "@top-bal-var"
             | "@top-big-var"
             | "@top-bve-var"
+            | "@top-bve-shrink"
             | "@top-cut-var"
             | "@top-wave"
             | "@top-wave-var"
             | "@top-er"
             | "@top-eq"
+            | "@top-sim-eq"
             | "@top-xor3"
             | "@top-xor3-miss"
             | "@top-bva"
@@ -2091,14 +2095,21 @@ fn discover_big_vars(f: &Formula) -> Vec<usize> {
     cands.into_iter().map(|c| c.3).collect()
 }
 
-fn discover_bve_vars(f: &Formula) -> Vec<usize> {
+fn discover_bve_vars(f: &Formula, shrink_only: bool) -> Vec<usize> {
     let n = f.num_vars;
+    let mut is_unit = vec![false; n + 1];
+    for &u in &f.unit_lits {
+        let v = lit_var(u);
+        if v > 0 && v <= n {
+            is_unit[v] = true;
+        }
+    }
     let mut pos = vec![0usize; n + 1];
     let mut neg = vec![0usize; n + 1];
     for cid in 0..f.num_clauses() {
         for &l in f.clause(cid) {
             let v = lit_var(l);
-            if v > 0 && v <= n {
+            if v > 0 && v <= n && !is_unit[v] {
                 if lit_is_neg(l) {
                     neg[v] += 1;
                 } else {
@@ -2108,11 +2119,270 @@ fn discover_bve_vars(f: &Formula) -> Vec<usize> {
         }
     }
     let mut cands: Vec<(usize, usize, usize)> = (1..=n)
-        .filter(|&v| pos[v] + neg[v] > 0)
+        .filter(|&v| {
+            let deg = pos[v] + neg[v];
+            if deg == 0 || is_unit[v] {
+                return false;
+            }
+            if shrink_only {
+                pos[v].saturating_mul(neg[v]) <= deg
+            } else {
+                true
+            }
+        })
         .map(|v| (pos[v].saturating_mul(neg[v]), pos[v] + neg[v], v))
         .collect();
     cands.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     cands.into_iter().map(|c| c.2).collect()
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[derive(Clone, Copy)]
+enum SimGate {
+    And { l_out: Lit, l_a: Lit, l_b: Lit },
+    Xor { v_a: usize, v_b: usize, odd_rhs: bool },
+}
+
+fn discover_sim_eq(f: &Formula, ticks: &mut u64) -> Vec<(usize, usize)> {
+    let n = f.num_vars;
+    if n < 2 || f.num_clauses() == 0 {
+        return Vec::new();
+    }
+    let mut is_unit = vec![false; n + 1];
+    let mut unit_val = vec![false; n + 1];
+    for &u in &f.unit_lits {
+        let v = lit_var(u);
+        if v > 0 && v <= n {
+            is_unit[v] = true;
+            unit_val[v] = !lit_is_neg(u);
+        }
+    }
+    let mut deg = vec![0usize; n + 1];
+    let mut bins: BTreeSet<(Lit, Lit)> = BTreeSet::new();
+    let mut cl3s: Vec<[Lit; 3]> = Vec::new();
+    let mut xor3_masks: BTreeMap<[usize; 3], u8> = BTreeMap::new();
+
+    for cid in 0..f.num_clauses() {
+        let cl = f.clause(cid);
+        for &l in cl {
+            let v = lit_var(l);
+            if v > 0 && v <= n {
+                deg[v] += 1;
+            }
+        }
+        if cl.len() == 2 {
+            let (a, b) = (cl[0], cl[1]);
+            bins.insert(if a <= b { (a, b) } else { (b, a) });
+        } else if cl.len() == 3 {
+            cl3s.push([cl[0], cl[1], cl[2]]);
+            let mut vs = [lit_var(cl[0]), lit_var(cl[1]), lit_var(cl[2])];
+            vs.sort_unstable();
+            if vs[0] < vs[1] && vs[1] < vs[2] && vs[2] <= n {
+                let mut mask = 0u8;
+                for &l in cl {
+                    let v = lit_var(l);
+                    let pos = if v == vs[0] { 0 } else if v == vs[1] { 1 } else { 2 };
+                    if lit_is_neg(l) {
+                        mask |= 1 << pos;
+                    }
+                }
+                *xor3_masks.entry(vs).or_insert(0) |= 1u8 << mask;
+            }
+        }
+    }
+
+    let has_bin = |a: Lit, b: Lit| -> bool {
+        bins.contains(&if a <= b { (a, b) } else { (b, a) })
+    };
+
+    let mut gates: Vec<Option<SimGate>> = vec![None; n + 1];
+    let mut num_gates = 0u64;
+    for &[c0, c1, c2] in &cl3s {
+        let perms = [(c2, c0, c1), (c1, c0, c2), (c0, c1, c2)];
+        for (l_out, l_a, l_b) in perms {
+            let v_out = lit_var(l_out);
+            let va = lit_var(l_a);
+            let vb = lit_var(l_b);
+            if v_out == 0 || v_out > n || is_unit[v_out] || v_out == va || v_out == vb || va == vb {
+                continue;
+            }
+            if gates[v_out].is_none()
+                && has_bin(lit_neg(l_out), lit_neg(l_a))
+                && has_bin(lit_neg(l_out), lit_neg(l_b))
+            {
+                gates[v_out] = Some(SimGate::And { l_out, l_a, l_b });
+                num_gates += 1;
+                break;
+            }
+        }
+    }
+
+    const EVEN_MASK: u8 = (1 << 0) | (1 << 3) | (1 << 5) | (1 << 6);
+    const ODD_MASK: u8 = !EVEN_MASK;
+    for (vs, bits) in xor3_masks {
+        let odd_rhs = if (bits & EVEN_MASK) == EVEN_MASK {
+            true
+        } else if (bits & ODD_MASK) == ODD_MASK {
+            false
+        } else {
+            continue;
+        };
+        let mut out_idx = None;
+        for idx in (0..3).rev() {
+            let v = vs[idx];
+            if !is_unit[v] && gates[v].is_none() {
+                out_idx = Some(idx);
+                break;
+            }
+        }
+        if let Some(oi) = out_idx {
+            let v_out = vs[oi];
+            let (v_a, v_b) = match oi {
+                0 => (vs[1], vs[2]),
+                1 => (vs[0], vs[2]),
+                _ => (vs[0], vs[1]),
+            };
+            gates[v_out] = Some(SimGate::Xor { v_a, v_b, odd_rhs });
+            num_gates += 1;
+        }
+    }
+
+    let sim_work = Work {
+        clause_visits: f.num_clauses() as u64,
+        literal_reads: f.input_lits() as u64,
+        word_ops: num_gates.saturating_mul(4),
+        ..Work::default()
+    };
+    *ticks += sim_work.cache_ticks();
+
+    if num_gates == 0 {
+        return Vec::new();
+    }
+
+    let mut indeg = vec![0usize; n + 1];
+    let mut fanout: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    for v in 1..=n {
+        if let Some(g) = gates[v] {
+            let (a, b) = match g {
+                SimGate::And { l_a, l_b, .. } => (lit_var(l_a), lit_var(l_b)),
+                SimGate::Xor { v_a, v_b, .. } => (v_a, v_b),
+            };
+            indeg[v] = 2;
+            fanout[a].push(v);
+            fanout[b].push(v);
+        }
+    }
+
+    let mut sig: Vec<[u64; 2]> = vec![[0, 0]; n + 1];
+    let mut depth = vec![0usize; n + 1];
+    let mut evaluated = vec![false; n + 1];
+    let mut queue = std::collections::VecDeque::new();
+
+    for v in 1..=n {
+        if is_unit[v] {
+            sig[v] = if unit_val[v] { [!0u64, !0u64] } else { [0u64, 0u64] };
+            evaluated[v] = true;
+            queue.push_back(v);
+        } else if indeg[v] == 0 {
+            let s0 = splitmix64(0x51A7_E012_3456_789Au64 ^ (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let s1 = splitmix64(s0 ^ 0xD1B5_4A32_D192_ED03u64);
+            sig[v] = [s0, s1];
+            evaluated[v] = true;
+            queue.push_back(v);
+        }
+    }
+
+    let eval_gate = |g: SimGate, sig: &[[u64; 2]]| -> [u64; 2] {
+        let lit_sig = |l: Lit| -> [u64; 2] {
+            let s = sig[lit_var(l)];
+            if lit_is_neg(l) { [!s[0], !s[1]] } else { s }
+        };
+        match g {
+            SimGate::And { l_out, l_a, l_b } => {
+                let sa = lit_sig(lit_neg(l_a));
+                let sb = lit_sig(lit_neg(l_b));
+                let out = [sa[0] & sb[0], sa[1] & sb[1]];
+                if lit_is_neg(l_out) { [!out[0], !out[1]] } else { out }
+            }
+            SimGate::Xor { v_a, v_b, odd_rhs } => {
+                let sa = sig[v_a];
+                let sb = sig[v_b];
+                let mask = if odd_rhs { !0u64 } else { 0u64 };
+                [sa[0] ^ sb[0] ^ mask, sa[1] ^ sb[1] ^ mask]
+            }
+        }
+    };
+
+    while let Some(u) = queue.pop_front() {
+        for &w in &fanout[u] {
+            if indeg[w] > 0 {
+                indeg[w] -= 1;
+                if indeg[w] == 0 && !evaluated[w] {
+                    if let Some(g) = gates[w] {
+                        let (a, b) = match g {
+                            SimGate::And { l_a, l_b, .. } => (lit_var(l_a), lit_var(l_b)),
+                            SimGate::Xor { v_a, v_b, .. } => (v_a, v_b),
+                        };
+                        sig[w] = eval_gate(g, &sig);
+                        depth[w] = 1 + depth[a].max(depth[b]);
+                        evaluated[w] = true;
+                        queue.push_back(w);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut buckets: BTreeMap<[u64; 2], Vec<usize>> = BTreeMap::new();
+    for v in 1..=n {
+        if deg[v] == 0 || is_unit[v] || !evaluated[v] {
+            continue;
+        }
+        let s = sig[v];
+        let inv = [!s[0], !s[1]];
+        let canon = if s <= inv { s } else { inv };
+        if canon == [0, 0] {
+            continue;
+        }
+        buckets.entry(canon).or_default().push(v);
+    }
+
+    let mut pairs: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+    for (_, vs) in buckets {
+        if vs.len() < 2 {
+            continue;
+        }
+        for i in 0..vs.len() {
+            for j in (i + 1)..vs.len() {
+                let (v1, v2) = (vs[i], vs[j]);
+                let p1 = lit_from_dimacs(v1 as i32);
+                let p2 = lit_from_dimacs(v2 as i32);
+                let already_eq = (has_bin(p1, lit_neg(p2)) && has_bin(lit_neg(p1), p2))
+                    || (has_bin(p1, p2) && has_bin(lit_neg(p1), lit_neg(p2)));
+                if already_eq {
+                    continue;
+                }
+                let max_d = depth[v1].max(depth[v2]);
+                let min_d = depth[v1].min(depth[v2]);
+                pairs.push((max_d, min_d, deg[v1] + deg[v2], v1, v2));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.cmp(&b.1))
+            .then(b.2.cmp(&a.2))
+            .then(a.3.cmp(&b.3))
+            .then(a.4.cmp(&b.4))
+    });
+    pairs.into_iter().map(|p| (p.3, p.4)).collect()
 }
 
 fn discover_cut_vars(f: &Formula, ticks: &mut u64) -> Vec<usize> {
@@ -2279,7 +2549,11 @@ fn probe_selector(
                 vars.get(idx).copied().map(SelectorValue::Var)
             }
             "@top-bve-var" => {
-                let vars = discover_bve_vars(cur);
+                let vars = discover_bve_vars(cur, false);
+                vars.get(idx).copied().map(SelectorValue::Var)
+            }
+            "@top-bve-shrink" => {
+                let vars = discover_bve_vars(cur, true);
                 vars.get(idx).copied().map(SelectorValue::Var)
             }
             "@top-cut-var" => {
@@ -2308,6 +2582,12 @@ fn probe_selector(
                 bridge_pairs
                     .get(idx)
                     .map(|bp| SelectorValue::Lits(vec![bp.v1 as i64, bp.v2 as i64]))
+            }
+            "@top-sim-eq" => {
+                let pairs = discover_sim_eq(cur, ticks);
+                pairs
+                    .get(idx)
+                    .map(|&(v1, v2)| SelectorValue::Lits(vec![v1 as i64, v2 as i64]))
             }
             "@top-xor3" => {
                 let (partials, _, _) = discover_motifs(cur, rank);
@@ -2389,7 +2669,7 @@ fn resolve_seq_selectors_cached(
                 dom_l1,
                 dom_l2,
             } => {
-                if matches!(op, "def-xor" | "eqsplit" | "xorsplit") {
+                if matches!(op, "def-xor" | "eqsplit" | "xorsplit" | "fl-local") {
                     out_tokens.push(v1.to_string());
                     out_tokens.push(v2.to_string());
                 } else {
@@ -2436,6 +2716,516 @@ struct Checkpoint {
 mod params;
 mod program;
 mod search;
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlLocalMode {
+    Cands,
+    Cone,
+}
+
+impl FlLocalMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Cands => "cands",
+            Self::Cone => "cone",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FlLocalSpec {
+    mode: FlLocalMode,
+    hops: usize,
+    limit: usize,
+    seeds: Vec<usize>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FlLocalStats {
+    mode: &'static str,
+    hops: usize,
+    seeds: usize,
+    cone_vars: usize,
+    cone_clauses: usize,
+    cands_probed: usize,
+    units: usize,
+    equivs: usize,
+    bins: usize,
+}
+
+fn parse_fl_local_spec(rest: &str, max_var: usize) -> Result<FlLocalSpec, String> {
+    let mut mode: Option<FlLocalMode> = None;
+    let mut hops: usize = 1;
+    let mut limit: usize = 16;
+    let mut seeds: Vec<usize> = Vec::new();
+    for tok in rest.split_whitespace() {
+        let low = tok.to_ascii_lowercase();
+        if low == "cands" {
+            if mode.is_some() {
+                return Err("fl-local: duplicate mode specifier (use cands or cone once)".to_string());
+            }
+            mode = Some(FlLocalMode::Cands);
+        } else if low == "cone" {
+            if mode.is_some() {
+                return Err("fl-local: duplicate mode specifier (use cands or cone once)".to_string());
+            }
+            mode = Some(FlLocalMode::Cone);
+        } else if let Some(val) = low.strip_prefix("hops=") {
+            let h = val
+                .parse::<usize>()
+                .map_err(|_| format!("fl-local: invalid hops '{val}' (expected 0..=4)"))?;
+            if h > 4 {
+                return Err(format!("fl-local: hops={h} out of range 0..=4"));
+            }
+            hops = h;
+        } else if let Some(val) = low.strip_prefix("limit=") {
+            let k = val
+                .parse::<usize>()
+                .map_err(|_| format!("fl-local: invalid limit '{val}' (expected 1..=64)"))?;
+            if k == 0 || k > 64 {
+                return Err(format!("fl-local: limit={k} out of range 1..=64"));
+            }
+            limit = k;
+        } else {
+            let raw = tok
+                .parse::<i32>()
+                .map_err(|_| format!("fl-local: invalid seed or option '{tok}'"))?;
+            if raw == 0 {
+                return Err("fl-local: seed literal/var cannot be 0".to_string());
+            }
+            let v = raw.unsigned_abs() as usize;
+            if v > max_var {
+                return Err(format!("fl-local: seed var {v} out of range 1..={max_var}"));
+            }
+            if !seeds.contains(&v) {
+                seeds.push(v);
+            }
+        }
+    }
+    if seeds.is_empty() {
+        return Err(
+            "Usage: fl-local [cands|cone] [hops=0..4] [limit=1..64] <var|lit|@selector> [...]"
+                .to_string(),
+        );
+    }
+    Ok(FlLocalSpec {
+        mode: mode.unwrap_or(FlLocalMode::Cands),
+        hops,
+        limit,
+        seeds,
+    })
+}
+
+fn remap_local_lit(l: Lit, local_to_orig: &[usize]) -> Lit {
+    let ov = local_to_orig[lit_var(l)];
+    if lit_is_neg(l) {
+        lit_neg(lit_pos(ov))
+    } else {
+        lit_pos(ov)
+    }
+}
+
+fn run_fl_local(
+    cur: &Formula,
+    frame: &PilotFrame,
+    cfg: &PilotConfig,
+    spec: &FlLocalSpec,
+    undo: &mut crate::reduce::UndoStack,
+    model: &mut Option<Vec<u8>>,
+) -> Result<(SeqStepOutcome, FlLocalStats), String> {
+    let n = cur.num_vars;
+    let m = cur.num_clauses();
+    let mut work = Work::default();
+    let mut stats = FlLocalStats {
+        mode: spec.mode.as_str(),
+        hops: spec.hops,
+        seeds: spec.seeds.len(),
+        ..FlLocalStats::default()
+    };
+
+    if n == 0 || m < 2 {
+        let lbl = format!("fl-local:{}(h={},c=0)", spec.mode.as_str(), spec.hops);
+        return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
+    }
+
+    let mut is_unit = vec![false; n + 1];
+    for &u in &cur.unit_lits {
+        let v = lit_var(u);
+        if v <= n {
+            is_unit[v] = true;
+        }
+    }
+
+    let mut var_dist = vec![u8::MAX; n + 1];
+    for &s in &spec.seeds {
+        if s <= n {
+            var_dist[s] = 0;
+        }
+    }
+    let mut clause_in_cone = vec![false; m];
+    let mut bin_deg = vec![0u32; n + 1];
+
+    if spec.mode == FlLocalMode::Cands && spec.hops == 0 {
+        for cid in 0..m {
+            let cl = cur.clause(cid);
+            work.clause_visits += 1;
+            work.literal_reads += cl.len() as u64;
+            if cl.len() == 2 {
+                let v0 = lit_var(cl[0]);
+                let v1 = lit_var(cl[1]);
+                if v0 <= n {
+                    bin_deg[v0] += 1;
+                }
+                if v1 <= n {
+                    bin_deg[v1] += 1;
+                }
+            }
+        }
+    } else {
+        let passes = if spec.hops == 0 { 1 } else { spec.hops };
+        let mut newly_reached: Vec<usize> = Vec::new();
+        for hop in 0..passes {
+            newly_reached.clear();
+            let frontier_max = hop as u8;
+            for cid in 0..m {
+                let cl = cur.clause(cid);
+                work.clause_visits += 1;
+                work.literal_reads += cl.len() as u64;
+                if hop == 0 && cl.len() == 2 {
+                    let v0 = lit_var(cl[0]);
+                    let v1 = lit_var(cl[1]);
+                    if v0 <= n {
+                        bin_deg[v0] += 1;
+                    }
+                    if v1 <= n {
+                        bin_deg[v1] += 1;
+                    }
+                }
+                if !clause_in_cone[cid]
+                    && cl.iter().any(|&l| {
+                        let v = lit_var(l);
+                        v <= n && var_dist[v] <= frontier_max
+                    })
+                {
+                    clause_in_cone[cid] = true;
+                    for &l in cl {
+                        let v = lit_var(l);
+                        if v <= n && var_dist[v] == u8::MAX {
+                            newly_reached.push(v);
+                        }
+                    }
+                }
+            }
+            let next_dist = (hop + 1) as u8;
+            for &v in &newly_reached {
+                if var_dist[v] == u8::MAX {
+                    var_dist[v] = next_dist;
+                }
+            }
+        }
+    }
+
+    match spec.mode {
+        FlLocalMode::Cands => {
+            let max_d = spec.hops as u8;
+            let mut cands: Vec<usize> = Vec::new();
+            let mut cone_vars = 0usize;
+            for v in 1..=n {
+                if var_dist[v] <= max_d {
+                    cone_vars += 1;
+                    if !is_unit[v] && bin_deg[v] > 0 {
+                        cands.push(v);
+                    }
+                }
+            }
+            cands.sort_unstable_by(|&a, &b| {
+                var_dist[a]
+                    .cmp(&var_dist[b])
+                    .then_with(|| bin_deg[b].cmp(&bin_deg[a]))
+                    .then_with(|| a.cmp(&b))
+            });
+            if cands.len() > spec.limit {
+                cands.truncate(spec.limit);
+            }
+            stats.cone_vars = cone_vars;
+            stats.cone_clauses = m;
+            stats.cands_probed = cands.len();
+            let lbl = format!("fl-local:cands(h={},c={})", spec.hops, cands.len());
+            if cands.is_empty() {
+                return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
+            }
+
+            // Bill watchlist construction on the full formula.
+            work.clause_visits += m as u64;
+            work.literal_reads += cur.lit_slab.len() as u64;
+
+            let bb = Arc::new(GlobalBlackboard::new(n));
+            let mut scratch = FlProbeScratch::new(n);
+            let res = fl_probe_depth1_with_cands(cur, &bb, &mut scratch, Some(&cands), 40_000);
+            work += scratch.work;
+            stats.units = res.failed_lits + res.backbone_units + res.cpr_units;
+            stats.equivs = res.equivs;
+            stats.bins = res.c3_bins + res.cpr_bins;
+
+            if res.unsat || bb.is_unsat() {
+                return Ok((
+                    SeqStepOutcome::Terminal("UNSAT", work, format!("{lbl}:unsat")),
+                    stats,
+                ));
+            }
+            if cur.unit_lits.is_empty() {
+                if let Some(m_sat) = res.sat_model {
+                    *model = Some(m_sat);
+                    return Ok((
+                        SeqStepOutcome::Terminal("SAT", work, format!("{lbl}:sat")),
+                        stats,
+                    ));
+                }
+            }
+            if bb.epoch() == 0 {
+                return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
+            }
+
+            let t0_cfg = make_reduce_cfg(frame, cfg, "t0")?;
+            let (out_res, rstats) = reduce_with_config(cur, &bb, t0_cfg);
+            work += rstats.work;
+            match out_res {
+                ReduceOutcome::Sat(m_sat) => {
+                    *model = Some(m_sat);
+                    Ok((
+                        SeqStepOutcome::Terminal("SAT", work, format!("{lbl}:sat")),
+                        stats,
+                    ))
+                }
+                ReduceOutcome::Unsat => Ok((
+                    SeqStepOutcome::Terminal("UNSAT", work, format!("{lbl}:unsat")),
+                    stats,
+                )),
+                ReduceOutcome::Reduced(nf, u) => {
+                    undo.append(u);
+                    Ok((SeqStepOutcome::Next(nf, work, lbl), stats))
+                }
+            }
+        }
+        FlLocalMode::Cone => {
+            // Induced H-hop subgraph closure: include any clause whose variables are all
+            // within distance <= hops (e.g., catches 1-hop triangle contradictions (-2, -3)
+            // between two 1-hop neighbors of seed 1 without expanding to hop H+1).
+            if spec.hops >= 1 {
+                let max_d = spec.hops as u8;
+                for cid in 0..m {
+                    if clause_in_cone[cid] {
+                        continue;
+                    }
+                    let cl = cur.clause(cid);
+                    work.clause_visits += 1;
+                    work.literal_reads += cl.len() as u64;
+                    if !cl.is_empty()
+                        && cl.iter().all(|&l| {
+                            let v = lit_var(l);
+                            v <= n && var_dist[v] <= max_d
+                        })
+                    {
+                        clause_in_cone[cid] = true;
+                    }
+                }
+            }
+            let mut orig_in_cone = vec![false; n + 1];
+            let mut cone_clauses = 0usize;
+            for cid in 0..m {
+                if clause_in_cone[cid] {
+                    cone_clauses += 1;
+                    for &l in cur.clause(cid) {
+                        let v = lit_var(l);
+                        if v <= n {
+                            orig_in_cone[v] = true;
+                        }
+                    }
+                }
+            }
+            let mut orig_to_local = vec![0usize; n + 1];
+            let mut local_to_orig = vec![0usize];
+            for v in 1..=n {
+                if orig_in_cone[v] {
+                    orig_to_local[v] = local_to_orig.len();
+                    local_to_orig.push(v);
+                }
+            }
+            let k = local_to_orig.len().saturating_sub(1);
+            stats.cone_vars = k;
+            stats.cone_clauses = cone_clauses;
+
+            let mut lit_slab: Vec<Lit> = Vec::new();
+            let mut clause_offs: Vec<u32> = Vec::with_capacity(cone_clauses + 1);
+            clause_offs.push(0);
+            let mut local_bin_deg = vec![0u32; k + 1];
+            for cid in 0..m {
+                if !clause_in_cone[cid] {
+                    continue;
+                }
+                let cl = cur.clause(cid);
+                if cl.len() < 2 {
+                    continue;
+                }
+                for &l in cl {
+                    let lv = orig_to_local[lit_var(l)];
+                    let ll = if lit_is_neg(l) {
+                        lit_neg(lit_pos(lv))
+                    } else {
+                        lit_pos(lv)
+                    };
+                    lit_slab.push(ll);
+                }
+                if cl.len() == 2 {
+                    let lv0 = orig_to_local[lit_var(cl[0])];
+                    let lv1 = orig_to_local[lit_var(cl[1])];
+                    local_bin_deg[lv0] += 1;
+                    local_bin_deg[lv1] += 1;
+                }
+                clause_offs.push(lit_slab.len() as u32);
+            }
+
+            let f_cone = Formula {
+                num_vars: k,
+                lit_slab,
+                clause_offs,
+                unit_lits: Vec::new(),
+                unsat_on_load: false,
+            };
+            work.bytes_copied += f_cone.payload_bytes();
+
+            let mut local_cands: Vec<usize> = Vec::new();
+            for lv in 1..=k {
+                let ov = local_to_orig[lv];
+                if !is_unit[ov] && local_bin_deg[lv] > 0 {
+                    local_cands.push(lv);
+                }
+            }
+            local_cands.sort_unstable_by(|&a, &b| {
+                let oa = local_to_orig[a];
+                let ob = local_to_orig[b];
+                var_dist[oa]
+                    .cmp(&var_dist[ob])
+                    .then_with(|| local_bin_deg[b].cmp(&local_bin_deg[a]))
+                    .then_with(|| oa.cmp(&ob))
+            });
+            if local_cands.len() > spec.limit {
+                local_cands.truncate(spec.limit);
+            }
+            stats.cands_probed = local_cands.len();
+            let lbl = format!(
+                "fl-local:cone(h={},v={},m={},c={})",
+                spec.hops,
+                k,
+                f_cone.num_clauses(),
+                local_cands.len()
+            );
+            if k == 0 || f_cone.num_clauses() < 2 || local_cands.is_empty() {
+                return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
+            }
+
+            // Bill watchlist construction strictly on the compact cone sub-formula.
+            work.clause_visits += f_cone.num_clauses() as u64;
+            work.literal_reads += f_cone.lit_slab.len() as u64;
+
+            let bb_cone = GlobalBlackboard::new(k);
+            let mut scratch = FlProbeScratch::new(k);
+            let res = fl_probe_depth1_with_cands(
+                &f_cone,
+                &bb_cone,
+                &mut scratch,
+                Some(&local_cands),
+                40_000,
+            );
+            work += scratch.work;
+            stats.units = res.failed_lits + res.backbone_units + res.cpr_units;
+            stats.equivs = res.equivs;
+            stats.bins = res.c3_bins + res.cpr_bins;
+
+            // Soundness: C_local \subseteq F, so UNSAT on f_cone proves F is UNSAT.
+            // Conversely, SAT on f_cone does NOT prove F is SAT, so ignore res.sat_model.
+            if res.unsat || bb_cone.is_unsat() {
+                return Ok((
+                    SeqStepOutcome::Terminal("UNSAT", work, format!("{lbl}:unsat")),
+                    stats,
+                ));
+            }
+            if bb_cone.epoch() == 0 {
+                return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
+            }
+
+            let bb_main = Arc::new(GlobalBlackboard::new(n));
+            let mut u_cur = 0usize;
+            let mut units_buf = Vec::new();
+            bb_cone.read_units_since(&mut u_cur, &mut units_buf);
+            for &lu in &units_buf {
+                if bb_main.publish_unit(remap_local_lit(lu, &local_to_orig))
+                    == PublishRes::GlobalUnsat
+                {
+                    return Ok((
+                        SeqStepOutcome::Terminal("UNSAT", work, format!("{lbl}:unsat")),
+                        stats,
+                    ));
+                }
+            }
+            let mut e_cur = 0usize;
+            let mut equivs_buf = Vec::new();
+            bb_cone.read_equivs_since(&mut e_cur, &mut equivs_buf);
+            for &(la, lb) in &equivs_buf {
+                if bb_main.publish_equiv(
+                    remap_local_lit(la, &local_to_orig),
+                    remap_local_lit(lb, &local_to_orig),
+                ) == PublishRes::GlobalUnsat
+                {
+                    return Ok((
+                        SeqStepOutcome::Terminal("UNSAT", work, format!("{lbl}:unsat")),
+                        stats,
+                    ));
+                }
+            }
+            let mut b_cur = 0usize;
+            let mut bins_buf = Vec::new();
+            bb_cone.read_bins_since(&mut b_cur, &mut bins_buf);
+            for &(la, lb) in &bins_buf {
+                if bb_main.publish_bin(
+                    remap_local_lit(la, &local_to_orig),
+                    remap_local_lit(lb, &local_to_orig),
+                ) == PublishRes::GlobalUnsat
+                {
+                    return Ok((
+                        SeqStepOutcome::Terminal("UNSAT", work, format!("{lbl}:unsat")),
+                        stats,
+                    ));
+                }
+            }
+
+            if bb_main.epoch() == 0 {
+                return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
+            }
+            let t0_cfg = make_reduce_cfg(frame, cfg, "t0")?;
+            let (out_res, rstats) = reduce_with_config(cur, &bb_main, t0_cfg);
+            work += rstats.work;
+            match out_res {
+                ReduceOutcome::Sat(m_sat) => {
+                    *model = Some(m_sat);
+                    Ok((
+                        SeqStepOutcome::Terminal("SAT", work, format!("{lbl}:sat")),
+                        stats,
+                    ))
+                }
+                ReduceOutcome::Unsat => Ok((
+                    SeqStepOutcome::Terminal("UNSAT", work, format!("{lbl}:unsat")),
+                    stats,
+                )),
+                ReduceOutcome::Reduced(nf, u) => {
+                    undo.append(u);
+                    Ok((SeqStepOutcome::Next(nf, work, lbl), stats))
+                }
+            }
+        }
+    }
+}
 
 fn apply_seq_step(
     cur: &Formula,
@@ -2658,8 +3448,13 @@ fn apply_seq_step(
                 ReduceOutcome::Reduced(nf, u) => { undo.append(u); Ok(SeqStepOutcome::Next(nf, work, format!("pass:{pass_name}"))) },
             }
         }
+        "fl-local" => {
+            let spec = parse_fl_local_spec(rest, cur.num_vars)?;
+            let (outcome, _stats) = run_fl_local(cur, frame, cfg, &spec, undo, model)?;
+            Ok(outcome)
+        }
         other => Err(format!(
-            "Unsupported step '{other}' in seq (supported: def-or, def-or1, def-and, def-xor, def-ite, bva, add-clause, res-pair, hbr, bridge, del-clause, assume, subst, resolve, pass)"
+            "Unsupported step '{other}' in seq (supported: def-or, def-or1, def-and, def-xor, def-ite, bva, add-clause, res-pair, hbr, bridge, del-clause, assume, subst, resolve, pass, fl-local)"
         )),
     }
 }
@@ -2964,7 +3759,8 @@ fn write_help<W: Write>(out: &mut W) {
          preview-bva [K]              Dry-run one-sided BVA biclique preview: matched clauses, net clause delta\n  \
          preview-bridge [K]           Dry-run bipolar bridge/HBR preview ranked by Delta m2_eff (alias: preview-hbr)\n  \
          probe <lit1> [lit2 ...]      Dry-run restricting by literals + T0 (no state change)\n  \
-         pass <name>                  Apply one pass (t0|oneway_fl|fl|fl1|dl|vivify|ssr|bve|ple|autarky|xor|amo|horn|full)\n  \
+         pass <name>                  Apply one pass or comma ladder (t0|oneway_fl|fl|fl1|dl|fl1,dl|vivify|ssr|bve|ple|autarky|xor|amo|horn|full)\n  \
+         fl-local [cands|cone] [hops=H] [limit=K] <v|lit|@sel> [...]  Locally-scoped depth-1 FL (candidate or compact cone)\n  \
          add-clause [--rup] <l1 ...>  Commit single clause/lemma with strict RUP check and T0 fallback\n  \
          del-clause [--rup] <cid>     Delete clause cid with automatic RUP redundancy check\n  \
          res-pair <cid1> <cid2>       Resolve two clauses on their unique complementary pivot\n  \
@@ -2992,8 +3788,10 @@ fn write_help<W: Write>(out: &mut W) {
          macro NAME = STEPS | macros  Define or list session programs\n  \
          expand-seq STEPS             Preview concrete steps without committing or searching\n  \
          repeat N STEP                Commit up to N iterations, stopping on convergence\n  \
+         while [N] EXPR do STEP       Repeat STEP while EXPR holds (default bound 256, stops on fixpoint)\n  \
+         noop                         Zero-cost no-op step inside conditional or loop bodies\n  \
          if EXPR then A [else if ... else B] Compound predicates: and, or, not/!, (...), [!]has @SEL, METRIC OP X\n  \
-         seq <c1> ; <c2> [; ...]      Commit multi-step rewrite/pass macro (@top-var|jw|bal-var|big-var|bve-var|cut-var|wave|wave-var|er|bva|bridge|eq|xor3|xor3-miss, @split:<rule>)\n  \
+         seq <c1> ; <c2> [; ...]      Commit multi-step rewrite/pass macro (@top-var|jw|bal-var|big-var|bve-var|bve-shrink|cut-var|wave|wave-var|er|bva|bridge|eq|sim-eq|xor3|xor3-miss, @split:<rule>)\n  \
          next                         Switch to next saved sibling branch on current frame\n  \
          ascend                       Walk up to nearest ancestor with remaining siblings and enter its next sibling\n  \
          path                         Show full ancestry stack from root to current frame\n  \
@@ -3042,7 +3840,7 @@ fn write_help<W: Write>(out: &mut W) {
          sweep-ops [K]                Broad operator discovery sweep: vars + eq/clause/xor3/def-or/def-xor\n  \
          explain [auto|<rank>|<op>]   Pass-cost & decisive-pass breakdown (compare sweep rank #<N> vs autopilot)\n  \
          apply <rank> [branch_idx]    Commit ranked move #<N> from last sweep/sweep-ops directly\n  \
-         autopilot                    Finish current formula with configured v37-e solver and report CacheTicks\n  \
+         autopilot                    Finish current formula with configured v37-f solver and report CacheTicks\n  \
          undo [N|all]                 Pop N frames (default 1, or all back to step 0)\n  \
          mark <name> | goto <name>    Save or restore a named formula snapshot (list with marks)\n  \
          save <path.cnf>              Write current formula to DIMACS file\n  \
@@ -3193,7 +3991,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         &mut out,
                         true,
                         "help",
-                        "commands: sweep-param, set-max-depth, cutoff-selector, cutoff-total, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: sweep-param, set-max-depth, cutoff-selector, cutoff-total, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                 } else {
                     write_help(&mut out);
@@ -4199,6 +4997,104 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         } else {
                             let _ = writeln!(out, "probe {} -> {} (ticks={})", format_cube(&lits), status, ticks);
                         }
+                    }
+                }
+            }
+            "fl-local" => {
+                if rest.is_empty() {
+                    emit_error(
+                        &mut out,
+                        cfg.json_mode,
+                        "fl-local",
+                        "Usage: fl-local [cands|cone] [hops=0..4] [limit=1..64] <var|lit|@selector> [...]",
+                    );
+                    break 'cmd;
+                }
+                let cur_frame = stack.last().unwrap();
+                let f = &cur_frame.formula;
+                let mut selector_ticks = 0u64;
+                let expanded = match resolve_seq_selectors(f, &cfg, "fl-local", rest, &mut selector_ticks) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "fl-local", &e);
+                        break 'cmd;
+                    }
+                };
+                let spec = match parse_fl_local_spec(&expanded, f.num_vars) {
+                    Ok(sp) => sp,
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "fl-local", &e);
+                        break 'cmd;
+                    }
+                };
+                let mut undo = crate::reduce::UndoStack::default();
+                let mut model = None;
+                let (outcome, fls) = match run_fl_local(f, cur_frame, &cfg, &spec, &mut undo, &mut model) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        emit_error(&mut out, cfg.json_mode, "fl-local", &e);
+                        break 'cmd;
+                    }
+                };
+                let mut work = cur_frame.work;
+                let (step_work, label, terminal_status, next_formula) = match outcome {
+                    SeqStepOutcome::Terminal(st, w, lbl) => (w, lbl, Some(st), None),
+                    SeqStepOutcome::Next(nf, w, lbl) => (w, lbl, None, Some(nf)),
+                };
+                work += step_work;
+                let ticks = step_work.cache_ticks();
+                let cum = work.cache_ticks();
+                if let Some(st) = terminal_status {
+                    stack.push(PilotFrame {
+                        formula: f.clone(),
+                        label,
+                        work,
+                        depth: cur_frame.depth,
+                        subtree_flags: cur_frame.subtree_flags,
+                        siblings: Siblings::Empty,
+                        explored_siblings: Vec::new(),
+                    });
+                    if cfg.json_mode {
+                        let _ = writeln!(
+                            out,
+                            "{{\"event\":\"fl_local\",\"mode\":\"{}\",\"hops\":{},\"seeds\":{},\"cone_vars\":{},\"cone_clauses\":{},\"cands_probed\":{},\"units\":{},\"equivs\":{},\"bins\":{},\"outcome\":\"{}\",\"ticks\":{},\"selector_ticks\":{},\"cum_ticks\":{}}}",
+                            fls.mode, fls.hops, fls.seeds, fls.cone_vars, fls.cone_clauses, fls.cands_probed, fls.units, fls.equivs, fls.bins, st, ticks, selector_ticks, cum
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "fl-local {} (hops={}, cone={}v/{}c, probed={}) -> {}! (u={}, eq={}, b={}, ticks={}, sel_ticks={}, cum_ticks={})",
+                            fls.mode, fls.hops, fls.cone_vars, fls.cone_clauses, fls.cands_probed, st, fls.units, fls.equivs, fls.bins, ticks, selector_ticks, cum
+                        );
+                    }
+                } else if let Some(nf) = next_formula {
+                    let (sn0, _, _, _, _, _) = formula_metrics(f, cfg.fl_fss_reach, cfg.fl_fss_metric);
+                    let (sn1, _, _, _, _, _) = formula_metrics(&nf, cfg.fl_fss_reach, cfg.fl_fss_metric);
+                    stack.push(PilotFrame {
+                        formula: nf,
+                        label,
+                        work,
+                        depth: cur_frame.depth,
+                        subtree_flags: cur_frame.subtree_flags,
+                        siblings: Siblings::Empty,
+                        explored_siblings: Vec::new(),
+                    });
+                    if cfg.json_mode {
+                        let _ = writeln!(
+                            out,
+                            "{{\"event\":\"fl_local\",\"mode\":\"{}\",\"hops\":{},\"seeds\":{},\"cone_vars\":{},\"cone_clauses\":{},\"cands_probed\":{},\"units\":{},\"equivs\":{},\"bins\":{},\"outcome\":\"REDUCED\",\"n\":{},\"dn\":{},\"m\":{},\"dm\":{},\"ticks\":{},\"selector_ticks\":{},\"cum_ticks\":{}}}",
+                            fls.mode, fls.hops, fls.seeds, fls.cone_vars, fls.cone_clauses, fls.cands_probed, fls.units, fls.equivs, fls.bins,
+                            sn1.vars, sn1.vars as i64 - sn0.vars as i64, sn1.clauses, sn1.clauses as i64 - sn0.clauses as i64,
+                            ticks, selector_ticks, cum
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "fl-local {} (hops={}, cone={}v/{}c, probed={}) -> REDUCED: n={} ({:+}) m={} ({:+}) | u={} eq={} b={} | ticks={} sel_ticks={} cum_ticks={}",
+                            fls.mode, fls.hops, fls.cone_vars, fls.cone_clauses, fls.cands_probed,
+                            sn1.vars, sn1.vars as i64 - sn0.vars as i64, sn1.clauses, sn1.clauses as i64 - sn0.clauses as i64,
+                            fls.units, fls.equivs, fls.bins, ticks, selector_ticks, cum
+                        );
                     }
                 }
             }

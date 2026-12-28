@@ -196,3 +196,152 @@ macro not = pass t0
     assert_eq!(events(&log, "error").len(), 11, "{log}");
     assert!(events(&log, "eval_seq").is_empty(), "{log}");
 }
+
+#[test]
+fn bve_unit_fix_bve_shrink_and_size_metrics() {
+    // Var 1 is already a unit literal (`1 0`) AND appears in clauses; var 2 has pos=1, neg=1 (shrink: 1<=2);
+    // var 3 has pos=2, neg=2 (shrink: 4<=4); var 4 has pos=1, neg=0 (pure: 0<=1).
+    let with_unit = "\
+p cnf 5 6
+1 0
+1 2 3 0
+-1 -2 5 0
+2 3 4 0
+-3 5 0
+-3 -5 0
+";
+    let log = run_solo(
+        with_unit,
+        "\
+expand-seq resolve @top-bve-var
+expand-seq resolve @top-bve-shrink
+expand-seq if lits > 0 and max_len == 3 and m4 == 0 and avg_len > 2.0 then pass t0 else noop
+",
+    );
+    assert!(events(&log, "error").is_empty(), "{log}");
+    let exps = events(&log, "expand_seq");
+    // Must NEVER pick unit variable 1!
+    assert!(!exps[0].contains("resolve 1"), "picked unit var 1: {}", exps[0]);
+    assert!(!exps[1].contains("resolve 1"), "shrink picked unit var 1: {}", exps[1]);
+    assert!(exps[2].contains("pass:t0"), "size metrics failed: {}", exps[2]);
+
+    // Formula where every variable has pos=3, neg=3 (prod=9 > deg=6): @top-bve-shrink must be empty,
+    // while @top-bve-var still returns a variable and m4 > 0 is detected.
+    let dense = "\
+p cnf 4 6
+1 2 3 4 0
+1 -2 3 -4 0
+1 2 -3 -4 0
+-1 -2 -3 4 0
+-1 2 -3 4 0
+-1 -2 3 -4 0
+";
+    let dlog = run_solo(
+        dense,
+        "\
+expand-seq if m4 == 6 and max_len == 4 and !has @top-bve-shrink and has @top-bve-var then pass t0 else noop
+",
+    );
+    assert!(events(&dlog, "error").is_empty(), "{dlog}");
+    assert!(events(&dlog, "expand_seq")[0].contains("pass:t0"), "{dlog}");
+}
+
+#[test]
+fn while_do_loops_fixpoint_bounds_and_errors() {
+    // 4-var chain: peeling with `while m2 > 0 and has @top-bve-shrink do peel` shrinks cleanly and stops.
+    let cnf = "p cnf 5 5\n1 2 0\n-1 3 0\n2 4 0\n-2 5 0\n3 4 5 0\n";
+    let log = run_solo(
+        cnf,
+        "\
+macro peel = resolve @top-bve-shrink ; pass t0
+expand-seq while m2 > 0 and has @top-bve-shrink do peel
+expand-seq while 1 m2 > 0 and has @top-bve-shrink do peel
+expand-seq while n > 0 do noop
+",
+    );
+    assert!(events(&log, "error").is_empty(), "{log}");
+    let exps = events(&log, "expand_seq");
+    // `while n > 0 do noop` must terminate on unchanged fingerprint in 1 step (no 4096-fuel error).
+    assert_eq!(exps.len(), 3, "{log}");
+
+    // Control-flow errors in `while` and reserved keywords.
+    let err_log = run_solo(
+        cnf,
+        "\
+eval-seq while 0 n > 0 do pass t0
+eval-seq while 257 n > 0 do pass t0
+eval-seq while n > 0 do solve-leaf
+eval-seq while n > 0 pass t0
+eval-seq noop extra
+macro while = pass t0
+macro do = pass t0
+macro noop = pass t0
+",
+    );
+    assert_eq!(events(&err_log, "error").len(), 8, "{err_log}");
+    assert!(events(&err_log, "eval_seq").is_empty(), "{err_log}");
+}
+
+#[test]
+fn sim_eq_selector_finds_cross_circuit_xor_equivalence_and_skips_random_3sat() {
+    // Circuit A: z3 = x1 ^ x2 (direct 4-clause 3-XOR)
+    // Circuit B: z7 = x1 ^ x2 via 4-NAND gates:
+    //   t4 = !(x1 & x2)  ->  (4 -1 -2), (-4 1), (-4 2)  [wait: and2(1,2)=4, nand=-4]
+    //   Let's encode:
+    //     4 = 1 & 2       : (-4 1), (-4 2), (4 -1 -2)
+    //     5 = 1 & -4      : (-5 1), (-5 -4), (5 -1 4)
+    //     6 = 2 & -4      : (-6 2), (-6 -4), (6 -2 4)
+    //     7 = -5 & -6     : (-7 -5), (-7 -6), (7 5 6)   -> 7 = !(1^2) = -(x1^x2)!
+    //   So z3 (x1^x2) and z7 (-(x1^x2)) are exact complements across different encodings!
+    let miter = "\
+p cnf 7 16
+-3 1 2 0
+-3 -1 -2 0
+3 -1 2 0
+3 1 -2 0
+-4 1 0
+-4 2 0
+4 -1 -2 0
+-5 1 0
+-5 -4 0
+5 -1 4 0
+-6 2 0
+-6 -4 0
+6 -2 4 0
+-7 -5 0
+-7 -6 0
+7 5 6 0
+";
+    let log = run_solo(
+        miter,
+        "\
+macro fin = pass t0 ; solve-leaf
+expand-seq eqsplit @top-sim-eq recurse fin
+eval-seq --model if has @top-sim-eq then eqsplit @top-sim-eq recurse fin else solve-leaf
+verify-model
+eval-seq eqsplit -@top-sim-eq recurse fin
+",
+    );
+    assert_eq!(events(&log, "error").len(), 1, "{log}"); // only `-@top-sim-eq` should error
+    let exp = events(&log, "expand_seq")[0];
+    assert!(exp.contains("eqsplit 3 7 recurse fin"), "expected eqsplit 3 7, got: {exp}");
+    let ev = events(&log, "eval_seq")[0];
+    assert!(ev.contains(r#""verdict":"SAT""#), "{ev}");
+    assert_eq!(
+        count(ev, "selector_ticks"),
+        count(exp, "selector_ticks"),
+        "has @top-sim-eq + eqsplit @top-sim-eq double-counted"
+    );
+    assert!(events(&log, "verify_model")[0].contains("verified"), "{log}");
+
+    // Gate-free 3-SAT: @top-sim-eq must return empty (no false positives) and still bill selector_ticks > 0.
+    let pure3 = "p cnf 4 2\n1 2 3 0\n-1 -2 4 0\n";
+    let plog = run_solo(
+        pure3,
+        "expand-seq if !has @top-sim-eq then pass t0 else noop\n",
+    );
+    assert!(events(&plog, "error").is_empty(), "{plog}");
+    let pexp = events(&plog, "expand_seq")[0];
+    assert!(pexp.contains("pass:t0"), "{pexp}");
+    assert!(count(pexp, "selector_ticks") > 0, "{pexp}");
+}

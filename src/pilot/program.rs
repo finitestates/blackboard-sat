@@ -162,8 +162,12 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
                 | "and"
                 | "or"
                 | "not"
+                | "while"
+                | "do"
+                | "noop"
                 | "eval-var"
                 | "pass"
+                | "fl-local"
                 | "split"
                 | "eqsplit"
                 | "xorsplit"
@@ -332,6 +336,21 @@ impl Program {
             "m" => s.clauses as f64,
             "m2" => s.bins as f64,
             "m3" => (self.formula.num_clauses() - s.bins) as f64,
+            "m4" => (0..self.formula.num_clauses())
+                .filter(|&cid| self.formula.clause(cid).len() >= 4)
+                .count() as f64,
+            "lits" => self.formula.input_lits() as f64,
+            "max_len" => (0..self.formula.num_clauses())
+                .map(|cid| self.formula.clause(cid).len())
+                .max()
+                .unwrap_or(0) as f64,
+            "avg_len" => {
+                if s.clauses > 0 {
+                    self.formula.input_lits() as f64 / s.clauses as f64
+                } else {
+                    0.0
+                }
+            }
             "a_tot" => density,
             "a2" => a2,
             "fss_deficit" => deficit,
@@ -583,6 +602,61 @@ impl Program {
                         self.execute(ctx, body, depth + 1)?;
                         if self.branch.is_some() || self.finish.is_some() {
                             return Err("Put search instructions after repeat".into());
+                        }
+                        if self.stopped
+                            || self.terminal.is_some()
+                            || formula_fingerprint(&self.formula) == before
+                        {
+                            break;
+                        }
+                    }
+                }
+                "noop" => {
+                    if !args.is_empty() {
+                        return Err("Expected noop with no arguments".into());
+                    }
+                    continue;
+                }
+                "while" => {
+                    let words: Vec<_> = args.split_whitespace().collect();
+                    let do_pos = words
+                        .iter()
+                        .position(|&w| w == "do")
+                        .ok_or_else(|| "Expected while [N] CONDITION do STEP".to_string())?;
+                    if do_pos == 0 || do_pos + 1 >= words.len() {
+                        return Err("Expected while [N] CONDITION do STEP".into());
+                    }
+                    let (bound, cond_words) = if let Ok(n) = words[0].parse::<usize>() {
+                        if !(1..=256).contains(&n) {
+                            return Err("while count must be between 1 and 256".into());
+                        }
+                        if do_pos < 2 {
+                            return Err("Expected condition after while bound".into());
+                        }
+                        (n, &words[1..do_pos])
+                    } else {
+                        (256usize, &words[..do_pos])
+                    };
+                    let cond = parse_cond_expr(cond_words)?;
+                    let body = words[do_pos + 1..].join(" ");
+                    for _ in 0..bound {
+                        if self.stopped || self.terminal.is_some() {
+                            break;
+                        }
+                        self.fuel += 1;
+                        if self.fuel > 4096 {
+                            return Err("Macro execution exceeded 4096 instructions".into());
+                        }
+                        let mut loop_spent = ctx.prior.work;
+                        loop_spent += self.work;
+                        let cond_true = self.eval_cond(ctx, &loop_spent, &cond)?;
+                        if self.stopped || !cond_true {
+                            break;
+                        }
+                        let before = formula_fingerprint(&self.formula);
+                        self.execute(ctx, &body, depth + 1)?;
+                        if self.branch.is_some() || self.finish.is_some() {
+                            return Err("Put search instructions after while".into());
                         }
                         if self.stopped
                             || self.terminal.is_some()
@@ -859,6 +933,10 @@ impl CondParser {
                         | "m"
                         | "m2"
                         | "m3"
+                        | "m4"
+                        | "lits"
+                        | "max_len"
+                        | "avg_len"
                         | "a_tot"
                         | "a2"
                         | "fss_deficit"
