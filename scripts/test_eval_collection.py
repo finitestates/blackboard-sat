@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standard-library integration tests. Run with --binary pointing at the v37-k build."""
+"""Standard-library integration tests. Run with --binary pointing at the v37-m build."""
 import argparse
 import itertools
 import json
@@ -70,7 +70,7 @@ class CollectionTests(unittest.TestCase):
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
         self.assertEqual(trace["header"]["accounting_version"], "work-v5")
-        self.assertEqual(trace["header"]["solver_version"], "v37-k")
+        self.assertEqual(trace["header"]["solver_version"], "v37-m")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
         self.assertEqual(len(leaves), 1)

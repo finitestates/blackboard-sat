@@ -58,56 +58,160 @@ fn clause(a: &[Lit], b: &[Lit], w: &mut Work) -> Ordering {
 }
 
 pub(super) fn apply(f: &Formula, args: &str) -> Result<SeqStepOutcome, String> {
+    Ok(apply_with_work(f, args).0?)
+}
+
+pub(super) fn apply_with_work(
+    f: &Formula,
+    args: &str,
+) -> (Result<SeqStepOutcome, StepError>, Work) {
     let mut w = Work::default();
+    let res = apply_inner(f, args, &mut w);
+    (res, w)
+}
+
+fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, StepError> {
     let mut perm = vec![0usize; f.num_vars + 1];
     let mut active = vec![false; perm.len()];
     w.bytes_copied += 9 * perm.len() as u64;
     let mut pairs = Vec::new();
     let mut cycles = args.split_whitespace().peekable();
-    let prefix_len = if let Some(n) = cycles.peek().and_then(|t| t.strip_prefix("prefix=")) {
-        let k = n
-            .parse::<usize>()
-            .ok()
-            .filter(|&k| k > 0)
-            .ok_or("Expected positive prefix length")?;
-        cycles.next();
-        w.word_ops += 2;
-        Some(k)
-    } else {
-        None
-    };
-    for cycle in cycles {
-        let mut first = None;
-        let mut prev = None;
-        for part in cycle.split(':') {
-            let v = part
+    let mut prefix_len: Option<usize> = None;
+    let mut compact = false;
+    let mut mode_seen = false;
+    let mut blocks: Option<(usize, usize)> = None;
+    let mut skip_blocks: Option<usize> = None;
+    while let Some(&tok) = cycles.peek() {
+        if let Some(n) = tok.strip_prefix("prefix=") {
+            if prefix_len.is_some() {
+                return Err("Duplicate prefix= option in sym-break".into());
+            }
+            let k = n
                 .parse::<usize>()
                 .ok()
-                .filter(|&v| v > 0 && v <= f.num_vars)
-                .ok_or("sym-break expects positive in-range cycles such as 1:2 3:4")?;
-            w.word_ops += 5;
-            if perm[v] != 0 {
-                return Err("sym-break requires disjoint cycles".into());
+                .filter(|&k| k > 0)
+                .ok_or("Expected positive prefix length")?;
+            prefix_len = Some(k);
+            cycles.next();
+            w.word_ops += 2;
+        } else if let Some(m) = tok.strip_prefix("mode=") {
+            if mode_seen {
+                return Err("Duplicate mode= option in sym-break".into());
             }
-            perm[v] = v;
+            mode_seen = true;
+            match m {
+                "compact" => compact = true,
+                "auto" => {}
+                _ => return Err("Expected sym-break mode=compact or mode=auto".into()),
+            }
+            cycles.next();
+            w.word_ops += 2;
+        } else if let Some(spec) = tok.strip_prefix("blocks=") {
+            if blocks.is_some() {
+                return Err("Duplicate blocks= option in sym-break".into());
+            }
+            let (cnt_s, stride_s) = spec
+                .split_once('x')
+                .ok_or("Expected blocks=COUNTxSTRIDE (e.g. blocks=45x4)")?;
+            let cnt = cnt_s
+                .parse::<usize>()
+                .ok()
+                .filter(|&k| k > 0)
+                .ok_or("Expected positive block count in blocks=COUNTxSTRIDE")?;
+            let stride = stride_s
+                .parse::<usize>()
+                .ok()
+                .filter(|&k| k > 0)
+                .ok_or("Expected positive stride in blocks=COUNTxSTRIDE")?;
+            blocks = Some((cnt, stride));
+            cycles.next();
+            w.word_ops += 4;
+        } else if let Some(s) = tok.strip_prefix("skip=") {
+            if skip_blocks.is_some() {
+                return Err("Duplicate skip= option in sym-break".into());
+            }
+            let k = s
+                .parse::<usize>()
+                .map_err(|_| "Expected non-negative integer in skip=K")?;
+            skip_blocks = Some(k);
+            cycles.next();
+            w.word_ops += 2;
+        } else {
+            break;
+        }
+    }
+    if skip_blocks.is_some() && blocks.is_none() {
+        return Err("sym-break skip= requires blocks=COUNTxSTRIDE".into());
+    }
+    let templates: Vec<&str> = cycles.collect();
+    if templates.is_empty() {
+        return Err("Expected sym-break A:B [C:D ...]".into());
+    }
+    let (cnt, stride) = blocks.unwrap_or((1, 1));
+    let skip = skip_blocks.unwrap_or(0);
+    if skip >= cnt {
+        return Err("sym-break skip= must be less than block count".into());
+    }
+    // Each cycle needs at least two distinct variables. Bound the work
+    // before expansion and stream offsets without a count-sized allocation.
+    w.word_ops += 4;
+    w.bytes_copied += 16 * templates.len() as u64;
+    if cnt > f.num_vars / 2 / templates.len()
+        || (cnt - 1)
+            .checked_mul(stride)
+            .is_none_or(|off| off >= f.num_vars)
+    {
+        return Err("sym-break block expansion exceeds formula capacity".into());
+    }
+    for b in (skip..cnt).chain(0..skip) {
+        let off = b * stride;
+        w.word_ops += 2;
+        for &cycle in &templates {
+            let mut first = None;
+            let mut prev = None;
+            for part in cycle.split(':') {
+                let base = part
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or("sym-break expects positive in-range cycles such as 1:2 3:4")?;
+                let v = base
+                    .checked_add(off)
+                    .filter(|&v| v > 0 && v <= f.num_vars)
+                    .ok_or("sym-break expects positive in-range cycles such as 1:2 3:4")?;
+                w.word_ops += 5;
+                if perm[v] != 0 {
+                    return Err("sym-break requires disjoint cycles".into());
+                }
+                perm[v] = v;
+                w.bytes_copied += 8;
+                if let Some(u) = prev {
+                    perm[u] = v;
+                    pairs.push((lit_pos(u), lit_pos(v)));
+                    w.bytes_copied += 16;
+                    w.literal_writes += 2;
+                }
+                first.get_or_insert(v);
+                prev = Some(v);
+            }
+            if prev == first {
+                return Err("sym-break cycles must move at least two variables".into());
+            }
+            perm[prev.unwrap()] = first.unwrap();
             w.bytes_copied += 8;
-            if let Some(u) = prev {
-                perm[u] = v;
-                pairs.push((lit_pos(u), lit_pos(v)));
-                w.bytes_copied += 16;
-                w.literal_writes += 2;
-            }
-            first.get_or_insert(v);
-            prev = Some(v);
         }
-        if prev == first {
-            return Err("sym-break cycles must move at least two variables".into());
-        }
-        perm[prev.unwrap()] = first.unwrap();
-        w.bytes_copied += 8;
     }
     if pairs.is_empty() {
         return Err("Expected sym-break A:B [C:D ...]".into());
+    }
+    // Fail fast on out-of-range prefix or compact-mode cap before O(L log L) verification.
+    if let Some(n) = prefix_len {
+        if n > pairs.len() {
+            return Err("Prefix exceeds nonredundant comparison count".into());
+        }
+        if compact && n > 8 {
+            return Err("sym-break mode=compact supports at most 8 comparisons".into());
+        }
     }
     let mut original = Vec::new();
     let mut image = Vec::new();
@@ -132,34 +236,35 @@ pub(super) fn apply(f: &Formula, args: &str) -> Result<SeqStepOutcome, String> {
         w.literal_writes += 2 * n;
         w.word_ops += 4 * n;
         w.bytes_copied += 9 * n + 48;
-        sort(&mut a, 4, literal, &mut w);
-        sort(&mut b, 4, literal, &mut w);
+        sort(&mut a, 4, literal, w);
+        sort(&mut b, 4, literal, w);
         original.push(a);
         image.push(b);
     }
     w.word_ops += 2 * perm.len() as u64;
     if perm.iter().zip(active).any(|(&v, seen)| v != 0 && !seen) {
-        return Err("sym-break requires active variables".into());
+        return Err(StepError::Target(
+            "sym-break requires active variables".into(),
+        ));
     }
     for rows in [&mut original, &mut image] {
-        sort(rows, 24, |a, b, w| clause(a, b, w), &mut w);
+        sort(rows, 24, |a, b, w| clause(a, b, w), w);
     }
     for (a, b) in original.iter().zip(&image) {
         w.clause_visits += 2;
-        if !clause(a, b, &mut w).is_eq() {
-            return Err(format!(
+        if !clause(a, b, w).is_eq() {
+            return Err(StepError::Target(format!(
                 "sym-break permutation does not preserve the formula (verification work {})",
                 w.to_json_object()
-            ));
+            )));
         }
     }
     // Truncate only AFTER checking the full permutation. Comparing just a
     // prefix still admits a maximum of every orbit.
     if let Some(n) = prefix_len {
-        if n > pairs.len() {
-            return Err("Prefix exceeds nonredundant comparison count".into());
-        }
         pairs.truncate(n);
+    } else if compact && pairs.len() > 8 {
+        pairs.truncate(8);
     }
     // The last coordinate of each cycle is redundant if the others agree.
     // With equal prefixes, require x >= y. Force the next prefix flag when
@@ -185,7 +290,7 @@ pub(super) fn apply(f: &Formula, args: &str) -> Result<SeqStepOutcome, String> {
                 let mid = lo + (hi - lo) / 2;
                 w.word_ops += 4;
                 w.clause_visits += 1;
-                match clause(&original[mid], &exclusion, &mut w) {
+                match clause(&original[mid], &exclusion, w) {
                     Ordering::Less => lo = mid + 1,
                     Ordering::Greater => hi = mid,
                     Ordering::Equal => return true,
@@ -203,8 +308,8 @@ pub(super) fn apply(f: &Formula, args: &str) -> Result<SeqStepOutcome, String> {
                     w.literal_reads += 1;
                     w.word_ops += 1;
                     if u == y {
-                        w += transform_work(f, Some(&out));
-                        return Ok(SeqStepOutcome::Terminal("UNSAT", w, "sym-break".into()));
+                        *w += transform_work(f, Some(&out));
+                        return Ok(SeqStepOutcome::Terminal("UNSAT", *w, "sym-break".into()));
                     }
                 }
                 out.unit_lits.push(lit_neg(y));
@@ -214,8 +319,13 @@ pub(super) fn apply(f: &Formula, args: &str) -> Result<SeqStepOutcome, String> {
                 out.clause_offs.push(out.lit_slab.len() as u32);
             }
         }
-        w += transform_work(f, Some(&out));
-        return Ok(SeqStepOutcome::Next(out, w, "sym-break".into()));
+        *w += transform_work(f, Some(&out));
+        return Ok(SeqStepOutcome::Next(out, *w, "sym-break".into()));
+    }
+    if compact {
+        return Err(StepError::Target(
+            "sym-break mode=compact requires binary exclusions for every compared pair".into(),
+        ));
     }
     let mut out = f.clone();
     let mut prefix = None;
@@ -239,8 +349,8 @@ pub(super) fn apply(f: &Formula, args: &str) -> Result<SeqStepOutcome, String> {
             prefix = Some(next);
         }
     }
-    w += transform_work(f, Some(&out));
-    Ok(SeqStepOutcome::Next(out, w, "sym-break".into()))
+    *w += transform_work(f, Some(&out));
+    Ok(SeqStepOutcome::Next(out, *w, "sym-break".into()))
 }
 
 #[cfg(test)]

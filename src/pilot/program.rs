@@ -182,6 +182,9 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
                 | "solve-leaf"
                 | "solve"
                 | "recurse"
+                | "let"
+                | "try"
+                | "active"
         )
         || body
             .trim_matches(|c: char| c == ';' || c.is_whitespace())
@@ -192,6 +195,51 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
     macros.retain(|k, _| k.split('(').next() != Some(name));
     macros.insert(signature.into(), body.into());
     Ok(format!("{signature} = {body}"))
+}
+
+#[derive(Clone)]
+struct Binding {
+    value: Option<SelectorValue>,
+    eo: bool,
+}
+impl Binding {
+    fn bytes(&self) -> u64 {
+        match &self.value {
+            None => 0,
+            Some(SelectorValue::ErPair { .. }) => 32,
+            Some(SelectorValue::Lits(xs)) => 8 * xs.len() as u64,
+            Some(_) => 8,
+        }
+    }
+}
+
+// Charge target scratch and every attempted membership comparison, even
+// if the final target is absent. Shared by active and bound choicesplit.
+fn live(f: &Formula, targets: &[i64], w: &mut Work) -> bool {
+    w.bytes_copied += targets.len() as u64;
+    let mut seen = vec![false; targets.len()];
+    let mut left = targets.len();
+    for &lit in f.unit_lits.iter().chain(&f.lit_slab) {
+        w.literal_reads += 1;
+        let v = lit_var(lit) as u64;
+        for (i, t) in targets.iter().enumerate() {
+            w.word_ops += 1;
+            if seen[i] {
+                continue;
+            }
+            w.word_ops += 1;
+            if t.unsigned_abs() == v {
+                w.word_ops += 1;
+                w.bytes_copied += 1;
+                seen[i] = true;
+                left -= 1;
+                if left == 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[derive(Clone)]
@@ -219,6 +267,8 @@ pub(super) struct Program {
     pub selector_cache: SelectorCache,
     pub owner: String,
     pub metrics: BTreeMap<String, f64>,
+    bindings: BTreeMap<String, Binding>,
+    binding_writes: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -241,7 +291,7 @@ fn parse_active_distinct_vars(
     min_vars: usize,
     exact_vars: Option<usize>,
     usage: &str,
-) -> Result<Vec<usize>, String> {
+) -> Result<Vec<usize>, StepError> {
     let mut active = vec![false; f.num_vars + 1];
     for &l in f.unit_lits.iter().chain(&f.lit_slab) {
         active[lit_var(l)] = true;
@@ -251,24 +301,24 @@ fn parse_active_distinct_vars(
     for tok in spec.split_whitespace() {
         let v = tok.parse::<usize>().map_err(|_| usage.to_string())?;
         if v == 0 || v > f.num_vars {
-            return Err(format!("Variable {v} out of range 1..={}", f.num_vars));
+            return Err(format!("Variable {v} out of range 1..={}", f.num_vars).into());
         }
         if !active[v] {
-            return Err(format!(
+            return Err(StepError::Target(format!(
                 "Variable {v} is inactive in this formula. Undo or apply assumptions together before reduction."
-            ));
+            )));
         }
         if !seen.insert(v) {
-            return Err(format!("Expected distinct variables (duplicate {v})"));
+            return Err(format!("Expected distinct variables (duplicate {v})").into());
         }
         vars.push(v);
     }
     if let Some(exact) = exact_vars {
         if vars.len() != exact {
-            return Err(usage.to_string());
+            return Err(usage.into());
         }
     } else if vars.len() < min_vars {
-        return Err(usage.to_string());
+        return Err(usage.into());
     }
     Ok(vars)
 }
@@ -319,6 +369,8 @@ impl Program {
             },
             owner: "root".into(),
             metrics: Default::default(),
+            bindings: Default::default(),
+            binding_writes: 0,
         };
         state.selector_cache.profile.carry = prior.carry;
         let ctx = Context {
@@ -332,6 +384,7 @@ impl Program {
         // A retained root/checkpoint needs the counters, never the scratch.
         state.selector_cache.scratch = Default::default();
         state.selector_cache.values.clear();
+        state.bindings.clear();
         Ok(state)
     }
 
@@ -528,6 +581,34 @@ impl Program {
                 }
                 Ok(found)
             }
+            CondExpr::Active { target } => {
+                let start = Instant::now();
+                let mut w = Work::default();
+                w.word_ops += 1;
+                let targets = if let Some(b) = self.bindings.get(target) {
+                    b.value.as_ref().map(|v| v.operands("active"))
+                } else {
+                    Some(vec![target.parse::<i64>().map_err(|_| {
+                        format!("Unknown binding '{target}' in active check")
+                    })?])
+                };
+                let alive = targets.is_some_and(|ls| {
+                    w.bytes_copied += 8 * ls.len() as u64;
+                    live(&self.formula, &ls, &mut w)
+                });
+                self.selector_cache.profile.bill(
+                    "active",
+                    &self.selector_cache.owner,
+                    w,
+                    &mut self.selector_ticks,
+                    false,
+                );
+                self.selectors += start.elapsed();
+                if self.check_budget(ctx, spent) {
+                    return Ok(false);
+                }
+                Ok(alive)
+            }
             CondExpr::Not(inner) => {
                 let v = self.eval_cond(ctx, spent, inner)?;
                 if self.stopped {
@@ -597,7 +678,86 @@ impl Program {
         Ok(Some(spent))
     }
 
-    fn execute(&mut self, ctx: &Context, text: &str, depth: usize) -> Result<(), String> {
+    fn read_binding(
+        &mut self,
+        ctx: &Context,
+        spent: &Work,
+        key: &str,
+        neg: bool,
+    ) -> Result<Binding, StepError> {
+        let start = Instant::now();
+        let mut b = self.bindings[key].clone();
+        let w = Work {
+            word_ops: 1 + u64::from(neg),
+            bytes_copied: b.bytes(),
+            ..Default::default()
+        };
+        // A failed read is still work. In particular a rejected negation
+        // cannot bypass the budget check or refund earlier substitutions.
+        self.selector_cache.profile.bill(
+            "let-read",
+            &self.owner,
+            w,
+            &mut self.selector_ticks,
+            false,
+        );
+        self.selectors += start.elapsed();
+        if self.check_budget(ctx, spent) {
+            return Ok(b);
+        }
+        if neg {
+            let d = match &b.value {
+                None => {
+                    return Err(StepError::Target(format!(
+                        "Binding '{key}' has no candidate"
+                    )))
+                }
+                Some(SelectorValue::Var(v)) => *v as i64,
+                Some(SelectorValue::Lit(l)) => *l,
+                Some(SelectorValue::Lits(ls)) if ls.len() == 1 => ls[0],
+                _ => {
+                    return Err(StepError::Target(format!(
+                        "Cannot negate multi-token binding '{key}'"
+                    )))
+                }
+            };
+            b.value = Some(SelectorValue::Lit(
+                d.checked_neg().ok_or("Invalid literal negation")?,
+            ));
+            b.eo = false;
+        }
+        Ok(b)
+    }
+    fn resolve_bindings(
+        &mut self,
+        ctx: &Context,
+        spent: &Work,
+        op: &str,
+        args: &str,
+    ) -> Result<String, StepError> {
+        if self.bindings.is_empty() || args.is_empty() {
+            return Ok(args.to_string());
+        }
+        let mut out = Vec::new();
+        for tok in args.split_whitespace() {
+            let key = tok.strip_prefix('-').unwrap_or(tok);
+            if self.bindings.contains_key(key) {
+                let b = self.read_binding(ctx, spent, key, key != tok)?;
+                if self.stopped {
+                    return Ok(String::new());
+                }
+                let value = b.value.ok_or_else(|| {
+                    StepError::Target(format!("Binding '{key}' has no candidate"))
+                })?;
+                out.extend(value.operands(op).into_iter().map(|x| x.to_string()));
+            } else {
+                out.push(tok.to_string());
+            }
+        }
+        Ok(out.join(" "))
+    }
+
+    fn execute(&mut self, ctx: &Context, text: &str, depth: usize) -> Result<(), StepError> {
         if depth > 24 {
             return Err("Macro recursion or nesting exceeds 24 levels".into());
         }
@@ -624,8 +784,12 @@ impl Program {
                     .entry(step.into())
                     .or_default() += 1;
                 let prior = std::mem::replace(&mut self.selector_cache.owner, step.into());
-                self.execute(ctx, body, depth + 1)?;
+                let result = self.execute(ctx, body, depth + 1);
                 self.selector_cache.owner = prior;
+                if result.is_err() {
+                    self.owner.clone_from(&self.selector_cache.owner);
+                }
+                result?;
                 continue;
             }
             if step.contains('(') && !step.contains(char::is_whitespace) {
@@ -637,8 +801,12 @@ impl Program {
                     .entry(step.into())
                     .or_default() += 1;
                 let prior = std::mem::replace(&mut self.selector_cache.owner, step.into());
-                self.execute(ctx, &body, depth + 1)?;
+                let result = self.execute(ctx, &body, depth + 1);
                 self.selector_cache.owner = prior;
+                if result.is_err() {
+                    self.owner.clone_from(&self.selector_cache.owner);
+                }
+                result?;
                 continue;
             }
             let (op, args) = step.split_once(char::is_whitespace).unwrap_or((step, ""));
@@ -648,13 +816,14 @@ impl Program {
             match op.as_str() {
                 "solve" | "solve-leaf" => {
                     if !args.is_empty() {
-                        return Err(format!("{op} takes no arguments"));
+                        return Err(format!("{op} takes no arguments").into());
                     }
                     self.finish = Some(if op == "solve-leaf" {
                         if self.formula.active_vars() > MAX_LEAF_LIMIT {
                             return Err(format!(
                                 "solve-leaf accepts at most {MAX_LEAF_LIMIT} active variables"
-                            ));
+                            )
+                            .into());
                         }
                         Finish::Leaf
                     } else if ctx.config.solo {
@@ -685,14 +854,21 @@ impl Program {
                     if pos == 0 || pos + 2 != parts.len() {
                         return Err(usage.into());
                     }
+                    let cs_is_bound_eo =
+                        op == "choicesplit" && self.bindings.get(parts[0]).is_some_and(|b| b.eo);
                     let order = if op == "choicesplit" {
-                        if pos > 2
-                            || !matches!(
-                                parse_selector_token(parts[0])?.0,
-                                "@smallest-eo" | "@tightest-eo"
-                            )
-                        {
-                            return Err("choicesplit requires an exactly-one selector".into());
+                        let valid_sel = cs_is_bound_eo
+                            || matches!(
+                                parse_selector_token(parts[0]).map(|t| t.0).ok(),
+                                Some("@smallest-eo" | "@tightest-eo")
+                            );
+                        if !valid_sel && self.bindings.contains_key(parts[0]) {
+                            return Err(StepError::Target(
+                                "choicesplit requires a bound exactly-one group".into(),
+                            ));
+                        }
+                        if pos > 2 || !valid_sel {
+                            return Err("choicesplit requires an exactly-one selector or bound exactly-one group".into());
                         }
                         match parts.get(1).copied(){
                             Some("recurse"|"order=natural")=>"natural",
@@ -704,16 +880,20 @@ impl Program {
                     } else {
                         "natural"
                     };
-                    let raw_args = if op == "choicesplit" {
+                    let raw_args_pre = if op == "choicesplit" {
                         parts[0].into()
                     } else {
                         parts[..pos].join(" ")
                     };
+                    let raw_args = self.resolve_bindings(ctx, &spent, &op, &raw_args_pre)?;
+                    if self.stopped {
+                        break;
+                    }
                     let name = parts[pos + 1];
                     if name.contains('(') {
                         params::bind(ctx.macros, name)?;
                     } else if !ctx.macros.contains_key(name) {
-                        return Err(format!("Unknown recursive policy '{name}'"));
+                        return Err(format!("Unknown recursive policy '{name}'").into());
                     }
                     if self.formula.unsat_on_load || self.formula.input_lits() == 0 {
                         self.terminal = Some(if self.formula.unsat_on_load {
@@ -747,7 +927,35 @@ impl Program {
                     }
                     let kind = match op.as_str() {
                         "choicesplit" => {
-                            let mut choices = parse_lits_in_range(&arg, self.formula.num_vars)?;
+                            let mut choices = if cs_is_bound_eo {
+                                let lits = parse_lits_in_range(&arg, self.formula.num_vars)?;
+                                let targets: Vec<_> =
+                                    lits.iter().map(|&l| lit_to_dimacs(l) as i64).collect();
+                                let mut w = Work {
+                                    word_ops: 1,
+                                    bytes_copied: 8 * targets.len() as u64,
+                                    ..Work::default()
+                                };
+                                let alive = live(&self.formula, &targets, &mut w);
+                                self.selector_cache.profile.bill(
+                                    "active",
+                                    &self.owner,
+                                    w,
+                                    &mut self.selector_ticks,
+                                    false,
+                                );
+                                if self.check_budget(ctx, &spent) {
+                                    break;
+                                }
+                                if !alive {
+                                    return Err(StepError::Target(
+                                        "Inactive exactly-one binding".into(),
+                                    ));
+                                }
+                                lits
+                            } else {
+                                parse_lits_in_range(&arg, self.formula.num_vars)?
+                            };
                             if order != "natural" {
                                 let start = Instant::now();
                                 let w = adaptive::order(&self.formula, &mut choices, order);
@@ -771,7 +979,7 @@ impl Program {
                             SplitKind::Choice(choices)
                         }
                         "split" => {
-                            let lits = parse_assumptions(&arg, &self.formula)?;
+                            let lits = policy_assumptions(&arg, &self.formula)?;
                             if lits.len() != 1 {
                                 return Err("Expected one split literal".into());
                             }
@@ -788,14 +996,15 @@ impl Program {
                             SplitKind::Xor(vars)
                         }
                         _ => {
-                            let lits = parse_assumptions(&arg, &self.formula)?;
+                            let lits = policy_assumptions(&arg, &self.formula)?;
                             let mut seen = BTreeSet::new();
                             for &lit in &lits {
                                 let v = lit_var(lit);
                                 if !seen.insert(v) {
                                     return Err(format!(
                                         "Expected distinct variables (duplicate {v})"
-                                    ));
+                                    )
+                                    .into());
                                 }
                             }
                             SplitKind::Clause(lits)
@@ -829,6 +1038,175 @@ impl Program {
                             break;
                         }
                     }
+                }
+                "let" => {
+                    let (name, expr) = args.split_once('=').ok_or("Expected let NAME = EXPR")?;
+                    let name = name.trim();
+                    let expr = expr.trim();
+                    if !name.starts_with(|c: char| c.is_ascii_alphabetic())
+                        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        || matches!(
+                            name,
+                            "repeat"
+                                | "if"
+                                | "else"
+                                | "then"
+                                | "has"
+                                | "active"
+                                | "and"
+                                | "or"
+                                | "not"
+                                | "while"
+                                | "do"
+                                | "noop"
+                                | "let"
+                                | "try"
+                                | "recurse"
+                        )
+                    {
+                        return Err(format!("Invalid binding name '{name}'").into());
+                    }
+                    if expr.is_empty() {
+                        return Err("Expected expression after '=' in let".into());
+                    }
+                    let key = expr.strip_prefix('-').unwrap_or(expr);
+                    let binding = if key.starts_with('@') {
+                        if expr.contains(char::is_whitespace) {
+                            return Err("Expected single selector token in let NAME = @SEL".into());
+                        }
+                        let start = Instant::now();
+                        self.discovery_limit(ctx, spent.cache_ticks());
+                        let (sel, rank, neg) = parse_selector_token(expr)?;
+                        let mut value = probe_selector(
+                            &self.formula,
+                            ctx.config,
+                            sel,
+                            rank,
+                            &mut self.selector_ticks,
+                            Some(&mut self.selector_cache),
+                        )?;
+                        self.selectors += start.elapsed();
+                        if self.check_budget(ctx, &spent) {
+                            break;
+                        }
+                        if neg {
+                            value = match value {
+                                Some(SelectorValue::Var(v)) => {
+                                    Some(SelectorValue::Lit(-(v as i64)))
+                                }
+                                Some(SelectorValue::Lit(l)) => Some(SelectorValue::Lit(
+                                    l.checked_neg().ok_or("Invalid literal negation")?,
+                                )),
+                                None => None,
+                                _ => {
+                                    return Err("Selector negation requires a single literal".into())
+                                }
+                            };
+                        }
+                        Binding {
+                            value,
+                            eo: matches!(sel, "@smallest-eo" | "@tightest-eo") && !neg,
+                        }
+                    } else if self.bindings.contains_key(key) {
+                        self.read_binding(ctx, &spent, key, key != expr)?
+                    } else {
+                        let spec = self.resolve_bindings(ctx, &spent, "let", expr)?;
+                        if self.stopped {
+                            break;
+                        }
+                        let mut ls = vec![];
+                        for tok in spec.split_whitespace() {
+                            let d = tok
+                                .parse::<i64>()
+                                .map_err(|_| format!("Invalid binding literal '{tok}'"))?;
+                            if d == 0
+                                || d.unsigned_abs()
+                                    > self.formula.num_vars.min(i32::MAX as usize) as u64
+                            {
+                                return Err(format!("Binding literal {d} out of range").into());
+                            }
+                            ls.push(d);
+                        }
+                        Binding {
+                            value: Some(SelectorValue::Lits(ls)),
+                            eo: false,
+                        }
+                    };
+                    if self.stopped {
+                        break;
+                    }
+                    let w = Work {
+                        word_ops: 1,
+                        bytes_copied: binding.bytes(),
+                        ..Default::default()
+                    };
+                    self.selector_cache.profile.bill(
+                        "let",
+                        &self.owner,
+                        w,
+                        &mut self.selector_ticks,
+                        false,
+                    );
+                    self.bindings.insert(name.into(), binding);
+                    self.binding_writes += 1;
+                    self.check_budget(ctx, &spent);
+                    continue;
+                }
+                "try" => {
+                    let words: Vec<&str> = args.split_whitespace().collect();
+                    let else_pos = words
+                        .iter()
+                        .position(|&w| w == "else")
+                        .ok_or_else(|| "Expected try STEP else FALLBACK".to_string())?;
+                    if else_pos == 0 || else_pos + 1 >= words.len() {
+                        return Err(
+                            "Expected non-empty STEP and FALLBACK in try STEP else FALLBACK".into(),
+                        );
+                    }
+                    let primary = words[..else_pos].join(" ");
+                    let fallback = words[else_pos + 1..].join(" ");
+                    let saved_steps = self.steps.len();
+                    let saved_expanded = self.expanded.len();
+                    let writes = self.binding_writes;
+                    let owner = self.selector_cache.owner.clone();
+                    let result = self.execute(ctx, &primary, depth + 1);
+                    if self.stopped {
+                        break;
+                    }
+                    if let Err(err) = result {
+                        // A completed move, binding or search decision commits
+                        // the primary. Never hide its effects behind a fallback.
+                        if !matches!(err, StepError::Target(_))
+                            || self.steps.len() != saved_steps
+                            || self.binding_writes != writes
+                            || self.branch.is_some()
+                            || self.finish.is_some()
+                            || self.terminal.is_some()
+                        {
+                            return Err(err);
+                        }
+                        self.expanded.truncate(saved_expanded);
+                        self.owner = owner;
+                        let mut spent = ctx.prior.work;
+                        spent += self.work;
+                        if self.check_budget(ctx, &spent) {
+                            break;
+                        }
+                        let mut fw = Work::default();
+                        fw.word_ops += 1;
+                        self.selector_cache.profile.bill(
+                            "try:fallback",
+                            &self.owner,
+                            fw,
+                            &mut self.selector_ticks,
+                            false,
+                        );
+                        if self.check_budget(ctx, &spent) {
+                            break;
+                        }
+                        self.execute(ctx, &fallback, depth + 1)?;
+                    }
+                    continue;
                 }
                 "noop" => {
                     if !args.is_empty() {
@@ -923,11 +1301,15 @@ impl Program {
                 _ => {
                     let start = Instant::now();
                     self.discovery_limit(ctx, spent.cache_ticks());
+                    let bound_args = self.resolve_bindings(ctx, &spent, &op, args)?;
+                    if self.stopped {
+                        break;
+                    }
                     let expanded = resolve_seq_selectors_cached(
                         &self.formula,
                         ctx.config,
                         &op,
-                        args,
+                        &bound_args,
                         &mut self.selector_ticks,
                         Some(&mut self.selector_cache),
                     )?;
@@ -946,7 +1328,7 @@ impl Program {
                     let line = format!("{op} {expanded}").trim_end().to_string();
                     self.expanded.push(line.clone());
                     if op == "eval-var" {
-                        let lits = parse_assumptions(&expanded, &self.formula)?;
+                        let lits = policy_assumptions(&expanded, &self.formula)?;
                         if lits.len() != 1 {
                             return Err("Expected eval-var LITERAL".into());
                         }
@@ -988,7 +1370,7 @@ impl Program {
                             work.bytes_copied += 12 * vars.len() as u64;
                             hit = scratch.cut.as_ref().is_some_and(|(v, _, _)| *v == vars);
                             if !hit {
-                                parse_assumptions(&expanded, f)?;
+                                policy_assumptions(&expanded, f)?;
                                 work.literal_reads += f.input_lits() as u64;
                                 let (_, after) = analyze_structural_cut(f, &vars);
                                 let largest =
@@ -1047,18 +1429,35 @@ impl Program {
                         }
                         local = Some(spec);
                     }
-                    let outcome = apply_seq_step(
-                        &self.formula,
-                        ctx.frame,
-                        ctx.config,
-                        &op,
-                        &expanded,
-                        &mut self.undo,
-                        &mut self.model,
-                        &mut probe,
-                        local.as_ref(),
-                        cached.as_deref(),
-                    )?;
+                    let outcome = if op == "sym-break" {
+                        let (res, sym_work) = symmetry::apply_with_work(&self.formula, &expanded);
+                        match res {
+                            Ok(ok) => ok,
+                            Err(msg) => {
+                                let mut after = spent;
+                                after += sym_work;
+                                let cost = after.cache_ticks() - spent.cache_ticks();
+                                self.work += sym_work;
+                                self.selector_cache
+                                    .profile
+                                    .charge("sym-break", &self.owner, cost);
+                                return Err(msg);
+                            }
+                        }
+                    } else {
+                        apply_seq_step(
+                            &self.formula,
+                            ctx.frame,
+                            ctx.config,
+                            &op,
+                            &expanded,
+                            &mut self.undo,
+                            &mut self.model,
+                            &mut probe,
+                            local.as_ref(),
+                            cached.as_deref(),
+                        )?
+                    };
                     let (delta, remaining, label) = match &outcome {
                         SeqStepOutcome::Next(f, w, label) => (*w, f.input_lits(), label),
                         SeqStepOutcome::Terminal(_, w, label) => (*w, 0, label),
@@ -1183,6 +1582,7 @@ enum Number {
 enum CondExpr {
     Compare { lhs: Number, op: CmpOp, rhs: Number },
     Has { sel: String, rank: usize },
+    Active { target: String },
     Not(Box<CondExpr>),
     And(Box<CondExpr>, Box<CondExpr>),
     Or(Box<CondExpr>, Box<CondExpr>),
@@ -1415,6 +1815,15 @@ impl CondParser {
                 Ok(CondExpr::Has {
                     sel: sel.to_string(),
                     rank,
+                })
+            }
+            Some("active") => {
+                self.next();
+                let tok = self.next().ok_or_else(|| {
+                    "Expected binding name or variable ID after 'active'".to_string()
+                })?;
+                Ok(CondExpr::Active {
+                    target: tok.to_string(),
                 })
             }
             Some(_) => {

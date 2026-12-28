@@ -539,7 +539,11 @@ fn top_degree_vars(f: &Formula, k: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>
 }
 
 fn parse_assumptions(spec: &str, f: &Formula) -> Result<Vec<Lit>, String> {
-    let lits = parse_lits_in_range(spec, f.num_vars)?;
+    Ok(policy_assumptions(spec, f)?)
+}
+
+fn policy_assumptions(spec: &str, f: &Formula) -> Result<Vec<Lit>, StepError> {
+    let lits = policy_lits(spec, f.num_vars)?;
     let mut active = vec![false; f.num_vars + 1];
     for &l in f.unit_lits.iter().chain(&f.lit_slab) {
         active[lit_var(l)] = true;
@@ -547,29 +551,34 @@ fn parse_assumptions(spec: &str, f: &Formula) -> Result<Vec<Lit>, String> {
     for &l in &lits {
         let v = lit_var(l);
         if !active[v] {
-            return Err(format!("Variable {v} is inactive in this formula. Undo or apply assumptions together before reduction."));
+            return Err(StepError::Target(format!("Variable {v} is inactive in this formula. Undo or apply assumptions together before reduction.")));
         }
     }
     Ok(lits)
 }
 
 fn parse_lits_in_range(spec: &str, num_vars: usize) -> Result<Vec<Lit>, String> {
+    Ok(policy_lits(spec, num_vars)?)
+}
+
+fn policy_lits(spec: &str, num_vars: usize) -> Result<Vec<Lit>, StepError> {
     let mut lits = Vec::new();
     for tok in spec.split_whitespace() {
         let d: i32 = tok
             .parse()
             .map_err(|_| format!("Invalid literal: {tok}"))?;
         if d == 0 {
-            return Err("Literal cannot be 0".to_string());
+            return Err("Literal cannot be 0".into());
         }
+        if d == i32::MIN { return Err("Invalid literal magnitude".into()); }
         let l = lit_from_dimacs(d);
         if lit_var(l) == 0 || lit_var(l) > num_vars {
-            return Err(format!("Literal {d} out of range 1..={num_vars}"));
+            return Err(StepError::Target(format!("Literal {d} out of range 1..={num_vars}")));
         }
         lits.push(l);
     }
     if lits.is_empty() {
-        return Err("No literals provided".to_string());
+        return Err("No literals provided".into());
     }
     Ok(lits)
 }
@@ -1944,6 +1953,40 @@ enum SelectorValue {
     Lits(Vec<i64>),
 }
 
+// Only explicit target failures are recoverable. Parser, policy and
+// internal errors default to fatal even when nested inside a try.
+#[derive(Debug)]
+enum StepError {
+    Target(String),
+    Fatal(String),
+}
+impl From<String> for StepError {
+    fn from(s: String) -> Self { Self::Fatal(s) }
+}
+impl From<&str> for StepError {
+    fn from(s: &str) -> Self { Self::Fatal(s.into()) }
+}
+impl From<StepError> for String {
+    fn from(e: StepError) -> Self {
+        match e { StepError::Fatal(s) | StepError::Target(s) => s }
+    }
+}
+
+impl SelectorValue {
+    // Defer ER polarity until the consuming operation is known.
+    fn operands(&self, op: &str) -> Vec<i64> {
+        match self {
+            Self::Var(v) => vec![*v as i64],
+            Self::Lit(l) => vec![*l],
+            Self::Lits(ls) => ls.clone(),
+            Self::ErPair {v1,v2,dom_l1,dom_l2} =>
+                if matches!(op, "def-xor" | "eqsplit" | "xorsplit" | "fl-local") {
+                    vec![*v1 as i64,*v2 as i64]
+                } else { vec![*dom_l1,*dom_l2] },
+        }
+    }
+}
+
 mod adaptive;
 mod flight;
 type SelectorCache = flight::Cache;
@@ -2728,7 +2771,7 @@ fn resolve_seq_selectors(
     rest: &str,
     ticks: &mut u64,
 ) -> Result<String, String> {
-    resolve_seq_selectors_cached(cur, cfg, op, rest, ticks, None)
+    Ok(resolve_seq_selectors_cached(cur, cfg, op, rest, ticks, None)?)
 }
 
 fn resolve_seq_selectors_cached(
@@ -2738,7 +2781,7 @@ fn resolve_seq_selectors_cached(
     rest: &str,
     ticks: &mut u64,
     mut cache: Option<&mut SelectorCache>,
-) -> Result<String, String> {
+) -> Result<String, StepError> {
     if !rest.contains('@') {
         return Ok(rest.to_string());
     }
@@ -2755,30 +2798,8 @@ fn resolve_seq_selectors_cached(
             // Caller checks the budget before interpreting the arguments.
             return Ok(String::new());
         }
-        let val = val.ok_or_else(|| format!("Selector '{raw}' found no candidate"))?;
-        match val {
-            SelectorValue::Var(v) => out_tokens.push(v.to_string()),
-            SelectorValue::Lit(l) => out_tokens.push(l.to_string()),
-            SelectorValue::ErPair {
-                v1,
-                v2,
-                dom_l1,
-                dom_l2,
-            } => {
-                if matches!(op, "def-xor" | "eqsplit" | "xorsplit" | "fl-local") {
-                    out_tokens.push(v1.to_string());
-                    out_tokens.push(v2.to_string());
-                } else {
-                    out_tokens.push(dom_l1.to_string());
-                    out_tokens.push(dom_l2.to_string());
-                }
-            }
-            SelectorValue::Lits(lits) => {
-                for l in lits {
-                    out_tokens.push(l.to_string());
-                }
-            }
-        }
+        let val = val.ok_or_else(|| StepError::Target(format!("Selector '{raw}' found no candidate")))?;
+        out_tokens.extend(val.operands(op).into_iter().map(|v| v.to_string()));
         if negate {
             let last = out_tokens.last_mut().unwrap();
             *last = (-last.parse::<i64>().map_err(|_| "Invalid selector literal")?).to_string();
@@ -3899,7 +3920,7 @@ fn write_help<W: Write>(out: &mut W) {
          sweep-ops [K]                Broad operator discovery sweep: vars + eq/clause/xor3/def-or/def-xor\n  \
          explain [auto|<rank>|<op>]   Pass-cost & decisive-pass breakdown (compare sweep rank #<N> vs autopilot)\n  \
          apply <rank> [branch_idx]    Commit ranked move #<N> from last sweep/sweep-ops directly\n  \
-         autopilot                    Finish current formula with configured v37-k solver and report CacheTicks\n  \
+         autopilot                    Finish current formula with configured v37-m solver and report CacheTicks\n  \
          undo [N|all]                 Pop N frames (default 1, or all back to step 0)\n  \
          mark <name> | goto <name>    Save or restore a named formula snapshot (list with marks)\n  \
          save <path.cnf>              Write current formula to DIMACS file\n  \

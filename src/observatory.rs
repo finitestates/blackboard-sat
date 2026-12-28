@@ -20,7 +20,7 @@ use crate::lit::{lit_from_dimacs, lit_to_dimacs, Formula, Lit};
 use crate::work::{Work, ACCOUNTING_VERSION};
 
 pub const SCHEMA_VERSION: &str = "obs-v1";
-pub const SOLVER_VERSION: &str = "v37-k";
+pub const SOLVER_VERSION: &str = "v37-m";
 
 /// Granularity of JSONL observatory output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
