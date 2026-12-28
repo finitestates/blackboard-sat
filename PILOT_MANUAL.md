@@ -1,10 +1,74 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-i)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-j)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
 
+## v37-j · Budgeted discovery and flight diagnostics
+
+Pilot v37-j keeps the work-v5 prices. Checkpoints now start with `Pilot-v37-j-work-v5`. Finish older checkpoints with the build that wrote them.
+
+### Interrupt a selector and audit the result
+
+Start `blackboard_sat --pilot-solo --json chain.cnf` on eight variables with the seven binary clauses `1 2`, `2 3`, …, `7 8`. Try the following commands.
+
+```text
+macro leaf = solve-leaf
+cutoff-selector 80
+eval-seq split @top-wave recurse leaf
+audit-work
+checkpoint trial
+checkpoint-info trial
+resume trial 100000
+audit-work
+```
+
+The first trial reaches 284 selector ticks, stops before splitting and reports 204 ticks of overshoot. The resumed evaluation searches with the complete ranking. Run `cutoff-selector off` to remove the original session limit.
+
+* `@top-wave` and `@top-wave-var` check the remaining selector and combined budgets before each polarity probe. `@top-bva` checks before each candidate transformation. The projected price includes the inherited partial cache line. Pilot commits the scan and completed trials in one selector charge. It discards an interrupted ranking without recording a missing candidate or executing a fallback.
+* A scan, an individual trial, a restriction, a reduction or a leaf call can still overshoot. These limits bound work at safe boundaries. On resume, Pilot may repeat the interrupted node physically. Its final logical score includes the interrupted prefix once. Completed subtrees stay closed.
+* A tick cutoff on an individual evaluation or resume reports `cutoff_info`. Its `kind` selects the solver, selector or total clock. `budget`, `spent` and `overshoot` use that clock. `last_operation_ticks` is the charge for the final named operation at the reported decision `depth`, relative to the evaluation root. For discovery it includes the selector's scan and trials. A terminal result can exceed a cap without a cutoff. Check `policy_profile.overshoot_ticks` for the largest excess across active limits.
+
+### Read the frontier
+
+Solo tick cutoffs and `checkpoint-info NAME` report the same `frontier`, including after saving and loading a checkpoint.
+
+| Field | Meaning |
+|---|---|
+| `completed_subtrees` | Count of disjoint terminal branches closed so far. Ancestors do not add a second count. |
+| `pending_siblings` | Other queued branches, excluding the next branch to resume. |
+| `max_pending_depth` | Deepest queued decision relative to the evaluation root. |
+| `min_pending_vars`, `max_pending_vars` | Active variables at queued child inputs, including the next branch. Immediate contradictions count as zero. An interrupted opening restarts at the frame input. |
+| `unknown_sizes` | Pending inputs that could not be reconstructed for inspection. The extrema exclude these inputs and are null if none could be measured. |
+| `tree_coverage` | Sum of completed branch weights. The root has weight one. A split divides its weight equally among its children, so binary paths contribute 2 raised to the negative decision depth. |
+
+Coverage describes the decision tree only. One remaining branch may cost more than all completed branches combined. Coverage uses floating point and may round at extreme depths. Frontier inspection materializes at most one additional child at a time and can add wall time.
+
+### Compare attempts
+
+```text
+macro fly(R) = pass t0 ; if n <= 16 then solve-leaf else split @top-var#R recurse fly(R)
+portfolio --stats fly R=1..3 budget=5000,50000
+portfolio --stats fly(1):5000 fly(2):50000
+```
+
+Place `--stats` before the first call or grid name. Each attempt gains `stats` with the minimum active variable count observed at frame, restricted child and policy output boundaries (`min_residual_vars`), `max_depth`, `leaf_calls`, aggregate `probe_results` and a `selector_costs` map in ticks by ranked selector. Terminal reductions and immediate contradictions count as zero. The existing profile gives full operation rows. Cutoff attempts also include `cutoff_info`. The flag leaves attempt ordering, planning charges and budgets unchanged.
+
+### Check the work ledger
+
+`audit-work` returns an `audit_work` record for the most recent successful individual evaluation or resume, including cutoffs. It reports the accounting version, total ticks, `consistent` and five signed differences. Repeated audits, sweeps and portfolios leave the retained individual result intact.
+
+| Difference | Calculation |
+|---|---|
+| `total_delta` | Reported total minus solver and selector ticks |
+| `policy_delta` | Repriced combined raw policy work minus selector ticks |
+| `depth_delta` | Sum of billed depth charges minus selector ticks |
+| `operation_delta` | Sum of non-macro cost rows minus total ticks |
+| `macro_delta` | Sum of macro cost rows minus total ticks |
+
+All five differences must be zero for consistency. This checks reconciliation. A missing charge that all ledgers omit requires a separate pricing test. Reporting scans, diagnostic counters and output formatting remain outside the modeled policy score. Policy instructions, probe history and scratch operations retain work-v5 billing.
+
 ## v37-i · Reconciling work-v5
 
-Use a fresh baseline when comparing against earlier releases. The solver version is `v37-i`, the accounting version is `work-v5`, and saved checkpoints start with `Pilot-v37-i-work-v5`. Resume older files with the build that wrote them.
+Use a fresh baseline when comparing against earlier releases. The solver version is `v37-j`, the accounting version is `work-v5`, and saved checkpoints start with `Pilot-v37-j-work-v5`. Resume older files with the build that wrote them.
 
 ### Check a policy's costs
 
@@ -120,9 +184,9 @@ Use the work-v5 accounting rules above for all policies.
 * All numeric comparisons charge one word operation per evaluated operand, arithmetic operation and final comparison. This includes integer-valued expressions. Reading recent sums also charges the visited entries. Formula-derived expressions pay modeled scan and scratch costs. Skipped arms incur no execution charge.
 * Scratch initialization, copies, group ranking, child ordering and history maintenance use the existing Work counters. Byte counts describe logical payload, independent of allocator capacity. The model charges a tick per 64 copied bytes and carries the remainder across operations and recursive nodes in each work stream. Probes charge neighborhood work on the solver side when built there. An explicit measurement charges it on the selector side. Reusing the measurement avoids the second construction.
 * `policy_profile.policy_work` reports the metered policy counters. They are already included in `selector_ticks`. Use `billed_policy_ticks` for a depth's actual contribution because a cache line may span two depths. At run level the metered counters reconcile with that contribution. Macro rows and operation rows are two views of the same costs.
-* `cutoff-selector` and `cutoff-total` apply to this work. Operations remain atomic. `expand-seq` reports the local profile without launching children. Use `eval-seq` for the full search.
+* `cutoff-selector` and `cutoff-total` apply to this work. Wave and BVA discovery also check between trials. `expand-seq` reports the local profile without launching children. Use `eval-seq` for the full search.
 
-Disk checkpoints use `Pilot-v37-i-work-v5`. They preserve the history window, accounting carry, ordered pending branches and profile. Scratch is rebuilt during path reconstruction. Finish older checkpoints with the version that wrote them.
+Disk checkpoints use `Pilot-v37-j-work-v5`. They preserve the history window, accounting carry, ordered pending branches and profile. Scratch is rebuilt during path reconstruction. Finish older checkpoints with the version that wrote them.
 
 ## v37-g · Adaptive Solo search
 
@@ -203,7 +267,7 @@ JSON for `eval-seq`, `resume` and `sweep-param` includes `policy_profile`. Each 
 * `probing` sums probe metrics over all probes in scope. Read the depth rows to see where larger candidate limits pay off.
 * `last_operation` identifies the final profiled operation. Run-level `overshoot_ticks` gives the largest excess over an active tick limit. Limits are checked between atomic operations, so a terminal result may also report an excess.
 
-The checkpoint format is now `Pilot-v37-i-work-v5`. It preserves pending multiway decisions and profile counters. Finish older checkpoints using their original Pilot version. The accounting version is `work-v5`.
+The checkpoint format is now `Pilot-v37-j-work-v5`. It preserves pending multiway decisions and profile counters. Finish older checkpoints using their original Pilot version. The accounting version is `work-v5`.
 
 ## Solo flight in v37-b
 
@@ -304,7 +368,7 @@ Recursive policies are no longer limited to single-literal `split LIT recurse NA
 
 Recursive `clausesplit` checks variable identity after selector expansion. Both `1 1` and `1 -1` fail this check. A single literal is valid.
 
-These four binary split kinds require active, distinct variables, support symbolic selectors (`eqsplit @top-eq recurse ...`, `xorsplit @top-xor3 recurse ...`, `clausesplit @top-xor3-miss recurse ...`), share `set-max-depth`, `cutoff`, `cutoff-selector`, and `cutoff-total`, and serialize cleanly to disk in `.pilotcp` checkpoints (`Pilot-v37-i-work-v5`).
+These four binary split kinds require active, distinct variables, support symbolic selectors (`eqsplit @top-eq recurse ...`, `xorsplit @top-xor3 recurse ...`, `clausesplit @top-xor3-miss recurse ...`), share `set-max-depth`, `cutoff`, `cutoff-selector`, and `cutoff-total`, and serialize cleanly to disk in `.pilotcp` checkpoints (`Pilot-v37-j-work-v5`).
 
 ### Complete `@selector` reference
 
@@ -358,7 +422,7 @@ A call binds up to 16 distinct, case-sensitive names to finite numbers. Omit spa
 | `cutoff-total N` | Combined budget for solver plus selector ticks |
 | `set-max-depth N` | Maximum decisions below the current frame, 1 through 4,096, default 256 |
 
-Enter a command alone to inspect its setting. Use `off` to remove a tick cap. The new caps apply to `eval-seq`, Solo `eval-var` and parameter sweeps. Manual transformations and expansion previews ignore them. Limits share the whole evaluation, including both siblings. At a boundary Pilot checks solver, selector and total limits in that order. The corresponding policy stop reasons are `cutoff`, `selector_cutoff` and `total_cutoff`. A single restriction, selector, reduction or leaf call can overshoot its limit. JSON `total_ticks` adds `cache_ticks` and `selector_ticks` without changing work-v5. Raising the decision guard does not change macro nesting or fuel limits.
+Enter a command alone to inspect its setting. Use `off` to remove a tick cap. The new caps apply to `eval-seq`, Solo `eval-var` and parameter sweeps. Manual transformations and expansion previews ignore them. Limits share the whole evaluation, including both siblings. At a boundary Pilot checks solver, selector and total limits in that order. The corresponding policy stop reasons are `cutoff`, `selector_cutoff` and `total_cutoff`. A single restriction, selector trial, reduction or leaf call can overshoot its limit. JSON `total_ticks` adds `cache_ticks` and `selector_ticks` without changing work-v5. Raising the decision guard does not change macro nesting or fuel limits.
 
 ### Branch on observed work
 
@@ -402,7 +466,7 @@ resume restored 100000000
 
 Saving replaces the target file. Loading creates or replaces a named snapshot. Dropping a name leaves its file and any pending cutoff intact. Each resume increases every enabled saved tick cap by the supplied amount, measured from the greater of the cap and actual spend. With a single exhausted cap this grants the requested additional work even after an overshoot. Live session settings stay unchanged.
 
-The `.pilotcp` format (`Pilot-v37-i-work-v5`) stores the macros, Solo settings, counters, timing, history, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
+The `.pilotcp` format (`Pilot-v37-j-work-v5`) stores the macros, Solo settings, counters, timing, history, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
 
 ### Interpret resumed timing
 

@@ -1515,7 +1515,23 @@ fn discover_motifs(f: &Formula, k: usize) -> (Vec<PartialXor3>, usize, usize) {
     (partials, triangles, diamonds)
 }
 
-fn discover_wave(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric, cost: &mut Work) -> Vec<WaveEntry> {
+// Test projected work without consuming the profile's partial cache line.
+// Only the final bill mutates the stream, even for an interrupted trial.
+#[derive(Default, Clone, Copy)]
+struct DiscoveryLimit {
+    remaining: Option<u64>,
+    carry: u64,
+}
+impl DiscoveryLimit {
+    fn reached(self, mut work: Work) -> bool {
+        self.remaining.is_some_and(|cap| {
+            work.bytes_copied += self.carry;
+            work.cache_ticks() >= cap
+        })
+    }
+}
+
+fn discover_wave(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric, cap: DiscoveryLimit, cost: &mut Work) -> Vec<WaveEntry> {
     let (sn0, _, _, def0, _, _) = formula_metrics(f, reach, metric);
     // Keep the candidate pool independent of the requested rank.
     let cand_vars = 32;
@@ -1524,6 +1540,7 @@ fn discover_wave(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric,
 
     for v in vars {
         for &l in &[lit_pos(v), lit_neg(lit_pos(v))] {
+            if cap.reached(*cost) { return vec![]; }
             let (status, maybe_rf, work) = run_t0_probe(f, &[l]);
             *cost += work;
             let ticks = work.cache_ticks();
@@ -1587,7 +1604,7 @@ struct WaveVarEntry {
     ticks: u64,
 }
 
-fn discover_wave_vars(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric, cost: &mut Work) -> Vec<WaveVarEntry> {
+fn discover_wave_vars(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric, cap: DiscoveryLimit, cost: &mut Work) -> Vec<WaveVarEntry> {
     let (_, _, _, def0, _, _) = formula_metrics(f, reach, metric);
     // Keep the candidate pool independent of the requested rank.
     let cand_vars = 32;
@@ -1597,11 +1614,14 @@ fn discover_wave_vars(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMe
     for v in vars {
         let lp = lit_pos(v);
         let ln = lit_neg(lp);
+        if cap.reached(*cost) { return vec![]; }
         let (st_p, rf_p, tk_p) = run_t0_probe(f, &[lp]);
+        *cost += tk_p;
+        if cap.reached(*cost) { return vec![]; }
         let (st_n, rf_n, tk_n) = run_t0_probe(f, &[ln]);
         let mut pair_work = tk_p;
         pair_work += tk_n;
-        *cost += pair_work;
+        *cost += tk_n;
         let (pos_def, pos_open) = match rf_p {
             Some(rf) => {
                 let (_, _, _, d, op, _) = formula_metrics(&rf, reach, metric);
@@ -1722,7 +1742,7 @@ fn discover_bva_previews(
     k: usize,
     reach: Option<f64>,
     metric: FlFssMetric,
-    cost: &mut Work,
+    cap: DiscoveryLimit, cost: &mut Work,
 ) -> Vec<BvaPreviewEntry> {
     let (base_snap, _, _, base_def, _, _) = formula_metrics(f, reach, metric);
     let mut by_rem: BTreeMap<Vec<Lit>, Vec<Lit>> = BTreeMap::new();
@@ -1800,6 +1820,7 @@ fn discover_bva_previews(
 
     let mut out = Vec::new();
     for lset in candidate_sets {
+        if cap.reached(*cost) { return vec![]; }
         let preview = define_bva(f, &lset);
         *cost += transform_work(f, preview.as_ref().map(|entry| &entry.0));
         if let Some((nf, _z, matched, q)) = preview {
@@ -2561,7 +2582,13 @@ fn probe_selector(
         return Ok(value);
     }
     let mut base_w = transform_work(cur, None);
-    let val = if let Some(rule_name) = sel.strip_prefix("@split:") {
+    let cap = DiscoveryLimit {
+        remaining: cache.as_ref().and_then(|c| c.ceiling.map(|v| v.saturating_sub(*ticks))),
+        carry: cache.as_ref().map_or(0, |c| c.profile.carry),
+    };
+    let val = if cap.reached(base_w) && matches!(sel, "@top-wave" | "@top-wave-var" | "@top-bva") {
+        None
+    } else if let Some(rule_name) = sel.strip_prefix("@split:") {
         let rule = SplitRule::parse(rule_name).map_err(|e| format!("Unknown selector '{sel}': {e}"))?;
         let rule_w = crate::rfs::estimate_split_work(cur, rule);
         if rule_w.cache_ticks() > base_w.cache_ticks() {
@@ -2614,11 +2641,11 @@ fn probe_selector(
                 vars.get(idx).copied().map(SelectorValue::Var)
             }
             "@top-wave" => {
-                let entries = discover_wave(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut base_w);
+                let entries = discover_wave(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, cap, &mut base_w);
                 entries.get(idx).map(|e| SelectorValue::Lit(e.lit as i64))
             }
             "@top-wave-var" => {
-                let entries = discover_wave_vars(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut base_w);
+                let entries = discover_wave_vars(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, cap, &mut base_w);
                 entries.get(idx).map(|e| SelectorValue::Var(e.var))
             }
             "@top-er" => {
@@ -2658,7 +2685,7 @@ fn probe_selector(
             }
             "@top-bva" => {
                 let entries =
-                    discover_bva_previews(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut base_w);
+                    discover_bva_previews(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, cap, &mut base_w);
                 entries.get(idx).map(|e| {
                     SelectorValue::Lits(e.lits.iter().map(|&l| lit_to_dimacs(l) as i64).collect())
                 })
@@ -2681,6 +2708,8 @@ fn probe_selector(
             base_w.bytes_copied += 8 * xs.len() as u64;
         }
         c.profile.bill(&key, &c.owner, base_w, ticks, false);
+        // Never reuse an incomplete ranking or report a spurious miss.
+        if c.ceiling.is_some_and(|limit| *ticks >= limit) { return Ok(None); }
         c.profile.rows.get_mut(&key).unwrap().misses += u64::from(val.is_none());
         c.values.insert((sel.to_string(), rank), val.clone());
     } else {
@@ -2718,8 +2747,12 @@ fn resolve_seq_selectors_cached(
             continue;
         }
         let (sel, rank, negate) = parse_selector_token(tok)?;
-        let val = probe_selector(cur, cfg, sel, rank, ticks, cache.as_deref_mut())?
-            .ok_or_else(|| format!("Selector '{raw}' found no candidate"))?;
+        let val = probe_selector(cur, cfg, sel, rank, ticks, cache.as_deref_mut())?;
+        if cache.as_ref().and_then(|c| c.ceiling).is_some_and(|limit| *ticks >= limit) {
+            // Caller checks the budget before interpreting the arguments.
+            return Ok(String::new());
+        }
+        let val = val.ok_or_else(|| format!("Selector '{raw}' found no candidate"))?;
         match val {
             SelectorValue::Var(v) => out_tokens.push(v.to_string()),
             SelectorValue::Lit(l) => out_tokens.push(l.to_string()),
@@ -2758,6 +2791,7 @@ enum SeqStepOutcome {
 
 #[derive(Clone)]
 struct Checkpoint {
+    summary: FrontierSummary,
     hash: String,
     depth: usize,
     flags: SubtreeFlags,
@@ -2771,6 +2805,12 @@ struct Checkpoint {
     solver_budget: Option<u64>,
     selector_ns: u128,
     wall_ns: u128,
+}
+
+#[derive(Default,Clone)]
+struct FrontierSummary {
+    completed:u64, siblings:usize, depth:usize, min_vars:usize, max_vars:usize,
+    unknown:usize, coverage:f64,
 }
 
 mod params;
@@ -3819,7 +3859,8 @@ fn write_help<W: Write>(out: &mut W) {
          eval-def-ite <c> <t> <e>     Counterfactual: 3-input ER ITE + autopilot\n  \
          eval-bva <l1> <l2> [l3 ...]  Counterfactual: one-sided BVA biclique + autopilot\n  \
          model / verify-model / save-model FILE   Inspect the last verified policy witness\n  \
-         portfolio CALL:TICKS ...    Restart policies under combined budgets\n  \
+         audit-work                   Reconcile the last individual policy score\n  \
+         portfolio [--stats] CALL:TICKS ...    Restart policies under combined budgets\n  \
          portfolio NAME P=1..5 budget=1000,5000   Restart a grid for each budget\n  \
          choicesplit @smallest-eo [order=natural|reverse|degree|least-constraining] recurse NAME (in eval-seq)\n  \
          sweep-param NAME P=1..10:1   Evaluate numeric macro arguments\n  \
@@ -3850,7 +3891,7 @@ fn write_help<W: Write>(out: &mut W) {
          sweep-ops [K]                Broad operator discovery sweep: vars + eq/clause/xor3/def-or/def-xor\n  \
          explain [auto|<rank>|<op>]   Pass-cost & decisive-pass breakdown (compare sweep rank #<N> vs autopilot)\n  \
          apply <rank> [branch_idx]    Commit ranked move #<N> from last sweep/sweep-ops directly\n  \
-         autopilot                    Finish current formula with configured v37-i solver and report CacheTicks\n  \
+         autopilot                    Finish current formula with configured v37-j solver and report CacheTicks\n  \
          undo [N|all]                 Pop N frames (default 1, or all back to step 0)\n  \
          mark <name> | goto <name>    Save or restore a named formula snapshot (list with marks)\n  \
          save <path.cnf>              Write current formula to DIMACS file\n  \
@@ -3914,6 +3955,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
     let mut baselines: BTreeMap<String, u64> = BTreeMap::new();
     let mut last_sweep: Option<(String, Vec<(String, ExplainMove)>)> = None;
 
+    let mut last_audit: Option<String> = None;
     let mut pending: Option<Arc<Checkpoint>> = None;
     let mut checkpoints = BTreeMap::<String, Arc<Checkpoint>>::new();
     let mut witness: Option<(String, Vec<u8>)> = None;
@@ -4001,7 +4043,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         &mut out,
                         true,
                         "help",
-                        "commands: portfolio, sweep-param, set-max-depth, cutoff-selector, cutoff-total, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: audit-work, portfolio, sweep-param, set-max-depth, cutoff-selector, cutoff-total, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                 } else {
                     write_help(&mut out);
@@ -6116,7 +6158,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     .unwrap_or(10)
                     .clamp(1, 30);
                 let f = &stack.last().unwrap().formula;
-                let entries = discover_wave_vars(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut Work::default());
+                let entries = discover_wave_vars(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, DiscoveryLimit::default(), &mut Work::default());
                 if cfg.json_mode {
                     let mut arr = String::from("[");
                     for (i, e) in entries.iter().enumerate() {
@@ -6147,7 +6189,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             "wave-vars" => {
                 let k: usize = rest.parse().unwrap_or(10).clamp(1, 30);
                 let f = &stack.last().unwrap().formula;
-                let entries = discover_wave_vars(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut Work::default());
+                let entries = discover_wave_vars(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, DiscoveryLimit::default(), &mut Work::default());
                 if cfg.json_mode {
                     let mut arr = String::from("[");
                     for (i, e) in entries.iter().enumerate() {
@@ -6204,7 +6246,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             "preview-bva" => {
                 let k = rest.parse::<usize>().unwrap_or(6).clamp(1, 32);
                 let f = &stack.last().unwrap().formula;
-                let entries = discover_bva_previews(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut Work::default());
+                let entries = discover_bva_previews(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, DiscoveryLimit::default(), &mut Work::default());
                 if cfg.json_mode {
                     let items: Vec<String> = entries
                         .iter()
@@ -7764,6 +7806,12 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     }
                 }
             }
+            "audit-work" => {
+                match &last_audit {
+                    Some(report) => { let _ = writeln!(out,"{report}"); }
+                    None => emit_error(&mut out,cfg.json_mode,&cmd,"Run eval-seq or resume first"),
+                }
+            }
             "portfolio" => {
                 pending = None;
                 witness = None;
@@ -7851,6 +7899,12 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     _ => Err("Expected checkpoint name".into()),
                 };
                 match action {
+                    Ok(msg) if cmd=="checkpoint-info" => {
+                        let summary=checkpoints[name].summary.json();
+                        if cfg.json_mode {
+                            let _=writeln!(out,r#"{{"event":"checkpoint_info","message":"{}","frontier":{summary}}}"#,json_escape(&msg));
+                        } else { let _=writeln!(out,"{msg} frontier={summary}"); }
+                    }
                     Ok(msg)=>emit_info(&mut out,cfg.json_mode,&cmd.replace('-',"_"),&msg),
                     Err(e)=>emit_error(&mut out,cfg.json_mode,&cmd,&e),
                 }
@@ -7935,7 +7989,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     let bprof = effective_profile_label(cur_frame, &cfg, false);
                     let frontier = saved.and_then(|cp| cp.frontier.as_deref().cloned());
                     let initial_selector_ns = frontier.as_ref().map_or(0,|s|s.selector_ns);
-                    let run = match search::Search::evaluate(&result, cur_frame, &cfg, macros, lim, frontier) {
+                    let run = match search::Search::evaluate(&result, cur_frame, &cfg, macros, lim, frontier, false) {
                         Ok(run) => run,
                         Err(e) => { emit_error(&mut out, cfg.json_mode, &cmd, &e); break 'cmd; }
                     };
@@ -7951,8 +8005,14 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     let selector_ticks = run.selector_ticks;
                     let telemetry = run.telemetry();
                     let profile = run.profile_json(&cfg, lim);
+                    let total_ticks = run.score.ticks().saturating_add(selector_ticks);
+                    last_audit = Some(run.audit_json(total_ticks));
+                    let mut diagnostics = run.cutoff_json(&cfg,lim);
                     if cfg.solo && run.score.stop_reason.is_some_and(|r|r.ends_with("cutoff")) {
+                        let summary = run.frontier_summary(&cur_frame.formula);
+                        diagnostics.push_str(&format!(r#","frontier":{}"#,summary.json()));
                         pending = Some(Arc::new(Checkpoint {
+                            summary,
                             hash: hash.clone(), depth: frame.depth, flags: frame.subtree_flags,
                             config: cfg.clone(), macros: macros.clone(), body: body.into(),
                             root: run.paused.as_ref().map(|_| result.clone()),
@@ -7963,6 +8023,10 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     witness = run.witness.map(|m| (hash.clone(), m));
                     let mut stats = format!(r#","policy_nodes":{},"policy_splits":{},"leaf_calls":{},"native_calls":{},"max_policy_depth":{}"#,
                         run.policy_nodes, run.policy_splits, run.leaf_calls, run.native_calls, run.max_depth);
+                    if !cfg.json_mode && !diagnostics.is_empty() {
+                        let _=writeln!(out,"  {}", diagnostics.trim_start_matches(','));
+                    }
+                    stats.push_str(&diagnostics);
                     let score = run.score;
                     stats.push_str(&format!(r#","selector_ticks":{selector_ticks},"by_depth":{telemetry},"policy_profile":{profile},"model_available":{}"#,witness.is_some()));
                     if rest.starts_with("--model ") {
@@ -7986,7 +8050,6 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
                     let details = score.details();
                     let wall = wall_ns as f64 / 1_000_000.;
-                    let total_ticks = ticks.saturating_add(selector_ticks);
                     let command_wall_ms = command_wall_ns as f64 / 1_000_000.;
                     if cfg.json_mode {
                         let _ = writeln!(out, r#"{{"event":"{event}","selector_ns":{selector_ns},"command_selector_ns":{command_selector_ns},"wall_ns":{wall_ns},"command_wall_ns":{command_wall_ns},"command_wall_ms":{command_wall_ms:.3},"total_ticks":{total_ticks},"expanded":{expanded},"exploratory":{exploratory},"steps":{},"profile":"{bprof}","verdict":"{verdict}","nodes":{nodes},"splits":{splits},"cache_ticks":{ticks},{details},"wall_ms":{wall:.3}{extra}{stats}}}"#,
@@ -8143,7 +8206,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             "wave" => {
                 let k: usize = rest.parse().unwrap_or(10).clamp(1, 30);
                 let f = &stack.last().unwrap().formula;
-                let entries = discover_wave(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut Work::default());
+                let entries = discover_wave(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, DiscoveryLimit::default(), &mut Work::default());
                 if cfg.json_mode {
                     let mut arr = String::from("[");
                     for (i, e) in entries.iter().enumerate() {

@@ -492,6 +492,7 @@ impl Program {
             }
             CondExpr::Has { sel, rank } => {
                 let start = Instant::now();
+                self.discovery_limit(ctx, spent.cache_ticks());
                 let found = probe_selector(
                     &self.formula,
                     ctx.config,
@@ -535,6 +536,16 @@ impl Program {
                 self.eval_cond(ctx, spent, rhs)
             }
         }
+    }
+
+    fn discovery_limit(&mut self, ctx: &Context, solver: u64) {
+        let limits = ctx.config.flight;
+        self.selector_cache.ceiling = limits
+            .selector
+            .into_iter()
+            .chain(limits.total.map(|v| v.saturating_sub(solver)))
+            .min()
+            .map(|v| v.saturating_sub(ctx.prior.selectors));
     }
 
     fn check_budget(&mut self, ctx: &Context, spent: &Work) -> bool {
@@ -699,6 +710,7 @@ impl Program {
                         continue;
                     }
                     let start = Instant::now();
+                    self.discovery_limit(ctx, spent.cache_ticks());
                     let mut arg = resolve_seq_selectors_cached(
                         &self.formula,
                         ctx.config,
@@ -896,6 +908,7 @@ impl Program {
                 }
                 _ => {
                     let start = Instant::now();
+                    self.discovery_limit(ctx, spent.cache_ticks());
                     let expanded = resolve_seq_selectors_cached(
                         &self.formula,
                         ctx.config,
@@ -1060,6 +1073,17 @@ impl Program {
                             ticks: cost,
                             removed: self.formula.input_lits().saturating_sub(remaining) as u64,
                         };
+                        // History is part of this atomic probe. If the probe
+                        // itself crossed a cap, retain the responsible charge.
+                        let probe_crossed = ctx
+                            .config
+                            .flight
+                            .stop(
+                                ctx.limit,
+                                after.cache_ticks(),
+                                ctx.prior.selectors.saturating_add(self.selector_ticks),
+                            )
+                            .is_some();
                         let w = self.probes.push(sample);
                         profile.bill(
                             "probe-history",
@@ -1068,6 +1092,10 @@ impl Program {
                             &mut self.selector_ticks,
                             false,
                         );
+                        if probe_crossed {
+                            profile.last = name.into();
+                            profile.last_ticks = cost;
+                        }
                         for (key, v) in [
                             ("probe_ticks", cost),
                             ("probe_selected", st.cands_selected as u64),

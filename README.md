@@ -1,4 +1,4 @@
-# `blackboard_sat` (v37-i)
+# `blackboard_sat` (v37-j)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `CacheTicks` (`work-v5`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
@@ -212,6 +212,10 @@ python3 scripts/test_eval_collection.py -v
 Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_primitives.rs`, `pilot_solo.rs`, `pilot_flight.rs`, `pilot_adaptive.rs`, `pilot_has_and_splits.rs`, `pilot_fl_local.rs`, `pilot_predicates.rs`, `pilot_selectors.rs`, `pilot_v37a.rs`, `pilot_v37b.rs`, `pilot_v37c.rs`, `pilot_v37d.rs`, `reduction_and_soundness.rs`.
 
 ## Changelog
+
+### v37-j · Budgeted discovery and flight diagnostics
+
+See the [Pilot manual](PILOT_MANUAL.md#v37-j--budgeted-discovery-and-flight-diagnostics) for wave and BVA trial limits, cutoff attribution, `portfolio --stats`, checkpoint coverage and `audit-work`. Accounting remains `work-v5`. Use v37-j for new checkpoints.
 
 ### v37-i · Work-v5 accounting
 

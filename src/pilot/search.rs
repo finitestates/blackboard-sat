@@ -1,5 +1,6 @@
 //! Iterative policy DFS. Pending siblings share their parent and reconstruction trail.
 mod checkpoint;
+mod diagnostics;
 use super::program::{BranchStep, Finish, Macros, Program, SplitKind};
 use super::*;
 use crate::reduce::UndoStack;
@@ -38,6 +39,7 @@ struct Edge {
 
 #[derive(Default, Clone)]
 struct Depth {
+    weight: f64,
     profile: flight::Profile,
     owner: String,
     split_name: String,
@@ -69,6 +71,11 @@ struct Branch {
 pub(super) struct Search {
     pub score: Score,
     last: String,
+    last_ticks: u64,
+    last_depth: usize,
+    completed: u64,
+    covered: f64,
+    min_vars: Option<usize>,
     pub selector_ns: u128,
     pub selector_ticks: u64,
     pub policy_nodes: u64,
@@ -107,10 +114,7 @@ impl Search {
     }
 
     pub fn profile_json(&self, cfg: &PilotConfig, limit: Option<u64>) -> String {
-        let mut all = flight::Profile::default();
-        for r in self.depths.values() {
-            all.merge(&r.profile);
-        }
+        let mut all = self.combined_profile();
         all.last.clone_from(&self.last);
         let solver = self.score.ticks();
         let excess = solver
@@ -138,6 +142,13 @@ impl Search {
     }
 
     fn record(&mut self, p: &Program, d: usize) {
+        if let Some(min) = &mut self.min_vars {
+            *min = (*min).min(if p.terminal.is_some() {
+                0
+            } else {
+                p.formula.active_vars()
+            });
+        }
         let r = self.depths.entry(d).or_default();
         self.max_depth = self.max_depth.max(d);
         self.policy_nodes += 1;
@@ -149,6 +160,8 @@ impl Search {
         r.profile.merge(&p.selector_cache.profile);
         if !p.selector_cache.profile.last.is_empty() {
             self.last.clone_from(&p.selector_cache.profile.last);
+            self.last_ticks = p.selector_cache.profile.last_ticks;
+            self.last_depth = d;
         }
         r.owner.clone_from(&p.owner);
         if p.branch.is_some() {
@@ -188,7 +201,10 @@ impl Search {
         self.depths.entry(d).or_default().splits += 1;
         let parent = Arc::new(formula);
         self.depths.entry(d + 1).or_default().first_size = None;
-        for step in choice.children().into_iter().rev() {
+        let children = choice.children();
+        let weight = if d == 0 { 1.0 } else { self.depths[&d].weight };
+        self.depths.get_mut(&(d + 1)).unwrap().weight = weight / children.len() as f64;
+        for step in children.into_iter().rev() {
             self.stack.push(Edge {
                 parent: parent.clone(),
                 trail: trail.clone(),
@@ -251,6 +267,8 @@ impl Search {
             r.profile
                 .charge(name, &r.owner, self.score.ticks() - before);
             self.last = name.into();
+            self.last_ticks = self.score.ticks() - before;
+            self.last_depth = d;
         }
     }
 
@@ -321,6 +339,7 @@ impl Search {
         macros: &Macros,
         limit: Option<u64>,
         resume: Option<Self>,
+        details: bool,
     ) -> Result<Self, String> {
         if root.exploratory && root.recurse.is_some() {
             return Err("Recursive search requires a problem-preserving opening".into());
@@ -329,6 +348,9 @@ impl Search {
             saved
         } else {
             let mut s = Self::default();
+            if details {
+                s.min_vars = Some(frame.formula.active_vars());
+            }
             s.score.opening = root.work;
             s.score.all_branches = cfg.eval_all_branches;
             s.record(root, 0);
@@ -444,6 +466,8 @@ impl Search {
                 row.profile
                     .charge(&name, &owner, self.score.ticks() - before);
                 self.last = name;
+                self.last_ticks = self.score.ticks() - before;
+                self.last_depth = d;
                 let size = child.as_ref().map_or(0, Formula::input_lits);
                 if let Some(first) = row.first_size.take() {
                     row.pairs += 1;
@@ -456,6 +480,10 @@ impl Search {
                 }
                 child
             };
+            if let Some(min) = &mut self.min_vars {
+                *min = (*min).min(child.as_ref().map_or(0, Formula::active_vars));
+            }
+            let open_before = self.score.open_branches;
             let mut conflict = child.is_none();
             if let Some(formula) = child {
                 let mut trail = Trail {
@@ -559,6 +587,10 @@ impl Search {
                     );
                 }
                 self.capture(&trail);
+            }
+            if !self.score.stopped && self.score.open_branches == open_before {
+                self.completed += 1;
+                self.covered += self.depths[&d].weight;
             }
             self.observe(conflict);
             let stop = self.score.stopped || (self.score.sat && !cfg.eval_all_branches);

@@ -105,7 +105,7 @@ pub fn sweep<W: Write>(
     for call in grid(macros, rest.split_whitespace(), &mut Work::default())? {
         let start = Instant::now();
         let res = program::Program::run(frame, cfg, macros, &call, limit)
-            .and_then(|p| search::Search::evaluate(&p, frame, cfg, macros, limit, None));
+            .and_then(|p| search::Search::evaluate(&p, frame, cfg, macros, limit, None, false));
         let run = match res {
             Ok(r) => r,
             Err(e) => {

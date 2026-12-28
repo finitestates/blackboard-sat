@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standard-library integration tests. Run with --binary pointing at the v37-i build."""
+"""Standard-library integration tests. Run with --binary pointing at the v37-j build."""
 import argparse
 import itertools
 import json
@@ -70,7 +70,7 @@ class CollectionTests(unittest.TestCase):
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
         self.assertEqual(trace["header"]["accounting_version"], "work-v5")
-        self.assertEqual(trace["header"]["solver_version"], "v37-i")
+        self.assertEqual(trace["header"]["solver_version"], "v37-j")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
         self.assertEqual(len(leaves), 1)
@@ -202,6 +202,130 @@ class CollectionTests(unittest.TestCase):
         bad = subprocess.run([sys.executable, "-B", runner.__file__, "--binary", BINARY,
                               "--policy", "pass t0\nquit", self.small], capture_output=True)
         self.assertEqual(bad.returncode, 2)
+
+
+
+class PilotDiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.cnf = Path(temp.name) / "input.cnf"
+        self.cnf.write_text("p cnf 8 7\n" + "".join(f"{i} {i+1} 0\n" for i in range(1, 8)))
+
+    def fly(self, commands):
+        proc = subprocess.run([BINARY, "--pilot-solo", "--json", self.cnf],
+                              text=True, input=commands + "\nquit\n", capture_output=True,
+                              check=True, timeout=15)
+        events = {}
+        for line in proc.stdout.splitlines():
+            row = json.loads(line)
+            self.assertNotEqual(row["event"], "error", row)
+            events.setdefault(row["event"], []).append(row)
+        return events
+
+    def test_wave_interrupt_is_billed_without_using_partial_rank(self):
+        for sel in ("@top-wave", "@top-wave-var"):
+            with self.subTest(selector=sel):
+                call = f"eval-seq split {sel} recurse leaf"
+                rows = self.fly(f"macro leaf = solve-leaf\n{call}\ncutoff-selector 80\n"
+                                f"{call}\naudit-work\nresume-latest 100000\naudit-work")
+                full, cut = rows["eval_seq"]
+                self.assertEqual(cut["policy_splits"], 0)
+                self.assertEqual(cut["verdict"], "CUTOFF")
+                self.assertLess(cut["selector_ticks"], full["selector_ticks"])
+                self.assertGreaterEqual(cut["selector_ticks"], 80)
+                self.assertEqual(cut["policy_profile"]["costs"][sel + "#1"]["no_candidate"], 0)
+                for key in ("total_ticks", "policy_profile", "verdict", "by_depth"):
+                    self.assertEqual(full[key], rows["resume"][0][key])
+                self.assertTrue(all(a["consistent"] for a in rows["audit_work"]))
+
+    def test_bva_preview_interrupt_and_attribution(self):
+        clauses = [f"{i} {j} 0\n" for i in range(1, 5) for j in range(5, 9)]
+        self.cnf.write_text("p cnf 8 16\n" + "".join(clauses))
+        body = "eval-seq if has @top-bva then solve-leaf else solve-leaf"
+        rows = self.fly(f"{body}\ncutoff-total 160\n{body}\naudit-work")
+        full, cut = rows["eval_seq"]
+        self.assertLess(cut["selector_ticks"], full["selector_ticks"])
+        self.assertEqual(cut["leaf_calls"], 0)
+        ticks = cut["total_ticks"]
+        self.assertGreaterEqual(ticks, 160)
+        self.assertEqual(cut["cutoff_info"], dict(kind="total", budget=160, spent=ticks,
+                         overshoot=ticks-160, depth=0, last_operation="@top-bva#1",
+                         last_operation_ticks=ticks))
+        self.assertTrue(rows["audit_work"][0]["consistent"])
+
+    def test_portfolio_stats_preserve_attempt_costs(self):
+        body = ("macro fly = fl-local cands hops=1 limit=2 @top-big-var ; solve-leaf\n"
+                "portfolio fly:1 fly:1000000\nportfolio --stats fly:1 fly:1000000")
+        plain, detail = self.fly(body)["portfolio"]
+        self.assertEqual(plain["total_ticks"], detail["total_ticks"])
+        a, b = detail["attempts"]
+        self.assertEqual(a["cutoff_info"]["budget"], 1)
+        self.assertNotIn("stats", plain["attempts"][0])
+        stats = b["stats"]
+        self.assertEqual(stats["leaf_calls"], 1)
+        self.assertEqual(stats["max_depth"], 0)
+        self.assertLessEqual(stats["min_residual_vars"], 8)
+        self.assertTrue(stats["probe_results"])
+        self.assertEqual(stats["selector_costs"]["@top-big-var#1"],
+                         b["profile"]["costs"]["@top-big-var#1"]["ticks"])
+
+    def test_audit_work_independent_of_session_settings(self):
+        rows = self.fly("eval-seq if n + 1 > 2 then solve-leaf\ncutoff 1\naudit-work\naudit-work")
+        first, second = rows["audit_work"]
+        self.assertEqual(first, second)
+        self.assertEqual(first["accounting_version"], "work-v5")
+        self.assertEqual(first["total_ticks"], rows["eval_seq"][0]["total_ticks"])
+        for key in ("total", "operation", "macro", "policy", "depth"):
+            self.assertEqual(first[key + "_delta"], 0)
+
+    def test_three_way_frontier_counts_only_closed_children(self):
+        self.cnf.write_text("p cnf 5 6\n1 2 3 0\n-1 -2 0\n-2 -3 0\n-1 -3 0\n-1 4 0\n-4 5 0\n")
+        rows = self.fly("macro f = solve-leaf\neval-all on\ncutoff 140\n"
+                        "eval-seq choicesplit @smallest-eo recurse f\naudit-work")
+        cut = rows["eval_seq"][0]
+        self.assertEqual(cut["frontier"]["pending_siblings"], 1)
+        self.assertEqual(cut["frontier"]["completed_subtrees"], 1)
+        self.assertAlmostEqual(cut["frontier"]["tree_coverage"], 1 / 3)
+        self.assertTrue(rows["audit_work"][0]["consistent"])
+
+    def test_probe_cutoff_names_probe_before_history_update(self):
+        rows = self.fly("cutoff 1\neval-seq fl-local cands hops=1 limit=2 @top-big-var ; "
+                        "solve-leaf\naudit-work")
+        cut = rows["eval_seq"][0]
+        self.assertEqual(cut["cutoff_info"]["last_operation"], "fl-local:cands")
+        self.assertEqual(cut["cutoff_info"]["last_operation_ticks"], cut["cache_ticks"])
+        self.assertTrue(rows["audit_work"][0]["consistent"])
+
+    def test_grid_stats_do_not_change_planning_work(self):
+        rows = self.fly("macro place(R) = if has @top-var#R then solve-leaf\n"
+                        "portfolio place R=1..2 budget=10,20000\n"
+                        "portfolio --stats place R=1..2 budget=10,20000")
+        a, b = rows["portfolio"]
+        self.assertEqual(a["planning_work"], b["planning_work"])
+        self.assertEqual(a["total_ticks"], b["total_ticks"])
+        self.assertEqual(b["total_ticks"], b["planning_work"]["ticks"] +
+                         sum(attempt["total_ticks"] for attempt in b["attempts"]))
+        self.assertTrue(all("stats" in attempt for attempt in b["attempts"]))
+
+    def test_frontier_survives_fresh_session(self):
+        path = self.cnf.with_suffix(".pilotcp")
+        cmd = "macro f = solve-leaf\neval-all on\neval-seq split 1 recurse f"
+        rows = self.fly(f"{cmd}\ncutoff 200\neval-seq split 1 recurse f\ncheckpoint a\n"
+                        f"checkpoint-info a\nsave-checkpoint a {path}")
+        full, cut = rows["eval_seq"]
+        self.assertEqual(cut["cutoff_info"]["kind"], "solver")
+        self.assertEqual(cut["cutoff_info"]["last_operation"], "solve-leaf")
+        self.assertEqual(cut["cutoff_info"]["last_operation_ticks"], 139)
+        frontier = cut["frontier"]
+        self.assertEqual(frontier, dict(completed_subtrees=1, pending_siblings=0,
+                         max_pending_depth=1, min_pending_vars=7, max_pending_vars=7,
+                         unknown_sizes=0, tree_coverage=0.5))
+        self.assertEqual(rows["checkpoint_info"][0]["frontier"], frontier)
+        loaded = self.fly(f"load-checkpoint b {path}\ncheckpoint-info b\nresume b 50000\naudit-work")
+        self.assertEqual(loaded["checkpoint_info"][0]["frontier"], frontier)
+        self.assertTrue(loaded["audit_work"][0]["consistent"])
+        self.assertEqual(loaded["resume"][0]["by_depth"], full["by_depth"])
 
 
 if __name__ == "__main__":

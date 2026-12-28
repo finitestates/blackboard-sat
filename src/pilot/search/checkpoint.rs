@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v37-i-work-v5";
+const VERSION: &str = "Pilot-v37-j-work-v5";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -214,6 +214,16 @@ impl Disk for adaptive::Window {
     }
 }
 fields!(History, carry, probes, work, selectors, nodes, bits, samples);
+fields!(
+    FrontierSummary,
+    completed,
+    siblings,
+    depth,
+    min_vars,
+    max_vars,
+    unknown,
+    coverage
+);
 fields!(FlightLimits, max_depth, selector, total);
 fields!(SubtreeFlags, has_xor, has_amo, low_structure);
 fields!(
@@ -227,8 +237,8 @@ fields!(
     ticks
 );
 fields!(
-    Depth, profile, owner, split_name, nodes, splits, conflicts, sat, unsat, t0_sat, t0_unsat,
-    removed, leaves, pairs, imbalance, first_size
+    Depth, weight, profile, owner, split_name, nodes, splits, conflicts, sat, unsat, t0_sat,
+    t0_unsat, removed, leaves, pairs, imbalance, first_size
 );
 fields!(flight::Counter, calls, ticks, hits, misses);
 fields!(
@@ -239,6 +249,7 @@ fields!(
     rows,
     invocations,
     probes,
+    last_ticks,
     last
 );
 fields!(Branch, step, ticks, nodes, splits, sat, incomplete);
@@ -262,6 +273,11 @@ fields!(
 fields!(
     Search,
     last,
+    last_ticks,
+    last_depth,
+    completed,
+    covered,
+    min_vars,
     score,
     selector_ns,
     selector_ticks,
@@ -404,6 +420,7 @@ impl Checkpoint {
         self.hash.put(s);
         self.flags.put(s);
         self.depth.put(s);
+        self.summary.put(s);
         self.ticks.put(s);
         self.selectors.put(s);
         self.wall_ns.put(s);
@@ -459,6 +476,10 @@ impl Checkpoint {
         {
             return Err("Checkpoint frame mismatch".into());
         }
+        let summary = FrontierSummary::get(l)?;
+        if !(0.0..=1.0).contains(&summary.coverage) {
+            return Err("Invalid coverage".into());
+        }
         let ticks = u64::get(l)?;
         let selectors = u64::get(l)?;
         let wall_ns = u128::get(l)?;
@@ -496,6 +517,7 @@ impl Checkpoint {
         }
         Ok(Self {
             hash,
+            summary,
             flags,
             depth,
             ticks,

@@ -17,6 +17,7 @@ pub(super) struct Profile {
     pub invocations: BTreeMap<String, u64>,
     pub probes: BTreeMap<String, u64>,
     pub last: String,
+    pub last_ticks: u64,
 }
 impl Profile {
     pub fn bill(&mut self, name: &str, owner: &str, w: Work, ticks: &mut u64, hit: bool) {
@@ -40,6 +41,7 @@ impl Profile {
             c.ticks += ticks;
         }
         self.last = name.into();
+        self.last_ticks = ticks;
     }
     pub fn merge(&mut self, other: &Self) {
         self.metered += other.metered;
@@ -61,6 +63,7 @@ impl Profile {
         }
         if !other.last.is_empty() {
             self.last.clone_from(&other.last);
+            self.last_ticks = other.last_ticks;
         }
     }
     pub fn json(&self) -> String {
@@ -102,6 +105,8 @@ impl Profile {
 
 #[derive(Clone, Default)]
 pub(super) struct Cache {
+    // Ceiling for this node, after prior work and current solver work.
+    pub ceiling: Option<u64>,
     pub scratch: adaptive::Scratch,
     pub values: BTreeMap<(String, usize), Option<SelectorValue>>,
     pub profile: Profile,
@@ -214,6 +219,12 @@ pub(super) fn portfolio<W: Write>(
     limit: Option<u64>,
     rest: &str,
 ) -> Result<Option<Vec<u8>>, String> {
+    let details = rest.split_whitespace().next() == Some("--stats");
+    let rest = if details {
+        rest.trim_start()[7..].trim_start()
+    } else {
+        rest
+    };
     let mut plans = vec![];
     let mut planning = Work::default();
     let words = rest.split_whitespace();
@@ -281,14 +292,19 @@ pub(super) fn portfolio<W: Write>(
         if p.exploratory {
             return Err("Portfolio requires problem-preserving policies".into());
         }
-        let run = search::Search::evaluate(&p, frame, &local, macros, lim, None)?;
+        let run = search::Search::evaluate(&p, frame, &local, macros, lim, None, details)?;
         let cost = run.score.ticks();
         let total = cost.saturating_add(run.selector_ticks);
         solver = solver.saturating_add(cost);
         selectors = selectors.saturating_add(run.selector_ticks);
         native += run.native_calls;
         verdict = run.score.verdict();
-        attempts.push(format!(r#"{{"call":"{}","budget":{},"verdict":"{}","cache_ticks":{},"selector_ticks":{},"total_ticks":{},"policy_nodes":{},"profile":{}}}"#,json_escape(&name),local.flight.total.unwrap(),verdict,cost,run.selector_ticks,total,run.policy_nodes,run.profile_json(&local,lim)));
+        let extra = if details {
+            run.attempt_json(&local, lim)
+        } else {
+            String::new()
+        };
+        attempts.push(format!(r#"{{"call":"{}","budget":{},"verdict":"{}","cache_ticks":{},"selector_ticks":{},"total_ticks":{},"policy_nodes":{}{extra},"profile":{}}}"#,json_escape(&name),local.flight.total.unwrap(),verdict,cost,run.selector_ticks,total,run.policy_nodes,run.profile_json(&local,lim)));
         model = run.witness;
         if model.is_some() {
             verdict = "SAT";
