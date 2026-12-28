@@ -2748,10 +2748,24 @@ struct FlLocalStats {
     seeds: usize,
     cone_vars: usize,
     cone_clauses: usize,
+    cands_selected: usize,
     cands_probed: usize,
+    polarities_probed: usize,
     units: usize,
     equivs: usize,
-    bins: usize,
+    transient_bins: usize,
+    published_bins: usize,
+    materialized_bins: usize,
+}
+
+impl FlLocalStats {
+    fn observe(&mut self, res: &crate::fl_probe::FlProbeResult) {
+        self.cands_probed = res.cands_probed;
+        self.polarities_probed = res.polarities_probed;
+        self.units = res.failed_lits + res.backbone_units + res.cpr_units;
+        self.equivs = res.equivs;
+        self.transient_bins = res.hbr_bins + res.c3_bins;
+    }
 }
 
 fn parse_fl_local_spec(rest: &str, max_var: usize) -> Result<FlLocalSpec, String> {
@@ -2826,6 +2840,48 @@ fn remap_local_lit(l: Lit, local_to_orig: &[usize]) -> Lit {
     }
 }
 
+// Both scopes publish to a fresh board in input variable numbering.
+// Temporary HBR/C3 edges never enter this list. Count only published pairs
+// still present verbatim after reduction, excluding unrelated T0 shortenings.
+fn finish_fl_local(
+    cur: &Formula, frame: &PilotFrame, cfg: &PilotConfig,
+    bb: Arc<GlobalBlackboard>, mut work: Work, lbl: String, mut stats: FlLocalStats,
+    undo: &mut crate::reduce::UndoStack, model: &mut Option<Vec<u8>>,
+) -> Result<(SeqStepOutcome, FlLocalStats), String> {
+    if bb.epoch() == 0 {
+        return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
+    }
+    let mut published = Vec::new();
+    bb.read_bins_since(&mut 0, &mut published);
+    stats.published_bins = published.len();
+    let (outcome, rstats) = reduce_with_config(cur, &bb, make_reduce_cfg(frame, cfg, "t0")?);
+    work += rstats.work;
+    let step = match outcome {
+        ReduceOutcome::Sat(m) => {
+            if !cur.verify_model(&m) {
+                return Err("fl-local: invalid T0 witness".into());
+            }
+            *model = Some(m);
+            SeqStepOutcome::Terminal("SAT", work, format!("{lbl}:sat"))
+        }
+        ReduceOutcome::Unsat => SeqStepOutcome::Terminal("UNSAT", work, format!("{lbl}:unsat")),
+        ReduceOutcome::Reduced(nf, u) => {
+            if !published.is_empty() {
+                use crate::lit::pack_bin;
+                let mut pending: BTreeSet<_> = published.into_iter().map(|(a,b)| pack_bin(a,b)).collect();
+                for cid in 0..nf.num_clauses() {
+                    if let [a, b] = nf.clause(cid) {
+                        stats.materialized_bins += usize::from(pending.remove(&pack_bin(*a,*b)));
+                    }
+                }
+            }
+            undo.append(u);
+            SeqStepOutcome::Next(nf, work, lbl)
+        }
+    };
+    Ok((step, stats))
+}
+
 fn run_fl_local(
     cur: &Formula,
     frame: &PilotFrame,
@@ -2844,6 +2900,11 @@ fn run_fl_local(
         ..FlLocalStats::default()
     };
 
+    // DIMACS empty clauses live outside the ordinary clause slab.
+    if cur.unsat_on_load {
+        let label = format!("fl-local:{}:unsat", spec.mode.as_str());
+        return Ok((SeqStepOutcome::Terminal("UNSAT", work, label), stats));
+    }
     if n == 0 || m < 2 {
         let lbl = format!("fl-local:{}(h={},c=0)", spec.mode.as_str(), spec.hops);
         return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
@@ -2950,7 +3011,7 @@ fn run_fl_local(
             }
             stats.cone_vars = cone_vars;
             stats.cone_clauses = m;
-            stats.cands_probed = cands.len();
+            stats.cands_selected = cands.len();
             let lbl = format!("fl-local:cands(h={},c={})", spec.hops, cands.len());
             if cands.is_empty() {
                 return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
@@ -2964,9 +3025,7 @@ fn run_fl_local(
             let mut scratch = FlProbeScratch::new(n);
             let res = fl_probe_depth1_with_cands(cur, &bb, &mut scratch, Some(&cands), 40_000);
             work += scratch.work;
-            stats.units = res.failed_lits + res.backbone_units + res.cpr_units;
-            stats.equivs = res.equivs;
-            stats.bins = res.c3_bins + res.cpr_bins;
+            stats.observe(&res);
 
             if res.unsat || bb.is_unsat() {
                 return Ok((
@@ -2974,39 +3033,11 @@ fn run_fl_local(
                     stats,
                 ));
             }
-            if cur.unit_lits.is_empty() {
-                if let Some(m_sat) = res.sat_model {
-                    *model = Some(m_sat);
-                    return Ok((
-                        SeqStepOutcome::Terminal("SAT", work, format!("{lbl}:sat")),
-                        stats,
-                    ));
-                }
+            if let Some(m) = res.sat_model.filter(|m| cur.verify_model(m)) {
+                *model = Some(m);
+                return Ok((SeqStepOutcome::Terminal("SAT", work, format!("{lbl}:sat")), stats));
             }
-            if bb.epoch() == 0 {
-                return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
-            }
-
-            let t0_cfg = make_reduce_cfg(frame, cfg, "t0")?;
-            let (out_res, rstats) = reduce_with_config(cur, &bb, t0_cfg);
-            work += rstats.work;
-            match out_res {
-                ReduceOutcome::Sat(m_sat) => {
-                    *model = Some(m_sat);
-                    Ok((
-                        SeqStepOutcome::Terminal("SAT", work, format!("{lbl}:sat")),
-                        stats,
-                    ))
-                }
-                ReduceOutcome::Unsat => Ok((
-                    SeqStepOutcome::Terminal("UNSAT", work, format!("{lbl}:unsat")),
-                    stats,
-                )),
-                ReduceOutcome::Reduced(nf, u) => {
-                    undo.append(u);
-                    Ok((SeqStepOutcome::Next(nf, work, lbl), stats))
-                }
-            }
+            finish_fl_local(cur, frame, cfg, bb, work, lbl, stats, undo, model)
         }
         FlLocalMode::Cone => {
             // Induced H-hop subgraph closure: include any clause whose variables are all
@@ -3113,7 +3144,7 @@ fn run_fl_local(
             if local_cands.len() > spec.limit {
                 local_cands.truncate(spec.limit);
             }
-            stats.cands_probed = local_cands.len();
+            stats.cands_selected = local_cands.len();
             let lbl = format!(
                 "fl-local:cone(h={},v={},m={},c={})",
                 spec.hops,
@@ -3139,9 +3170,7 @@ fn run_fl_local(
                 40_000,
             );
             work += scratch.work;
-            stats.units = res.failed_lits + res.backbone_units + res.cpr_units;
-            stats.equivs = res.equivs;
-            stats.bins = res.c3_bins + res.cpr_bins;
+            stats.observe(&res);
 
             // Soundness: C_local \subseteq F, so UNSAT on f_cone proves F is UNSAT.
             // Conversely, SAT on f_cone does NOT prove F is SAT, so ignore res.sat_model.
@@ -3200,29 +3229,7 @@ fn run_fl_local(
                 }
             }
 
-            if bb_main.epoch() == 0 {
-                return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
-            }
-            let t0_cfg = make_reduce_cfg(frame, cfg, "t0")?;
-            let (out_res, rstats) = reduce_with_config(cur, &bb_main, t0_cfg);
-            work += rstats.work;
-            match out_res {
-                ReduceOutcome::Sat(m_sat) => {
-                    *model = Some(m_sat);
-                    Ok((
-                        SeqStepOutcome::Terminal("SAT", work, format!("{lbl}:sat")),
-                        stats,
-                    ))
-                }
-                ReduceOutcome::Unsat => Ok((
-                    SeqStepOutcome::Terminal("UNSAT", work, format!("{lbl}:unsat")),
-                    stats,
-                )),
-                ReduceOutcome::Reduced(nf, u) => {
-                    undo.append(u);
-                    Ok((SeqStepOutcome::Next(nf, work, lbl), stats))
-                }
-            }
+            finish_fl_local(cur, frame, cfg, bb_main, work, lbl, stats, undo, model)
         }
     }
 }
@@ -5057,14 +5064,14 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     if cfg.json_mode {
                         let _ = writeln!(
                             out,
-                            "{{\"event\":\"fl_local\",\"mode\":\"{}\",\"hops\":{},\"seeds\":{},\"cone_vars\":{},\"cone_clauses\":{},\"cands_probed\":{},\"units\":{},\"equivs\":{},\"bins\":{},\"outcome\":\"{}\",\"ticks\":{},\"selector_ticks\":{},\"cum_ticks\":{}}}",
-                            fls.mode, fls.hops, fls.seeds, fls.cone_vars, fls.cone_clauses, fls.cands_probed, fls.units, fls.equivs, fls.bins, st, ticks, selector_ticks, cum
+                            "{{\"event\":\"fl_local\",\"mode\":\"{}\",\"hops\":{},\"seeds\":{},\"cone_vars\":{},\"cone_clauses\":{},\"cands_selected\":{},\"cands_probed\":{},\"polarities_probed\":{},\"units\":{},\"equivs\":{},\"transient_bins\":{},\"published_bins\":{},\"materialized_bins\":{},\"bins\":{},\"outcome\":\"{}\",\"ticks\":{},\"selector_ticks\":{},\"cum_ticks\":{}}}",
+                            fls.mode, fls.hops, fls.seeds, fls.cone_vars, fls.cone_clauses, fls.cands_selected, fls.cands_probed, fls.polarities_probed, fls.units, fls.equivs, fls.transient_bins, fls.published_bins, fls.materialized_bins, fls.materialized_bins, st, ticks, selector_ticks, cum
                         );
                     } else {
                         let _ = writeln!(
                             out,
-                            "fl-local {} (hops={}, cone={}v/{}c, probed={}) -> {}! (u={}, eq={}, b={}, ticks={}, sel_ticks={}, cum_ticks={})",
-                            fls.mode, fls.hops, fls.cone_vars, fls.cone_clauses, fls.cands_probed, st, fls.units, fls.equivs, fls.bins, ticks, selector_ticks, cum
+                            "fl-local {} (hops={}, cone={}v/{}c, selected={}, probed={}, polarities={}) -> {}! (u={}, eq={}, transient={}, published={}, retained={}, ticks={}, sel_ticks={}, cum_ticks={})",
+                            fls.mode, fls.hops, fls.cone_vars, fls.cone_clauses, fls.cands_selected, fls.cands_probed, fls.polarities_probed, st, fls.units, fls.equivs, fls.transient_bins, fls.published_bins, fls.materialized_bins, ticks, selector_ticks, cum
                         );
                     }
                 } else if let Some(nf) = next_formula {
@@ -5082,18 +5089,18 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     if cfg.json_mode {
                         let _ = writeln!(
                             out,
-                            "{{\"event\":\"fl_local\",\"mode\":\"{}\",\"hops\":{},\"seeds\":{},\"cone_vars\":{},\"cone_clauses\":{},\"cands_probed\":{},\"units\":{},\"equivs\":{},\"bins\":{},\"outcome\":\"REDUCED\",\"n\":{},\"dn\":{},\"m\":{},\"dm\":{},\"ticks\":{},\"selector_ticks\":{},\"cum_ticks\":{}}}",
-                            fls.mode, fls.hops, fls.seeds, fls.cone_vars, fls.cone_clauses, fls.cands_probed, fls.units, fls.equivs, fls.bins,
+                            "{{\"event\":\"fl_local\",\"mode\":\"{}\",\"hops\":{},\"seeds\":{},\"cone_vars\":{},\"cone_clauses\":{},\"cands_selected\":{},\"cands_probed\":{},\"polarities_probed\":{},\"units\":{},\"equivs\":{},\"transient_bins\":{},\"published_bins\":{},\"materialized_bins\":{},\"bins\":{},\"outcome\":\"REDUCED\",\"n\":{},\"dn\":{},\"m\":{},\"dm\":{},\"ticks\":{},\"selector_ticks\":{},\"cum_ticks\":{}}}",
+                            fls.mode, fls.hops, fls.seeds, fls.cone_vars, fls.cone_clauses, fls.cands_selected, fls.cands_probed, fls.polarities_probed, fls.units, fls.equivs, fls.transient_bins, fls.published_bins, fls.materialized_bins, fls.materialized_bins,
                             sn1.vars, sn1.vars as i64 - sn0.vars as i64, sn1.clauses, sn1.clauses as i64 - sn0.clauses as i64,
                             ticks, selector_ticks, cum
                         );
                     } else {
                         let _ = writeln!(
                             out,
-                            "fl-local {} (hops={}, cone={}v/{}c, probed={}) -> REDUCED: n={} ({:+}) m={} ({:+}) | u={} eq={} b={} | ticks={} sel_ticks={} cum_ticks={}",
-                            fls.mode, fls.hops, fls.cone_vars, fls.cone_clauses, fls.cands_probed,
+                            "fl-local {} (hops={}, cone={}v/{}c, selected={}, probed={}, polarities={}) -> REDUCED: n={} ({:+}) m={} ({:+}) | u={} eq={} transient={} published={} retained={} | ticks={} sel_ticks={} cum_ticks={}",
+                            fls.mode, fls.hops, fls.cone_vars, fls.cone_clauses, fls.cands_selected, fls.cands_probed, fls.polarities_probed,
                             sn1.vars, sn1.vars as i64 - sn0.vars as i64, sn1.clauses, sn1.clauses as i64 - sn0.clauses as i64,
-                            fls.units, fls.equivs, fls.bins, ticks, selector_ticks, cum
+                            fls.units, fls.equivs, fls.transient_bins, fls.published_bins, fls.materialized_bins, ticks, selector_ticks, cum
                         );
                     }
                 }

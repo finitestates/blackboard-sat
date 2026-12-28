@@ -217,7 +217,8 @@ Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_pri
 
 - Added `fl-local [cands|cone] [hops=0..4] [limit=1..64] <var|lit|@selector> [...]` for locally-scoped depth-1 failed-literal probing in both REPL and `seq`/`eval-seq`/Solo/`while` policies:
   - **`cands` mode (default):** restricts candidate variables to the `hops`-radius neighborhood around seed variables while running full-formula 2WL UP (catching global cascades triggered by local seeds).
-  - **`cone` mode:** extracts the compact induced `hops`-hop sub-formula `C_local ⊆ F`, builds watchlists strictly on `O(|C_local|)` clauses, and imports derived units/equivalences/binaries (or UNSAT) back to `F` with full `UndoStack` witness lifting and zero false-SAT risk.
+  - **`cone` mode:** extracts the compact induced `hops`-hop sub-formula `C_local ⊆ F`, builds watchlists strictly on `O(|C_local|)` clauses, and imports published facts into `F` with `UndoStack` witness lifting. A local contradiction proves UNSAT. SAT requires a witness for the parent formula.
+- Local probe statistics separate selected candidates, actual probes and polarities, and distinguish transient binary implications from published and retained clauses.
 - Documented multi-level FL probing tiers (`pass oneway_fl`, `pass fl1`, `pass dl` [depth 2 + criticality-gated depth 3 + wavefront dilemma depths 4..=6], `pass fl`) and warm-cache comma-ladder invocation (`pass fl1,dl` vs separate `pass fl1 ; pass dl`).
 - Updated `.pilotcp` checkpoint format header to `Pilot-v37-f-work-v4` and added `tests/pilot_fl_local.rs`.
 - See the [Pilot manual](PILOT_MANUAL.md#v37-f--locally-scoped-failed-literal-probing-fl-local-and-multi-level-fl) for full syntax, soundness rules, and `work-v4` billing.

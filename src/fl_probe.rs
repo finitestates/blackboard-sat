@@ -605,25 +605,6 @@ impl FlProbeScratch {
         self.run_residual_2sat_scc_counted(f, update_frontier).0
     }
 
-    fn verify_model(f: &Formula, model: &[u8]) -> bool {
-        let m = f.num_clauses();
-        for cid in 0..m {
-            let mut sat = false;
-            for &l in f.clause(cid) {
-                let v = lit_var(l);
-                let val = model[v] != 0;
-                if val == !lit_is_neg(l) {
-                    sat = true;
-                    break;
-                }
-            }
-            if !sat {
-                return false;
-            }
-        }
-        true
-    }
-
     fn try_capture_total_trail(&mut self, f: &Formula) -> bool {
         if f.num_vars < 16 {
             return false;
@@ -636,7 +617,7 @@ impl FlProbeScratch {
         for v in 1..=n {
             model[v] = if self.vals[v] > 0 { 1 } else { 0 };
         }
-        if Self::verify_model(f, &model) {
+        if f.verify_model(&model) {
             self.captured_sat_model = Some(model);
             self.captured_sat_kind = Some("t3_fl_trail_sat");
             return true;
@@ -676,7 +657,7 @@ impl FlProbeScratch {
                 };
             }
         }
-        if Self::verify_model(f, &model) {
+        if f.verify_model(&model) {
             self.captured_sat_model = Some(model);
             self.captured_sat_kind = Some(kind);
             return true;
@@ -929,6 +910,9 @@ impl FlProbeScratch {
 
 #[derive(Default)]
 pub struct FlProbeResult {
+    /// Depth-one candidates actually entered and signed probes attempted.
+    pub cands_probed: usize,
+    pub polarities_probed: usize,
     pub failed_lits: usize,
     pub backbone_units: usize,
     pub equivs: usize,
@@ -1205,6 +1189,9 @@ pub fn fl_probe_depth1_with_cands(
         let lp = lit_pos(v);
         let ln = lit_neg(lp);
 
+        // Count after budget and level-zero skips, before any early exit.
+        res.cands_probed += 1;
+        res.polarities_probed += 1;
         // --- Probe +v ---
         let mut pos_new_bins = 0u32;
         let pos_ok = scratch.assign(lp, false)
@@ -1243,6 +1230,7 @@ pub fn fl_probe_depth1_with_cands(
         }
         scratch.backtrack_to(level0_end);
 
+        res.polarities_probed += 1;
         // --- Probe -v ---
         let mut neg_new_bins = 0u32;
         let neg_ok = scratch.assign(ln, false)

@@ -407,3 +407,20 @@ eval-seq clausesplit recurse fin
     assert!(events(&log, "eval_seq").is_empty(), "{log}");
     assert!(events(&log, "seq").is_empty(), "{log}");
 }
+
+#[test]
+fn recursive_clause_split_rejects_repeated_variables_after_expansion() {
+    let log = run_solo(
+        "p cnf 3 1\n1 2 3 0\n",
+        "macro fin = solve-leaf
+eval-seq clausesplit 1 1 recurse fin
+eval-seq clausesplit 1 -1 recurse fin
+eval-seq clausesplit @top-var -@top-var recurse fin
+eval-seq clausesplit 1 -2 recurse fin
+",
+    );
+    assert_eq!(events(&log, "error").len(), 3, "{log}");
+    assert_eq!(log.matches("distinct variables").count(), 3);
+    assert_eq!(events(&log, "eval_seq").len(), 1);
+    assert!(log.contains(r#""verdict":"SAT""#));
+}

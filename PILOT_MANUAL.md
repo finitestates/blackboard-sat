@@ -37,9 +37,27 @@ fl-local [cands|cone] [hops=0..4] [limit=1..64] <var|lit|@selector> [...]
 `fl-local` runs depth-1 failed-literal probing (including backbone units, equivalences, transient HBR, 3-clause case-split deductions, and transient binary SCC) anchored to one or more seed variables/literals or `@selectors` (e.g., `fl-local cone @top-sim-eq`, `fl-local cands hops=0 @top-bal-var`). It works directly in the REPL and inside `seq`, `eval-seq`, Solo macros, `if`, and `while`, with full `UndoStack` SAT witness lifting and exact `work-v4` billing:
 
 - **Candidate-scoped (`cands`, default):** Expands `hops` BFS hops from the seeds (default `hops=1`, `0..=4`), ranks active non-unit neighborhood variables with binary degree `> 0` by `(hop_dist asc, bin_deg desc, var asc)` up to `limit` (default `16`, `1..=64`), and runs full-formula 2WL UP. Because propagation uses the full formula, `cands` catches distant global cascades triggered by the local seeds while avoiding probing unrelated hubs.
-- **Cone-scoped (`cone`):** Extracts the compact induced `hops`-hop sub-formula `C_local ⊆ F` (for `hops >= 1`, all clauses whose variables lie within distance `<= hops`; for `hops=0`, all clauses touching any seed), remaps its variables to `1..=k`, builds 2WL watchlists strictly over `O(|C_local|)` clauses, and imports any derived units, equivalences, or binary clauses back into `F` via T0.
+- **Cone-scoped (`cone`):** Extracts the compact induced `hops`-hop sub-formula `C_local ⊆ F` (for `hops >= 1`, all clauses whose variables lie within distance `<= hops`; for `hops=0`, all clauses touching any seed), remaps its variables to `1..=k`, builds 2WL watchlists strictly over `O(|C_local|)` clauses, and passes published units, equivalences and binary clauses to T0 in the original variable numbering. Temporary binary edges stay in the probe graph.
   - **Soundness:** Because `C_local ⊆ F`, any UNSAT refutation, unit, equivalence, or binary clause entailed by `C_local` is globally valid for `F`. Conversely, a satisfying trail on `C_local` never claims `SAT` for `F`.
 - **Billing (`work-v4`):** Bills exact BFS scan clauses/literals, cone `bytes_copied` (in `cone` mode), watchlist setup on `F` (`cands`) or `C_local` (`cone`), all 2WL probe/SCC work, and T0 materialization work only when new facts are derived. Selector resolution in `eval-seq`/Solo bills into `selector_ticks` with `total_ticks = cache_ticks + selector_ticks = move_ticks + downstream_ticks + selector_ticks`.
+
+### Reading a local probe result
+
+Pilot checks for an input empty clause before either mode starts, even when the ordinary clause list is empty. A captured assignment must satisfy the whole current formula, including separate unit clauses. A satisfying cone assignment alone cannot close the parent. These rules apply to direct `fl-local`, committed `seq` steps and counterfactual `eval-seq` steps.
+
+Use the standalone `fl_local` JSON event to distinguish the shortlist from actual work.
+
+| Field | What it counts |
+| --- | --- |
+| `cands_selected` | Ranked candidates retained after applying `limit` |
+| `cands_probed` | Candidates for which at least one signed probe started |
+| `polarities_probed` | Individual positive and negative probes started |
+| `transient_bins` | Temporary binary implications from HBR and three-clause case analysis in the probe graph |
+| `published_bins` | Binary clauses published to the parent blackboard before T0 |
+| `materialized_bins` | Published literal pairs present in the returned residual, ignoring order and excluding unrelated clauses shortened by T0 |
+| `bins` | Alias for `materialized_bins` in this event |
+
+An early SAT trail, contradiction, propagation cap or already assigned variable can reduce the number of probes. For example, the first positive trail can solve a formula with three shortlisted variables. The counters then read 3 selected, 1 probed and 1 polarity. A positive `transient_bins` count can coexist with zero published and materialized clauses. Temporary edges support implication and SCC deductions and expire with the scratch graph. A terminal result has no residual, so `materialized_bins` is zero. For an open result, check the formula fingerprint or the reported size deltas to see whether `REDUCED` changed the formula.
 
 ### Multi-level FL passes and warm-cache ladders
 
@@ -67,8 +85,8 @@ verify-model
 - **Up-front validation & strict short-circuiting:** The entire condition AST before `then` is parsed and validated before evaluation (so malformed metrics, operators, or selectors on a short-circuited right-hand side always error cleanly). Evaluation short-circuits left-to-right: in `if selector_fraction < 0.15 and has @top-cut-var then ...`, a false left-hand side never probes `@top-cut-var` and bills `0` `selector_ticks`.
 - **No double counting, no zero counting:** Every executed `has @SELECTOR` atom bills its `work-v4` discovery cost into `selector_ticks` (even when empty) and immediately checks `cutoff-selector` / `cutoff-total` before evaluating subsequent atoms or arms. Results are cached per `(selector, rank)` for the current unchanged formula, so `if has @top-jw then split -@top-jw recurse go` reuses the cached lookup at zero extra `selector_ticks`. Any formula-mutating step clears the cache.
 - Leading `-` is rejected on `has` itself (write `if has @top-jw then split -@top-jw`, not `if has -@top-jw`) and on multi-token selectors (`@top-er`, `@top-bva`, `@top-bridge`, `@top-eq`, `@top-sim-eq`, `@top-xor3`, `@top-xor3-miss`).
-- **Conditional loops (`while`) and `noop`:** `while [N] EXPR do STEP` repeats `STEP` while `EXPR` is true, up to `N` iterations (`1..=256`, default `256`), stopping early on a terminal verdict, cutoff, or unchanged formula fingerprint. Put search instructions (`split`, `solve-leaf`, etc.) after `while`. `noop` is a zero-cost no-op step.
-- **Additional size/blowup metrics:** `lits` (total active literals), `max_len` (longest active clause), `m4` (clauses of length ≥ 4), and `avg_len` (`lits / m`) are available in all `if` and `while` conditions.
+- **Conditional loops (`while`) and `noop`:** `while [N] EXPR do STEP` repeats `STEP` while `EXPR` is true, up to `N` iterations (`1..=256`, default `256`), stopping early on a terminal verdict, cutoff, or unchanged formula fingerprint. Put search instructions (`split`, `solve-leaf`, etc.) after `while`. Each guard evaluation consumes one instruction, including a false first check. Each body step also uses the same 4,096-instruction allowance. In Solo, exhausting it returns STOPPED with reason `fuel`. A `noop` consumes one instruction and zero solver ticks.
+- **Additional size/blowup metrics:** `lits` (total active literals), `max_len` (longest active clause, 1 for unit-only formulas and 0 when there are no clauses), `m4` (clauses of length ≥ 4), and `avg_len` (`lits / m`) are available in all `if` and `while` conditions.
 
 ### Recursive structural splits (`eqsplit`, `xorsplit`, `clausesplit` `recurse`)
 
@@ -80,6 +98,8 @@ Recursive policies are no longer limited to single-literal `split LIT recurse NA
 | `eqsplit V1 V2 recurse NAME` | `F[V2 := +V1]` \| `F[V2 := -V1]` | Lifts `model[V2]` from `model[V1]` (with parity); strictly reduces active `n` by 1 on both branches. |
 | `xorsplit V1 V2 [V3 ...] recurse NAME` | `V1 ^ ... == 0` \| `V1 ^ ... == 1` | Exact CNF clauses for `k = 2..4`, Tseitin 3-XOR chain for `k >= 5` (aux vars truncated on witness lift). |
 | `clausesplit L1 [L2 ...] recurse NAME` | `F /\ (L1 v ... v Lk)` \| `F[~L1, ..., ~Lk]` | Falsified-literal branch restores all `~Li`; clause-added branch preserves original variables. |
+
+Recursive `clausesplit` checks variable identity after selector expansion. Both `1 1` and `1 -1` fail this check. A single literal is valid.
 
 All four split kinds require active, distinct variables, support symbolic selectors (`eqsplit @top-eq recurse ...`, `xorsplit @top-xor3 recurse ...`, `clausesplit @top-xor3-miss recurse ...`), share `set-max-depth`, `cutoff`, `cutoff-selector`, and `cutoff-total`, and serialize cleanly to disk in `.pilotcp` checkpoints (`Pilot-v37-f-work-v4`).
 

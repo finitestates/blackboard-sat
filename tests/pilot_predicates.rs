@@ -345,3 +345,34 @@ eval-seq eqsplit -@top-sim-eq recurse fin
     assert!(pexp.contains("pass:t0"), "{pexp}");
     assert!(count(pexp, "selector_ticks") > 0, "{pexp}");
 }
+
+#[test]
+fn false_while_conditions_cannot_refund_instruction_fuel() {
+    let cnf = "p cnf 2 1\n1 2 0\n";
+    let guard = "while n < 0 do noop ; ";
+    let log = run_solo(
+        cnf,
+        &format!(
+            "eval-seq {}solve-leaf\neval-seq {}solve-leaf\n",
+            guard.repeat(4095),
+            guard.repeat(4096)
+        ),
+    );
+    let rows = events(&log, "eval_seq");
+    assert!(rows[0].contains(r#""verdict":"SAT""#));
+    assert!(rows[1].contains(r#""verdict":"STOPPED""#));
+    assert!(rows[1].contains(r#""stop_reason":"fuel""#));
+}
+
+#[test]
+fn max_len_includes_units_but_empty_formulas_still_have_length_zero() {
+    for (input, expected) in [
+        ("p cnf 2 0\n", 0),
+        ("p cnf 2 2\n1 0\n-2 0\n", 1),
+        ("p cnf 3 2\n1 0\n-2 3 0\n", 2),
+    ] {
+        let log = run_solo(input, &format!(
+            "eval-seq while max_len != {expected} do invalid ; if max_len == {expected} then solve-leaf else invalid\n"));
+        assert!(log.contains(r#""verdict":"SAT""#), "{log}");
+    }
+}

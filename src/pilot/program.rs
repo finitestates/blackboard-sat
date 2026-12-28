@@ -343,7 +343,7 @@ impl Program {
             "max_len" => (0..self.formula.num_clauses())
                 .map(|cid| self.formula.clause(cid).len())
                 .max()
-                .unwrap_or(0) as f64,
+                .unwrap_or_else(|| usize::from(!self.formula.unit_lits.is_empty())) as f64,
             "avg_len" => {
                 if s.clauses > 0 {
                     self.formula.input_lits() as f64 / s.clauses as f64
@@ -427,6 +427,30 @@ impl Program {
         }
     }
 
+    fn begin_instruction(&mut self, ctx: &Context) -> Result<Option<Work>, String> {
+        let mut spent = ctx.prior.work;
+        spent += self.work;
+        if let Some(reason) = ctx.config.flight.stop(
+            ctx.limit,
+            spent.cache_ticks(),
+            ctx.prior.selectors.saturating_add(self.selector_ticks),
+        ) {
+            self.stopped = true;
+            self.stop_reason = Some(reason);
+            return Ok(None);
+        }
+        match self.fuel.checked_sub(1) {
+            Some(f) => self.fuel = f,
+            None if ctx.config.solo => {
+                self.stopped = true;
+                self.stop_reason = Some("fuel");
+                return Ok(None);
+            }
+            None => return Err("Sequence exceeded 4096 instructions".into()),
+        }
+        Ok(Some(spent))
+    }
+
     fn execute(&mut self, ctx: &Context, text: &str, depth: usize) -> Result<(), String> {
         if depth > 24 {
             return Err("Macro recursion or nesting exceeds 24 levels".into());
@@ -443,26 +467,7 @@ impl Program {
             if self.finish.is_some() {
                 return Err("A solve instruction must be last".into());
             }
-            let mut spent = ctx.prior.work;
-            spent += self.work;
-            if let Some(reason) = ctx.config.flight.stop(
-                ctx.limit,
-                spent.cache_ticks(),
-                ctx.prior.selectors.saturating_add(self.selector_ticks),
-            ) {
-                self.stopped = true;
-                self.stop_reason = Some(reason);
-                break;
-            }
-            match self.fuel.checked_sub(1) {
-                Some(f) => self.fuel = f,
-                None if ctx.config.solo => {
-                    self.stopped = true;
-                    self.stop_reason = Some("fuel");
-                    break;
-                }
-                None => return Err("Sequence exceeded 4096 instructions".into()),
-            }
+            let Some(spent) = self.begin_instruction(ctx)? else { break };
             if let Some(body) = ctx.macros.get(step).filter(|_| !step.contains('(')) {
                 self.execute(ctx, body, depth + 1)?;
                 continue;
@@ -576,8 +581,12 @@ impl Program {
                         }
                         _ => {
                             let lits = parse_assumptions(&arg, &self.formula)?;
-                            if lits.is_empty() {
-                                return Err(usage.into());
+                            let mut seen = BTreeSet::new();
+                            for &lit in &lits {
+                                let v = lit_var(lit);
+                                if !seen.insert(v) {
+                                    return Err(format!("Expected distinct variables (duplicate {v})"));
+                                }
                             }
                             SplitKind::Clause(lits)
                         }
@@ -639,16 +648,16 @@ impl Program {
                     };
                     let cond = parse_cond_expr(cond_words)?;
                     let body = words[do_pos + 1..].join(" ");
-                    for _ in 0..bound {
-                        if self.stopped || self.terminal.is_some() {
+                    for iteration in 0..bound {
+                        // Dispatch already charged the first condition. Each
+                        // recheck consumes another instruction before probing.
+                        let loop_spent = if iteration == 0 {
+                            spent
+                        } else if let Some(work) = self.begin_instruction(ctx)? {
+                            work
+                        } else {
                             break;
-                        }
-                        self.fuel += 1;
-                        if self.fuel > 4096 {
-                            return Err("Macro execution exceeded 4096 instructions".into());
-                        }
-                        let mut loop_spent = ctx.prior.work;
-                        loop_spent += self.work;
+                        };
                         let cond_true = self.eval_cond(ctx, &loop_spent, &cond)?;
                         if self.stopped || !cond_true {
                             break;

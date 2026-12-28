@@ -304,3 +304,94 @@ macro fl-local = pass t0
     let errs = events(&log, "error");
     assert_eq!(errs.len(), 9, "expected 9 validation errors, got {}: {log}", errs.len());
 }
+
+fn implication_cycle() -> String {
+    let mut cnf = String::from("p cnf 16 16\n");
+    for i in 1..=16 {
+        cnf.push_str(&format!("-{i} {} 0\n", i % 16 + 1));
+    }
+    cnf
+}
+
+#[test]
+fn local_sat_capture_respects_empty_clauses_and_units() {
+    let cycle = implication_cycle().replace("16 16\n", "16 17\n");
+    let unsat = format!("{cycle}0\n");
+    for mode in ["cands", "cone"] {
+        let step = format!("fl-local {mode} 1");
+        let log = run_pilot(
+            &unsat,
+            true,
+            &format!("{step}\nundo\nseq {step}\nundo\neval-seq {step}\n"),
+        );
+        assert!(events(&log, "error").is_empty(), "{log}");
+        for event in ["fl_local", "seq", "eval_seq"] {
+            assert!(events(&log, event)[0].contains("\"UNSAT\""), "{log}");
+        }
+    }
+    // The first positive trail satisfies the whole ordinary clause slab,
+    // but the separate unit requires every variable in the cycle to be false.
+    let log = run_pilot(
+        &format!("{cycle}-2 0\n"),
+        true,
+        "eval-seq --model fl-local cands 1 ; solve-leaf\nverify-model\n",
+    );
+    assert!(
+        log.contains(r#""model":[-1, -2,"#) && log.contains("verified"),
+        "{log}"
+    );
+}
+
+#[test]
+fn selected_candidates_are_distinct_from_probes_and_polarities() {
+    for mode in ["cands", "cone"] {
+        let log = run_pilot(
+            &implication_cycle(),
+            true,
+            // Two opposite seeds cover the full cycle at radius four.
+            &format!("fl-local {mode} hops=4 limit=3 1 9\nundo\nfl-local {mode} hops=4 limit=1 1 9\n"),
+        );
+        let rows = events(&log, "fl_local");
+        assert_eq!(count(rows[0], "cands_selected"), 3);
+        assert_eq!(count(rows[1], "cands_selected"), 1);
+        assert_eq!(count(rows[0], "cands_probed"), 1);
+        assert_eq!(count(rows[0], "polarities_probed"), 1);
+        assert_eq!(count(rows[0], "ticks"), count(rows[1], "ticks"));
+    }
+    let log = run_pilot(
+        "p cnf 3 2\n1 2 0\n-1 3 0\n",
+        true,
+        "fl-local cands hops=0 1\n",
+    );
+    let row = events(&log, "fl_local")[0];
+    assert_eq!(count(row, "cands_probed"), 1);
+    assert_eq!(count(row, "polarities_probed"), 2);
+}
+
+#[test]
+fn transient_case_split_edges_do_not_claim_materialization() {
+    let input = "p cnf 5 4\n1 2 3 0\n-1 4 0\n-2 4 0\n-3 5 0\n";
+    for mode in ["cands", "cone"] {
+        let log = run_pilot(
+            input,
+            true,
+            &format!("fl-local {mode} limit=2 1 2 3\nstatus\n"),
+        );
+        let row = events(&log, "fl_local")[0];
+        assert_eq!(count(row, "transient_bins"), 1, "{log}");
+        for field in ["published_bins", "materialized_bins", "bins", "dm"] {
+            assert_eq!(count(row, field), 0, "{row}");
+        }
+        let states = events(&log, "status");
+        let hash = |row: &str| {
+            row.split_once(r#""hash":""#)
+                .unwrap()
+                .1
+                .split('"')
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(hash(states[0]), hash(states.last().unwrap()));
+    }
+}
