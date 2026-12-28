@@ -103,6 +103,8 @@ impl PilotCutoff {
 
 #[derive(Clone, Default)]
 struct History {
+    limits: FlightLimits,
+    solver_limit: Option<u64>,
     carry: u64,
     probes: adaptive::Window,
     work: Work,
@@ -114,12 +116,13 @@ struct History {
 
 #[derive(Clone,Copy)]
 pub struct FlightLimits {
+    sample: Option<u64>,
     max_depth: usize,
     selector: Option<u64>,
     total: Option<u64>,
 }
 impl Default for FlightLimits {
-    fn default() -> Self { Self { max_depth: 256, selector: None, total: None } }
+    fn default() -> Self { Self { sample: None, max_depth: 256, selector: None, total: None } }
 }
 impl FlightLimits {
     fn stop(self, limit: Option<u64>, solver: u64, selectors: u64) -> Option<&'static str> {
@@ -2813,6 +2816,7 @@ struct FrontierSummary {
     unknown:usize, coverage:f64,
 }
 
+mod symmetry;
 mod params;
 mod program;
 mod search;
@@ -3283,6 +3287,7 @@ fn apply_seq_step(
     cached: Option<&adaptive::Cone>,
 ) -> Result<SeqStepOutcome, String> {
     match op {
+        "sym-break" => symmetry::apply(cur, rest),
         "def-or" | "def-and" | "def-or1" => {
             let lits = parse_lits_in_range(rest, cur.num_vars)?;
             if lits.len() != 2 || lit_var(lits[0]) == lit_var(lits[1]) {
@@ -3501,7 +3506,7 @@ fn apply_seq_step(
             Ok(outcome)
         }
         other => Err(format!(
-            "Unsupported step '{other}' in seq (supported: def-or, def-or1, def-and, def-xor, def-ite, bva, add-clause, res-pair, hbr, bridge, del-clause, assume, subst, resolve, pass, fl-local)"
+            "Unsupported step '{other}' in seq (supported: sym-break, def-or, def-or1, def-and, def-xor, def-ite, bva, add-clause, res-pair, hbr, bridge, del-clause, assume, subst, resolve, pass, fl-local)"
         )),
     }
 }
@@ -3859,6 +3864,9 @@ fn write_help<W: Write>(out: &mut W) {
          eval-def-ite <c> <t> <e>     Counterfactual: 3-input ER ITE + autopilot\n  \
          eval-bva <l1> <l2> [l3 ...]  Counterfactual: one-sided BVA biclique + autopilot\n  \
          model / verify-model / save-model FILE   Inspect the last verified policy witness\n  \
+         sample-total N|off           Sample cumulative work at DFS boundaries\n  \
+         sym-break A:B [C:D ...]      Verify permutation and break symmetry in seq\n  \
+         portfolio --stats --keep=I:NAME ...   Retain one Solo cutoff\n  \
          audit-work                   Reconcile the last individual policy score\n  \
          portfolio [--stats] CALL:TICKS ...    Restart policies under combined budgets\n  \
          portfolio NAME P=1..5 budget=1000,5000   Restart a grid for each budget\n  \
@@ -3891,7 +3899,7 @@ fn write_help<W: Write>(out: &mut W) {
          sweep-ops [K]                Broad operator discovery sweep: vars + eq/clause/xor3/def-or/def-xor\n  \
          explain [auto|<rank>|<op>]   Pass-cost & decisive-pass breakdown (compare sweep rank #<N> vs autopilot)\n  \
          apply <rank> [branch_idx]    Commit ranked move #<N> from last sweep/sweep-ops directly\n  \
-         autopilot                    Finish current formula with configured v37-j solver and report CacheTicks\n  \
+         autopilot                    Finish current formula with configured v37-k solver and report CacheTicks\n  \
          undo [N|all]                 Pop N frames (default 1, or all back to step 0)\n  \
          mark <name> | goto <name>    Save or restore a named formula snapshot (list with marks)\n  \
          save <path.cnf>              Write current formula to DIMACS file\n  \
@@ -4043,7 +4051,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         &mut out,
                         true,
                         "help",
-                        "commands: audit-work, portfolio, sweep-param, set-max-depth, cutoff-selector, cutoff-total, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: sample-total, sym-break (in seq), audit-work, portfolio, sweep-param, set-max-depth, cutoff-selector, cutoff-total, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                 } else {
                     write_help(&mut out);
@@ -7806,6 +7814,18 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     }
                 }
             }
+            "sample-total" => {
+                match rest {
+                    "" => (),
+                    "off" => cfg.flight.sample=None,
+                    _ => match rest.parse::<u64>() {
+                        Ok(n) if n>0 => cfg.flight.sample=Some(n),
+                        _ => {emit_error(&mut out,cfg.json_mode,&cmd,"Expected sample-total POSITIVE_TICKS or off");break 'cmd;}
+                    }
+                }
+                let msg=cfg.flight.sample.map_or_else(||"off".to_string(),|v|v.to_string());
+                emit_info(&mut out,cfg.json_mode,"sample_total",&msg);
+            }
             "audit-work" => {
                 match &last_audit {
                     Some(report) => { let _ = writeln!(out,"{report}"); }
@@ -7815,7 +7835,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             "portfolio" => {
                 pending = None;
                 witness = None;
-                match flight::portfolio(&mut out,frame,&cfg,&macros,cutoff.resolve(active_baseline_ticks),rest) {
+                match flight::portfolio(&mut out,frame,&cfg,&macros,cutoff.resolve(active_baseline_ticks),rest,&mut checkpoints) {
                     Ok(model)=>witness=model.map(|m|(hash.clone(),m)),
                     Err(e)=>emit_error(&mut out,cfg.json_mode,&cmd,&e),
                 }
@@ -8008,6 +8028,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     let total_ticks = run.score.ticks().saturating_add(selector_ticks);
                     last_audit = Some(run.audit_json(total_ticks));
                     let mut diagnostics = run.cutoff_json(&cfg,lim);
+                    diagnostics.push_str(&run.samples_json(cfg.flight.sample));
                     if cfg.solo && run.score.stop_reason.is_some_and(|r|r.ends_with("cutoff")) {
                         let summary = run.frontier_summary(&cur_frame.formula);
                         diagnostics.push_str(&format!(r#","frontier":{}"#,summary.json()));

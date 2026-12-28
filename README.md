@@ -1,4 +1,4 @@
-# `blackboard_sat` (v37-j)
+# `blackboard_sat` (v37-k)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `CacheTicks` (`work-v5`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
@@ -213,9 +213,13 @@ Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_pri
 
 ## Changelog
 
+### v37-k · Adaptive Solo search
+
+The [Pilot manual](PILOT_MANUAL.md#v37-k--adaptive-budgets-portfolios-and-verified-symmetry) covers remaining-budget predicates, open residual statistics, `portfolio --stats --keep=INDEX:NAME`, `sample-total` and `sym-break`. Pilot verifies proposed variable cycles against the current CNF before applying a lexicographic symmetry constraint. Search accounting remains `work-v5`. Use `Pilot-v37-k-work-v5` checkpoints with this release.
+
 ### v37-j · Budgeted discovery and flight diagnostics
 
-See the [Pilot manual](PILOT_MANUAL.md#v37-j--budgeted-discovery-and-flight-diagnostics) for wave and BVA trial limits, cutoff attribution, `portfolio --stats`, checkpoint coverage and `audit-work`. Accounting remains `work-v5`. Use v37-j for new checkpoints.
+See the [Pilot manual](PILOT_MANUAL.md#v37-j--budgeted-discovery-and-flight-diagnostics) for wave and BVA trial limits, cutoff attribution, `portfolio --stats`, checkpoint coverage and `audit-work`. Accounting remains `work-v5`. Use the original build to resume older checkpoints.
 
 ### v37-i · Work-v5 accounting
 

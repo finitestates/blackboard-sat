@@ -217,14 +217,35 @@ pub(super) fn portfolio<W: Write>(
     cfg: &PilotConfig,
     macros: &program::Macros,
     limit: Option<u64>,
-    rest: &str,
+    mut rest: &str,
+    checkpoints: &mut BTreeMap<String, Arc<Checkpoint>>,
 ) -> Result<Option<Vec<u8>>, String> {
-    let details = rest.split_whitespace().next() == Some("--stats");
-    let rest = if details {
-        rest.trim_start()[7..].trim_start()
-    } else {
-        rest
-    };
+    let mut details = false;
+    let mut keep = None;
+    while let Some(flag) = rest.split_whitespace().next() {
+        if flag == "--stats" {
+            details = true;
+        } else if let Some(value) = flag.strip_prefix("--keep=") {
+            if !cfg.solo || keep.is_some() {
+                return Err("Use one --keep=INDEX:NAME in Solo mode".into());
+            }
+            let (i, key) = value.split_once(':').ok_or("Expected --keep=INDEX:NAME")?;
+            if key.is_empty() || checkpoints.contains_key(key) || checkpoints.len() >= 8 {
+                return Err(
+                    "Use a new checkpoint name with fewer than eight named snapshots".into(),
+                );
+            }
+            keep = Some((
+                i.parse::<usize>()
+                    .map_err(|_| "Expected a 1-based attempt index")?,
+                key.to_string(),
+            ));
+        } else {
+            break;
+        }
+        rest = rest.trim_start()[flag.len()..].trim_start();
+    }
+    let mut retained = None;
     let mut plans = vec![];
     let mut planning = Work::default();
     let words = rest.split_whitespace();
@@ -268,6 +289,12 @@ pub(super) fn portfolio<W: Write>(
     if plans.is_empty() {
         return Err("Expected portfolio CALL:TICKS ...".into());
     }
+    if keep
+        .as_ref()
+        .is_some_and(|(i, _)| *i == 0 || *i > plans.len())
+    {
+        return Err("Attempt index outside portfolio".into());
+    }
     let (mut solver, mut selectors, mut native) = (0u64, planning.cache_ticks(), 0u64);
     let mut verdict = "INCOMPLETE";
     let mut attempts = vec![];
@@ -288,22 +315,56 @@ pub(super) fn portfolio<W: Write>(
                     .saturating_sub(solver.saturating_add(selectors)),
             ),
         );
+        let start = Instant::now();
         let p = program::Program::run(frame, &local, macros, &name, lim)?;
         if p.exploratory {
             return Err("Portfolio requires problem-preserving policies".into());
         }
-        let run = search::Search::evaluate(&p, frame, &local, macros, lim, None, details)?;
+        let mut run = search::Search::evaluate(&p, frame, &local, macros, lim, None, details)?;
         let cost = run.score.ticks();
         let total = cost.saturating_add(run.selector_ticks);
         solver = solver.saturating_add(cost);
         selectors = selectors.saturating_add(run.selector_ticks);
         native += run.native_calls;
         verdict = run.score.verdict();
-        let extra = if details {
+        let mut extra = if details {
             run.attempt_json(&local, lim)
         } else {
             String::new()
         };
+        let wall_ns = start.elapsed().as_nanos();
+        let selected = keep.as_ref().filter(|(i, _)| *i == attempts.len() + 1);
+        if details {
+            extra.push_str(&run.samples_json(local.flight.sample));
+        }
+        if cfg.solo && verdict == "CUTOFF" && (details || selected.is_some()) {
+            let summary = run.frontier_summary(&frame.formula);
+            if details {
+                extra.push_str(&format!(r#","frontier":{}"#, summary.json()));
+            }
+            if let Some((_, key)) = selected {
+                extra.push_str(&format!(r#","checkpoint":"{}""#, json_escape(key)));
+                retained = Some((
+                    key.clone(),
+                    Arc::new(Checkpoint {
+                        summary,
+                        hash: formula_fingerprint(&frame.formula),
+                        depth: frame.depth,
+                        flags: frame.subtree_flags,
+                        config: local.clone(),
+                        macros: macros.clone(),
+                        body: name.clone(),
+                        root: run.paused.as_ref().map(|_| p),
+                        frontier: run.paused.take(),
+                        ticks: cost,
+                        selectors: run.selector_ticks,
+                        solver_budget: lim,
+                        selector_ns: run.selector_ns,
+                        wall_ns,
+                    }),
+                ));
+            }
+        }
         attempts.push(format!(r#"{{"call":"{}","budget":{},"verdict":"{}","cache_ticks":{},"selector_ticks":{},"total_ticks":{},"policy_nodes":{}{extra},"profile":{}}}"#,json_escape(&name),local.flight.total.unwrap(),verdict,cost,run.selector_ticks,total,run.policy_nodes,run.profile_json(&local,lim)));
         model = run.witness;
         if model.is_some() {
@@ -315,6 +376,10 @@ pub(super) fn portfolio<W: Write>(
         }
     }
     let total = solver.saturating_add(selectors);
+    // Publish only after all attempted policies have succeeded.
+    if let Some((key, cp)) = retained {
+        checkpoints.insert(key, cp);
+    }
     let attempts = attempts.join(",");
     let plan = planning.to_json_object();
     if cfg.json_mode {

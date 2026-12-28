@@ -1,10 +1,107 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-j)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-k)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
 
+## v37-k · Adaptive budgets, portfolios and verified symmetry
+
+Accounting remains `work-v5`. Checkpoints start with `Pilot-v37-k-work-v5` and store the limits that governed earlier decisions. Resume older checkpoints with their original build.
+
+### Keep one attempt and measure open residuals
+
+Start `blackboard_sat --pilot-solo --json chain.cnf` with the seven binary clauses `1 2`, `2 3`, …, `7 8` over eight variables.
+
+```text
+eval-all on
+macro leaf = solve-leaf
+macro go(R) = split @top-var#R recurse leaf
+sample-total 50
+portfolio --stats --keep=2:pick go R=1..2 budget=150,10000
+checkpoint-info pick
+save-checkpoint pick pick.pilotcp
+resume pick 10000
+audit-work
+sample-total off
+```
+
+The second attempt uses rank 2 with 150 combined ticks. A later success leaves its saved cutoff intact. Use the same options with explicit attempts, for example `portfolio --keep=1:short --stats go(1):150 go(2):10000`.
+
+* `--stats` adds a `frontier` object to each Solo cutoff attempt. It uses the same fields and weighting as `checkpoint-info`. For per-attempt sampling enable `sample-total` as well.
+* `--keep=INDEX:NAME` selects one **1-based** Solo attempt in schedule order. Supply one flag before the policy and a fresh single-token name. Retention is available with fewer than eight named snapshots already in the session. Use `drop-checkpoint NAME` to release one. A name collision, duplicate flag or out-of-range index is an error.
+* Only an executed tick cutoff creates a snapshot. Look for `checkpoint` on that attempt. A solved, stopped, skipped or incomplete attempt creates none. A policy error aborts publication. Named retention is independent of `resume-latest`. Use `resume NAME TICKS`.
+* The checkpoint carries that attempt's effective budgets, policy and accumulated work. Portfolio planning and other attempts remain in the portfolio total. Adding a cumulative resume score to that total would count the selected prefix twice.
+
+The original `min_residual_vars` still includes closed reductions. The following `attempts[].stats` fields describe policy outputs separately. Each nonempty unresolved output contributes once, including the input to a leaf solve before it runs. A terminal reduction or immediate contradiction contributes no open observation.
+
+| Field | Meaning |
+|---|---|
+| `open_observations` | Number of nonterminal policy outputs sampled |
+| `min_open_residual_vars` | Fewest active variables among those outputs |
+| `min_open_residual_lits` | Fewest literal occurrences, including units |
+| `mean_open_residual_vars` | Arithmetic mean of active variables over observations |
+| `terminal_branches` | Disjoint completed terminal branches, including a solved root |
+
+Both minima and the mean are JSON `null` when there are no open observations. The minima can come from different nodes.
+
+### Sample a search
+
+`sample-total N` enables sampling for a positive integer interval in combined ticks. Enter `sample-total` to query the setting or `sample-total off` to disable it. Individual evaluations, resumes and detailed portfolio attempts include `sample_interval`, `progress_samples` and `samples_dropped` in their results.
+
+Pilot records the first DFS boundary observed after crossing an interval and always includes a final point. The actual `total_ticks` can cross several thresholds in one operation. Each point gives cumulative solver and selector ticks, completed subtrees, weighted tree coverage, pending branches including the next child, next decision depth and maximum visited depth. A final SAT can leave coverage below one because the first witness can end the search. Use `final` and the verdict to interpret the last point.
+
+Samples are buffered and returned with the command. At most 1,024 rows are stored per evaluation or attempt, including the final point. `samples_dropped` counts omitted observations after the buffer fills. A resume reports its own samples on the cumulative clock. Checkpoints retain the interval and search state. Sampling, frontier inspection and stats remain diagnostic and can cost wall time without changing modeled ticks.
+
+### Branch on remaining work
+
+```text
+cutoff-total 10000000
+macro budgeted = pass t0 ; if n <= 16 then solve-leaf else choose
+macro choose = if remaining_total_ticks > 5000000 and remaining_selector_ticks > 1000000 and has @top-wave then split @top-wave recurse budgeted else split @top-var recurse budgeted
+eval-seq budgeted
+```
+
+`remaining_solver_ticks`, `remaining_selector_ticks` and `remaining_total_ticks` read the corresponding active cap less cumulative expenditure, clamped at zero. Each clock uses its own cap. A disabled cap reads as `u64::MAX` converted to Pilot's floating-point numeric representation. Check the combined clock as well as any individual clock that matters. Portfolio policies see their local effective allowances.
+
+Each comparison reads the clock before charging that comparison. A remaining-budget operand costs one word operation for the operand and one for subtraction, plus the usual enclosing arithmetic and comparison charges. A short-circuited operand costs nothing. Guards cannot bound the cost of an indivisible operation.
+
+On resume, larger allowances can change future choices, including a replayed interrupted node. Completed ancestors retain their original decisions. When loading from disk Pilot reconstructs those decisions under the budgets saved for each ancestor. A budget-sensitive policy need not follow the same path as a fresh run that started with the larger cap.
+
+### Verify and break a variable symmetry
+
+Use `sym-break` inside a sequence or macro. Supply **one permutation** as disjoint cycles of positive active variable IDs. A colon separates entries in a cycle. Spaces separate cycles. Unlisted variables stay fixed. For a four-variable formula containing `1 2 3 4` and `-1 -2 -3 -4`, try the following.
+
+```text
+eval-seq --model sym-break 1:2 3:4 ; solve-leaf
+audit-work
+eval-seq --model sym-break 1:2:3:4 ; solve-leaf
+```
+
+The first proposal exchanges 1 with 2 and 3 with 4 simultaneously. The second rotates four variables. For a coloring problem with four consecutive variables per integer, exchanging colors three and four requires all the corresponding pairs in **one** instruction, beginning with `3:4 7:8 11:12` and continuing through the last integer. Put this instruction in an opening macro before recursive search. A symmetry of the input can disappear in a restricted child.
+
+Pilot rejects malformed, overlapping, inactive and out-of-range cycles. It maps literal IDs while retaining signs, sorts each clause and compares the entire sorted clause multiset, including units and repeated clauses. An unequal image raises a policy error and leaves the input unchanged. The error includes the verification work for a failed multiset comparison.
+
+For a verified permutation, Pilot requires the truth vector in the specified cycle order to be lexicographically at least its permuted vector, with true preferred. Equal earlier coordinates activate the next comparison via fresh prefix flags. The last coordinate of each cycle is redundant when the earlier coordinates agree. Each orbit of satisfying assignments has a lexicographic maximum, so some satisfying representative survives whenever one exists. Added constraints can remove other models. Use the operation for SAT/UNSAT search, not enumeration of every original model. Pilot projects witnesses onto the original variables and checks the input formula.
+
+#### Compare a short prefix
+
+Use `sym-break prefix=K CYCLES` to apply the first K nonredundant comparisons. A cycle of length L contributes L−1 comparisons in the order written. Pilot verifies the **entire** permutation before shortening the ordering. K must be positive and at most the comparison count. A shorter prefix can leave more symmetry, but still preserves satisfiability.
+
+For up to eight comparisons, Pilot looks for an explicit binary exclusion `-x -y` for every compared pair. If all are present, the first true member of the ordered pairs must lie on the left. Pilot adds one clause per pair without helper variables. Otherwise it uses the general prefix flags. For example, with three exclusive pairs `1:2 3:4 5:6`, the compact ordering adds `-2`, `1 -4` and `1 3 -6`.
+
+On the Schur-45 encoding with four consecutive variables per integer and the first two colors fixed at integers 1 and 2, this opening verifies a simultaneous exchange of colors 3 and 4. The comparison starts at integer 3, skips the two fixed positions until the end of the permutation list and orders only integers 3 through 5.
+
+```text
+macro fly = pass t0 ; if n <= 16 then solve-leaf else if has @top-bal-var then split @top-bal-var recurse fly else split @top-var recurse fly
+macro start = sym-break prefix=3 11:12 15:16 19:20 23:24 27:28 31:32 35:36 39:40 43:44 47:48 51:52 55:56 59:60 63:64 67:68 71:72 75:76 79:80 83:84 87:88 91:92 95:96 99:100 103:104 107:108 111:112 115:116 119:120 123:124 127:128 131:132 135:136 139:140 143:144 147:148 151:152 155:156 159:160 163:164 167:168 171:172 175:176 179:180 3:4 7:8 ; fly
+sample-total 100000000
+eval-seq start
+audit-work
+```
+
+Verification and construction are atomic solver work under `sym-break`. The work-v5 charge includes permutation and activity scratch, copied and mapped literals, deterministic sorting comparisons and exchanges, clause visits, prefix construction and the output formula payload. Verification may exceed a small cap. Pilot checks a user-supplied permutation and does not search for generators or certify arbitrary signed permutations.
+
 ## v37-j · Budgeted discovery and flight diagnostics
 
-Pilot v37-j keeps the work-v5 prices. Checkpoints now start with `Pilot-v37-j-work-v5`. Finish older checkpoints with the build that wrote them.
+These work-v5 diagnostics remain available in v37-k.
 
 ### Interrupt a selector and audit the result
 
@@ -68,7 +165,7 @@ All five differences must be zero for consistency. This checks reconciliation. A
 
 ## v37-i · Reconciling work-v5
 
-Use a fresh baseline when comparing against earlier releases. The solver version is `v37-j`, the accounting version is `work-v5`, and saved checkpoints start with `Pilot-v37-j-work-v5`. Resume older files with the build that wrote them.
+Use a fresh baseline when comparing against earlier releases. The solver version is `v37-k`, the accounting version is `work-v5`, and saved checkpoints start with `Pilot-v37-k-work-v5`. Resume older files with the build that wrote them.
 
 ### Check a policy's costs
 
@@ -122,7 +219,7 @@ Pilot tries ranks 1 through 5 with one million combined ticks each. If every att
 
 * Use a single positive integer, a comma list or an ascending inclusive integer range with optional step for `budget`. For instance, `budget=1000..5000:2000` gives 1000, 3000 and 5000.
 * Supply each numeric macro parameter once. Parameters use the same lists and ranges as `sweep-param`. The first declared parameter varies slowest. Budgets form the outermost loop. The full schedule may contain at most 1,024 attempts. The name `budget` is reserved in this shorthand.
-* The explicit `portfolio place(1):1000 place(3):2000` form still supports different policies and budgets in any order. Each attempt starts with fresh scratch and history. A portfolio does not create a resumable frontier.
+* The explicit `portfolio place(1):1000 place(3):2000` form still supports different policies and budgets in any order. Each attempt starts with fresh scratch and history. Use `--keep=INDEX:NAME` to save one Solo cutoff.
 
 The JSON field `planning_work` records range expansion, construction of the Cartesian product, and storage for the generated call and budget list. Pilot charges that work once against the session selector and combined limits before the first attempt. Each attempt has its own combined limit, capped by remaining session budgets. Add `planning_work.ticks` to the sum of attempt totals to reproduce the portfolio total. Explicit call lists have no range expansion charge.
 
@@ -186,7 +283,7 @@ Use the work-v5 accounting rules above for all policies.
 * `policy_profile.policy_work` reports the metered policy counters. They are already included in `selector_ticks`. Use `billed_policy_ticks` for a depth's actual contribution because a cache line may span two depths. At run level the metered counters reconcile with that contribution. Macro rows and operation rows are two views of the same costs.
 * `cutoff-selector` and `cutoff-total` apply to this work. Wave and BVA discovery also check between trials. `expand-seq` reports the local profile without launching children. Use `eval-seq` for the full search.
 
-Disk checkpoints use `Pilot-v37-j-work-v5`. They preserve the history window, accounting carry, ordered pending branches and profile. Scratch is rebuilt during path reconstruction. Finish older checkpoints with the version that wrote them.
+Disk checkpoints use `Pilot-v37-k-work-v5`. They preserve the history window, accounting carry, ordered pending branches and profile. Scratch is rebuilt during path reconstruction. Finish older checkpoints with the version that wrote them.
 
 ## v37-g · Adaptive Solo search
 
@@ -201,7 +298,7 @@ portfolio place(1):100000000 place(2):200000000 place(3):100000000
 
 `portfolio CALL:TICKS [CALL:TICKS ...]` tries named policies in order. Each positive integer is a combined solver and selector budget for that attempt. The session's solver, selector and combined limits also apply across the entire command. Each attempt starts with the same formula, fresh history and fresh selector cache. Pilot charges actual work, including any excess from the final atomic operation. A stopped or incomplete attempt allows the next attempt while budget remains.
 
-The first definitive SAT or UNSAT ends the portfolio. Use `verify-model` after SAT. Otherwise the command reports the last attempt's status, or CUTOFF when a session limit blocks another attempt. JSON includes cumulative `cache_ticks`, `selector_ticks`, `total_ticks`, `native_calls` and ordered `attempts` with effective budgets, costs, verdicts and profiles. Policy errors abort the command. Use problem-preserving steps. Each attempted policy obeys the current Solo setting. Portfolios do not create checkpoints. Use `eval-seq` on an individual call for resumable search.
+The first definitive SAT or UNSAT ends the portfolio. Use `verify-model` after SAT. Otherwise the command reports the last attempt's status, or CUTOFF when a session limit blocks another attempt. JSON includes cumulative `cache_ticks`, `selector_ticks`, `total_ticks`, `native_calls` and ordered `attempts` with effective budgets, costs, verdicts and profiles. Policy errors abort the command. Use problem-preserving steps. Each attempted policy obeys the current Solo setting. Use `--keep=INDEX:NAME` for one named Solo cutoff or `eval-seq` for individual resumable search.
 
 ### Inspect a neighborhood before probing
 
@@ -267,7 +364,7 @@ JSON for `eval-seq`, `resume` and `sweep-param` includes `policy_profile`. Each 
 * `probing` sums probe metrics over all probes in scope. Read the depth rows to see where larger candidate limits pay off.
 * `last_operation` identifies the final profiled operation. Run-level `overshoot_ticks` gives the largest excess over an active tick limit. Limits are checked between atomic operations, so a terminal result may also report an excess.
 
-The checkpoint format is now `Pilot-v37-j-work-v5`. It preserves pending multiway decisions and profile counters. Finish older checkpoints using their original Pilot version. The accounting version is `work-v5`.
+The checkpoint format is now `Pilot-v37-k-work-v5`. It preserves pending multiway decisions and profile counters. Finish older checkpoints using their original Pilot version. The accounting version is `work-v5`.
 
 ## Solo flight in v37-b
 
@@ -368,7 +465,7 @@ Recursive policies are no longer limited to single-literal `split LIT recurse NA
 
 Recursive `clausesplit` checks variable identity after selector expansion. Both `1 1` and `1 -1` fail this check. A single literal is valid.
 
-These four binary split kinds require active, distinct variables, support symbolic selectors (`eqsplit @top-eq recurse ...`, `xorsplit @top-xor3 recurse ...`, `clausesplit @top-xor3-miss recurse ...`), share `set-max-depth`, `cutoff`, `cutoff-selector`, and `cutoff-total`, and serialize cleanly to disk in `.pilotcp` checkpoints (`Pilot-v37-j-work-v5`).
+These four binary split kinds require active, distinct variables, support symbolic selectors (`eqsplit @top-eq recurse ...`, `xorsplit @top-xor3 recurse ...`, `clausesplit @top-xor3-miss recurse ...`), share `set-max-depth`, `cutoff`, `cutoff-selector`, and `cutoff-total`, and serialize cleanly to disk in `.pilotcp` checkpoints (`Pilot-v37-k-work-v5`).
 
 ### Complete `@selector` reference
 
@@ -436,6 +533,7 @@ eval-seq adapt
 
 | Metric | Value immediately before the condition |
 | --- | --- |
+| `remaining_solver_ticks`, `remaining_selector_ticks`, `remaining_total_ticks` | Remaining work on each clock. Disabled clocks return the numeric maximum described above |
 | `solver_ticks`, `selector_ticks`, `total_ticks` | Cumulative costs including the current prefix |
 | `selector_fraction` | Selector ticks divided by total ticks, initially zero |
 | `policy_nodes` | Prior policy invocations, excluding the current invocation |
@@ -466,7 +564,7 @@ resume restored 100000000
 
 Saving replaces the target file. Loading creates or replaces a named snapshot. Dropping a name leaves its file and any pending cutoff intact. Each resume increases every enabled saved tick cap by the supplied amount, measured from the greater of the cap and actual spend. With a single exhausted cap this grants the requested additional work even after an overshoot. Live session settings stay unchanged.
 
-The `.pilotcp` format (`Pilot-v37-j-work-v5`) stores the macros, Solo settings, counters, timing, history, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
+The `.pilotcp` format (`Pilot-v37-k-work-v5`) stores the macros, Solo settings, counters, timing, history, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
 
 ### Interpret resumed timing
 
@@ -762,7 +860,7 @@ Compare `CacheTicks` across `sweep`, `eval-split`, `eval-var`, `eval-branch`, `e
 | `eval-def-or`, `eval-def-or1`, `eval-def-and`, `eval-def-xor`, `eval-def-ite`, `eval-bva`, `eval-resolve` | Read-only `CacheTicks` counterfactuals for each ER/BVA/rewriting operator above. |
 | `eval-xor <v1> <v2> [v3 ...]` | Read-only generalized $k$-XOR parity split counterfactual (alongside `eval-xor3`). |
 | `eval-card <l1..lk> <= <b>` | Read-only cardinality split counterfactual ($\sum l_i \le b \mid \sum l_i \ge b+1$). |
-| `eval-seq <c1> ; <c2> [; ...]` | Read-only multi-step macro counterfactual chaining any sequence of `def-or`, `def-or1`, `def-and`, `def-xor`, `def-ite`, `bva`, `add-clause`, `res-pair`, `hbr`, `bridge`, `del-clause`, `assume`, `subst`, `resolve`, and `pass <name>` followed by `autopilot` (supports `@top-*` symbolic selectors and cooperative cutoffs). |
+| `eval-seq <c1> ; <c2> [; ...]` | Read-only multi-step macro counterfactual chaining any sequence of `sym-break`, `def-or`, `def-or1`, `def-and`, `def-xor`, `def-ite`, `bva`, `add-clause`, `res-pair`, `hbr`, `bridge`, `del-clause`, `assume`, `subst`, `resolve`, and `pass <name>` followed by `autopilot` (supports `@top-*` symbolic selectors and cooperative cutoffs). |
 | `set-split [rule]` | Show or live-override the active `SplitRule` (`sp-cube4`, `up-big`, `sp-tau4`, `big-ms`, etc.) inside the current pilot session (clears cached per-hash cutoff baselines on change). |
 | `set-fl-reach [R\|off\|default]` | Show or live-override the active FSS `fl` gate reach inside the current pilot session (clears cached per-hash cutoff baselines on change). |
 | `set-fl-metric [raw\|effective]` | Show or live-switch the FSS `fl` gate metric between raw `m2` (`raw`, default) and the filtered directed Molloy–Reed estimate `m2_eff` (`effective`; also `--fl-metric raw\|effective` on the CLI). |

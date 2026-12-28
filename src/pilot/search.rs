@@ -5,6 +5,7 @@ use super::program::{BranchStep, Finish, Macros, Program, SplitKind};
 use super::*;
 use crate::reduce::UndoStack;
 use crate::rfs::measured_leaf;
+use diagnostics::OpenStats;
 
 #[derive(Clone)]
 struct Trail {
@@ -76,6 +77,10 @@ pub(super) struct Search {
     completed: u64,
     covered: f64,
     min_vars: Option<usize>,
+    open: OpenStats,
+    progress: Vec<String>,
+    sampled_bucket: u64,
+    dropped_samples: u64,
     pub selector_ns: u128,
     pub selector_ticks: u64,
     pub policy_nodes: u64,
@@ -99,10 +104,12 @@ impl Search {
         self.recent = (self.recent << 1) | u32::from(conflict);
         self.samples = (self.samples + 1).min(32);
     }
-    fn prior(&self) -> History {
+    fn prior(&self, limits: FlightLimits, solver_limit: Option<u64>) -> History {
         let mut work = self.score.opening;
         work += self.score.downstream;
         History {
+            limits,
+            solver_limit,
             carry: self.carry,
             work,
             selectors: self.selector_ticks,
@@ -143,11 +150,15 @@ impl Search {
 
     fn record(&mut self, p: &Program, d: usize) {
         if let Some(min) = &mut self.min_vars {
-            *min = (*min).min(if p.terminal.is_some() {
+            let vars = if p.terminal.is_some() || p.formula.unsat_on_load {
                 0
             } else {
                 p.formula.active_vars()
-            });
+            };
+            *min = (*min).min(vars);
+            if vars > 0 {
+                self.open.record(vars, p.formula.input_lits());
+            }
         }
         let r = self.depths.entry(d).or_default();
         self.max_depth = self.max_depth.max(d);
@@ -319,7 +330,11 @@ impl Search {
             })
             .unwrap_or("cutoff");
         if cfg.solo && reason.ends_with("cutoff") {
+            // Samples are command output, not checkpoint state.
+            let progress = std::mem::take(&mut self.progress);
             let mut saved = self.clone();
+            self.progress = progress;
+            saved.dropped_samples = 0;
             saved.stack.push(edge.clone());
             self.paused = Some(Box::new(saved));
         }
@@ -407,7 +422,21 @@ impl Search {
             }
             s
         };
+        if run.stack.is_empty()
+            && !run.score.stopped
+            && !run.score.incomplete
+            && run.policy_splits == 0
+        {
+            run.completed = 1;
+            run.covered = 1.0;
+        }
         run.drive(frame, cfg, macros, limit)?;
+        if let Some(interval) = cfg.flight.sample {
+            run.sample(interval, true);
+            if let Some(saved) = &mut run.paused {
+                saved.sampled_bucket = run.sampled_bucket;
+            }
+        }
         if let Some(m) = &mut run.witness {
             m.truncate(frame.formula.num_vars + 1);
             if !frame.formula.verify_model(m) {
@@ -428,7 +457,11 @@ impl Search {
         macros: &Macros,
         limit: Option<u64>,
     ) -> Result<(), String> {
-        while let Some(mut edge) = self.stack.pop() {
+        while !self.stack.is_empty() {
+            if let Some(interval) = cfg.flight.sample {
+                self.sample(interval, false);
+            }
+            let mut edge = self.stack.pop().unwrap();
             let d = edge.depth;
             if cfg
                 .flight
@@ -487,7 +520,7 @@ impl Search {
             let mut conflict = child.is_none();
             if let Some(formula) = child {
                 let mut trail = Trail {
-                    prior: self.prior(),
+                    prior: self.prior(cfg.flight, limit),
                     previous: Some((edge.trail.clone(), edge.step.clone())),
                     undo: Default::default(),
                 };

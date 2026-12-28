@@ -1,6 +1,74 @@
 //! Read-only reporting. None of these scans feeds back into policy execution.
 use super::*;
 
+#[derive(Default, Clone)]
+pub(super) struct OpenStats {
+    min_vars: Option<usize>,
+    min_lits: Option<usize>,
+    vars: u128,
+    count: u64,
+}
+impl OpenStats {
+    pub(super) fn record(&mut self, n: usize, lits: usize) {
+        self.min_vars = Some(self.min_vars.map_or(n, |v| v.min(n)));
+        self.min_lits = Some(self.min_lits.map_or(lits, |v| v.min(lits)));
+        self.vars += n as u128;
+        self.count += 1;
+    }
+    fn json(&self) -> String {
+        let opt = |v: Option<usize>| v.map_or("null".into(), |x| x.to_string());
+        let mean = if self.count == 0 {
+            "null".into()
+        } else {
+            (self.vars as f64 / self.count as f64).to_string()
+        };
+        format!(
+            r#""open_observations":{},"min_open_residual_vars":{},"min_open_residual_lits":{},"mean_open_residual_vars":{mean}"#,
+            self.count,
+            opt(self.min_vars),
+            opt(self.min_lits)
+        )
+    }
+}
+
+impl Search {
+    // One row per observed DFS boundary. Large indivisible moves may skip
+    // several thresholds. Reserve the final slot for the actual stop.
+    pub(super) fn sample(&mut self, interval: u64, end: bool) {
+        let solver = self.score.ticks();
+        let selectors = self.selector_ticks;
+        let total = solver.saturating_add(selectors);
+        let bucket = total / interval;
+        if !end && bucket <= self.sampled_bucket {
+            return;
+        }
+        self.sampled_bucket = bucket;
+        if !end && self.progress.len() >= 1023 {
+            self.dropped_samples += 1;
+            return;
+        }
+        let edges = self.paused.as_ref().map_or(&self.stack, |s| &s.stack);
+        let pending = if end && !self.score.stopped {
+            0
+        } else {
+            edges.len().max(1)
+        };
+        let depth = edges.last().map_or(0, |e| e.depth);
+        let coverage = self.covered.min(1.0);
+        self.progress.push(format!(r#"{{"total_ticks":{total},"cache_ticks":{solver},"selector_ticks":{selectors},"completed_subtrees":{},"tree_coverage":{coverage},"pending_branches":{pending},"next_depth":{depth},"max_depth":{},"final":{end}}}"#,self.completed,self.max_depth));
+    }
+    pub(in crate::pilot) fn samples_json(&self, interval: Option<u64>) -> String {
+        let Some(interval) = interval else {
+            return String::new();
+        };
+        format!(
+            r#","sample_interval":{interval},"samples_dropped":{},"progress_samples":[{}]"#,
+            self.dropped_samples,
+            self.progress.join(",")
+        )
+    }
+}
+
 impl Search {
     pub(super) fn combined_profile(&self) -> flight::Profile {
         let mut p = flight::Profile::default();
@@ -75,7 +143,9 @@ impl Search {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            r#","stats":{{"min_residual_vars":{},"max_depth":{},"leaf_calls":{},"probe_results":{{{probes}}},"selector_costs":{{{selectors}}}}}{}"#,
+            r#","stats":{{{},"terminal_branches":{},"min_residual_vars":{},"max_depth":{},"leaf_calls":{},"probe_results":{{{probes}}},"selector_costs":{{{selectors}}}}}{}"#,
+            self.open.json(),
+            self.completed,
             self.min_vars.unwrap_or_default(),
             self.max_depth,
             self.leaf_calls,

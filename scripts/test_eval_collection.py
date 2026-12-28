@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standard-library integration tests. Run with --binary pointing at the v37-j build."""
+"""Standard-library integration tests. Run with --binary pointing at the v37-k build."""
 import argparse
 import itertools
 import json
@@ -70,7 +70,7 @@ class CollectionTests(unittest.TestCase):
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
         self.assertEqual(trace["header"]["accounting_version"], "work-v5")
-        self.assertEqual(trace["header"]["solver_version"], "v37-j")
+        self.assertEqual(trace["header"]["solver_version"], "v37-k")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
         self.assertEqual(len(leaves), 1)
@@ -278,6 +278,165 @@ class PilotDiagnosticsTests(unittest.TestCase):
         self.assertEqual(first["total_ticks"], rows["eval_seq"][0]["total_ticks"])
         for key in ("total", "operation", "macro", "policy", "depth"):
             self.assertEqual(first[key + "_delta"], 0)
+
+    def test_open_residual_stats_exclude_empty_terminals(self):
+        cmd = ("macro leaf = pass t0 ; solve-leaf\n"
+               "macro go = split 1 recurse leaf\neval-all on\n"
+               "portfolio --stats go:100000")
+        self.cnf.write_text("p cnf 4 2\n1 2 0\n1 3 4 0\n")
+        stats = self.fly(cmd)["portfolio"][0]["attempts"][0]["stats"]
+        self.assertEqual(stats["min_residual_vars"], 0)
+        self.assertEqual(stats["terminal_branches"], 2)
+        self.assertGreater(stats["min_open_residual_vars"], 0)
+        self.assertGreater(stats["min_open_residual_lits"], 0)
+        self.assertLessEqual(stats["min_open_residual_vars"], stats["mean_open_residual_vars"])
+        self.cnf.write_text("p cnf 1 1\n1 0\n")
+        stats = self.fly("macro f = pass t0\nportfolio --stats f:5000")["portfolio"][0]["attempts"][0]["stats"]
+        self.assertEqual(stats["open_observations"], 0)
+        self.assertIsNone(stats["mean_open_residual_vars"])
+        self.assertIsNone(stats["min_open_residual_lits"])
+        self.assertEqual(stats["terminal_branches"], 1)
+
+    def test_selected_portfolio_frontier_is_independent_of_later_attempts(self):
+        path = self.cnf.with_suffix(".pilotcp")
+        policy = ("eval-all on\nmacro leaf = solve-leaf\n"
+                  "macro go(R) = split @top-var#R recurse leaf\n")
+        rows = self.fly(policy + "portfolio --stats --keep=2:pick go R=1..2 budget=150,10000\n"
+                        f"checkpoint-info pick\nsave-checkpoint pick {path}\neval-seq go(2)")
+        attempts = rows["portfolio"][0]["attempts"]
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(attempts[1]["checkpoint"], "pick")
+        self.assertNotIn("checkpoint", attempts[0])
+        self.assertEqual(rows["checkpoint_info"][0]["frontier"], attempts[1]["frontier"])
+        self.assertEqual(attempts[1]["stats"]["terminal_branches"],
+                         attempts[1]["frontier"]["completed_subtrees"])
+        restored = self.fly(f"load-checkpoint x {path}\nresume x 10000\naudit-work")
+        self.assertTrue(restored["audit_work"][0]["consistent"])
+        for field in ("total_ticks", "by_depth", "branches", "verdict", "policy_profile"):
+            self.assertEqual(restored["resume"][0][field], rows["eval_seq"][0][field])
+
+    def test_portfolio_keep_rejects_collision_and_bad_indices(self):
+        proc = subprocess.run([BINARY, "--pilot-solo", "--json", self.cnf],
+                              input="macro f = if n > 0 then solve-leaf\nportfolio --keep=1:a f:1\n"
+                                    "portfolio --keep=1:a f:1\nportfolio --keep=0:b f:1\n"
+                                    "portfolio --keep=2:b f:1\ncheckpoint-info a\nquit\n",
+                              capture_output=True, text=True, check=True, timeout=15)
+        rows = list(map(json.loads, proc.stdout.splitlines()))
+        self.assertEqual(sum(r["event"] == "error" for r in rows), 3)
+        self.assertTrue(any(r["event"] == "checkpoint_info" for r in rows))
+
+    def test_sampling_is_monotone_and_free(self):
+        cmd = ("macro f = solve-leaf\neval-all on\nsample-total 1\n"
+               "eval-seq split 1 recurse f\nsample-total off\neval-seq split 1 recurse f")
+        sampled, plain = self.fly(cmd)["eval_seq"]
+        self.assertNotIn("progress_samples", plain)
+        for field in ("by_depth", "total_ticks", "policy_profile", "branches"):
+            self.assertEqual(sampled[field], plain[field])
+        points = sampled["progress_samples"]
+        self.assertGreaterEqual(len(points), 2)
+        self.assertTrue(points[-1]["final"])
+        self.assertEqual(points[-1]["tree_coverage"], 1)
+        self.assertEqual(points[-1]["completed_subtrees"], 2)
+        self.assertEqual(points[-1]["total_ticks"], plain["total_ticks"])
+        self.assertEqual(points[-1]["pending_branches"], 0)
+        for a, b in zip(points, points[1:]):
+            self.assertLessEqual(a["total_ticks"], b["total_ticks"])
+            self.assertLessEqual(a["tree_coverage"], b["tree_coverage"])
+        for row in points:
+            self.assertEqual(row["cache_ticks"] + row["selector_ticks"], row["total_ticks"])
+
+    def test_budget_metrics_use_live_caps_and_bill_subtraction(self):
+        rows = self.fly("cutoff 5000\ncutoff-total 3000\ncutoff-selector 900\n"
+                        "eval-seq if remaining_solver_ticks == 5000 and remaining_selector_ticks == 896 "
+                        "and remaining_total_ticks == 2992 then solve-leaf\naudit-work\n"
+                        "cutoff off\ncutoff-total off\ncutoff-selector off\n"
+                        "eval-seq if remaining_total_ticks > 1000000000 then solve-leaf")
+        limited, unlimited = rows["eval_seq"]
+        self.assertEqual(limited["selector_ticks"], 12)
+        self.assertEqual(limited["leaf_calls"], 1)
+        self.assertEqual(unlimited["leaf_calls"], 1)
+        self.assertEqual(unlimited["selector_ticks"], 4)
+        self.assertTrue(rows["audit_work"][0]["consistent"])
+
+    def test_ancestor_budget_survives_second_disk_checkpoint(self):
+        path = self.cnf.with_suffix(".pilotcp")
+        cmd = ("eval-all on\nmacro leaf = solve-leaf\n"
+               "macro middle = if remaining_total_ticks < 140 then split 3 recurse leaf "
+               "else split 4 recurse leaf\n"
+               "macro go = if remaining_total_ticks < 140 then split 1 recurse middle "
+               "else split 2 recurse middle\nsample-total 1\ncutoff-total 110\n"
+               "eval-seq go\nresume-latest 120\ncheckpoint twice\n"
+               f"save-checkpoint twice {path}\nresume twice 10000")
+        rows = self.fly(cmd)
+        cut, expected = rows["resume"]
+        self.assertEqual(cut["verdict"], "CUTOFF")
+        restored = self.fly(f"load-checkpoint again {path}\nresume again 10000\naudit-work")
+        self.assertTrue(restored["audit_work"][0]["consistent"])
+        for field in ("total_ticks", "policy_profile", "branches", "progress_samples"):
+            self.assertEqual(restored["resume"][0][field], expected[field])
+
+    def test_symmetry_projects_models_and_preserves_unsat(self):
+        self.cnf.write_text("p cnf 4 2\n1 2 3 4 0\n-1 -2 -3 -4 0\n")
+        rows = self.fly("eval-seq --model sym-break 1:2 3:4 ; solve-leaf\naudit-work")
+        result = rows["eval_seq"][0]
+        self.assertEqual(result["verdict"], "SAT")
+        self.assertEqual(result["native_calls"], 0)
+        self.assertEqual(len(result["model"]), 4)
+        self.assertTrue(any(x > 0 for x in result["model"]))
+        self.assertTrue(any(x < 0 for x in result["model"]))
+        self.assertGreater(result["policy_profile"]["costs"]["sym-break"]["ticks"], 0)
+        self.assertTrue(rows["audit_work"][0]["consistent"])
+        self.cnf.write_text("p cnf 2 4\n1 2 0\n-1 2 0\n1 -2 0\n-1 -2 0\n")
+        rows = self.fly("eval-seq sym-break 1:2 ; solve-leaf\naudit-work")
+        self.assertEqual(rows["eval_seq"][0]["verdict"], "UNSAT")
+        self.assertTrue(rows["audit_work"][0]["consistent"])
+
+    def test_sample_storage_is_bounded_and_keeps_final_point(self):
+        self.cnf.write_text("p cnf 22 11\n" + "".join(f"{i} {i+11} 0\n" for i in range(1, 12)))
+        rows = self.fly("eval-all on\nsample-total 1\n"
+                        "macro go = if depth < 10 then split @top-var recurse go else solve-leaf\n"
+                        "eval-seq go\naudit-work")
+        r = rows["eval_seq"][0]
+        self.assertEqual(len(r["progress_samples"]), 1024)
+        self.assertGreater(r["samples_dropped"], 0)
+        self.assertTrue(r["progress_samples"][-1]["final"])
+        self.assertEqual(r["progress_samples"][-1]["total_ticks"], r["total_ticks"])
+        self.assertTrue(rows["audit_work"][0]["consistent"])
+
+    def test_symmetric_opening_survives_disk_and_projects_witness(self):
+        self.cnf.write_text("p cnf 4 2\n1 2 3 4 0\n-1 -2 -3 -4 0\n")
+        path = self.cnf.with_suffix(".pilotcp")
+        policy = ("eval-all on\nmacro leaf = solve-leaf\n"
+                  "macro start = sym-break 1:2 3:4 ; split 1 recurse leaf\n")
+        full = self.fly(policy + "eval-seq --model start")["eval_seq"][0]
+        cap = full["policy_profile"]["costs"]["sym-break"]["ticks"] + 1
+        rows = self.fly(policy + f"cutoff-total {cap}\neval-seq start\ncheckpoint a\n"
+                        f"save-checkpoint a {path}")
+        self.assertEqual(rows["eval_seq"][0]["frontier"]["max_pending_depth"], 1)
+        restored = self.fly(f"load-checkpoint a {path}\nresume a 50000\nmodel\nverify-model\naudit-work")
+        self.assertEqual(restored["model"][0]["model"], full["model"])
+        self.assertEqual(restored["resume"][0]["by_depth"], full["by_depth"])
+        self.assertTrue(restored["audit_work"][0]["consistent"])
+
+    def test_symmetry_failure_leaves_formula_unchanged(self):
+        proc = subprocess.run([BINARY, "--pilot-solo", "--json", self.cnf],
+                              input="eval-seq sym-break 1:2 ; solve-leaf\neval-seq --model solve-leaf\nquit\n",
+                              text=True, capture_output=True, check=True, timeout=15)
+        rows = list(map(json.loads, proc.stdout.splitlines()))
+        errors = [r for r in rows if r["event"] == "error"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("verification work", errors[0]["message"])
+        model = next(r["model"] for r in rows if r["event"] == "eval_seq")
+        self.assertTrue(all(i in model or i+1 in model for i in range(1, 8)))
+
+    def test_compact_symmetry_orders_only_verified_prefix(self):
+        self.cnf.write_text("p cnf 6 6\n1 2 0\n3 4 0\n5 6 0\n-1 -2 0\n-3 -4 0\n-5 -6 0\n")
+        rows = self.fly("eval-seq --model sym-break prefix=2 1:2 3:4 5:6 ; solve-leaf\naudit-work")
+        result = rows["eval_seq"][0]
+        self.assertEqual(result["verdict"], "SAT")
+        self.assertIn(1, result["model"])
+        self.assertIn(-2, result["model"])
+        self.assertTrue(rows["audit_work"][0]["consistent"])
 
     def test_three_way_frontier_counts_only_closed_children(self):
         self.cnf.write_text("p cnf 5 6\n1 2 3 0\n-1 -2 0\n-2 -3 0\n-1 -3 0\n-1 4 0\n-4 5 0\n")

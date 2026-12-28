@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v37-j-work-v5";
+const VERSION: &str = "Pilot-v37-k-work-v5";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -213,7 +213,18 @@ impl Disk for adaptive::Window {
         Ok(Self(Arc::new(samples), next))
     }
 }
-fields!(History, carry, probes, work, selectors, nodes, bits, samples);
+fields!(
+    History,
+    limits,
+    solver_limit,
+    carry,
+    probes,
+    work,
+    selectors,
+    nodes,
+    bits,
+    samples
+);
 fields!(
     FrontierSummary,
     completed,
@@ -224,7 +235,7 @@ fields!(
     unknown,
     coverage
 );
-fields!(FlightLimits, max_depth, selector, total);
+fields!(FlightLimits, sample, max_depth, selector, total);
 fields!(SubtreeFlags, has_xor, has_amo, low_structure);
 fields!(
     ResidualSummary,
@@ -278,6 +289,7 @@ fields!(
     completed,
     covered,
     min_vars,
+    sampled_bucket,
     score,
     selector_ns,
     selector_ticks,
@@ -392,12 +404,14 @@ impl Search {
                 siblings: Siblings::Empty,
                 explored_siblings: vec![],
             };
+            let mut original = cfg.clone();
+            original.flight = prior.limits;
             p = Program::run_with_prior(
                 &child,
-                cfg,
+                &original,
                 macros,
                 p.recurse.as_deref().ok_or("Missing recursive policy")?,
-                None,
+                prior.solver_limit,
                 prior.clone(),
             )?;
             trail = Arc::new(Trail {
@@ -439,6 +453,9 @@ impl Checkpoint {
         c.ladder.map(|v| v.to_spec_string()).put(s);
         self.frontier.is_some().put(s);
         if let Some(f) = &self.frontier {
+            let root = self.root.as_ref().ok_or("Missing checkpoint opening")?;
+            root.limits.put(s);
+            root.solver_limit.put(s);
             f.save_path(s);
         }
         if text.len() as u64 + 32 > MAX {
@@ -502,11 +519,14 @@ impl Checkpoint {
                 .transpose()?,
             ..Default::default()
         };
-        if !(1..=4096).contains(&config.flight.max_depth) {
+        if config.flight.sample == Some(0) || !(1..=4096).contains(&config.flight.max_depth) {
             return Err("Invalid checkpoint guard".into());
         }
         let (root, frontier) = if bool::get(l)? {
-            let p = Program::run(frame, &config, &macros, &body, None)?;
+            // Ancestors may have taken different decisions under earlier budgets.
+            let mut original = config.clone();
+            original.flight = FlightLimits::get(l)?;
+            let p = Program::run(frame, &original, &macros, &body, Option::get(l)?)?;
             let f = Search::restore(l, frame, &config, &macros, &p)?;
             (Some(p), Some(Box::new(f)))
         } else {

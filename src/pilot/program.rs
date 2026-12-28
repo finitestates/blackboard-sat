@@ -196,6 +196,8 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
 
 #[derive(Clone)]
 pub(super) struct Program {
+    pub limits: FlightLimits,
+    pub solver_limit: Option<u64>,
     pub probes: adaptive::Window,
     pub undo: crate::reduce::UndoStack,
     pub model: Option<Vec<u8>>,
@@ -291,6 +293,8 @@ impl Program {
         prior: History,
     ) -> Result<Self, String> {
         let mut state = Self {
+            limits: config.flight,
+            solver_limit: limit,
             probes: prior.probes.clone(),
             undo: Default::default(),
             model: None,
@@ -347,6 +351,16 @@ impl Program {
         let selectors = ctx.prior.selectors.saturating_add(self.selector_ticks);
         let total = work.cache_ticks().saturating_add(selectors);
         match metric {
+            "remaining_solver_ticks" | "remaining_selector_ticks" | "remaining_total_ticks" => {
+                let (limit, used) = match metric {
+                    "remaining_solver_ticks" => (ctx.limit, work.cache_ticks()),
+                    "remaining_selector_ticks" => (ctx.config.flight.selector, selectors),
+                    _ => (ctx.config.flight.total, total),
+                };
+                // The numeric operand is already charged. Charge subtraction separately.
+                bill.word_ops += 1;
+                limit.map_or(u64::MAX, |cap| cap.saturating_sub(used)) as f64
+            }
             "selector_fraction" => selectors as f64 / total.max(1) as f64,
             "selector_ticks" => selectors as f64,
             "solver_ticks" => work.cache_ticks() as f64,
@@ -1333,6 +1347,9 @@ impl CondParser {
                             | "cone_fraction"
                             | "cut_components"
                             | "cut_largest_component"
+                            | "remaining_solver_ticks"
+                            | "remaining_selector_ticks"
+                            | "remaining_total_ticks"
                             | "selector_fraction"
                             | "selector_ticks"
                             | "solver_ticks"
