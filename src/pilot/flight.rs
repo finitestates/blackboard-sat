@@ -43,6 +43,8 @@ impl Profile {
     }
     pub fn merge(&mut self, other: &Self) {
         self.metered += other.metered;
+        // bill() already streamed partial lines in execution order. A depth
+        // aggregate is a report, never the owner of the next node's carry.
         self.billed += other.billed;
         for (key, v) in &other.rows {
             let c = self.rows.entry(key.clone()).or_default();

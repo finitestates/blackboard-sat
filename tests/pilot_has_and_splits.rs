@@ -129,12 +129,12 @@ eval-seq guarded
     assert!(events(&log, "error").is_empty(), "{log}");
     let evals = events(&log, "eval_seq");
     assert_eq!(evals.len(), 2, "{log}");
-    assert_eq!(
-        count(evals[0], "selector_ticks"),
-        count(evals[1], "selector_ticks"),
-        "has @top-bva + bva @top-bva double-counted selector_ticks:\n{}\n{}",
-        evals[0],
-        evals[1]
+    let bva_direct = count(evals[0], "selector_ticks");
+    let bva_guarded = count(evals[1], "selector_ticks");
+    // work-v5: cache hit pays streaming cost (word_ops=1 + payload bytes_copied), not 0 and not a full rescan.
+    assert!(
+        bva_guarded > bva_direct && bva_guarded < bva_direct * 2,
+        "has @top-bva + bva @top-bva expected small cache-hit cost (direct={bva_direct}, guarded={bva_guarded})"
     );
     assert!(count(evals[1], "selector_ticks") > 0, "{log}");
     assert_eq!(
@@ -160,12 +160,11 @@ eval-seq w_guarded
     assert!(events(&wlog, "error").is_empty(), "{wlog}");
     let wevals = events(&wlog, "eval_seq");
     assert_eq!(wevals.len(), 2, "{wlog}");
-    assert_eq!(
-        count(wevals[0], "selector_ticks"),
-        count(wevals[1], "selector_ticks"),
-        "polarity-flipped split after has @top-wave double-counted:\n{}\n{}",
-        wevals[0],
-        wevals[1]
+    let w_direct = count(wevals[0], "selector_ticks");
+    let w_guarded = count(wevals[1], "selector_ticks");
+    assert!(
+        w_guarded > w_direct && w_guarded < w_direct * 2,
+        "polarity-flipped split after has @top-wave expected small cache-hit cost (direct={w_direct}, guarded={w_guarded})"
     );
     assert!(count(wevals[1], "selector_ticks") > 0);
 
@@ -180,12 +179,11 @@ eval-seq er_inv
     assert!(events(&erlog, "error").is_empty(), "{erlog}");
     let erevals = events(&erlog, "eval_seq");
     assert_eq!(erevals.len(), 2, "{erlog}");
-    assert_eq!(
-        count(erevals[0], "selector_ticks"),
-        count(erevals[1], "selector_ticks"),
-        "!has @top-er else def-xor @top-er double-counted:\n{}\n{}",
-        erevals[0],
-        erevals[1]
+    let er_direct = count(erevals[0], "selector_ticks");
+    let er_guarded = count(erevals[1], "selector_ticks");
+    assert!(
+        er_guarded > er_direct && er_guarded < er_direct * 2,
+        "!has @top-er else def-xor @top-er expected small cache-hit cost (direct={er_direct}, guarded={er_guarded})"
     );
     assert!(count(erevals[1], "selector_ticks") > 0);
 }

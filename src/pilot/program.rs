@@ -460,9 +460,9 @@ impl Program {
     fn eval_cond(&mut self, ctx: &Context, spent: &Work, expr: &CondExpr) -> Result<bool, String> {
         match expr {
             CondExpr::Compare { lhs, op, rhs } => {
-                // Preserve legacy scalar predicates. Extended comparisons pay
-                // one word per operand, operator and final comparison.
-                let extended = !matches!((lhs,rhs),(Number::Metric(m),Number::Value(_)) if !m.starts_with("recent_probe_"));
+                // work-v5: apply uniform physical-cost billing to all comparisons
+                // (operand word_ops, comparison word_op, and full metric scan work).
+                let extended = true;
                 let mut w = Work::default();
                 let start = Instant::now();
                 let value = self.numeric(ctx, lhs, &mut w, extended)?;
@@ -967,8 +967,8 @@ impl Program {
                                 let largest =
                                     after.components.iter().map(|c| c.vars).max().unwrap_or(0);
                                 work.word_ops += after.num_components as u64;
-                                work.scc_vertices = 2 * (f.num_vars + f.num_clauses()) as u64;
-                                work.scc_edges = 4 * f.input_lits() as u64;
+                                work.scc_vertices += 2 * (f.num_vars + f.num_clauses()) as u64;
+                                work.scc_edges += 4 * f.input_lits() as u64;
                                 work.bytes_copied +=
                                     2 * (f.num_vars + 1) as u64 + 8 * work.scc_vertices;
                                 scratch.cut = Some((vars, after.num_components, largest));

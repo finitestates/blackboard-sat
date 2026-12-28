@@ -539,7 +539,7 @@ pub struct ReduceStats {
     pub t4_horn_runs: usize,
     pub final_has_xor: bool,
     pub final_has_amo: bool,
-    /// Machine-independent computational work vector (`work-v4`).
+    /// Machine-independent computational work vector (`work-v5`).
     pub work: Work,
 }
 
@@ -1482,6 +1482,8 @@ fn pass_tier1_xor(ctx: &mut ReduceCtx<'_>) -> RuleStep {
         ctx.stats.final_has_xor = false;
         return RuleStep::NoChange;
     }
+    ctx.stats.work.clause_visits += ctx.cur.num_clauses() as u64;
+    ctx.stats.work.literal_reads += ctx.cur.input_lits() as u64;
     let mut xor = WatchedXor::from_formula(&ctx.cur);
     let mut xcur = 0usize;
     let mut bb_xors = Vec::new();

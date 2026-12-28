@@ -347,6 +347,7 @@ pub fn forward_subsumption_and_ssr(
         lit_slab.extend_from_slice(cl);
         clause_offs.push(lit_slab.len() as u32);
     }
+    scratch.work.literal_writes += lit_slab.len() as u64;
 
     SubsumptionResult {
         subsumed,

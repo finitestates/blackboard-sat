@@ -87,14 +87,16 @@ expand-seq if n > 0 and has @top-cut-var then split @top-cut-var recurse fin els
     let exps = events(&log, "expand_seq");
     let cut_ticks = count(exps[0], "selector_ticks");
     assert!(cut_ticks > 0);
-    // Short-circuited `and` and `or` must bill 0 selector_ticks!
-    assert_eq!(count(exps[1], "selector_ticks"), 0, "and short-circuit billed: {}", exps[1]);
-    assert_eq!(count(exps[2], "selector_ticks"), 0, "or short-circuit billed: {}", exps[2]);
-    // Non-short-circuited `and has @top-cut-var then split @top-cut-var` must reuse cache (exact match, no double count).
-    assert_eq!(
-        count(exps[3], "selector_ticks"),
-        cut_ticks,
-        "compound has + split double-counted: {}",
+    // work-v5: `n < 0` / `n > 0` pay uniform scan+compare ticks, while short-circuited RHS (`@top-cut-var`) is skipped!
+    let and_sc = count(exps[1], "selector_ticks");
+    let or_sc = count(exps[2], "selector_ticks");
+    assert!(and_sc > 0 && and_sc < cut_ticks, "and short-circuit should bill only LHS (got {and_sc} vs cut={cut_ticks}): {}", exps[1]);
+    assert!(or_sc > 0 && or_sc < cut_ticks, "or short-circuit should bill only LHS (got {or_sc} vs cut={cut_ticks}): {}", exps[2]);
+    // Non-short-circuited `n > 0 and has @top-cut-var then split @top-cut-var` pays LHS + discovery + 1 cache hit (no double discovery).
+    let both = count(exps[3], "selector_ticks");
+    assert!(
+        both > cut_ticks && both < cut_ticks * 2,
+        "compound has + split expected LHS + discovery + cache hit (both={both}, cut={cut_ticks}): {}",
         exps[3]
     );
 }
@@ -327,10 +329,11 @@ eval-seq eqsplit -@top-sim-eq recurse fin
     assert!(exp.contains("eqsplit 3 7 recurse fin"), "expected eqsplit 3 7, got: {exp}");
     let ev = events(&log, "eval_seq")[0];
     assert!(ev.contains(r#""verdict":"SAT""#), "{ev}");
-    assert_eq!(
-        count(ev, "selector_ticks"),
-        count(exp, "selector_ticks"),
-        "has @top-sim-eq + eqsplit @top-sim-eq double-counted"
+    let ev_ticks = count(ev, "selector_ticks");
+    let exp_ticks = count(exp, "selector_ticks");
+    assert!(
+        ev_ticks > exp_ticks && ev_ticks < exp_ticks * 2,
+        "has @top-sim-eq + eqsplit @top-sim-eq expected discovery + streaming cache hit (ev={ev_ticks}, exp={exp_ticks})"
     );
     assert!(events(&log, "verify_model")[0].contains("verified"), "{log}");
 

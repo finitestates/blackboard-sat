@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standard-library integration tests. Run with --binary pointing at the v37-h build."""
+"""Standard-library integration tests. Run with --binary pointing at the v37-i build."""
 import argparse
 import itertools
 import json
@@ -69,12 +69,31 @@ class CollectionTests(unittest.TestCase):
                                "--observe", path], capture_output=True, text=True)
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
-        self.assertEqual(trace["header"]["accounting_version"], "work-v4")
-        self.assertEqual(trace["header"]["solver_version"], "v37-h")
+        self.assertEqual(trace["header"]["accounting_version"], "work-v5")
+        self.assertEqual(trace["header"]["solver_version"], "v37-i")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
         self.assertEqual(len(leaves), 1)
         self.assertEqual(leaves[0]["work_delta"], trace["footer"]["total_work"])
+
+    def test_work_v5_journal_rejects_bad_totals_and_steps(self):
+        import analyze_observatory as analyzer
+        _, path = self.trace()
+        trace = analyzer.load_trace(path)
+        self.assertEqual(trace["header"]["accounting_version"], "work-v5")
+        self.assertEqual(analyzer.extract_clock_series(trace)[-1][0],
+                         trace["footer"]["total_work"]["ticks"])
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        for key, message in (("ticks", "Work mismatch"), ("step", "Nonconsecutive")):
+            with self.subTest(key=key):
+                footer = records[-1]
+                self.assertEqual(footer["type"], "run_footer")
+                field = footer if key == "step" else footer["total_work"]
+                field[key] += 1
+                path.write_text("".join(json.dumps(r) + "\n" for r in records))
+                with self.assertRaisesRegex(SystemExit, message):
+                    analyzer.load_trace(path)
+                field[key] -= 1
 
     def test_named_conditional_cannot_hide_a_restriction(self):
         report = self.batch("--macro", "pick = if n > 2 then assume @top-var",

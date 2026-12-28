@@ -1664,7 +1664,10 @@ pub fn fl_probe_double_lookahead(
     scratch: &mut FlProbeScratch,
 ) -> FlProbeResult {
     let mut res = match scratch.cache_state {
-        FlCacheState::NoBinsOrDerived => return FlProbeResult::default(),
+        FlCacheState::NoBinsOrDerived => {
+            scratch.work.word_ops += 1;
+            return FlProbeResult::default();
+        }
         FlCacheState::Empty => {
             let d1 = fl_probe_depth1(f, bb, scratch);
             if d1.unsat || d1.sat_model.is_some() || scratch.cache_state != FlCacheState::ReadyForDl {

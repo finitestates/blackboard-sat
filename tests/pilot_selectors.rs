@@ -248,12 +248,11 @@ eval-seq if has @split:sp-tau4 then split @split:sp-tau4 recurse fin else solve-
     );
     // Guarded `if has @split:sp-tau4 then split @split:sp-tau4` must match direct `split @split:sp-tau4` (no double count).
     let evals = events(&log, "eval_seq");
-    assert_eq!(
-        count(evals[0], "selector_ticks"),
-        count(evals[1], "selector_ticks"),
-        "has @split:sp-tau4 double-counted:\n{}\n{}",
-        evals[0],
-        evals[1]
+    let sp_direct = count(evals[0], "selector_ticks");
+    let sp_guarded = count(evals[1], "selector_ticks");
+    assert!(
+        sp_guarded > sp_direct && sp_guarded < sp_direct * 2,
+        "has @split:sp-tau4 expected discovery + streaming cache hit (direct={sp_direct}, guarded={sp_guarded})"
     );
     assert!(events(&log, "verify_model")[0].contains("verified"), "{log}");
 

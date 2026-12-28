@@ -571,9 +571,9 @@ fn parse_lits_in_range(spec: &str, num_vars: usize) -> Result<Vec<Lit>, String> 
     Ok(lits)
 }
 
-fn run_t0_probe(f: &Formula, lits: &[Lit]) -> (String, Option<Formula>, u64) {
+fn run_t0_probe(f: &Formula, lits: &[Lit]) -> (String, Option<Formula>, Work) {
     let Some(restricted) = restrict_formula_lits(f, lits) else {
-        return ("UNSAT(restrict)".to_string(), None, transform_work(f, None).cache_ticks());
+        return ("UNSAT(restrict)".to_string(), None, transform_work(f, None));
     };
     let bb = Arc::new(GlobalBlackboard::new(restricted.num_vars));
     let rcfg = ReduceConfig::full()
@@ -582,11 +582,10 @@ fn run_t0_probe(f: &Formula, lits: &[Lit]) -> (String, Option<Formula>, u64) {
     let (outcome, rstats) = reduce_with_config(&restricted, &bb, rcfg);
     let mut work = transform_work(f, Some(&restricted));
     work += rstats.work;
-    let ticks = work.cache_ticks();
     match outcome {
-        ReduceOutcome::Unsat => ("UNSAT(t0)".to_string(), None, ticks),
-        ReduceOutcome::Sat(_) => ("SAT(t0)".to_string(), None, ticks),
-        ReduceOutcome::Reduced(rf, _) => ("UNDECIDED".to_string(), Some(rf), ticks),
+        ReduceOutcome::Unsat => ("UNSAT(t0)".to_string(), None, work),
+        ReduceOutcome::Sat(_) => ("SAT(t0)".to_string(), None, work),
+        ReduceOutcome::Reduced(rf, _) => ("UNDECIDED".to_string(), Some(rf), work),
     }
 }
 
@@ -1516,7 +1515,7 @@ fn discover_motifs(f: &Formula, k: usize) -> (Vec<PartialXor3>, usize, usize) {
     (partials, triangles, diamonds)
 }
 
-fn discover_wave(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric, cost: &mut u64) -> Vec<WaveEntry> {
+fn discover_wave(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric, cost: &mut Work) -> Vec<WaveEntry> {
     let (sn0, _, _, def0, _, _) = formula_metrics(f, reach, metric);
     // Keep the candidate pool independent of the requested rank.
     let cand_vars = 32;
@@ -1525,8 +1524,9 @@ fn discover_wave(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric,
 
     for v in vars {
         for &l in &[lit_pos(v), lit_neg(lit_pos(v))] {
-            let (status, maybe_rf, ticks) = run_t0_probe(f, &[l]);
-            *cost += ticks;
+            let (status, maybe_rf, work) = run_t0_probe(f, &[l]);
+            *cost += work;
+            let ticks = work.cache_ticks();
             let dlit = lit_to_dimacs(l);
             match maybe_rf {
                 Some(rf) => {
@@ -1587,7 +1587,7 @@ struct WaveVarEntry {
     ticks: u64,
 }
 
-fn discover_wave_vars(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric, cost: &mut u64) -> Vec<WaveVarEntry> {
+fn discover_wave_vars(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric, cost: &mut Work) -> Vec<WaveVarEntry> {
     let (_, _, _, def0, _, _) = formula_metrics(f, reach, metric);
     // Keep the candidate pool independent of the requested rank.
     let cand_vars = 32;
@@ -1599,7 +1599,9 @@ fn discover_wave_vars(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMe
         let ln = lit_neg(lp);
         let (st_p, rf_p, tk_p) = run_t0_probe(f, &[lp]);
         let (st_n, rf_n, tk_n) = run_t0_probe(f, &[ln]);
-        *cost += tk_p + tk_n;
+        let mut pair_work = tk_p;
+        pair_work += tk_n;
+        *cost += pair_work;
         let (pos_def, pos_open) = match rf_p {
             Some(rf) => {
                 let (_, _, _, d, op, _) = formula_metrics(&rf, reach, metric);
@@ -1626,7 +1628,7 @@ fn discover_wave_vars(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMe
             worst_def,
             d_worst_def: worst_def - def0,
             both_open: pos_open && neg_open,
-            ticks: tk_p + tk_n,
+            ticks: pair_work.cache_ticks(),
         });
     }
 
@@ -1720,7 +1722,7 @@ fn discover_bva_previews(
     k: usize,
     reach: Option<f64>,
     metric: FlFssMetric,
-    ticks: &mut u64,
+    cost: &mut Work,
 ) -> Vec<BvaPreviewEntry> {
     let (base_snap, _, _, base_def, _, _) = formula_metrics(f, reach, metric);
     let mut by_rem: BTreeMap<Vec<Lit>, Vec<Lit>> = BTreeMap::new();
@@ -1799,7 +1801,7 @@ fn discover_bva_previews(
     let mut out = Vec::new();
     for lset in candidate_sets {
         let preview = define_bva(f, &lset);
-        *ticks += transform_work(f, preview.as_ref().map(|entry| &entry.0)).cache_ticks();
+        *cost += transform_work(f, preview.as_ref().map(|entry| &entry.0));
         if let Some((nf, _z, matched, q)) = preview {
             let (ns, _, _, ndef, fl_open, _) = formula_metrics(&nf, reach, metric);
             let p = lset.len();
@@ -2155,7 +2157,7 @@ enum SimGate {
     Xor { v_a: usize, v_b: usize, odd_rhs: bool },
 }
 
-fn discover_sim_eq(f: &Formula, ticks: &mut u64) -> Vec<(usize, usize)> {
+fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize)> {
     let n = f.num_vars;
     if n < 2 || f.num_clauses() == 0 {
         return Vec::new();
@@ -2265,7 +2267,7 @@ fn discover_sim_eq(f: &Formula, ticks: &mut u64) -> Vec<(usize, usize)> {
         word_ops: num_gates.saturating_mul(4),
         ..Work::default()
     };
-    *ticks += sim_work.cache_ticks();
+    *cost += sim_work;
 
     if num_gates == 0 {
         return Vec::new();
@@ -2390,7 +2392,7 @@ fn discover_sim_eq(f: &Formula, ticks: &mut u64) -> Vec<(usize, usize)> {
     pairs.into_iter().map(|p| (p.3, p.4)).collect()
 }
 
-fn discover_cut_vars(f: &Formula, ticks: &mut u64) -> Vec<usize> {
+fn discover_cut_vars(f: &Formula, cost: &mut Work) -> Vec<usize> {
     let n = f.num_vars;
     let m = f.num_clauses();
     let total = n + m;
@@ -2420,7 +2422,7 @@ fn discover_cut_vars(f: &Formula, ticks: &mut u64) -> Vec<usize> {
         scc_edges: (f.input_lits() as u64).saturating_mul(2),
         ..Work::default()
     };
-    *ticks += w.cache_ticks();
+    *cost += w;
 
     let mut disc = vec![0usize; total];
     let mut low = vec![0usize; total];
@@ -2508,22 +2510,32 @@ fn probe_selector(
     ticks: &mut u64,
     mut cache: Option<&mut SelectorCache>,
 ) -> Result<Option<SelectorValue>, String> {
-    let before = *ticks;
     let key = format!("{sel}#{rank}");
     if let Some(c) = cache.as_deref_mut() {
         if let Some(hit) = c.values.get(&(sel.to_string(), rank)) {
-            if let Some(SelectorValue::Lits(xs)) = hit.as_ref()
-                .filter(|_| matches!(sel, "@smallest-eo" | "@tightest-eo"))
-            {
-                let w = Work {
+            // work-v5: uniform cache-hit streaming cost across all selectors.
+            let w = match hit.as_ref() {
+                Some(SelectorValue::Lits(xs)) => Work {
                     word_ops: 1,
                     bytes_copied: 8 * xs.len() as u64,
                     ..Default::default()
-                };
-                c.profile.bill(&key, &c.owner, w, ticks, false);
-            } else {
-                c.profile.charge(&key, &c.owner, 0);
-            }
+                },
+                Some(SelectorValue::ErPair { .. }) => Work {
+                    word_ops: 1,
+                    bytes_copied: 32,
+                    ..Default::default()
+                },
+                Some(SelectorValue::Var(_) | SelectorValue::Lit(_)) => Work {
+                    word_ops: 1,
+                    bytes_copied: 8,
+                    ..Default::default()
+                },
+                None => Work {
+                    word_ops: 1,
+                    ..Default::default()
+                },
+            };
+            c.profile.bill(&key, &c.owner, w, ticks, false);
             let row = c.profile.rows.get_mut(&key).unwrap();
             row.hits += 1;
             row.misses += u64::from(hit.is_none());
@@ -2548,11 +2560,13 @@ fn probe_selector(
         *ticks += w.cache_ticks();
         return Ok(value);
     }
+    let mut base_w = transform_work(cur, None);
     let val = if let Some(rule_name) = sel.strip_prefix("@split:") {
         let rule = SplitRule::parse(rule_name).map_err(|e| format!("Unknown selector '{sel}': {e}"))?;
-        let base_ticks = transform_work(cur, None).cache_ticks();
-        let rule_ticks = crate::rfs::estimate_split_work(cur, rule).cache_ticks();
-        *ticks += rule_ticks.max(base_ticks);
+        let rule_w = crate::rfs::estimate_split_work(cur, rule);
+        if rule_w.cache_ticks() > base_w.cache_ticks() {
+            base_w = rule_w;
+        }
         if cur.unsat_on_load || cur.input_lits() == 0 {
             None
         } else {
@@ -2569,7 +2583,6 @@ fn probe_selector(
             lits.get(idx).copied().map(SelectorValue::Lit)
         }
     } else {
-        *ticks += transform_work(cur, None).cache_ticks();
         match sel {
             "@top-var" => {
                 let (vars, _, _) = top_degree_vars(cur, rank);
@@ -2597,15 +2610,15 @@ fn probe_selector(
             }
 
             "@top-cut-var" => {
-                let vars = discover_cut_vars(cur, ticks);
+                let vars = discover_cut_vars(cur, &mut base_w);
                 vars.get(idx).copied().map(SelectorValue::Var)
             }
             "@top-wave" => {
-                let entries = discover_wave(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, ticks);
+                let entries = discover_wave(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut base_w);
                 entries.get(idx).map(|e| SelectorValue::Lit(e.lit as i64))
             }
             "@top-wave-var" => {
-                let entries = discover_wave_vars(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, ticks);
+                let entries = discover_wave_vars(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut base_w);
                 entries.get(idx).map(|e| SelectorValue::Var(e.var))
             }
             "@top-er" => {
@@ -2624,7 +2637,7 @@ fn probe_selector(
                     .map(|bp| SelectorValue::Lits(vec![bp.v1 as i64, bp.v2 as i64]))
             }
             "@top-sim-eq" => {
-                let pairs = discover_sim_eq(cur, ticks);
+                let pairs = discover_sim_eq(cur, &mut base_w);
                 pairs
                     .get(idx)
                     .map(|&(v1, v2)| SelectorValue::Lits(vec![v1 as i64, v2 as i64]))
@@ -2645,7 +2658,7 @@ fn probe_selector(
             }
             "@top-bva" => {
                 let entries =
-                    discover_bva_previews(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, ticks);
+                    discover_bva_previews(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut base_w);
                 entries.get(idx).map(|e| {
                     SelectorValue::Lits(e.lits.iter().map(|&l| lit_to_dimacs(l) as i64).collect())
                 })
@@ -2664,9 +2677,14 @@ fn probe_selector(
         }
     };
     if let Some(c) = cache {
-        c.profile.charge(&key, &c.owner, *ticks - before);
+        if let Some(SelectorValue::Lits(xs)) = &val {
+            base_w.bytes_copied += 8 * xs.len() as u64;
+        }
+        c.profile.bill(&key, &c.owner, base_w, ticks, false);
         c.profile.rows.get_mut(&key).unwrap().misses += u64::from(val.is_none());
         c.values.insert((sel.to_string(), rank), val.clone());
+    } else {
+        *ticks += base_w.cache_ticks();
     }
     Ok(val)
 }
@@ -3002,9 +3020,10 @@ fn run_fl_local(
                 return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
             }
 
-            // Bill watchlist construction on the full formula.
-            work.clause_visits += m as u64;
-            work.literal_reads += cur.lit_slab.len() as u64;
+            // Bill the 2x clause-slab scan performed by `fl_probe_depth1_with_cands`
+            // (degree count pass + binary/2WL watchlist populate pass).
+            work.clause_visits += (m as u64).saturating_mul(2);
+            work.literal_reads += (cur.lit_slab.len() as u64).saturating_mul(2);
 
             let bb = Arc::new(GlobalBlackboard::new(n));
             let mut scratch = FlProbeScratch::new(n);
@@ -3056,10 +3075,15 @@ fn run_fl_local(
                 if !clause_in_cone[cid] {
                     continue;
                 }
+                // Separate the remapping scan from compact payload storage
+                // and from the two FL setup scans over the finished cone.
+                work.clause_visits += 1;
                 let cl = cur.clause(cid);
                 if cl.len() < 2 {
                     continue;
                 }
+                work.literal_reads += cl.len() as u64;
+                work.literal_writes += cl.len() as u64;
                 for &l in cl {
                     let lv = orig_to_local[lit_var(l)];
                     let ll = if lit_is_neg(l) {
@@ -3119,9 +3143,10 @@ fn run_fl_local(
                 return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
             }
 
-            // Bill watchlist construction strictly on the compact cone sub-formula.
-            work.clause_visits += f_cone.num_clauses() as u64;
-            work.literal_reads += f_cone.lit_slab.len() as u64;
+            // Bill the 2x clause-slab scan performed by `fl_probe_depth1_with_cands`
+            // strictly on the compact cone sub-formula.
+            work.clause_visits += (f_cone.num_clauses() as u64).saturating_mul(2);
+            work.literal_reads += (f_cone.lit_slab.len() as u64).saturating_mul(2);
 
             let bb_cone = GlobalBlackboard::new(k);
             let mut scratch = FlProbeScratch::new(k);
@@ -3154,6 +3179,8 @@ fn run_fl_local(
             let mut units_buf = Vec::new();
             bb_cone.read_units_since(&mut u_cur, &mut units_buf);
             for &lu in &units_buf {
+                work.literal_writes += 1;
+                work.bytes_copied += 4;
                 if bb_main.publish_unit(remap_local_lit(lu, &local_to_orig))
                     == PublishRes::GlobalUnsat
                 {
@@ -3167,6 +3194,8 @@ fn run_fl_local(
             let mut equivs_buf = Vec::new();
             bb_cone.read_equivs_since(&mut e_cur, &mut equivs_buf);
             for &(la, lb) in &equivs_buf {
+                work.literal_writes += 2;
+                work.bytes_copied += 8;
                 if bb_main.publish_equiv(
                     remap_local_lit(la, &local_to_orig),
                     remap_local_lit(lb, &local_to_orig),
@@ -3182,6 +3211,8 @@ fn run_fl_local(
             let mut bins_buf = Vec::new();
             bb_cone.read_bins_since(&mut b_cur, &mut bins_buf);
             for &(la, lb) in &bins_buf {
+                work.literal_writes += 2;
+                work.bytes_copied += 8;
                 if bb_main.publish_bin(
                     remap_local_lit(la, &local_to_orig),
                     remap_local_lit(lb, &local_to_orig),
@@ -3819,7 +3850,7 @@ fn write_help<W: Write>(out: &mut W) {
          sweep-ops [K]                Broad operator discovery sweep: vars + eq/clause/xor3/def-or/def-xor\n  \
          explain [auto|<rank>|<op>]   Pass-cost & decisive-pass breakdown (compare sweep rank #<N> vs autopilot)\n  \
          apply <rank> [branch_idx]    Commit ranked move #<N> from last sweep/sweep-ops directly\n  \
-         autopilot                    Finish current formula with configured v37-h solver and report CacheTicks\n  \
+         autopilot                    Finish current formula with configured v37-i solver and report CacheTicks\n  \
          undo [N|all]                 Pop N frames (default 1, or all back to step 0)\n  \
          mark <name> | goto <name>    Save or restore a named formula snapshot (list with marks)\n  \
          save <path.cnf>              Write current formula to DIMACS file\n  \
@@ -4924,7 +4955,8 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 };
                 let (sn0, _, a2_0, _, _, _) =
                     formula_metrics(f, cfg.fl_fss_reach, cfg.fl_fss_metric);
-                let (status, maybe_rf, ticks) = run_t0_probe(f, &lits);
+                let (status, maybe_rf, work) = run_t0_probe(f, &lits);
+                let ticks = work.cache_ticks();
                 match maybe_rf {
                     Some(rf) => {
                         let (sn1, _, a2_1, def1, fl_open, _) =
@@ -6084,7 +6116,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     .unwrap_or(10)
                     .clamp(1, 30);
                 let f = &stack.last().unwrap().formula;
-                let entries = discover_wave_vars(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut 0);
+                let entries = discover_wave_vars(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut Work::default());
                 if cfg.json_mode {
                     let mut arr = String::from("[");
                     for (i, e) in entries.iter().enumerate() {
@@ -6115,7 +6147,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             "wave-vars" => {
                 let k: usize = rest.parse().unwrap_or(10).clamp(1, 30);
                 let f = &stack.last().unwrap().formula;
-                let entries = discover_wave_vars(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut 0);
+                let entries = discover_wave_vars(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut Work::default());
                 if cfg.json_mode {
                     let mut arr = String::from("[");
                     for (i, e) in entries.iter().enumerate() {
@@ -6172,7 +6204,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             "preview-bva" => {
                 let k = rest.parse::<usize>().unwrap_or(6).clamp(1, 32);
                 let f = &stack.last().unwrap().formula;
-                let entries = discover_bva_previews(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut 0);
+                let entries = discover_bva_previews(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut Work::default());
                 if cfg.json_mode {
                     let items: Vec<String> = entries
                         .iter()
@@ -6371,7 +6403,8 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         }
                     };
                     let before = analyze_components(f);
-                    let (status, maybe_rf, ticks) = run_t0_probe(f, &lits);
+                    let (status, maybe_rf, work) = run_t0_probe(f, &lits);
+                let ticks = work.cache_ticks();
                     match maybe_rf {
                         None => {
                             if cfg.json_mode {
@@ -8110,7 +8143,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             "wave" => {
                 let k: usize = rest.parse().unwrap_or(10).clamp(1, 30);
                 let f = &stack.last().unwrap().formula;
-                let entries = discover_wave(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut 0);
+                let entries = discover_wave(f, k, cfg.fl_fss_reach, cfg.fl_fss_metric, &mut Work::default());
                 if cfg.json_mode {
                     let mut arr = String::from("[");
                     for (i, e) in entries.iter().enumerate() {

@@ -466,3 +466,151 @@ fn oneway_bin_and_subsumption_charge_proportional_work() {
     assert!(sub_scratch.work.clause_visits >= f_sub.num_clauses() as u64);
     assert!(sub_scratch.work.cache_ticks() > 0);
 }
+
+#[test]
+fn tier1_xor_bills_from_formula_clause_scan() {
+    let f = parse(
+        "p cnf 4 8\n1 2 -3 0\n1 -2 3 0\n-1 2 3 0\n-1 -2 -3 0\n1 2 -4 0\n1 -2 4 0\n-1 2 4 0\n-1 -2 -4 0\n",
+    );
+    let cfg = RfsConfig {
+        ladder: Some(LadderSpec::parse("xor").unwrap()),
+        ..config()
+    };
+    let (_, st, rs) = solve_rfs(&f, cfg);
+    assert_eq!(rs.solved_by, Some("t1_xor_sat"));
+    assert!(st.work.word_ops > 0);
+    assert!(st.work.clause_visits >= f.num_clauses() as u64);
+    assert!(st.work.literal_reads >= f.input_lits() as u64);
+}
+
+#[test]
+fn subsumption_compaction_bills_literal_writes() {
+    use blackboard_sat::subsumption::{forward_subsumption_and_ssr, SubsumptionScratch};
+
+    let f_sub = parse("p cnf 4 3\n1 2 0\n1 2 3 0\n-1 2 4 0\n");
+    let mut pos = vec![Vec::new(); 5];
+    let mut neg = vec![Vec::new(); 5];
+    let mut sub_scratch = SubsumptionScratch::new();
+    let res = forward_subsumption_and_ssr(
+        &f_sub,
+        &GlobalBlackboard::new(4),
+        &mut pos,
+        &mut neg,
+        &mut sub_scratch,
+    );
+    assert_eq!(res.subsumed, 1);
+    let nf = res.next_formula.expect("expected compacted formula");
+    assert!(sub_scratch.work.literal_writes >= nf.lit_slab.len() as u64);
+}
+
+#[test]
+fn dl_early_exit_does_not_trigger_fallback_scan() {
+    use blackboard_sat::fl_probe::{fl_probe_double_lookahead, FlProbeScratch};
+
+    // Pure 3-SAT formula: `fl_probe_depth1` exits early with `NoBinsOrDerived` (0 binary clauses).
+    let f = parse("p cnf 4 2\n1 2 3 0\n-1 -2 4 0\n");
+    let mut scratch = FlProbeScratch::new(f.num_vars);
+    let bb = GlobalBlackboard::new(f.num_vars);
+    let _ = blackboard_sat::fl_probe::fl_probe_depth1(&f, &bb, &mut scratch);
+    let before = scratch.work;
+    let _ = fl_probe_double_lookahead(&f, &bb, &mut scratch);
+    let delta = scratch.work.delta(&before);
+    assert_eq!(delta.word_ops, 1);
+    assert_eq!(delta.clause_visits, 0);
+    assert_eq!(delta.literal_reads, 0);
+}
+
+#[test]
+fn fl_local_bills_two_watchlist_build_scans() {
+    // 2 binary clauses + 1 ternary clause -> m=3, lit_slab.len()=7.
+    let f = parse("p cnf 4 3\n1 2 0\n-2 3 0\n1 3 4 0\n");
+    let log = pilot(f, "fl-local cands hops=1 limit=4 1\nstatus\n");
+    let status = log
+        .lines()
+        .filter(|l| l.contains("\"event\":\"status\""))
+        .last()
+        .unwrap();
+    // 2 * m = 6 clause_visits (48 ticks) + 2 * L = 14 literal_reads (14 ticks) + neighborhood + probe.
+    assert!(!log.contains("\"event\":\"error\""), "unexpected error: {log}");
+    let cum_ticks: u64 = status
+        .split_once("\"cum_ticks\":")
+        .unwrap()
+        .1
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(cum_ticks >= 48 + 14, "expected >= 62 ticks, got {cum_ticks} in {status}");
+}
+
+#[test]
+fn work_v5_version_and_checkpoint_header() {
+    assert_eq!(blackboard_sat::work::ACCOUNTING_VERSION, "work-v5");
+    let f = parse("p cnf 3 1\n1 2 3 0\n");
+    let log = pilot(f, "solo on\neval-seq noop\n");
+    assert!(
+        log.contains("\"accounting_version\":\"work-v5\""),
+        "expected work-v5 in eval_seq JSON: {log}"
+    );
+    let path = std::env::temp_dir().join(format!("v37i-{}.pilotcp", std::process::id()));
+    let log = pilot(parse("p cnf 3 2\n1 2 0\n2 3 0\n"), &format!(
+        "solo on\nmacro p = solve-leaf\ncutoff 1\neval-seq split 1 recurse p\ncheckpoint a\nsave-checkpoint a {}\n",path.display()));
+    assert!(!log.contains(r#""event":"error""#), "{log}");
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(bytes.starts_with(b"Pilot-v37-i-work-v5\n"));
+}
+
+#[test]
+fn work_v5_legacy_scalar_predicates_bill_uniform_work() {
+    let f = parse("p cnf 4 3\n1 2 0\n-2 3 0\n1 3 4 0\n");
+    let log = pilot(
+        f,
+        "solo on\neval-seq if m2 > 0 then noop else noop\neval-seq if m2_eff > 0 then noop else noop\n",
+    );
+    let evals: Vec<&str> = log.lines().filter(|l| l.contains("\"event\":\"eval_seq\"")).collect();
+    assert_eq!(evals.len(), 2, "{log}");
+    let parse_sel = |row: &str| -> u64 {
+        row.split_once("\"selector_ticks\":")
+            .unwrap()
+            .1
+            .split([',', '}'])
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let m2_ticks = parse_sel(evals[0]);
+    let m2_eff_ticks = parse_sel(evals[1]);
+    assert!(m2_ticks > 0, "expected legacy `m2 > 0` predicate to bill > 0 ticks: {}", evals[0]);
+    assert!(m2_eff_ticks > m2_ticks, "expected `m2_eff > 0` ({m2_eff_ticks}) > `m2 > 0` ({m2_ticks})");
+}
+
+#[test]
+fn work_v5_legacy_selectors_bill_streaming_cache_hits() {
+    let f = parse("p cnf 5 4\n1 2 0\n-2 3 0\n1 3 4 0\n-1 4 5 0\n");
+    let log = pilot(
+        f,
+        "solo on\nmacro leaf = solve-leaf\nmacro one = split @top-var recurse leaf\nmacro two = if has @top-var then split @top-var recurse leaf else leaf\neval-seq one\neval-seq two\n",
+    );
+    let evals: Vec<&str> = log.lines().filter(|l| l.contains("\"event\":\"eval_seq\"")).collect();
+    assert_eq!(evals.len(), 2, "{log}");
+    let parse_sel = |row: &str| -> u64 {
+        row.split_once("\"selector_ticks\":")
+            .unwrap()
+            .1
+            .split([',', '}'])
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let once = parse_sel(evals[0]);
+    let twice = parse_sel(evals[1]);
+    assert!(once > 0, "expected discovery selector_ticks > 0: {}", evals[0]);
+    assert!(
+        twice > once && twice < once * 2,
+        "expected unified streaming cache-hit cost (once={once}, twice={twice})"
+    );
+}

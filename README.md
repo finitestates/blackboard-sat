@@ -1,6 +1,6 @@
-# `blackboard_sat` (v37-h)
+# `blackboard_sat` (v37-i)
 
-Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `CacheTicks` (`work-v4`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
+Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `CacheTicks` (`work-v5`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
 ## Quick Start & CLI Usage
 
@@ -108,13 +108,13 @@ Solve_{L, S}(F):
 - **Regime III — Standalone Logical Compiler (`--compile`, `--compile-fast`, `--witness`, `--reconstruct`)**
   - Compiles any DIMACS CNF to a fixpoint and emits a densely compacted `1..=k` CNF paired with a self-contained `.undo` witness file (`WitnessFile`). `--reconstruct` lifts external solver models (SAT-Competition, MiniSat, or raw) back to verified original variables.
 - **Regime IV — Accounting & Observatory (`src/work.rs`, `src/observatory.rs`, `scripts/analyze_observatory.py`)**
-  - Orthogonal 11-counter `Work` vector (`work-v4`) collected locally per worker with zero hot-path atomics, supporting `Uniform`, `CacheTicks`, and `MemTraffic` cost models.
+  - Orthogonal 11-counter `Work` vector (`work-v5`) collected locally per worker with zero hot-path atomics, supporting `Uniform`, `CacheTicks`, and `MemTraffic` cost models.
   - Zero-dependency JSONL Observatory (`obs-v1`) keyed by pure-Rust SHA-256 `formula_fingerprint` and deterministic structural `node_path` IDs (`"0"`, `"0.b1"`, `"0.b1.c0"`), plus `--replay` / `--strict-replay` / `--counterfactual`.
 - **Interactive Pilot (`src/pilot.rs`, `src/pilot/program.rs`, `src/pilot/search.rs`, `src/pilot_ops.rs`)**
   - Human and AI-driven mid-search workbench with manual cube/equivalence/XOR/cardinality/clause cuts, ER/BVA/ITE/bridge/resolution/HBR/RUP operators, macros (`macro`, `repeat`, `if`, `@top-*`), recursive search (`split ... recurse ...`, `solve-leaf`, `solve`), batch sweeps (`sweep`, `sweep-ops`), and `ready`-framed NDJSON (`--json`).
   - **Solo mode** (`--pilot-solo` or `solo on`) disables native scoring and fallback search. Use `eval-var` to inspect a decision or `eval-seq` to run a partial or complete policy. See [Solo flight](PILOT_MANUAL.md#solo-flight-in-v37-b) for branch accounting, explicit leaf solving and residuals.
 
-## How `CacheTicks` Billing Works (`work-v4`)
+## How `CacheTicks` Billing Works (`work-v5`)
 
 Every solver pass accumulates a raw `Work` vector locally (zero atomics on the hot path), which maps deterministically to `CacheTicks`:
 
@@ -213,9 +213,13 @@ Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_pri
 
 ## Changelog
 
+### v37-i · Work-v5 accounting
+
+See the [Pilot accounting guide](PILOT_MANUAL.md#v37-i--reconciling-work-v5) for predicate costs, structural discovery, cone remapping and profile reconciliation. Recompute older baselines and use the original solver for older checkpoints.
+
 ### v37-h · Adaptive policies and accounting
 
-The [Pilot manual](PILOT_MANUAL.md#v37-h--adaptive-policies-and-accounting) covers reusable structural measurements, range portfolios and budget schedules, arithmetic guards, rolling probe history, and ordered choice splits. Use v37-h for new checkpoints. Pilot reports additional scratch, memory and word operations under the existing work-v4 model.
+The [Pilot manual](PILOT_MANUAL.md#v37-h--adaptive-policies-and-accounting) covers reusable structural measurements, range portfolios and budget schedules, arithmetic guards, rolling probe history, and ordered choice splits. Use v37-i for new checkpoints. Pilot reports additional scratch, memory and word operations under the `work-v5` model (unified `extended = true` predicate billing, unified `Profile::bill` selector & cache-hit billing, and `fl-local cone` lift-back writes).
 
 ### v37-g · Adaptive Solo search
 
