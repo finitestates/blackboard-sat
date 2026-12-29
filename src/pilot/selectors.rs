@@ -1345,6 +1345,100 @@ pub(super) fn probe_selector(
         *ticks += w.cache_ticks();
         return Ok(value);
     }
+    if matches!(
+        sel,
+        "@top-var"
+            | "@top-jw"
+            | "@top-bal-var"
+            | "@top-big-var"
+            | "@top-bve-var"
+            | "@top-bve-shrink"
+            | "@top-cut-var"
+            | "@top-sim-eq"
+    ) {
+        if let Some(c) = cache.as_deref_mut() {
+            if let Some(list) = c.scratch.ranked.get(sel) {
+                let hit = list.get(idx).cloned();
+                let w = match hit.as_ref() {
+                    Some(SelectorValue::Lits(xs)) => Work {
+                        word_ops: 1,
+                        bytes_copied: 8 * xs.len() as u64,
+                        ..Default::default()
+                    },
+                    Some(SelectorValue::ErPair { .. }) => Work {
+                        word_ops: 1,
+                        bytes_copied: 32,
+                        ..Default::default()
+                    },
+                    Some(SelectorValue::Var(_) | SelectorValue::Lit(_)) => Work {
+                        word_ops: 1,
+                        bytes_copied: 8,
+                        ..Default::default()
+                    },
+                    None => Work {
+                        word_ops: 1,
+                        ..Default::default()
+                    },
+                };
+                c.profile.bill(&key, &c.owner, w, ticks, true);
+                c.profile.rows.get_mut(&key).unwrap().misses += u64::from(hit.is_none());
+                c.values.insert((sel.to_owned(), rank), hit.clone());
+                return Ok(hit);
+            }
+        }
+        let mut base_w = transform_work(cur, None);
+        let list: Vec<SelectorValue> = match sel {
+            "@top-var" => {
+                let (vars, _, _) = top_degree_vars(cur, cur.num_vars.max(rank));
+                vars.into_iter().map(SelectorValue::Var).collect()
+            }
+            "@top-jw" => discover_jw_lits(cur)
+                .into_iter()
+                .map(SelectorValue::Lit)
+                .collect(),
+            "@top-bal-var" => discover_bal_vars(cur)
+                .into_iter()
+                .map(SelectorValue::Var)
+                .collect(),
+            "@top-big-var" => discover_big_vars(cur)
+                .into_iter()
+                .map(SelectorValue::Var)
+                .collect(),
+            "@top-bve-var" => discover_bve_vars(cur, false)
+                .into_iter()
+                .map(SelectorValue::Var)
+                .collect(),
+            "@top-bve-shrink" => discover_bve_vars(cur, true)
+                .into_iter()
+                .map(SelectorValue::Var)
+                .collect(),
+            "@top-cut-var" => discover_cut_vars(cur, &mut base_w)
+                .into_iter()
+                .map(SelectorValue::Var)
+                .collect(),
+            "@top-sim-eq" => discover_sim_eq(cur, &mut base_w)
+                .into_iter()
+                .map(|(v1, v2)| SelectorValue::Lits(vec![v1 as i64, v2 as i64]))
+                .collect(),
+            _ => unreachable!(),
+        };
+        let val = list.get(idx).cloned();
+        if let Some(c) = cache {
+            if let Some(SelectorValue::Lits(xs)) = &val {
+                base_w.bytes_copied += 8 * xs.len() as u64;
+            }
+            c.profile.bill(&key, &c.owner, base_w, ticks, false);
+            if c.ceiling.is_some_and(|limit| *ticks >= limit) {
+                return Ok(None);
+            }
+            c.profile.rows.get_mut(&key).unwrap().misses += u64::from(val.is_none());
+            c.scratch.ranked.insert(sel.to_owned(), Arc::new(list));
+            c.values.insert((sel.to_owned(), rank), val.clone());
+        } else {
+            *ticks += base_w.cache_ticks();
+        }
+        return Ok(val);
+    }
     let mut base_w = transform_work(cur, None);
     let cap = DiscoveryLimit {
         remaining: cache.as_ref().and_then(|c| c.ceiling.map(|v| v.saturating_sub(*ticks))),
@@ -1375,35 +1469,6 @@ pub(super) fn probe_selector(
         }
     } else {
         match sel {
-            "@top-var" => {
-                let (vars, _, _) = top_degree_vars(cur, rank);
-                vars.get(idx).copied().map(SelectorValue::Var)
-            }
-            "@top-jw" => {
-                let lits = discover_jw_lits(cur);
-                lits.get(idx).copied().map(SelectorValue::Lit)
-            }
-            "@top-bal-var" => {
-                let vars = discover_bal_vars(cur);
-                vars.get(idx).copied().map(SelectorValue::Var)
-            }
-            "@top-big-var" => {
-                let vars = discover_big_vars(cur);
-                vars.get(idx).copied().map(SelectorValue::Var)
-            }
-            "@top-bve-var" => {
-                let vars = discover_bve_vars(cur, false);
-                vars.get(idx).copied().map(SelectorValue::Var)
-            }
-            "@top-bve-shrink" => {
-                let vars = discover_bve_vars(cur, true);
-                vars.get(idx).copied().map(SelectorValue::Var)
-            }
-
-            "@top-cut-var" => {
-                let vars = discover_cut_vars(cur, &mut base_w);
-                vars.get(idx).copied().map(SelectorValue::Var)
-            }
             "@top-wave" => {
                 let entries = discover_wave(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, cap, &mut base_w);
                 entries.get(idx).map(|e| SelectorValue::Lit(e.lit as i64))
@@ -1426,12 +1491,6 @@ pub(super) fn probe_selector(
                 bridge_pairs
                     .get(idx)
                     .map(|bp| SelectorValue::Lits(vec![bp.v1 as i64, bp.v2 as i64]))
-            }
-            "@top-sim-eq" => {
-                let pairs = discover_sim_eq(cur, &mut base_w);
-                pairs
-                    .get(idx)
-                    .map(|&(v1, v2)| SelectorValue::Lits(vec![v1 as i64, v2 as i64]))
             }
             "@top-xor3" => {
                 let (partials, _, _) = discover_motifs(cur, rank);

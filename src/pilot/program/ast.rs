@@ -195,8 +195,11 @@ fn has_top_level_word(s: &str, kws: &[&str]) -> Result<bool, String> {
     Ok(false)
 }
 
-pub(super) fn parse_seq(text: &str) -> Result<Vec<Stmt>, String> {
-    let mut locals = BTreeSet::new();
+pub(super) fn parse_seq_with_locals(
+    text: &str,
+    initial_locals: &BTreeSet<String>,
+) -> Result<Vec<Stmt>, String> {
+    let mut locals = initial_locals.clone();
     parse_seq_depth(text, 0, &mut locals)
 }
 
@@ -486,12 +489,17 @@ pub(super) fn parse_step(
             }
             let mut yes_locals = locals.clone();
             let yes = parse_seq_depth(yes_src, depth + 1, &mut yes_locals)?;
-            let no = no_src
-                .map(|a| {
+            let no = match no_src {
+                Some(a) => {
                     let mut no_locals = locals.clone();
-                    parse_seq_depth(a, depth + 1, &mut no_locals)
-                })
-                .transpose()?;
+                    let arm = parse_seq_depth(a, depth + 1, &mut no_locals)?;
+                    for name in yes_locals.intersection(&no_locals) {
+                        locals.insert(name.clone());
+                    }
+                    Some(arm)
+                }
+                None => None,
+            };
             Ok(Stmt::If { cond, yes, no })
         }
         _ => Ok(Stmt::CallOrPrimitive {

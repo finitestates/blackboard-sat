@@ -458,4 +458,152 @@ fn v39_hook_safety_and_eager_validation() {
             "expected hook validation/runtime error for `{bad_hook}`: {log}"
         );
     }
+    // Direct bracket read of scratch inside hook must also be rejected eagerly.
+    let bad_bracket = run_log(
+        cnf,
+        "macro leaf = solve-leaf\n\
+         macro bad = set search.x = scratch[0]\n\
+         eval-seq split 1 recurse leaf after bad\n",
+    );
+    assert!(bad_bracket.contains(r#""event":"error""#), "{bad_bracket}");
 }
+
+#[test]
+fn v39_both_arms_if_else_locals_and_cross_macro_int_visibility() {
+    let cnf = "p cnf 4 2\n1 2 0\n3 4 0\n";
+    // Both arms define `x` -> `x` is visible in subsequent guards without `{x}`.
+    let log = run_log(
+        cnf,
+        "macro check = if x == 7 then set search.from_macro = x else set search.from_macro = -1\n\
+         macro hook = if last_child_conflict == 1 then int h = 11 else int h = 22 ; set search.h = h\n\
+         macro leaf = solve-leaf\n\
+         macro go = \
+           if 1 == 1 then int x = 7 else int x = 9 ; \
+           if x == 7 then set search.ok = 1 else set search.ok = 0 ; \
+           check ; \
+           split 1 recurse leaf after hook\n\
+         eval-seq go\n\
+         registers\n\
+         audit-work\n",
+    );
+    assert!(!log.contains(r#""event":"error""#), "{log}");
+    assert!(log.contains(r#""ok":1"#), "{log}");
+    assert!(log.contains(r#""from_macro":7"#), "{log}");
+    assert!(log.contains(r#""h":22"#), "{log}");
+    assert_audit_ok(&log);
+
+    // Defining `only_yes` in only one arm must still reject subsequent guard use eagerly.
+    let err_one_arm = run_log(
+        cnf,
+        "eval-seq if 1 == 1 then int only_yes = 1 ; if only_yes == 1 then noop\n",
+    );
+    assert!(err_one_arm.contains(r#""event":"error""#), "{err_one_arm}");
+
+    // Calling `check` without `x` defined in the caller must still fail eagerly.
+    let err_missing = run_log(
+        cnf,
+        "macro check = if x == 7 then noop\neval-seq check\n",
+    );
+    assert!(err_missing.contains(r#""event":"error""#), "{err_missing}");
+}
+
+#[test]
+fn v39_direct_bracket_read_syntax_matches_get() {
+    let cnf = "p cnf 4 3\n1 2 0\n-1 2 0\n3 4 0\n";
+    let log = run_log(
+        cnf,
+        "macro hook = set table.act[last_child_var] = table.act[last_child_var] + 50 ; set search[2] = search[2] + 1\n\
+         macro leaf = if path[1] == 9 and table.act[1] == 5 then set search.child_ok = 1 ; solve-leaf\n\
+         macro go = \
+           set scratch[1] = 10 ; \
+           set scratch[2] = 35 ; \
+           set path[1] = 9 ; \
+           set table.act[1] = 5 ; \
+           int diff = abs(scratch[1] - scratch[2]) ; \
+           if scratch[2] > scratch[1] and table.act[1] == 5 and path[1] == 9 then set search.diff = diff ; \
+           split 1 recurse leaf after hook\n\
+         eval-seq go\n\
+         registers\n\
+         audit-work\n",
+    );
+    assert!(!log.contains(r#""event":"error""#), "{log}");
+    assert!(log.contains(r#""diff":25"#), "{log}");
+    assert!(log.contains(r#""child_ok":1"#), "{log}");
+    assert!(log.contains(r#""_2":1"#), "{log}");
+    assert_audit_ok(&log);
+}
+
+#[test]
+fn v39_shared_ranked_selector_cache_for_top_selectors() {
+    let cnf = planted_3sat(30, 120, 0x1234_5678);
+    let one = run_log(&cnf, "eval-seq let a1 = @top-bal-var#1 ; noop\naudit-work\n");
+    let four = run_log(
+        &cnf,
+        "eval-seq let a1 = @top-bal-var#1 ; let a2 = @top-bal-var#2 ; let a3 = @top-bal-var#3 ; let a4 = @top-bal-var#4 ; \
+         set search.v1 = var(a1) ; set search.v2 = var(a2) ; set search.v3 = var(a3) ; set search.v4 = var(a4) ; noop\n\
+         registers\naudit-work\n",
+    );
+    assert!(!one.contains(r#""event":"error""#), "{one}");
+    assert!(!four.contains(r#""event":"error""#), "{four}");
+    assert_audit_ok(&one);
+    assert_audit_ok(&four);
+    let row1 = one.lines().find(|l| l.contains(r#""event":"eval_seq""#)).unwrap();
+    let row4 = four.lines().find(|l| l.contains(r#""event":"eval_seq""#)).unwrap();
+    let sel1 = field_u64(row1, "selector_ticks");
+    let sel4 = field_u64(row4, "selector_ticks");
+    // Shared ranked discovery means ranks #2..#4 pay only O(1) cache hits instead of 4x rescans.
+    assert!(
+        sel4 < sel1 * 2,
+        "expected shared ranked discovery cache: 1-rank={sel1}, 4-ranks={sel4}"
+    );
+}
+
+#[test]
+fn v39_dynamic_rup_slice_and_recoverable_not_rup() {
+    // Clauses (1 2) and (-1 2) entail unit (2), so (2 3) is RUP while (3 4) is NOT RUP.
+    let cnf = "p cnf 4 3\n1 2 0\n-1 2 0\n-3 4 0\n";
+    let log = run_log(
+        cnf,
+        "eval-seq \
+           set scratch[0] = 2 ; set scratch[1] = 0 ; set scratch[2] = 3 ; \
+           add-clause --rup-scratch 0..2 ; \
+           set table.cand[0] = 3 ; set table.cand[1] = 4 ; \
+           try add-clause --rup-table cand 0..1 else set search.recovered = 1 ; \
+           solve-leaf\n\
+         fallbacks\n\
+         registers\n\
+         audit-work\n",
+    );
+    assert!(!log.contains(r#""event":"error""#), "{log}");
+    assert!(log.contains(r#""verdict":"SAT""#), "{log}");
+    assert!(log.contains(r#""recovered":1"#), "{log}");
+    assert!(log.contains(r#""not_rup":1"#), "{log}");
+    assert_audit_ok(&log);
+
+    // End-to-end conflict trail recorded into table.conf and attempted via --rup-table inside UNSAT search.
+    let unsat = php_cnf(4, 3);
+    let cd = run_log(
+        &unsat,
+        "macro bump = \
+           if last_child_conflict == 1 then { \
+             for d = 0..path_depth - 1 do set table.conf[d] = -path_lit(d) ; \
+             set table.conf[path_depth] = -last_child_lit ; \
+             set search.clen = path_depth + 1 \
+           }\n\
+         macro go = \
+           pass t0 ; \
+           if get(search.clen) > 0 then { \
+             int len = get(search.clen) ; \
+             set search.clen = 0 ; \
+             try add-clause --rup-table conf 0..len - 1 else noop ; \
+             pass t0 \
+           } ; \
+           if active-at-most 6 then solve-leaf else split @top-var recurse go after bump\n\
+         eval-seq go\n\
+         audit-work\n",
+    );
+    assert!(!cd.contains(r#""event":"error""#), "{cd}");
+    assert!(cd.contains(r#""verdict":"UNSAT""#), "{cd}");
+    assert_audit_ok(&cd);
+}
+

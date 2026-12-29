@@ -676,7 +676,11 @@ fn parse_hook_block(
             let no = match no_src {
                 Some(ns) => {
                     let mut no_locals = locals.clone();
-                    Some(parse_hook_block(ns, &mut no_locals, total_stmts, depth + 1)?)
+                    let arm = parse_hook_block(ns, &mut no_locals, total_stmts, depth + 1)?;
+                    for name in yes_locals.intersection(&no_locals) {
+                        locals.insert(name.clone());
+                    }
+                    Some(arm)
                 }
                 None => None,
             };

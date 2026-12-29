@@ -1,5 +1,6 @@
 //! Session-local Pilot programs. Expansion and evaluation use the same scratch frame.
 use super::*;
+use crate::pilot_ops::{check_clause_rup, RupStatus};
 mod ast;
 pub(super) mod control;
 mod normal;
@@ -348,20 +349,25 @@ struct Context<'a> {
     frame: &'a PilotFrame,
     config: &'a PilotConfig,
     macros: &'a Macros,
-    compiled: std::cell::RefCell<BTreeMap<String, Arc<Vec<ast::Stmt>>>>,
+    compiled: std::cell::RefCell<BTreeMap<(String, Vec<String>), Arc<Vec<ast::Stmt>>>>,
     limit: Option<u64>,
 }
 
 impl Context<'_> {
-    fn macro_ast(&self, name: &str) -> Result<Option<Arc<Vec<ast::Stmt>>>, String> {
-        if let Some(hit) = self.compiled.borrow().get(name) {
+    fn macro_ast(
+        &self,
+        name: &str,
+        locals: &BTreeSet<String>,
+    ) -> Result<Option<Arc<Vec<ast::Stmt>>>, String> {
+        let key = (name.to_owned(), locals.iter().cloned().collect::<Vec<_>>());
+        if let Some(hit) = self.compiled.borrow().get(&key) {
             return Ok(Some(hit.clone()));
         }
         let Some(body) = self.macros.get(name) else {
             return Ok(None);
         };
-        let parsed = Arc::new(ast::parse_seq(body)?);
-        self.compiled.borrow_mut().insert(name.into(), parsed.clone());
+        let parsed = Arc::new(ast::parse_seq_with_locals(body, locals)?);
+        self.compiled.borrow_mut().insert(key, parsed.clone());
         Ok(Some(parsed))
     }
 }
@@ -935,7 +941,8 @@ impl Program {
         if depth > 24 {
             return Err("Macro recursion or nesting exceeds 24 levels".into());
         }
-        let stmts = ast::parse_seq(text)?;
+        let caller_locals: BTreeSet<String> = self.integers.keys().cloned().collect();
+        let stmts = ast::parse_seq_with_locals(text, &caller_locals)?;
         self.execute_stmts(ctx, &stmts, depth)
     }
 
@@ -992,7 +999,8 @@ impl Program {
         }
         if let ast::Stmt::CallOrPrimitive { raw, .. } = stmt {
             if !raw.contains('(') {
-                if let Some(body_ast) = ctx.macro_ast(raw)? {
+                let caller_locals: BTreeSet<String> = self.integers.keys().cloned().collect();
+                if let Some(body_ast) = ctx.macro_ast(raw, &caller_locals)? {
                     *self
                         .selector_cache
                         .profile
@@ -1531,10 +1539,17 @@ impl Program {
                 let start = Instant::now();
                 self.discovery_limit(ctx, spent.cache_ticks());
                 // A recipe names macros and instructions, never literal handles.
+                let is_rup_slice = op == "add-clause"
+                    && matches!(
+                        args.split_whitespace().next(),
+                        Some("--rup-scratch" | "--rup-table")
+                    );
                 let bound_args = if op == "normalize" {
                     if args.contains('@') {
                         return Err("Selectors cannot name normalization steps".into());
                     }
+                    args.clone()
+                } else if is_rup_slice {
                     args.clone()
                 } else {
                     self.resolve_bindings(ctx, &spent, op, args)?
@@ -1636,9 +1651,14 @@ impl Program {
                     self.steps.push(line);
                     return Ok(());
                 }
+                let is_rup_add = op == "add-clause"
+                    && matches!(
+                        expanded.split_whitespace().next(),
+                        Some("--rup" | "--rup-scratch" | "--rup-table")
+                    );
                 self.exploratory |= matches!(op.as_str(), "assume" | "subst")
-                    || (matches!(op.as_str(), "add-clause" | "del-clause")
-                        && expanded.split_whitespace().next() != Some("--rup"));
+                    || (op == "del-clause" && expanded.split_whitespace().next() != Some("--rup"))
+                    || (op == "add-clause" && !is_rup_add);
                 let mut probe = None;
                 let mut cached = None;
                 let mut local = None;
@@ -1683,6 +1703,158 @@ impl Program {
                                 .profile
                                 .charge("sym-break", &self.owner, cost);
                             return Err(msg);
+                        }
+                    }
+                } else if is_rup_add {
+                    let lits = if let Some(rest) = expanded.strip_prefix("--rup-scratch") {
+                        let range = rest.trim();
+                        let (lo_s, hi_s) = range
+                            .split_once("..")
+                            .ok_or("Expected add-clause --rup-scratch LO..HI")?;
+                        let lo = self.integer(ctx, lo_s)?;
+                        if self.stopped {
+                            return Ok(());
+                        }
+                        let hi = self.integer(ctx, hi_s)?;
+                        if self.stopped {
+                            return Ok(());
+                        }
+                        if hi < lo {
+                            return Err(StepError::Target(
+                                "empty_clause",
+                                "Empty clause slice".into(),
+                            ));
+                        }
+                        if hi.abs_diff(lo) >= 4096 {
+                            return Err("Clause slice exceeds 4096 literals".into());
+                        }
+                        let mut w = Work::default();
+                        let mut out = Vec::new();
+                        for idx in lo..=hi {
+                            let d = memory::scratch_get(&self.scratch, idx, &mut w)?;
+                            if d != 0 {
+                                let v = d.unsigned_abs() as usize;
+                                if v == 0 || v > self.formula.num_vars {
+                                    self.bill_work(ctx, "add-clause:slice", w);
+                                    return Err(format!(
+                                        "Literal var {v} out of range 1..={}",
+                                        self.formula.num_vars
+                                    )
+                                    .into());
+                                }
+                                out.push(lit_from_dimacs(d as i32));
+                            }
+                        }
+                        self.bill_work(ctx, "add-clause:slice", w);
+                        if self.stopped {
+                            return Ok(());
+                        }
+                        if out.is_empty() {
+                            return Err(StepError::Target(
+                                "empty_clause",
+                                "Empty clause slice".into(),
+                            ));
+                        }
+                        out
+                    } else if let Some(rest) = expanded.strip_prefix("--rup-table") {
+                        let rest = rest.trim();
+                        let (tname, range) = rest
+                            .split_once(char::is_whitespace)
+                            .ok_or("Expected add-clause --rup-table NAME LO..HI")?;
+                        memory::table_name(tname)?;
+                        let (lo_s, hi_s) = range
+                            .trim()
+                            .split_once("..")
+                            .ok_or("Expected add-clause --rup-table NAME LO..HI")?;
+                        let lo = self.integer(ctx, lo_s)?;
+                        if self.stopped {
+                            return Ok(());
+                        }
+                        let hi = self.integer(ctx, hi_s)?;
+                        if self.stopped {
+                            return Ok(());
+                        }
+                        if hi < lo {
+                            return Err(StepError::Target(
+                                "empty_clause",
+                                "Empty clause slice".into(),
+                            ));
+                        }
+                        if hi.abs_diff(lo) >= 4096 {
+                            return Err("Clause slice exceeds 4096 literals".into());
+                        }
+                        let mut w = Work::default();
+                        let mut out = Vec::new();
+                        for idx in lo..=hi {
+                            let d = self.memory.table_get(tname, idx, &mut w)?;
+                            if d != 0 {
+                                let v = d.unsigned_abs() as usize;
+                                if v == 0 || v > self.formula.num_vars {
+                                    self.bill_work(ctx, "add-clause:slice", w);
+                                    return Err(format!(
+                                        "Literal var {v} out of range 1..={}",
+                                        self.formula.num_vars
+                                    )
+                                    .into());
+                                }
+                                out.push(lit_from_dimacs(d as i32));
+                            }
+                        }
+                        self.bill_work(ctx, "add-clause:slice", w);
+                        if self.stopped {
+                            return Ok(());
+                        }
+                        if out.is_empty() {
+                            return Err(StepError::Target(
+                                "empty_clause",
+                                "Empty clause slice".into(),
+                            ));
+                        }
+                        out
+                    } else {
+                        let (_, lit_str) = parse_rup_flag(&expanded);
+                        parse_lits_in_range(lit_str, self.formula.num_vars)?
+                    };
+                    let rup = check_clause_rup(&self.formula, &lits);
+                    if !rup.is_rup() {
+                        let rup_work = rup.move_work(&self.formula, None);
+                        let mut after = spent;
+                        after += rup_work;
+                        let cost = after.cache_ticks() - spent.cache_ticks();
+                        self.work += rup_work;
+                        self.selector_cache
+                            .profile
+                            .charge("add-clause", &self.owner, cost);
+                        return Err(StepError::Target(
+                            "not_rup",
+                            format!(
+                                "Clause refused under --rup: probe returned {} (not RUP)",
+                                rup.probe_status
+                            ),
+                        ));
+                    }
+                    let nf_opt = if rup.status == RupStatus::Tautology {
+                        Some(self.formula.clone())
+                    } else {
+                        add_clause_to_formula(&self.formula, &lits)
+                    };
+                    match nf_opt {
+                        None => SeqStepOutcome::Terminal(
+                            "UNSAT",
+                            rup.move_work(&self.formula, None),
+                            format!("add-clause:{}:unsat", rup.status.as_str()),
+                        ),
+                        Some(nf) => {
+                            let w = rup.move_work(&self.formula, Some(&nf));
+                            SeqStepOutcome::Next(
+                                nf,
+                                w,
+                                format!(
+                                    "add-clause{}({})",
+                                    format_cube(&lits),
+                                    rup.status.as_str()
+                                ),
+                            )
                         }
                     }
                 } else {
@@ -1894,7 +2066,7 @@ fn tokenize_cond(words: &[&str]) -> Vec<String> {
                 cur = &cur[1..];
                 continue;
             }
-            if let Some(idx) = cur.find(|c| c == '(' || c == ')') {
+            if let Some(idx) = cur.find(|c| matches!(c, '(' | ')' | '[' | ']')) {
                 if idx > 0 {
                     out.push(cur[..idx].into());
                 }
@@ -1986,6 +2158,9 @@ fn is_dsl_fn_name(name: &str) -> bool {
 
 fn is_dsl_metric_expr(m: &str) -> bool {
     if matches!(m, "num_vars" | "clause_count" | "unit_count" | "scratch_len") {
+        return true;
+    }
+    if m.contains('[') {
         return true;
     }
     if let Some((head, _)) = m.split_once('(') {
@@ -2239,7 +2414,31 @@ impl CondParser<'_> {
             }
             if !inner.is_empty()
                 && !inner.ends_with('(')
-                && !matches!(part, "(" | ")" | ",")
+                && !inner.ends_with('[')
+                && !matches!(part, "(" | ")" | "[" | "]" | ",")
+            {
+                inner.push(' ');
+            }
+            inner.push_str(part);
+        }
+        Ok(inner)
+    }
+
+    fn parse_bracket_args(&mut self, missing_err: &str) -> Result<String, String> {
+        let mut inner = String::new();
+        let mut level = 0usize;
+        loop {
+            let part = self.next().ok_or(missing_err)?;
+            match part {
+                "[" => level += 1,
+                "]" if level == 0 => break,
+                "]" => level -= 1,
+                _ => (),
+            }
+            if !inner.is_empty()
+                && !inner.ends_with('(')
+                && !inner.ends_with('[')
+                && !matches!(part, "(" | ")" | "[" | "]" | ",")
             {
                 inner.push(' ');
             }
@@ -2334,6 +2533,15 @@ impl CondParser<'_> {
                 } else {
                     memory::key(&key)?;
                 }
+                Number::Metric(full)
+            }
+            name if (matches!(name, "scratch" | "path" | "search") || name.starts_with("table."))
+                && self.peek() == Some("[") =>
+            {
+                self.next();
+                let inner = self.parse_bracket_args("Missing ']' in array index")?;
+                let full = format!("{name}[{inner}]");
+                control::validate_expr(&full, self.locals, &mut is_known_metric)?;
                 Number::Metric(full)
             }
             name if is_dsl_fn_name(name) && self.peek() == Some("(") => {

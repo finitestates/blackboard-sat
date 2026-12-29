@@ -215,6 +215,45 @@ impl Expr<'_, '_> {
                     self.consume(')')?;
                     self.memory.get(scope, &mut self.work)?
                 }
+            } else if word == "scratch" && self.tail.starts_with('[') {
+                if self.hook_mode {
+                    return Err("scratch array is not available inside hooks".into());
+                }
+                self.consume('[')?;
+                let index = self.parse(0, depth + 1)?;
+                self.consume(']')?;
+                if self.validate_only {
+                    0
+                } else {
+                    let buf = self
+                        .env
+                        .scratch
+                        .as_deref()
+                        .ok_or("scratch array is unavailable here")?;
+                    memory::scratch_get(buf, index, &mut self.work)?
+                }
+            } else if word == "table" && self.tail.starts_with('.') {
+                self.tail = &self.tail[1..];
+                let tname = self.read_ident_arg()?;
+                memory::table_name(&tname)?;
+                self.consume('[')?;
+                let index = self.parse(0, depth + 1)?;
+                self.consume(']')?;
+                if self.validate_only {
+                    0
+                } else {
+                    self.memory.table_get(&tname, index, &mut self.work)?
+                }
+            } else if matches!(word, "path" | "search") && self.tail.starts_with('[') {
+                self.consume('[')?;
+                let index = self.parse(0, depth + 1)?;
+                self.consume(']')?;
+                let key = if self.validate_only {
+                    format!("{word}._0")
+                } else {
+                    memory::indexed(word, index, &mut self.work)?
+                };
+                self.memory.get(&key, &mut self.work)?
             } else if word == "table_len" && self.tail.starts_with('(') {
                 self.consume('(')?;
                 let name = self.read_ident_arg()?;

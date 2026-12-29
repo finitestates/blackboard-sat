@@ -414,7 +414,7 @@ impl RupCheckResult {
         Self { status, probe_status: probe.into(), ticks: work.cache_ticks(), work }
     }
 
-    fn is_rup(&self) -> bool {
+    pub fn is_rup(&self) -> bool {
         matches!(self.status, RupStatus::Rup | RupStatus::Tautology)
     }
 
