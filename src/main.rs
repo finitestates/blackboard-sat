@@ -45,7 +45,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage:\n  blackboard_sat <file.cnf> [--threads N] [--cutoff <ticks>] [--verify] [--model] [--meter] [--stats] [--leaf-limit N] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--sat-rod <N|ballistic|off>] [--ladder <csv|default|none>] [--split <sp-cube4|sp-tau4|beam2-tau4|up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--observe <trace.jsonl>] [--obs-level <nodes|passes>] [--seed N]\n  blackboard_sat <file.cnf> --compile|--compile-fast|--reduce-only [--out <compiled.cnf>] [--witness <file.undo>] [--verify] [--model] [--ladder <spec>]\n  blackboard_sat [orig.cnf] --reconstruct <file.undo> <solver_model.txt> [--verify] [--out <full_model.txt>]\n  blackboard_sat --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--strict-replay] [--out <node.cnf>] [--counterfactual] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--threads N] [--observe <cf.jsonl>] [--obs-level <nodes|passes>] [--verify]\n  blackboard_sat --pilot <file.cnf> [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--json] [--eval-all] [--profile <auto|full|in-tree|low>] [--cutoff <ticks>]\n  blackboard_sat --pilot --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--strict-replay] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--json] [--eval-all] [--profile <auto|full|in-tree|low>] [--cutoff <ticks>]"
+            "Usage:\n  blackboard_sat <file.cnf> [--threads N] [--cutoff <ticks>] [--verify] [--model] [--meter] [--stats] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--sat-rod <N|ballistic|off>] [--ladder <csv|default|none>] [--split <sp-cube4|sp-tau4|beam2-tau4|up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--observe <trace.jsonl>] [--obs-level <nodes|passes>] [--seed N]\n  blackboard_sat <file.cnf> --compile|--compile-fast|--reduce-only [--out <compiled.cnf>] [--witness <file.undo>] [--verify] [--model] [--ladder <spec>]\n  blackboard_sat [orig.cnf] --reconstruct <file.undo> <solver_model.txt> [--verify] [--out <full_model.txt>]\n  blackboard_sat --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--strict-replay] [--out <node.cnf>] [--counterfactual] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--threads N] [--observe <cf.jsonl>] [--obs-level <nodes|passes>] [--verify]\n  blackboard_sat --pilot|--pilot-solo <file.cnf> [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--json] [--eval-all] [--profile <auto|full|in-tree|low>] [--cutoff <ticks>]\n  blackboard_sat --pilot|--pilot-solo --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--strict-replay] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--json] [--eval-all] [--profile <auto|full|in-tree|low>] [--cutoff <ticks>]"
         );
         process::exit(2);
     }
@@ -58,6 +58,7 @@ fn main() {
     let mut at_node: String = String::from("0");
     let mut counterfactual = false;
     let mut pilot_mode = false;
+    let mut pilot_solo = false;
     let mut json_mode = false;
     let mut eval_all_branches = false;
     let mut pilot_profile_mode = pilot::PilotProfileMode::Auto;
@@ -74,6 +75,7 @@ fn main() {
     let mut reduce_only = false;
     let mut compile_fast = false;
     let mut use_legacy_scheduler = false;
+    let mut root_leaf = false;
     let mut leaf_limit: usize = 12;
     let mut fl_fss_reach: Option<f64> = Some(DEFAULT_FL_FSS_REACH);
     let mut fl_fss_metric: FlFssMetric = FlFssMetric::Raw;
@@ -133,6 +135,7 @@ fn main() {
             "--strict-replay" => strict_replay = true,
             "--counterfactual" => counterfactual = true,
             "--pilot" => pilot_mode = true,
+            "--pilot-solo" => { pilot_mode = true; pilot_solo = true; },
             "--json" => json_mode = true,
             "--eval-all" => eval_all_branches = true,
             "--profile" => {
@@ -211,6 +214,7 @@ fn main() {
             // RFS is now the default solver; keep `--rfs` accepted as a no-op compatibility alias.
             "--rfs" => use_legacy_scheduler = false,
             "--legacy-scheduler" => use_legacy_scheduler = true,
+            "--root-leaf" => root_leaf = true,
             "--leaf-limit" => {
                 i += 1;
                 if i < args.len() {
@@ -380,7 +384,9 @@ fn main() {
             pilot::run_pilot(
                 replayed.formula,
                 pilot::PilotConfig {
+                    flight: Default::default(),
                     leaf_limit,
+                    root_leaf,
                     fl_fss_reach,
                     fl_fss_metric,
                     json_mode,
@@ -392,6 +398,7 @@ fn main() {
                     cutoff_ticks: pilot_cutoff_ticks,
                     split_rule,
                     ladder,
+                    solo: pilot_solo,
                 },
             );
             return;
@@ -403,13 +410,14 @@ fn main() {
                 Some(p) => match Observatory::from_file(p, obs_level) {
                     Ok(o) => {
                         let arc = Arc::new(o);
-                        arc.emit_run_header(
+                        arc.emit_run_header_with_root(
                             &replayed.formula_hash,
                             snap,
                             seed,
                             split_rule.name(),
                             ladder_raw.as_deref(),
                             leaf_limit,
+                            root_leaf,
                             threads,
                             fl_fss_reach,
                         );
@@ -424,6 +432,7 @@ fn main() {
             };
             let cfg = RfsConfig {
                 leaf_limit,
+                root_leaf,
                 trace_depth,
                 ladder,
                 split_rule,
@@ -544,7 +553,9 @@ fn main() {
         pilot::run_pilot(
             formula,
             pilot::PilotConfig {
+                    flight: Default::default(),
                 leaf_limit,
+                root_leaf,
                 fl_fss_reach,
                 fl_fss_metric,
                 json_mode,
@@ -556,6 +567,7 @@ fn main() {
                 cutoff_ticks: pilot_cutoff_ticks,
                 split_rule,
                 ladder,
+                solo: pilot_solo,
             },
         );
         return;
@@ -637,13 +649,14 @@ fn main() {
                     let arc = Arc::new(o);
                     let root_hash = formula_fingerprint(&formula);
                     let init_snap = FormulaSnap::of(&formula);
-                    arc.emit_run_header(
+                    arc.emit_run_header_with_root(
                         &root_hash,
                         init_snap,
                         seed,
                         split_rule.name(),
                         ladder_raw.as_deref(),
                         leaf_limit,
+                        root_leaf,
                         threads,
                         fl_fss_reach,
                     );
@@ -658,6 +671,7 @@ fn main() {
         };
         let cfg = RfsConfig {
             leaf_limit,
+            root_leaf,
             trace_depth,
             ladder,
             split_rule,
@@ -716,14 +730,16 @@ fn main() {
             }
             println!("c reduce {}", rstats.format_summary());
             println!(
-                "c rfs time={:.2}ms leaf_limit={} {} peak={:.1}KB lits={} threads={}",
+                "c rfs time={:.2}ms leaf_limit={} root_leaf={} {} peak={:.1}KB lits={} threads={}",
                 elapsed_ms,
                 leaf_limit,
+                root_leaf,
                 rfs_stats.format_summary(),
                 peak_kb,
                 formula.input_lits(),
                 threads
             );
+            println!("c {}", rfs_stats.leaf_stats.summary());
             println!("c work {}", rfs_stats.work.format_compact());
         }
         return;

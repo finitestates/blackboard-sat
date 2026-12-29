@@ -1,0 +1,5 @@
+# Feed to blackboard_sat --pilot problem.cnf
+macro strategy = pass t0 ; if n <= 14 then solve-leaf else split @top-var recurse strategy
+expand-seq strategy
+eval-seq strategy
+quit

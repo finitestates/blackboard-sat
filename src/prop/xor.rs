@@ -434,6 +434,7 @@ impl WatchedXor {
                     }
                     allocated_pivot_bytes = allocated_pivot_bytes.saturating_add(row_bytes);
                     if allocated_pivot_bytes > self.max_rref_bytes {
+                        self.rref_word_ops += wops;
                         self.gauss_budget_skips += 1;
                         return PropResult::NoChange;
                     }

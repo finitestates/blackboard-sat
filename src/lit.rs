@@ -3,6 +3,19 @@
 /// Variables are 1-indexed (`1..=num_vars`); `0` is reserved as invalid/sentinel.
 pub type Lit = u32;
 
+/// Shared work-v7 price for each inspected occurrence and first bitmap mark.
+pub(crate) fn mark_active(lit: Lit, seen: &mut [bool], w: &mut crate::work::Work) -> bool {
+    w.literal_reads += 1;
+    w.word_ops += 2;
+    let i = lit_var(lit);
+    if seen[i] {
+        return false;
+    }
+    seen[i] = true;
+    w.bytes_copied += 1;
+    w.word_ops += 1;
+    true
+}
 pub const LIT_NONE: Lit = 0;
 
 #[inline(always)]

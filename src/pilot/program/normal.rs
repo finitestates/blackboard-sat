@@ -1,0 +1,1052 @@
+//! A normalization scope owns one board, scratch area and lift stack.
+//! Compile the entire recipe before executing it, including unreachable arms.
+use super::*;
+use crate::reduce::{normalize_with, ReduceCtx, Tier0Step};
+use crate::reduce::{ResidualCounts, SccMode};
+
+enum Op {
+    Guard(CondExpr, Box<Op>, Option<Box<Op>>),
+    Compact(bool),
+    Scc(SccMode),
+    Fixpoint(Box<Op>),
+    Macro(String, Vec<Op>),
+}
+impl Op {
+    fn parse(text: &str, macros: &Macros, depth: usize, left: &mut usize) -> Result<Self, String> {
+        if depth > 24 {
+            return Err("Normalization nesting exceeds 24 levels".into());
+        }
+        *left = left
+            .checked_sub(1)
+            .ok_or("Normalization expansion exceeds 4096 instructions")?;
+        let text = text.trim();
+        match text {
+            "compact" => Ok(Self::Compact(true)),
+            "compact plain" => Ok(Self::Compact(false)),
+            "scc" => Ok(Self::Scc(SccMode::Full)),
+            "scc solve" => Ok(Self::Scc(SccMode::Solve)),
+            "scc equiv" => Ok(Self::Scc(SccMode::Equiv)),
+            _ => {
+                if let Some(cond) = text.strip_prefix("if ") {
+                    let (test, arms) = cond
+                        .split_once(" then ")
+                        .ok_or("Expected if METRIC OP VALUE then STEP")?;
+                    let expr = parse_cond_expr(&test.split_whitespace().collect::<Vec<_>>())?;
+                    validate(&expr)?;
+                    let (yes, no) = arms
+                        .split_once(" else ")
+                        .map_or((arms, None), |(a, b)| (a, Some(b)));
+                    let yes = Box::new(Self::parse(yes, macros, depth + 1, left)?);
+                    let no = no
+                        .map(|x| Self::parse(x, macros, depth + 1, left).map(Box::new))
+                        .transpose()?;
+                    return Ok(Self::Guard(expr, yes, no));
+                }
+                if let Some(body) = text.strip_prefix("fixpoint ") {
+                    return Ok(Self::Fixpoint(Box::new(Self::parse(
+                        body,
+                        macros,
+                        depth + 1,
+                        left,
+                    )?)));
+                }
+                let body = macros.get(text).ok_or_else(|| {
+                    format!("Expected compact, compact plain, scc, fixpoint STEP or a normalization macro, got '{text}'")
+                })?;
+                let items = body
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| Self::parse(s, macros, depth + 1, left))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if items.is_empty() {
+                    return Err("Empty normalization macro".into());
+                }
+                Ok(Self::Macro(text.into(), items))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Cache {
+    active: bool,
+    lengths: bool,
+    binary: bool,
+}
+impl Cache {
+    fn parse(spec: &str) -> Result<(Self, &str), String> {
+        let mut c = Self::default();
+        let Some((head, tail)) = spec.split_once(' ') else {
+            return Ok((c, spec));
+        };
+        let fields = if head == "cached" {
+            "active,lengths"
+        } else if let Some(v) = head.strip_prefix("cached=") {
+            v
+        } else {
+            return Ok((c, spec));
+        };
+        for field in fields.split(',') {
+            match field {
+                "active" => c.active = true,
+                "lengths" => c.lengths = true,
+                "binary" => c.binary = true,
+                _ => return Err(format!("Unknown residual cache field '{field}'")),
+            }
+        }
+        Ok((c, tail))
+    }
+}
+pub(super) fn require(x: &str, m: &BTreeMap<String, f64>) -> Result<(), String> {
+    if x.starts_with("residual_") && !m.contains_key(x) {
+        return Err(format!(
+            "{x} unavailable. Use normalize cached with the required fields"
+        ));
+    }
+    Ok(())
+}
+struct Runner<'a> {
+    memory: &'a memory::Memory,
+    metrics: &'a mut BTreeMap<String, f64>,
+    history: &'a mut adaptive::Window,
+    track: bool,
+    cached: Cache,
+    node: u64,
+    depth: usize,
+    graph_node: &'a mut u64,
+    graph_ticks: &'a mut u64,
+    selectors: &'a mut u64,
+    prior: u64,
+    limits: FlightLimits,
+    profile: &'a mut flight::Profile,
+    fuel: &'a mut usize,
+    spent: Work,
+    limit: Option<u64>,
+    stopped: bool,
+    clean: bool,
+    ticks: u64,
+}
+impl Runner<'_> {
+    fn charge(&mut self, label: &str, owner: &str, w: Work) {
+        let mut sum = self.spent;
+        sum += w;
+        let ticks = sum.cache_ticks();
+        self.profile.charge(label, owner, ticks - self.ticks);
+        self.ticks = ticks;
+        self.stopped = self
+            .limits
+            .stop(
+                self.limit,
+                ticks,
+                self.prior.saturating_add(*self.selectors),
+            )
+            .is_some();
+    }
+    fn bill(&mut self, label: &str, owner: &str, w: Work) {
+        self.profile.bill(label, owner, w, self.selectors, false);
+        self.stopped = self
+            .limits
+            .stop(
+                self.limit,
+                self.ticks,
+                self.prior.saturating_add(*self.selectors),
+            )
+            .is_some();
+    }
+    fn run(
+        &mut self,
+        ctx: &mut ReduceCtx,
+        op: &Op,
+        owner: &str,
+    ) -> Result<Option<Tier0Step>, String> {
+        if self.stopped || *self.fuel == 0 {
+            return Ok(None);
+        }
+        *self.fuel -= 1;
+        match op {
+            Op::Guard(expr, yes, no) => {
+                if !self.clean {
+                    return Err("Normalization conditions require stable compaction".into());
+                }
+                let ok = self.condition(ctx, expr, owner)?;
+                trace::record(self.node, self.depth, "branch", 0, || {
+                    if self.stopped {
+                        "budget"
+                    } else if ok {
+                        "then"
+                    } else if no.is_some() {
+                        "else"
+                    } else {
+                        "skip"
+                    }
+                    .into()
+                });
+                if self.stopped {
+                    return Ok(None);
+                }
+                if ok {
+                    return self.run(ctx, yes, owner);
+                }
+                if let Some(other) = no {
+                    return self.run(ctx, other, owner);
+                }
+            }
+            Op::Macro(name, body) => {
+                *self.profile.invocations.entry(name.clone()).or_default() += 1;
+                for step in body {
+                    match self.run(ctx, step, name)? {
+                        Some(Tier0Step::Continue) => (),
+                        done => return Ok(done),
+                    }
+                }
+            }
+            Op::Fixpoint(body) => loop {
+                match self.run(ctx, body, owner)? {
+                    Some(Tier0Step::Continue) if self.clean => break,
+                    Some(Tier0Step::Continue) => (),
+                    done => return Ok(done),
+                }
+            },
+            Op::Compact(_) | Op::Scc(_) => {
+                let mut counts = ResidualCounts::default();
+                counts.active = self.cached.active;
+                counts.binary = self.cached.binary;
+                counts.lengths = self.cached.lengths;
+                let before = ctx.epoch();
+                let (u, e) = ctx.publications();
+                let old = ctx.residual().input_lits();
+                let prev = ctx.normal_work();
+                let prior_ticks = self.ticks;
+                let (label, result) = match op {
+                    Op::Compact(resolve) => (
+                        if *resolve { "compact" } else { "compact:plain" },
+                        ctx.compact_once(
+                            *resolve,
+                            (counts.active || counts.binary || counts.lengths)
+                                .then_some(&mut counts),
+                        ),
+                    ),
+                    _ => {
+                        if !self.clean {
+                            return Err(
+                                "scc requires a stable compact sweep. Use fixpoint compact first"
+                                    .into(),
+                            );
+                        }
+                        let Op::Scc(mode) = op else { unreachable!() };
+                        (
+                            "scc",
+                            ctx.scc_once(
+                                *mode,
+                                self.metrics.get("residual_all_binary").map(|v| *v == 1.),
+                            ),
+                        )
+                    }
+                };
+                self.charge(label, owner, ctx.normal_work());
+                let (nu, ne) = ctx.publications();
+                let delta = ctx.normal_work().delta(&prev);
+                let cost = self.ticks - prior_ticks;
+                let step = match op {
+                    Op::Scc(SccMode::Equiv) => "scc equiv",
+                    Op::Scc(SccMode::Solve) => "scc solve",
+                    _ => label,
+                };
+                trace::primitive(
+                    self.node,
+                    self.depth,
+                    step,
+                    cost,
+                    nu - u,
+                    ne - e,
+                    ctx.residual().num_clauses(),
+                );
+                let units = nu - u;
+                let equivs = ne - e;
+                let mut add =
+                    |k: &str, v: u64| *self.metrics.entry(k.into()).or_default() += v as f64;
+                if label == "scc" {
+                    add("scc_calls", 1);
+                    add("scc_ticks", cost);
+                    add("scc_vertices", delta.scc_vertices);
+                    add("scc_edges", delta.scc_edges);
+                    add("scc_equivs", equivs as u64);
+                    add("scc_units", units as u64);
+                    let (key, code) = match result {
+                        Tier0Step::Sat(_) => ("models", 2),
+                        Tier0Step::Unsat => ("conflicts", 1),
+                        _ if delta.scc_vertices == 0 => ("skipped", 3),
+                        _ if equivs + units == 0 => ("idle", 4),
+                        _ => ("productive", 5),
+                    };
+                    trace::record(self.node, self.depth, "outcome", 0, || key.into());
+                    add(&format!("scc_{key}"), 1);
+                    *self.profile.probes.entry(format!("scc_{key}")).or_default() += 1;
+                    *self.profile.probes.entry("scc_equivs".into()).or_default() += equivs as u64;
+                    if self.track {
+                        let mut w = self.history.push(adaptive::Sample {
+                            conflicts: code,
+                            forced: units as u64,
+                            removed: equivs as u64,
+                            ticks: cost,
+                        });
+                        w.word_ops += 1;
+                        if code != 3 {
+                            *self.graph_node = self.node;
+                            *self.graph_ticks = self
+                                .ticks
+                                .saturating_add(self.prior)
+                                .saturating_add(*self.selectors);
+                            w.word_ops += 2;
+                            w.bytes_copied += 16;
+                        }
+                        let before = *self.selectors;
+                        self.bill("scc-history", owner, w);
+                        trace::record(
+                            self.node,
+                            self.depth,
+                            "history",
+                            *self.selectors - before,
+                            || format!("push {key} samples={}", self.history.0.len()),
+                        );
+                    }
+                } else {
+                    add("compact_rounds", 1);
+                    add("compact_ticks", cost);
+                    add("compact_units", units as u64);
+                    add("compact_equivs", equivs as u64);
+                    add(
+                        "compact_removed",
+                        old.saturating_sub(ctx.residual().input_lits()) as u64,
+                    );
+                }
+                // As for cumulative profile counters, expose the already observed
+                // deltas. Reading the resulting metric is a charged operation.
+                let last: &[(&str, u64)] = if label == "scc" {
+                    &[
+                        ("last_scc_ticks", cost),
+                        ("last_scc_equivs", equivs as u64),
+                        ("last_scc_units", units as u64),
+                        ("last_scc_vertices", delta.scc_vertices),
+                        ("last_scc_edges", delta.scc_edges),
+                        (
+                            "last_scc_productive",
+                            u64::from(
+                                matches!(result, Tier0Step::Continue)
+                                    && delta.scc_vertices > 0
+                                    && equivs + units > 0,
+                            ),
+                        ),
+                    ]
+                } else {
+                    &[
+                        ("last_compact_ticks", cost),
+                        (
+                            "last_compact_removed",
+                            old.saturating_sub(ctx.residual().input_lits()) as u64,
+                        ),
+                        ("last_compact_units", units as u64),
+                        ("last_compact_equivs", equivs as u64),
+                    ]
+                };
+                for &(key, v) in last {
+                    self.metrics.insert(key.into(), v as f64);
+                }
+                if label != "scc" {
+                    if counts.active {
+                        self.metrics.insert("residual_n".into(), counts.n as f64);
+                    }
+                    if counts.binary && !counts.lengths {
+                        self.metrics
+                            .insert("residual_all_binary".into(), (!counts.mixed) as u8 as f64);
+                    }
+                    if counts.lengths {
+                        for (k, v) in [
+                            ("residual_m2", counts.m2),
+                            ("residual_m3", counts.m3),
+                            ("residual_long", counts.long),
+                            ("residual_all_binary", (counts.m3 + counts.long == 0) as u64),
+                        ] {
+                            self.metrics.insert(k.into(), v as f64);
+                        }
+                    }
+                }
+                // A publication invalidates earlier clauses even if none of
+                // their bytes changed. Never expose a dirty board to search.
+                self.clean = before == ctx.epoch();
+                return Ok(Some(result));
+            }
+        }
+        Ok(Some(Tier0Step::Continue))
+    }
+}
+
+impl Program {
+    pub(super) fn normalize(
+        &mut self,
+        ctx: &Context,
+        spec: &str,
+        spent: Work,
+        depth: usize,
+    ) -> Result<Option<SeqStepOutcome>, String> {
+        let label = format!("normalize {spec}");
+        let (track, spec) = spec
+            .strip_prefix("track ")
+            .map_or((false, spec), |s| (true, s));
+        let (cached, spec) = Cache::parse(spec)?;
+        self.metrics.retain(|k, _| !known(k));
+        let op = Op::parse(spec, ctx.macros, depth + 1, &mut 4096)?;
+        let mut runner = Runner {
+            track,
+            cached,
+            node: ctx.prior.nodes,
+            depth: ctx.frame.depth,
+            graph_node: &mut self.graph_node,
+            graph_ticks: &mut self.graph_ticks,
+            memory: &self.memory,
+            history: &mut self.scc_history,
+            metrics: &mut self.metrics,
+            selectors: &mut self.selector_ticks,
+            prior: ctx.prior.selectors,
+            limits: ctx.config.flight,
+            profile: &mut self.selector_cache.profile,
+            fuel: &mut self.fuel,
+            spent,
+            limit: ctx.limit,
+            stopped: false,
+            clean: false,
+            ticks: spent.cache_ticks(),
+        };
+        let mut started = false;
+        let (outcome, work) = normalize_with(&self.formula, |session| {
+            started = true;
+            runner.charge("normalize:init", &self.owner, session.normal_work());
+            trace::record(
+                runner.node,
+                runner.depth,
+                "init",
+                runner.ticks - spent.cache_ticks(),
+                || "normalize".into(),
+            );
+            let result = runner.run(session, &op, &self.owner)?;
+            if matches!(result, Some(Tier0Step::Continue)) && !runner.clean {
+                if runner.stopped {
+                    return Ok(None);
+                }
+                return Err("Uncommitted normalization facts. Wrap the recipe in fixpoint".into());
+            }
+            Ok(result)
+        })?;
+        if !started {
+            runner.charge("normalize:init", &self.owner, work);
+            trace::record(
+                runner.node,
+                runner.depth,
+                "init",
+                runner.ticks - spent.cache_ticks(),
+                || "terminal UNSAT".into(),
+            );
+        }
+
+        Ok(Some(match outcome {
+            None => {
+                self.work += work;
+                let mut after = spent;
+                after += work;
+                if !self.check_budget(ctx, &after) {
+                    if !ctx.config.solo {
+                        return Err("Sequence exceeded 4096 instructions".into());
+                    }
+                    self.stopped = true;
+                    self.stop_reason = Some("fuel");
+                }
+                return Ok(None);
+            }
+            Some(ReduceOutcome::Sat(m)) => {
+                self.model = Some(m);
+                SeqStepOutcome::Terminal("SAT", work, label)
+            }
+            Some(ReduceOutcome::Unsat) => SeqStepOutcome::Terminal("UNSAT", work, label),
+            Some(ReduceOutcome::Reduced(f, undo)) => {
+                self.undo.append(undo);
+                SeqStepOutcome::Next(f, work, label)
+            }
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(cnf: &str, step: &str) -> Result<Program, String> {
+        let cfg = PilotConfig {
+            solo: true,
+            ..Default::default()
+        };
+        let frame = PilotFrame {
+            formula: Formula::parse_dimacs(cnf).unwrap(),
+            label: String::new(),
+            work: Work::default(),
+            depth: 0,
+            subtree_flags: cfg.start_flags,
+            siblings: Siblings::Empty,
+            explored_siblings: vec![],
+        };
+        let macros = Macros::from([
+            ("round".into(), "fixpoint compact ; scc".into()),
+            ("mine".into(), "normalize fixpoint round".into()),
+            ("bad".into(), "compact ; assume 1".into()),
+            ("cycle".into(), "cycle".into()),
+        ]);
+        Program::run(&frame, &cfg, &macros, step, None)
+    }
+    #[test]
+    fn bounded_active_is_exact_and_charges_the_prefix() {
+        let f = Formula::parse_dimacs("p cnf 50 5\n1 0\n-2 0\n1 3 0\n-3 4 0\n4 5 0\n").unwrap();
+        for k in 0..=51 {
+            let mut w = Work::default();
+            assert_eq!(active_at_most(&f, k, &mut w), f.active_vars() <= k);
+            if k == 0 {
+                assert_eq!(w.literal_reads, 1);
+                assert_eq!(w.bytes_copied, 52);
+                assert!(w.word_ops >= 6);
+            }
+            if k >= 50 {
+                assert_eq!(w.literal_reads, 0);
+                assert_eq!(w.bytes_copied, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn suffix_uses_newest_attempts_after_wrap() {
+        let mut h = adaptive::Window::default();
+        for i in 1..=69 {
+            h.push(adaptive::Sample {
+                ticks: i,
+                removed: i,
+                conflicts: if i % 2 == 0 { 3 } else { 5 },
+                forced: 1,
+            });
+            for k in [1, 4, 16, 32] {
+                let mut w = Work::default();
+                let n = i.min(k);
+                let ticks = read(
+                    &format!("recent_scc_graph_ticks({k})"),
+                    &BTreeMap::new(),
+                    &h,
+                    &mut w,
+                );
+                assert_eq!(
+                    ticks,
+                    (i + 1 - n..=i).filter(|v| v % 2 == 1).sum::<u64>() as f64
+                );
+                assert_eq!(w.word_ops, 2 + 6 * n);
+            }
+        }
+    }
+
+    fn compare(cnf: &str) {
+        let native = run(cnf, "pass t0").unwrap();
+        let recipe = run(cnf, "mine").unwrap();
+        assert_eq!(native.work, recipe.work, "{cnf}");
+        assert_eq!(recipe.selector_ticks, 0);
+        assert_eq!(native.terminal, recipe.terminal);
+        assert_eq!(native.model, recipe.model);
+        assert_eq!(
+            formula_fingerprint(&native.formula),
+            formula_fingerprint(&recipe.formula)
+        );
+        let rows = &recipe.selector_cache.profile.rows;
+        assert_eq!(
+            rows.iter()
+                .filter(|(k, _)| !k.starts_with("macro:"))
+                .map(|(_, v)| v.ticks)
+                .sum::<u64>(),
+            native.work.cache_ticks()
+        );
+    }
+
+    #[test]
+    fn native_parity_including_scc_restart_and_early_exits() {
+        for cnf in [
+            "p cnf 2 0\n",
+            "p cnf 2 1\n0\n",
+            "p cnf 3 3\n-2 3 0\n-1 2 0\n1 0\n",
+            "p cnf 3 2\n1 2 0\n1 -2 0\n",
+            "p cnf 4 3\n1 2 0\n2 3 0\n3 4 0\n",
+            "p cnf 4 4\n1 2 3 0\n-1 2 4 0\n1 -2 4 0\n-1 -2 -3 0\n",
+            "p cnf 3 6\n-1 2 0\n-2 3 0\n-3 -1 0\n1 -2 0\n2 -3 0\n3 1 0\n",
+        ] {
+            compare(cnf)
+        }
+        let cycle = "p cnf 6 5\n-1 2 0\n-2 3 0\n-3 1 0\n1 4 5 0\n-1 -4 6 0\n";
+        compare(cycle);
+        let p = run(cycle, "mine").unwrap();
+        assert_eq!(p.selector_cache.profile.rows["scc"].calls, 2);
+        assert_eq!(p.selector_cache.profile.rows["compact"].calls, 2);
+        assert!(!p.selector_cache.profile.rows.contains_key("pass:t0"));
+    }
+    #[test]
+    fn plain_compaction_and_no_scc_are_genuine_ablations() {
+        let f = "p cnf 3 2\n1 2 0\n1 -2 0\n";
+        let p = run(f, "normalize fixpoint compact plain").unwrap();
+        assert!(p.terminal.is_none());
+        assert_eq!(p.work.scc_vertices, 0);
+        assert_eq!(p.formula.num_clauses(), 2);
+        let full = run(f, "normalize fixpoint compact").unwrap();
+        assert_eq!(full.terminal, Some("SAT"));
+        assert_eq!(full.work.scc_vertices, 0);
+    }
+    #[test]
+    fn invalid_recipes_cannot_expose_a_dirty_board() {
+        for step in [
+            "normalize compact",
+            "normalize scc",
+            "normalize bad",
+            "normalize cycle",
+            "normalize fixpoint",
+            "normalize pass t0",
+            "normalize solve",
+            "normalize split 1",
+        ] {
+            assert!(run("p cnf 3 2\n1 2 0\n1 -2 0\n", step).is_err(), "{step}");
+        }
+    }
+    #[test]
+    fn seeded_differential_work_vectors() {
+        let mut seed = 173u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for i in 0..128 {
+            let count = 3 + i % 14;
+            let mut cnf = format!("p cnf 7 {count}\n");
+            for _ in 0..count {
+                for _ in 0..(1 + next() % 4) {
+                    let raw = next();
+                    let lit = (1 + raw % 7) as i32;
+                    cnf.push_str(&format!("{} ", if raw >> 31 == 0 { lit } else { -lit }));
+                }
+                cnf.push_str("0\n");
+            }
+            compare(&cnf)
+        }
+    }
+}
+
+fn suffix(x: &str) -> Option<(&str, usize)> {
+    let (name, k) = x.strip_suffix(')')?.split_once('(')?;
+    if !name.starts_with("recent_scc_") {
+        return None;
+    }
+    Some((name, k.parse().ok()?))
+}
+pub(super) fn known(x: &str) -> bool {
+    let x = suffix(x).map_or(x, |v| v.0);
+    matches!(
+        x,
+        "last_scc_ticks"
+            | "last_scc_equivs"
+            | "last_scc_units"
+            | "last_scc_vertices"
+            | "last_scc_edges"
+            | "last_scc_productive"
+            | "last_compact_ticks"
+            | "last_compact_removed"
+            | "last_compact_units"
+            | "last_compact_equivs"
+            | "nodes_since_scc"
+            | "ticks_since_scc"
+            | "recent_scc_graphs"
+            | "recent_scc_attempts"
+            | "recent_scc_graph_ticks"
+            | "residual_n"
+            | "residual_m2"
+            | "residual_m3"
+            | "residual_long"
+            | "residual_all_binary"
+            | "scc_models"
+            | "scc_conflicts"
+            | "scc_skipped"
+            | "scc_idle"
+            | "scc_productive"
+            | "recent_scc_models"
+            | "recent_scc_skipped"
+            | "recent_scc_idle"
+            | "recent_scc_productive"
+            | "compact_rounds"
+            | "compact_units"
+            | "compact_equivs"
+            | "compact_removed"
+            | "compact_ticks"
+            | "scc_calls"
+            | "scc_units"
+            | "scc_equivs"
+            | "scc_ticks"
+            | "scc_vertices"
+            | "scc_edges"
+            | "recent_scc_calls"
+            | "recent_scc_ticks"
+            | "recent_scc_units"
+            | "recent_scc_equivs"
+            | "recent_scc_conflicts"
+    )
+}
+pub(super) fn read(x: &str, m: &BTreeMap<String, f64>, h: &adaptive::Window, w: &mut Work) -> f64 {
+    if let Some((name, k)) = suffix(x) {
+        let len = h.0.len();
+        let n = len.min(k);
+        w.word_ops += 2;
+        if matches!(name, "recent_scc_calls" | "recent_scc_attempts") {
+            return n as f64;
+        }
+        // Cursor is zero before the first wrap, otherwise points to oldest.
+        let mut sum = 0.;
+        for i in 0..n {
+            let sample = &h.0[(h.1 + len - 1 - i) % len];
+            w.word_ops += 6;
+            let code = sample.conflicts;
+            sum += match name {
+                "recent_scc_equivs" => sample.removed,
+                "recent_scc_units" => sample.forced,
+                "recent_scc_ticks" => sample.ticks,
+                "recent_scc_graph_ticks" => {
+                    if code != 3 {
+                        sample.ticks
+                    } else {
+                        0
+                    }
+                }
+                "recent_scc_graphs" => u64::from(code != 3),
+                "recent_scc_conflicts" => u64::from(code == 1),
+                "recent_scc_models" => u64::from(code == 2),
+                "recent_scc_skipped" => u64::from(code == 3),
+                "recent_scc_idle" => u64::from(code == 4),
+                "recent_scc_productive" => u64::from(code == 5),
+                _ => unreachable!(),
+            } as f64;
+        }
+        return sum;
+    }
+    let key = match x {
+        "recent_scc_calls" | "recent_scc_attempts" => "recent_probe_calls",
+        "recent_scc_graphs" | "recent_scc_graph_ticks" => {
+            w.word_ops += 2 * h.0.len() as u64;
+            return h
+                .0
+                .iter()
+                .filter(|s| s.conflicts != 3)
+                .map(|s| {
+                    if x == "recent_scc_graphs" {
+                        1.
+                    } else {
+                        s.ticks as f64
+                    }
+                })
+                .sum();
+        }
+        "recent_scc_ticks" => "recent_probe_ticks",
+        "recent_scc_units" => "recent_probe_forced",
+        "recent_scc_equivs" => "recent_probe_lits_removed",
+        "recent_scc_conflicts"
+        | "recent_scc_models"
+        | "recent_scc_skipped"
+        | "recent_scc_idle"
+        | "recent_scc_productive" => {
+            let code = match x {
+                "recent_scc_conflicts" => 1,
+                "recent_scc_models" => 2,
+                "recent_scc_skipped" => 3,
+                "recent_scc_idle" => 4,
+                _ => 5,
+            };
+            w.word_ops += h.0.len() as u64;
+            return h.0.iter().filter(|s| s.conflicts == code).count() as f64;
+        }
+        _ => return m.get(x).copied().unwrap_or(0.),
+    };
+    h.metric(key, w)
+}
+
+pub(super) fn operand(
+    x: &str,
+    f: &Formula,
+    m: &BTreeMap<String, f64>,
+    h: &adaptive::Window,
+    w: &mut Work,
+) -> f64 {
+    if let Ok(v) = x.parse::<u64>() {
+        return v as f64;
+    }
+    if known(x) {
+        return read(x, m, h, w);
+    }
+    let count = f.num_clauses();
+    if x == "m" {
+        return (count + f.unit_lits.len()) as f64;
+    }
+    if x == "n" {
+        return active_count(f, None, w) as f64;
+    }
+    let graph = x != "m2";
+    let mut bins = 0;
+    let mut dual = 0;
+    let mut flags = if graph {
+        w.bytes_copied += f.num_vars as u64 + 1;
+        vec![0u8; f.num_vars + 1]
+    } else {
+        vec![]
+    };
+    for i in 0..count {
+        w.clause_visits += 1;
+        let c = f.clause(i);
+        if c.len() != 2 {
+            continue;
+        }
+        bins += 1;
+        w.word_ops += 1;
+        if graph {
+            for &l in c {
+                w.literal_reads += 1;
+                w.word_ops += 4;
+                w.bytes_copied += 1;
+                let slot = &mut flags[lit_var(l)];
+                let before = *slot;
+                *slot |= 1 << (l & 1);
+                if before != 3 && *slot == 3 {
+                    // A directed cycle needs an incoming and outgoing edge at
+                    // every participating literal, hence both signs of its variable.
+                    if x == "big_acyclic" {
+                        return 0.;
+                    }
+                    dual += 1;
+                }
+            }
+        }
+    }
+    match x {
+        "big_acyclic" => 1.,
+        "big_dual" => dual as f64,
+        _ => bins as f64,
+    }
+}
+
+pub(in crate::pilot) fn compare(
+    frame: &PilotFrame,
+    cfg: &PilotConfig,
+    args: &str,
+) -> Result<String, String> {
+    let mut rows = vec![];
+    let macros = Macros::from([("round".into(), "fixpoint compact ; scc".into())]);
+    let mut config = cfg.clone();
+    config.flight = Default::default();
+    let args = if args.is_empty() {
+        "plain compact full"
+    } else {
+        args
+    };
+    for name in args.split_whitespace() {
+        let spec = match name {
+            "plain" => "normalize fixpoint compact plain",
+            "compact" => "normalize fixpoint compact",
+            "full" => "normalize fixpoint round",
+            _ => return Err("Expected plain, compact or full".into()),
+        };
+        let p = Program::run(frame, &config, &macros, spec, None)?;
+        if p.stopped {
+            return Err("Normalization comparison stopped".into());
+        }
+        let sum = |k: &str| {
+            ["compact", "scc"]
+                .iter()
+                .map(|s| p.metrics.get(&format!("{s}_{k}")).copied().unwrap_or(0.) as u64)
+                .sum::<u64>()
+        };
+        let residual = if p.terminal.is_some() {
+            "null".into()
+        } else {
+            format!(
+                r#"{{"n":{},"lits":{},"hash":"{}"}}"#,
+                p.formula.active_vars(),
+                p.formula.input_lits(),
+                formula_fingerprint(&p.formula)
+            )
+        };
+        let verdict = p.terminal.unwrap_or("OPEN");
+        if cfg.json_mode {
+            let metrics = p
+                .metrics
+                .iter()
+                .map(|(k, v)| format!(r#""{k}":{v}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            rows.push(format!(r#"{{"name":"{name}","verdict":"{verdict}","units":{},"equivs":{},"residual":{residual},"metrics":{{{metrics}}},"ticks":{},"work":{}}}"#,sum("units"),sum("equivs"),p.work.cache_ticks(),p.work.to_json_object()))
+        } else {
+            rows.push(format!(
+                "{name} {verdict}  {} ticks  {} units  {} equivalences  residual {residual}",
+                p.work.cache_ticks(),
+                sum("units"),
+                sum("equivs")
+            ))
+        }
+    }
+    Ok(if cfg.json_mode {
+        format!(
+            r#"{{"event":"compare_normalize","rows":[{}]}}"#,
+            rows.join(",")
+        )
+    } else {
+        rows.join("\n")
+    })
+}
+
+fn validate(expr: &CondExpr) -> Result<(), String> {
+    fn valid(n: &Number) -> bool {
+        match n {
+            Number::Value(_) => true,
+            Number::Metric(x) => {
+                memory::feedback(x)
+                    || x.starts_with("get(")
+                    || known(x)
+                    || matches!(x.as_str(), "m" | "m2" | "n" | "big_dual" | "big_acyclic")
+            }
+            Number::Binary(_, l, r) => valid(l) && valid(r),
+        }
+    }
+    match expr {
+        CondExpr::Compare { lhs, rhs, .. } if valid(lhs) && valid(rhs) => Ok(()),
+        CondExpr::AtMost(_) => Ok(()),
+        CondExpr::Not(e) => validate(e),
+        CondExpr::And(a, b) | CondExpr::Or(a, b) => {
+            validate(a)?;
+            validate(b)
+        }
+        _ => Err("Unsupported normalization predicate".into()),
+    }
+}
+impl Runner<'_> {
+    fn number(&self, f: &Formula, n: &Number, w: &mut Work) -> Result<f64, String> {
+        w.word_ops += 1;
+        match n {
+            Number::Value(v) => Ok(*v),
+            Number::Metric(x) => {
+                if let Some(v) = self.memory.numeric(x, w)? {
+                    return Ok(v);
+                }
+                require(x, self.metrics)?;
+                if x == "nodes_since_scc" {
+                    w.word_ops += 1;
+                    return Ok(self.node.saturating_sub(*self.graph_node) as f64);
+                }
+                if x == "ticks_since_scc" {
+                    w.word_ops += 3;
+                    return Ok(self
+                        .ticks
+                        .saturating_add(self.prior)
+                        .saturating_add(*self.selectors)
+                        .saturating_sub(*self.graph_ticks) as f64);
+                }
+                Ok(operand(x, f, self.metrics, self.history, w))
+            }
+            Number::Binary(op, l, r) => {
+                let a = self.number(f, l, w)?;
+                let b = self.number(f, r, w)?;
+                let v = match op {
+                    '+' => a + b,
+                    '-' => a - b,
+                    '*' => a * b,
+                    '/' => a / b,
+                    '%' => a % b,
+                    _ => unreachable!(),
+                };
+                if v.is_finite() {
+                    Ok(v)
+                } else {
+                    Err("Invalid normalization arithmetic".into())
+                }
+            }
+        }
+    }
+    fn condition(&mut self, ctx: &ReduceCtx, e: &CondExpr, owner: &str) -> Result<bool, String> {
+        if self.stopped {
+            return Ok(false);
+        }
+        Ok(match e {
+            CondExpr::AtMost(k) => {
+                let mut w = Work::default();
+                let ok = active_at_most(ctx.residual(), *k, &mut w);
+                let before = *self.selectors;
+                self.bill("normalize:guard", owner, w);
+                trace::record(
+                    self.node,
+                    self.depth,
+                    "guard",
+                    *self.selectors - before,
+                    || format!("active-at-most {k} = {ok} reads={}", w.literal_reads),
+                );
+                ok
+            }
+            CondExpr::Not(a) => {
+                let v = self.condition(ctx, a, owner)?;
+                if self.stopped {
+                    return Ok(false);
+                }
+                !v
+            }
+            CondExpr::And(a, b) => {
+                let v = self.condition(ctx, a, owner)?;
+                if self.stopped {
+                    return Ok(false);
+                }
+                if v {
+                    self.condition(ctx, b, owner)?
+                } else {
+                    trace::record(self.node, self.depth, "short_circuit", 0, || "and".into());
+                    false
+                }
+            }
+            CondExpr::Or(a, b) => {
+                let v = self.condition(ctx, a, owner)?;
+                if self.stopped {
+                    return Ok(false);
+                }
+                if v {
+                    trace::record(self.node, self.depth, "short_circuit", 0, || "or".into());
+                    true
+                } else {
+                    self.condition(ctx, b, owner)?
+                }
+            }
+            CondExpr::Compare { lhs, op, rhs } => {
+                let mut w = Work {
+                    word_ops: 1,
+                    ..Default::default()
+                };
+                let a = self.number(ctx.residual(), lhs, &mut w)?;
+                let b = self.number(ctx.residual(), rhs, &mut w)?;
+                let before = *self.selectors;
+                self.bill("normalize:guard", owner, w);
+                trace::record(
+                    self.node,
+                    self.depth,
+                    "guard",
+                    *self.selectors - before,
+                    || format!("{lhs:?}={a} {op:?} {rhs:?}={b}"),
+                );
+                match op {
+                    CmpOp::Eq => a == b,
+                    CmpOp::Ne => a != b,
+                    CmpOp::Ge => a >= b,
+                    CmpOp::Gt => a > b,
+                    CmpOp::Lt => a < b,
+                    CmpOp::Le => a <= b,
+                }
+            }
+            _ => unreachable!(),
+        })
+    }
+}

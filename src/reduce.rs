@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use crate::amk::extract_amk_counters;
@@ -48,6 +48,7 @@ pub struct UndoStack {
 }
 
 impl UndoStack {
+    pub(crate) fn append(&mut self, other: Self) { self.ops.extend(other.ops); }
     pub fn push(&mut self, op: UndoOp) {
         self.ops.push(op);
     }
@@ -538,7 +539,7 @@ pub struct ReduceStats {
     pub t4_horn_runs: usize,
     pub final_has_xor: bool,
     pub final_has_amo: bool,
-    /// Machine-independent computational work vector (`work-v2`).
+    /// Machine-independent computational work vector (`work-v7`).
     pub work: Work,
 }
 
@@ -640,7 +641,7 @@ impl ReduceStats {
     }
 }
 
-enum Tier0Step {
+pub(crate) enum Tier0Step {
     Continue,
     Sat(Vec<u8>),
     Unsat,
@@ -978,8 +979,7 @@ pub enum FlFssMetric {
     /// Raw binary-clause count `m2` (`0.85 * n - m2 <= R`).
     #[default]
     Raw,
-    /// Directed Molloy-Reed effective binary count `m2_eff = n * sum_v(pos_bin[v] * neg_bin[v]) / m2`,
-    /// which is invariant to one-polarity Tseitin/ER stub binaries (`def-or`).
+    /// Directed Molloy-Reed estimate excluding one-polarity OR/AND definition edges.
     Effective,
 }
 
@@ -1000,41 +1000,71 @@ impl FlFssMetric {
     }
 }
 
-/// Directed Molloy-Reed effective binary count `m2_eff = n * sum_v(pos_bin[v] * neg_bin[v]) / m2`.
-/// On uniform organic (2+p)-SAT, E[m2_eff] == m2; under one-polarity Tseitin definitions (`def-or`),
-/// auxiliary stubs have `pos_bin[z] * neg_bin[z] == 0` so `m2_eff` resists artificial FSS deflation.
+/// Filter the two defining binaries of a one-polarity OR output. The signed
+/// pattern also recognizes AND by De Morgan. Counting those edges at the
+/// inputs can create artificial cross terms even when z has none itself.
+/// Keep other edges (including rewritten clauses and bipolar bridges).
+/// This changes the heuristic only, never the CNF or the propagation graph.
 pub fn effective_binary_count(f: &Formula) -> f64 {
-    let n = f.active_vars();
-    if n == 0 {
+    if !(0..f.num_clauses()).any(|cid| f.clause(cid).len() == 2) {
         return 0.0;
     }
-    let mut m2 = 0usize;
-    let mut pos_bin = vec![0u32; f.num_vars + 1];
-    let mut neg_bin = vec![0u32; f.num_vars + 1];
+    let mut degree = vec![0usize; 2 * (f.num_vars + 1)];
+    let mut occurrences = vec![0usize; f.num_vars + 1];
+    let mut binaries = HashSet::new();
+    for &l in f.unit_lits.iter().chain(&f.lit_slab) {
+        occurrences[lit_var(l)] += 1;
+    }
     for cid in 0..f.num_clauses() {
-        let cl = f.clause(cid);
-        if cl.len() == 2 && lit_var(cl[0]) != lit_var(cl[1]) {
-            m2 += 1;
-            for &l in cl {
-                let v = lit_var(l);
-                if v <= f.num_vars {
-                    if lit_is_neg(l) {
-                        neg_bin[v] += 1;
-                    } else {
-                        pos_bin[v] += 1;
+        if let &[a, b] = f.clause(cid) {
+            if lit_var(a) != lit_var(b) {
+                degree[a as usize] += 1;
+                degree[b as usize] += 1;
+                binaries.insert(pack_bin(a, b));
+            }
+        }
+    }
+    let mut excluded = HashSet::new();
+    for cid in 0..f.num_clauses() {
+        if let &[a, b, c] = f.clause(cid) {
+            for (nz, x, y) in [(a, b, c), (b, c, a), (c, a, b)] {
+                let z = lit_neg(nz);
+                if degree[nz as usize] != 0 || degree[z as usize] < 2 || lit_var(x) == lit_var(y) {
+                    continue;
+                }
+                // (~z OR x OR y), (z OR ~x), (z OR ~y)
+                let left = pack_bin(z, lit_neg(x));
+                let right = pack_bin(z, lit_neg(y));
+                if binaries.contains(&left) && binaries.contains(&right) {
+                    excluded.extend([left, right]);
+                    // A fresh unused output occurs only in this definition.
+                    if occurrences[lit_var(z)] == 3 {
+                        occurrences[lit_var(z)] = 0;
                     }
                 }
+            }
+        }
+    }
+    let mut m2 = 0usize;
+    for cid in 0..f.num_clauses() {
+        if let &[a, b] = f.clause(cid) {
+            if lit_var(a) == lit_var(b) {
+                continue;
+            }
+            if excluded.contains(&pack_bin(a, b)) {
+                degree[a as usize] -= 1;
+                degree[b as usize] -= 1;
+            } else {
+                m2 += 1;
             }
         }
     }
     if m2 == 0 {
         return 0.0;
     }
-    let mut cross: u64 = 0;
-    for v in 1..=f.num_vars {
-        cross += (pos_bin[v] as u64) * (neg_bin[v] as u64);
-    }
-    (n as f64) * (cross as f64) / (m2 as f64)
+    let n = occurrences.iter().filter(|&&d| d != 0).count();
+    let cross: f64 = degree.chunks_exact(2).map(|d| d[0] as f64 * d[1] as f64).sum();
+    n as f64 * cross / m2 as f64
 }
 
 pub fn fl_passes_fss_gate_with_metric(f: &Formula, reach: Option<f64>, metric: FlFssMetric) -> bool {
@@ -1262,7 +1292,7 @@ enum RuleStep {
     Unsat,
 }
 
-struct ReduceCtx<'a> {
+pub(crate) struct ReduceCtx<'a> {
     cur: Formula,
     orig_vars: usize,
     bb: &'a Arc<GlobalBlackboard>,
@@ -1284,14 +1314,7 @@ fn pass_tier0_up_scc(ctx: &mut ReduceCtx<'_>) -> RuleStep {
     let lits_before = ctx.cur.lit_slab.len();
     let cls_before = ctx.cur.num_clauses();
     let had_units = !ctx.cur.unit_lits.is_empty();
-    match run_tier0_to_fixpoint(
-        &mut ctx.cur,
-        ctx.orig_vars,
-        ctx.bb,
-        &mut ctx.undo,
-        ctx.scratch,
-        &mut ctx.stats,
-    ) {
+    match ctx.run_tier0_to_fixpoint() {
         Tier0Step::Unsat => RuleStep::Unsat,
         Tier0Step::Sat(m) => RuleStep::Sat(m),
         Tier0Step::Continue => {
@@ -1452,6 +1475,8 @@ fn pass_tier1_xor(ctx: &mut ReduceCtx<'_>) -> RuleStep {
         ctx.stats.final_has_xor = false;
         return RuleStep::NoChange;
     }
+    ctx.stats.work.clause_visits += ctx.cur.num_clauses() as u64;
+    ctx.stats.work.literal_reads += ctx.cur.input_lits() as u64;
     let mut xor = WatchedXor::from_formula(&ctx.cur);
     let mut xcur = 0usize;
     let mut bb_xors = Vec::new();
@@ -1732,18 +1757,22 @@ fn pass_tier3_probe_hbr(ctx: &mut ReduceCtx<'_>) -> RuleStep {
     }
     let ep_before = ctx.bb.epoch();
     let mut solver = Solver::new(&ctx.cur, Arc::clone(ctx.bb));
+    ctx.stats.work.bytes_copied += ctx.cur.payload_bytes();
     if solver.sync_blackboard().is_err() {
+        ctx.stats.work += solver.cnf.work;
         ctx.bb.mark_unsat();
         ctx.stats.solved_by = Some("t3_probe_sync_unsat");
         return RuleStep::Unsat;
     }
     match solver.propagate_cheap() {
         PropResult::Conflict => {
+            ctx.stats.work += solver.cnf.work;
             ctx.bb.mark_unsat();
             ctx.stats.solved_by = Some("t3_probe_prop_unsat");
             return RuleStep::Unsat;
         }
         PropResult::SatModel(mut m) => {
+            ctx.stats.work += solver.cnf.work;
             ctx.undo.reconstruct(ctx.bb, ctx.orig_vars, &mut m);
             ctx.stats.solved_by = Some("t3_probe_sat");
             return RuleStep::Sat(m);
@@ -1751,10 +1780,12 @@ fn pass_tier3_probe_hbr(ctx: &mut ReduceCtx<'_>) -> RuleStep {
         PropResult::NoChange | PropResult::Enqueued => {}
     }
     if probe_hbr_level0(&mut solver, &ctx.cur, ctx.bb, &mut ctx.stats).is_err() {
+        ctx.stats.work += solver.cnf.work;
         ctx.bb.mark_unsat();
         ctx.stats.solved_by = Some("t3_probe_unsat");
         return RuleStep::Unsat;
     }
+    ctx.stats.work += solver.cnf.work;
     if ctx.bb.epoch() != ep_before {
         return RuleStep::Progress(DELTA_MONOTONE);
     }
@@ -2026,6 +2057,9 @@ fn run_metered_pass(
     let pre_clauses = ctx.cur.num_clauses() as u64;
     let pre_lits = ctx.cur.input_lits() as u64;
     let fl_work_before = ctx.scratch.fl_probe.work;
+    let oneway_work_before = ctx.scratch.oneway.work;
+    let sub_work_before = ctx.scratch.subsumption.work;
+    let viv_work_before = ctx.scratch.vivify.work;
     let work_before = ctx.stats.work;
     let ded_before = (ctx.stats.units_removed
         + ctx.stats.equivs_substituted
@@ -2037,11 +2071,24 @@ fn run_metered_pass(
 
     let step_res = (pid.entry().run)(ctx);
 
-    // Fold exact fine-grained work from FL probing and XOR RREF, plus batched
-    // clause-scan work for formula-scanning passes without double-counting.
+    // Fold exact fine-grained work from instrumented engines (FL, oneway BIG,
+    // subsumption/SSR, vivify) and direct pass writers (T0, XOR, ProbeHbr) without
+    // double-counting against the 1x linear-scan fallback.
+    let direct_delta = ctx.stats.work.delta(&work_before);
     let fl_delta = ctx.scratch.fl_probe.work.delta(&fl_work_before);
+    let oneway_delta = ctx.scratch.oneway.work.delta(&oneway_work_before);
+    let sub_delta = ctx.scratch.subsumption.work.delta(&sub_work_before);
+    let viv_delta = ctx.scratch.vivify.work.delta(&viv_work_before);
     ctx.stats.work += fl_delta;
-    if fl_delta.is_zero() {
+    ctx.stats.work += oneway_delta;
+    ctx.stats.work += sub_delta;
+    ctx.stats.work += viv_delta;
+    let instrumented = !direct_delta.is_zero()
+        || !fl_delta.is_zero()
+        || !oneway_delta.is_zero()
+        || !sub_delta.is_zero()
+        || !viv_delta.is_zero();
+    if !instrumented {
         let post_lits = ctx.cur.input_lits() as u64;
         ctx.stats.work.clause_visits += pre_clauses;
         ctx.stats.work.literal_reads += pre_lits;
@@ -2110,48 +2157,16 @@ pub fn reduce_with_config_scratch_obs(
     profile: &'static str,
     base_cum_work: Work,
 ) -> (ReduceOutcome, ReduceStats) {
-    let mut stats = ReduceStats {
-        init_vars: original.active_vars(),
-        init_clauses: original.num_clauses() + original.unit_lits.len(),
-        init_lits: original.input_lits(),
-        ..ReduceStats::default()
-    };
-
-    if original.unsat_on_load || bb.is_unsat() {
-        bb.mark_unsat();
-        stats.solved_by = Some("parse_unsat");
-        finalize_reduce_stats(&mut stats, original, ReduceStopReason::TerminalUnsat, cfg.trace_context);
-        return (ReduceOutcome::Unsat, stats);
-    }
-
-    for &u in &original.unit_lits {
-        if bb.publish_unit(u) == PublishRes::GlobalUnsat {
-            stats.solved_by = Some("init_unit_unsat");
-            finalize_reduce_stats(&mut stats, original, ReduceStopReason::TerminalUnsat, cfg.trace_context);
+    let mut ctx = match prepare_reduction(original, bb, cfg, scratch) {
+        Ok(ctx) => ctx,
+        Err(stats) => {
+            if let Some(o) = obs { o.emit_work(node_path, "init", &stats.work); }
             return (ReduceOutcome::Unsat, stats);
         }
-    }
-
-    scratch.ensure_vars(original.num_vars);
-    scratch.recorded_bb[..=original.num_vars].fill(false);
-    scratch.eliminated_var[..=original.num_vars].fill(false);
-    scratch.fl_probe.clear_cache();
-
-    stats.work.bytes_copied += original.payload_bytes();
-    if let Some(o) = obs {
-        o.emit_work(node_path, "clone", &stats.work);
-    }
-    let mut ctx = ReduceCtx {
-        cur: original.clone(),
-        orig_vars: original.num_vars,
-        bb,
-        undo: UndoStack::default(),
-        cfg,
-        scratch,
-        stats,
-        xor: None,
-        amo: None,
     };
+    if let Some(o) = obs {
+        o.emit_work(node_path, "clone", &ctx.stats.work);
+    }
 
     // Per-pass pending delta masks: every pass starts eligible on round 1, and on restarts
     // monotone passes are skipped in O(1) when only clause deletions occurred.
@@ -2733,89 +2748,9 @@ fn blocked_clause_elim(f: &Formula, undo: &mut UndoStack) -> (Formula, usize) {
     )
 }
 
-/// Tier 0 local fixpoint: lightweight physical unit/ELS compaction + 1-step binary resolution + 2-SAT SCC.
-fn run_tier0_to_fixpoint(
-    cur: &mut Formula,
-    original_num_vars: usize,
-    bb: &Arc<GlobalBlackboard>,
-    undo: &mut UndoStack,
-    scratch: &mut ReduceScratch,
-    stats: &mut ReduceStats,
-) -> Tier0Step {
-    loop {
-        // 1. Iterate O(L) physical unit/ELS compaction + 1-step binary resolution to fixpoint.
-        //    When `bb.epoch()` stabilizes, every literal remaining in `cur` is guaranteed
-        //    unassigned (`bb.eval_lit(l) == 0`), so no separate 2WL propagation pass is needed.
-        loop {
-            stats.t0_runs += 1;
-            let ep_before = bb.epoch();
-            match unit_and_equiv_reduce(cur, bb, scratch, stats) {
-                Ok(compacted) => *cur = compacted,
-                Err(()) => {
-                    bb.mark_unsat();
-                    stats.solved_by = Some("t0_compact_unsat");
-                    return Tier0Step::Unsat;
-                }
-            }
-            record_new_bb_elims(bb, original_num_vars, &mut scratch.recorded_bb, undo);
-
-            if cur.num_clauses() == 0 && cur.unit_lits.is_empty() {
-                let mut model = vec![0u8; original_num_vars + 1];
-                undo.reconstruct(bb, original_num_vars, &mut model);
-                stats.solved_by = Some("t0_compact_sat");
-                return Tier0Step::Sat(model);
-            }
-
-            if bb.epoch() == ep_before {
-                break;
-            }
-        }
-
-        // 2. Run Tarjan 2-SAT SCC on the compacted, unit-free formula when binary clauses exist.
-        if !has_binary_clauses(cur) {
-            return Tier0Step::Continue;
-        }
-
-        let ep_before = bb.epoch();
-        if !scratch.trail.lits.is_empty() {
-            for &l in &scratch.trail.lits {
-                let v = lit_var(l);
-                scratch.trail.vals[v] = 0;
-                scratch.trail.levels[v] = u32::MAX;
-                scratch.trail.deps[v] = 0;
-            }
-            scratch.trail.lits.clear();
-        }
-        let mut bin = BinaryGraph::from_formula(cur);
-        let result = bin.run_scc_exit(&mut scratch.trail, &cur.lit_slab, &cur.clause_offs, bb);
-        stats.work.scc_vertices += bin.scc_vertices;
-        stats.work.scc_edges += bin.scc_edges;
-        match result {
-            PropResult::Conflict => {
-                bb.mark_unsat();
-                stats.solved_by = Some("t0_2sat_unsat");
-                return Tier0Step::Unsat;
-            }
-            PropResult::SatModel(mut m) => {
-                undo.reconstruct(bb, original_num_vars, &mut m);
-                stats.solved_by = Some("t0_2sat_sat");
-                return Tier0Step::Sat(m);
-            }
-            PropResult::NoChange | PropResult::Enqueued => {}
-        }
-
-        for &u in &scratch.trail.lits {
-            if bb.publish_unit(u) == PublishRes::GlobalUnsat {
-                stats.solved_by = Some("t0_trail_unsat");
-                return Tier0Step::Unsat;
-            }
-        }
-
-        if bb.epoch() == ep_before {
-            return Tier0Step::Continue;
-        }
-    }
-}
+mod normal;
+use normal::prepare_reduction;
+pub(crate) use normal::{normalize_with,ResidualCounts,SccMode};
 
 /// Tier 2: Cross-Algebraic Pure-Entailment Closure (`BlackboardSpec.v` Sections 6 & 7).
 fn run_tier2_cross_algebra(
@@ -3511,7 +3446,7 @@ fn binary_hyper_subsumption(
         }
     }
 
-    let mut by_rest: HashMap<Vec<Lit>, Vec<(Lit, usize)>> = HashMap::new();
+    let mut by_rest: BTreeMap<Vec<Lit>, Vec<(Lit, usize)>> = BTreeMap::new();
     for cid in 0..num_clauses {
         let cl = f.clause(cid);
         if cl.len() < 3 || cl.len() > 6 {
@@ -3533,6 +3468,7 @@ fn binary_hyper_subsumption(
     let mut new_clauses: Vec<Vec<Lit>> = Vec::new();
     let mut subsumed_cnt = 0usize;
 
+    // Overlapping pairs compete for clauses. Visit remainders in canonical order.
     for (rest, entries) in by_rest {
         if entries.len() < 2 {
             continue;
@@ -3617,10 +3553,13 @@ fn unit_and_equiv_reduce(
     bb: &GlobalBlackboard,
     scratch: &mut ReduceScratch,
     stats: &mut ReduceStats,
+    resolve: bool,
+    mut counts:Option<&mut ResidualCounts>,
 ) -> Result<Formula, ()> {
     let mut lit_slab = Vec::with_capacity(f.lit_slab.len());
     let mut clause_offs = Vec::with_capacity(f.num_clauses() + 1);
     clause_offs.push(0);
+    stats.work.bytes_copied += 4;
 
     scratch.seen_bins.clear();
     let seen_bins = &mut scratch.seen_bins;
@@ -3628,9 +3567,14 @@ fn unit_and_equiv_reduce(
     let eliminated_var = &scratch.eliminated_var;
 
     for cid in 0..f.num_clauses() {
+        stats.work.clause_visits += 1;
+        let cl = f.clause(cid);
+
         buf.clear();
         let mut sat = false;
-        for &raw_l in f.clause(cid) {
+        for &raw_l in cl {
+            stats.work.literal_reads += 1;
+            stats.work.word_ops += 2; // representative lookup and assignment test
             let rep = bb.find_equiv_rep(raw_l);
             if rep != raw_l {
                 stats.equivs_substituted += 1;
@@ -3644,15 +3588,22 @@ fn unit_and_equiv_reduce(
                 stats.units_removed += 1;
                 continue;
             } else {
+                stats.work.bytes_copied += 4;
                 buf.push(rep);
             }
         }
         if sat {
             continue;
         }
+        // Deterministic comparison estimate, independent of Rust sort internals.
+        let n = buf.len() as u64;
+        stats.work.word_ops += n * (2 + n.max(1).next_power_of_two().ilog2() as u64);
         buf.sort_unstable();
         buf.dedup();
-        if buf.windows(2).any(|w| lit_var(w[0]) == lit_var(w[1]) && w[0] != w[1]) {
+        if buf
+            .windows(2)
+            .any(|w| lit_var(w[0]) == lit_var(w[1]) && w[0] != w[1])
+        {
             continue;
         }
         match buf.len() {
@@ -3665,28 +3616,39 @@ fn unit_and_equiv_reduce(
             2 => {
                 let (a, b) = (buf[0], buf[1]);
                 let p = pack_bin(a, b);
+                stats.work.word_ops += 2;
                 if seen_bins.insert(p) {
-                    if seen_bins.contains(&pack_bin(lit_neg(a), lit_neg(b)))
-                        && bb.publish_equiv(a, lit_neg(b)) == PublishRes::GlobalUnsat
-                    {
-                        return Err(());
+                    stats.work.bytes_copied += 8;
+                    if resolve {
+                        stats.work.word_ops += 3;
+                        if seen_bins.contains(&pack_bin(lit_neg(a), lit_neg(b)))
+                            && bb.publish_equiv(a, lit_neg(b)) == PublishRes::GlobalUnsat
+                        {
+                            return Err(());
+                        }
+                        if seen_bins.contains(&pack_bin(a, lit_neg(b)))
+                            && bb.publish_unit(a) == PublishRes::GlobalUnsat
+                        {
+                            return Err(());
+                        }
+                        if seen_bins.contains(&pack_bin(lit_neg(a), b))
+                            && bb.publish_unit(b) == PublishRes::GlobalUnsat
+                        {
+                            return Err(());
+                        }
                     }
-                    if seen_bins.contains(&pack_bin(a, lit_neg(b)))
-                        && bb.publish_unit(a) == PublishRes::GlobalUnsat
-                    {
-                        return Err(());
-                    }
-                    if seen_bins.contains(&pack_bin(lit_neg(a), b))
-                        && bb.publish_unit(b) == PublishRes::GlobalUnsat
-                    {
-                        return Err(());
-                    }
+                    stats.work.literal_writes += buf.len() as u64;
+                    if let Some(c)=counts.as_deref_mut(){c.observe(buf,&mut stats.work);}
                     lit_slab.extend_from_slice(buf);
+                    stats.work.bytes_copied += 4;
                     clause_offs.push(lit_slab.len() as u32);
                 }
             }
             _ => {
-                lit_slab.extend_from_slice(buf);
+                stats.work.literal_writes += buf.len() as u64;
+                if let Some(c)=counts.as_deref_mut(){c.observe(buf,&mut stats.work);}
+                    lit_slab.extend_from_slice(buf);
+                stats.work.bytes_copied += 4;
                 clause_offs.push(lit_slab.len() as u32);
             }
         }
@@ -3695,7 +3657,10 @@ fn unit_and_equiv_reduce(
     scratch.bb_bins.clear();
     let mut cur = 0usize;
     bb.read_bins_since(&mut cur, &mut scratch.bb_bins);
+    stats.work.bytes_copied += 8 * scratch.bb_bins.len() as u64;
     for i in 0..scratch.bb_bins.len() {
+        stats.work.literal_reads += 2;
+        stats.work.word_ops += 4;
         let (raw_a, raw_b) = scratch.bb_bins[i];
         let a = bb.find_equiv_rep(raw_a);
         let b = bb.find_equiv_rep(raw_b);
@@ -3732,25 +3697,33 @@ fn unit_and_equiv_reduce(
             continue;
         }
         let p = pack_bin(a, b);
+        stats.work.word_ops += 2;
         if seen_bins.insert(p) {
-            if seen_bins.contains(&pack_bin(lit_neg(a), lit_neg(b)))
-                && bb.publish_equiv(a, lit_neg(b)) == PublishRes::GlobalUnsat
-            {
-                return Err(());
+            stats.work.bytes_copied += 8;
+            if resolve {
+                stats.work.word_ops += 3;
+                if seen_bins.contains(&pack_bin(lit_neg(a), lit_neg(b)))
+                    && bb.publish_equiv(a, lit_neg(b)) == PublishRes::GlobalUnsat
+                {
+                    return Err(());
+                }
+                if seen_bins.contains(&pack_bin(a, lit_neg(b)))
+                    && bb.publish_unit(a) == PublishRes::GlobalUnsat
+                {
+                    return Err(());
+                }
+                if seen_bins.contains(&pack_bin(lit_neg(a), b))
+                    && bb.publish_unit(b) == PublishRes::GlobalUnsat
+                {
+                    return Err(());
+                }
             }
-            if seen_bins.contains(&pack_bin(a, lit_neg(b)))
-                && bb.publish_unit(a) == PublishRes::GlobalUnsat
-            {
-                return Err(());
-            }
-            if seen_bins.contains(&pack_bin(lit_neg(a), b))
-                && bb.publish_unit(b) == PublishRes::GlobalUnsat
-            {
-                return Err(());
-            }
+            stats.work.literal_writes += 2;
             let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            if let Some(c)=counts.as_deref_mut(){c.observe(&[lo,hi],&mut stats.work);}
             lit_slab.push(lo);
             lit_slab.push(hi);
+            stats.work.bytes_copied += 4;
             clause_offs.push(lit_slab.len() as u32);
         }
     }

@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::blackboard::GlobalBlackboard;
+use crate::prop::{cnf_2wl::Cnf2WL, PropResult};
+use crate::trail::Trail;
+use crate::work::Work;
 use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, pack_bin, Formula, Lit};
 use crate::reduce::{
     effective_binary_count, reduce_with_config, LadderSpec, ReduceConfig, ReduceOutcome,
@@ -382,6 +385,7 @@ pub fn define_ite(formula: &Formula, c: Lit, t: Lit, e: Lit) -> Option<(Formula,
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RupStatus {
     Rup,
+    T0Verified,
     Tautology,
     Unverified,
 }
@@ -390,6 +394,7 @@ impl RupStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Rup => "RUP",
+            Self::T0Verified => "T0_VERIFIED",
             Self::Tautology => "TAUTOLOGY",
             Self::Unverified => "UNVERIFIED",
         }
@@ -401,61 +406,76 @@ pub struct RupCheckResult {
     pub status: RupStatus,
     pub probe_status: String,
     pub ticks: u64,
+    pub work: Work,
 }
 
-/// Check whether `lits` is a Reverse Unit Propagation (RUP) lemma of `f`
-/// by probing `F[~C]` with Tier-0 reduction (UP + 2-SAT SCC + ELS).
+impl RupCheckResult {
+    fn new(status: RupStatus, probe: &str, work: Work) -> Self {
+        Self { status, probe_status: probe.into(), ticks: work.cache_ticks(), work }
+    }
+
+    fn is_rup(&self) -> bool {
+        matches!(self.status, RupStatus::Rup | RupStatus::Tautology)
+    }
+
+    pub(crate) fn move_work(&self, f: &Formula, after: Option<&Formula>) -> Work {
+        let mut work = self.work;
+        work += transform_work(f, after);
+        work
+    }
+}
+
+/// Strict RUP requires a unit-propagation conflict under the negated clause.
+/// A separate T0 fallback can give additional evidence for exploratory use.
 pub fn check_clause_rup(f: &Formula, lits: &[Lit]) -> RupCheckResult {
-    let mut clean: Vec<Lit> = Vec::with_capacity(lits.len());
+    let mut seen = BTreeSet::new();
     for &l in lits {
-        if clean.contains(&lit_neg(l)) {
-            return RupCheckResult {
-                status: RupStatus::Tautology,
-                probe_status: "TAUTOLOGY".to_string(),
-                ticks: 0,
-            };
+        if lit_var(l) == 0 || lit_var(l) > f.num_vars {
+            return RupCheckResult::new(RupStatus::Unverified, "INVALID", Work::default());
         }
-        if !clean.contains(&l) {
-            clean.push(l);
+        if seen.contains(&lit_neg(l)) {
+            return RupCheckResult::new(RupStatus::Tautology, "TAUTOLOGY", Work::default());
+        }
+        seen.insert(l);
+    }
+    let neg: Vec<_> = seen.into_iter().map(lit_neg).collect();
+    let Some(rf) = restrict_formula_lits(f, &neg) else {
+        return RupCheckResult::new(RupStatus::Rup, "UNSAT(restrict)", transform_work(f, None));
+    };
+    let mut work = transform_work(f, Some(&rf));
+    if !rf.unit_lits.is_empty() {
+        let mut trail = Trail::new(rf.num_vars);
+        let mut conflict = rf.unit_lits.iter().any(|&u| trail.enqueue(u).is_err());
+        if !conflict {
+            // The standalone two-watch engine includes binary clauses. No
+            // SCC, equivalence substitution or resolution is permitted here.
+            let mut cnf = Cnf2WL::from_formula(&rf);
+            conflict = matches!(cnf.propagate(&mut trail), PropResult::Conflict);
+            work.literal_reads += rf.lit_slab.len() as u64;
+            work.clause_visits += rf.num_clauses() as u64;
+            work.bytes_copied += rf.payload_bytes();
+        }
+        work.trail_pushes += trail.len() as u64;
+        if conflict {
+            return RupCheckResult::new(RupStatus::Rup, "UNSAT(up)", work);
         }
     }
-    let neg: Vec<Lit> = clean.iter().map(|&l| lit_neg(l)).collect();
-    let Some(rf) = restrict_formula_lits(f, &neg) else {
-        return RupCheckResult {
-            status: RupStatus::Rup,
-            probe_status: "UNSAT(restrict)".to_string(),
-            ticks: transform_work(f, None).cache_ticks(),
-        };
-    };
     let bb = Arc::new(GlobalBlackboard::new(rf.num_vars));
     let rcfg = ReduceConfig::full()
         .with_ladder(LadderSpec::parse("none").unwrap())
         .with_fl_fss_reach(None);
     let (outcome, rstats) = reduce_with_config(&rf, &bb, rcfg);
-    let mut work = transform_work(f, Some(&rf));
     work += rstats.work;
-    let ticks = work.cache_ticks();
-    match outcome {
-        ReduceOutcome::Unsat => RupCheckResult {
-            status: RupStatus::Rup,
-            probe_status: "UNSAT(t0)".to_string(),
-            ticks,
-        },
-        ReduceOutcome::Sat(_) => RupCheckResult {
-            status: RupStatus::Unverified,
-            probe_status: "SAT(t0)".to_string(),
-            ticks,
-        },
-        ReduceOutcome::Reduced(..) => RupCheckResult {
-            status: RupStatus::Unverified,
-            probe_status: "UNDECIDED".to_string(),
-            ticks,
-        },
-    }
+    let (status, probe) = match outcome {
+        ReduceOutcome::Unsat => (RupStatus::T0Verified, "UNSAT(t0)"),
+        ReduceOutcome::Sat(_) => (RupStatus::Unverified, "SAT(t0)"),
+        ReduceOutcome::Reduced(..) => (RupStatus::Unverified, "UNDECIDED"),
+    };
+    RupCheckResult::new(status, probe, work)
 }
 
 /// Add a single clause/lemma directly to `f` with automatic RUP check.
-/// When `require_rup` is true, refuses `UNVERIFIED` clauses.
+/// When `require_rup` is true, requires strict RUP or a tautology.
 /// Returns `Ok((new_formula_opt, rup_result))` where `new_formula_opt == None` means immediate UNSAT.
 pub fn add_lemma_clause(
     f: &Formula,
@@ -472,7 +492,7 @@ pub fn add_lemma_clause(
         }
     }
     let rup = check_clause_rup(f, lits);
-    if require_rup && rup.status == RupStatus::Unverified {
+    if require_rup && !rup.is_rup() {
         return Err(format!(
             "Clause refused under --rup: probe returned {} (not RUP)",
             rup.probe_status
@@ -953,7 +973,7 @@ pub fn discover_bridges(f: &Formula, k: usize) -> Vec<BridgeCandidate> {
             .cmp(&(a.2 * a.3))
             .then_with(|| (a.0, a.1).cmp(&(b.0, b.1)))
     });
-    raw.truncate(k.max(1) * 4);
+    raw.truncate(128); // Rank a fixed shortlist regardless of output length.
 
     let mut out: Vec<BridgeCandidate> = Vec::with_capacity(raw.len());
     for (l1, l2, c_pos, c_neg) in raw {
@@ -1017,7 +1037,7 @@ pub fn delete_clause(
         unsat_on_load: f.unsat_on_load,
     };
     let rup = check_clause_rup(&nf, &removed);
-    if require_rup && rup.status == RupStatus::Unverified {
+    if require_rup && !rup.is_rup() {
         return Err(format!(
             "Clause deletion refused under --rup: clause {cid} is not RUP ({})",
             rup.probe_status
@@ -1176,7 +1196,7 @@ pub fn add_xor_parity(
     Ok(Some((nf, aux_vars, added)))
 }
 
-fn validate_distinct_lits(f: &Formula, lits: &[Lit], label: &str) -> Result<(), String> {
+pub(crate) fn validate_distinct_lits(f: &Formula, lits: &[Lit], label: &str) -> Result<(), String> {
     if lits.len() < 2 {
         return Err(format!("{label} requires at least 2 literals"));
     }

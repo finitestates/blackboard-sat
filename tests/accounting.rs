@@ -61,7 +61,10 @@ fn xor_exit_and_copy_cost_are_independent_of_allocation() {
     };
     let (_, before, rs) = solve_rfs(&f, cfg);
     assert_eq!(rs.solved_by, Some("t1_xor_sat"));
-    assert_eq!(before.work.word_ops, x.rref_word_ops);
+    // Isolate GF(2) work from the mandatory v6 normalization.
+    let t0 = reduce_with_config(&f, &Arc::new(GlobalBlackboard::new(4)),
+        ReduceConfig::full().with_ladder(LadderSpec::parse("none").unwrap())).1;
+    assert_eq!(before.work.word_ops, t0.work.word_ops + x.rref_word_ops);
     let hash = formula_fingerprint(&f);
     f.lit_slab.reserve_exact(4096);
     f.unit_lits.reserve(2048);
@@ -84,7 +87,7 @@ fn pending_t0_counts_the_same_work_as_a_normal_terminal_pass() {
     assert_eq!(flushed.final_bins, 1);
     assert_eq!(flushed.work.scc_vertices, 4);
     assert_eq!(flushed.work.scc_edges, 2);
-    assert_eq!(flushed.work.literal_reads, 2);
+    assert_eq!(flushed.work.literal_reads, 4); // compact + graph construction
 }
 
 #[test]
@@ -395,4 +398,249 @@ fn pilot_path_siblings_and_ascend() {
     assert_eq!(paths.len(), 2);
     assert!(paths[0].contains("\"len\":3"));
     assert!(paths[1].contains("\"len\":3"));
+}
+
+#[test]
+fn tier0_up_scc_does_not_double_count_clause_scan() {
+    let f = parse("p cnf 4 3\n1 2 0\n2 3 0\n3 4 0\n");
+    let cfg = ReduceConfig::full().with_ladder(LadderSpec::parse("none").unwrap());
+    let (_, stats) = reduce_with_config(&f, &Arc::new(GlobalBlackboard::new(4)), cfg);
+    // Compaction, existence test, adjacency construction and dynamic
+    // scan. A fourth full scan from the fallback would add 3 visits.
+    assert_eq!(stats.t0_runs, 1);
+    assert_eq!(stats.work.clause_visits, 3 + 1 + 3 + 3);
+    assert_eq!(stats.work.literal_reads, 6 + 6);
+    assert_eq!(stats.work.literal_writes, 6 + 6);
+    assert_eq!(stats.work.cache_ticks(), 228);
+    assert_eq!(stats.work.scc_vertices, 8);
+    assert_eq!(stats.work.scc_edges, 6);
+}
+
+#[test]
+fn swar_leaf_early_exit_and_partition_checks_bill_fairly() {
+    use blackboard_sat::rfs::measured_leaf;
+    // 10-var Tier B core where the first variable pair is immediately UNSAT
+    // (`1`, `-1` inside pure clauses after unit-free 2-clauses) so it exits early.
+    let early = parse(
+        "p cnf 10 11\n\
+         1 2 0\n-1 2 0\n1 -2 0\n-1 -2 0\n\
+         3 4 5 0\n4 5 6 0\n5 6 7 0\n6 7 8 0\n7 8 9 0\n8 9 10 0\n9 10 3 0\n",
+    );
+    let (m, s) = measured_leaf(&early);
+    assert!(m.is_none());
+    assert!(s.partition_checks > 0);
+    // `partition_checks` streams 8-byte `(u32, u32)` tuples via `bytes_copied`,
+    // NOT 1:1 `word_ops`.
+    assert!(s.work.bytes_copied >= s.partition_checks * 8);
+    assert!(s.work.word_ops < s.partition_checks);
+    assert!(s.work.cache_ticks() < s.legacy.cache_ticks());
+    // Cold clause_visits should be billed only once (11 clauses), not 3x (33).
+    assert_eq!(s.work.clause_visits, 11);
+}
+
+#[test]
+fn oneway_bin_and_subsumption_charge_proportional_work() {
+    use blackboard_sat::oneway_bin::{oneway_binary_implication_reduce, OnewayBinScratch};
+    use blackboard_sat::subsumption::{forward_subsumption_and_ssr, SubsumptionScratch};
+
+    // Binary implication chain: -1->2->3->4->5 plus long clause (-1 v 5 v 6)
+    let f_ow = parse("p cnf 6 5\n1 2 0\n-2 3 0\n-3 4 0\n-4 5 0\n1 5 6 0\n");
+    let mut ow_scratch = OnewayBinScratch::new(6);
+    let ow_res =
+        oneway_binary_implication_reduce(&f_ow, &GlobalBlackboard::new(6), &mut ow_scratch)
+            .unwrap();
+    assert!(ow_res.subsumed + ow_res.strengthened > 0);
+    assert!(ow_scratch.work.binary_edges > 0);
+    assert!(ow_scratch.work.clause_visits >= f_ow.num_clauses() as u64);
+    assert!(ow_scratch.work.cache_ticks() > 0);
+
+    // Subsumption + SSR formula: (1 2) subsumes (1 2 3)
+    let f_sub = parse("p cnf 4 3\n1 2 0\n1 2 3 0\n-1 2 4 0\n");
+    let mut pos = vec![Vec::new(); 5];
+    let mut neg = vec![Vec::new(); 5];
+    let mut sub_scratch = SubsumptionScratch::new();
+    let sub_res = forward_subsumption_and_ssr(
+        &f_sub,
+        &GlobalBlackboard::new(4),
+        &mut pos,
+        &mut neg,
+        &mut sub_scratch,
+    );
+    assert_eq!(sub_res.subsumed, 1);
+    assert!(sub_scratch.work.word_ops > 0);
+    assert!(sub_scratch.work.clause_visits >= f_sub.num_clauses() as u64);
+    assert!(sub_scratch.work.cache_ticks() > 0);
+}
+
+#[test]
+fn tier1_xor_bills_from_formula_clause_scan() {
+    let f = parse(
+        "p cnf 4 8\n1 2 -3 0\n1 -2 3 0\n-1 2 3 0\n-1 -2 -3 0\n1 2 -4 0\n1 -2 4 0\n-1 2 4 0\n-1 -2 -4 0\n",
+    );
+    let cfg = RfsConfig {
+        ladder: Some(LadderSpec::parse("xor").unwrap()),
+        ..config()
+    };
+    let (_, st, rs) = solve_rfs(&f, cfg);
+    assert_eq!(rs.solved_by, Some("t1_xor_sat"));
+    assert!(st.work.word_ops > 0);
+    assert!(st.work.clause_visits >= f.num_clauses() as u64);
+    assert!(st.work.literal_reads >= f.input_lits() as u64);
+}
+
+#[test]
+fn subsumption_compaction_bills_literal_writes() {
+    use blackboard_sat::subsumption::{forward_subsumption_and_ssr, SubsumptionScratch};
+
+    let f_sub = parse("p cnf 4 3\n1 2 0\n1 2 3 0\n-1 2 4 0\n");
+    let mut pos = vec![Vec::new(); 5];
+    let mut neg = vec![Vec::new(); 5];
+    let mut sub_scratch = SubsumptionScratch::new();
+    let res = forward_subsumption_and_ssr(
+        &f_sub,
+        &GlobalBlackboard::new(4),
+        &mut pos,
+        &mut neg,
+        &mut sub_scratch,
+    );
+    assert_eq!(res.subsumed, 1);
+    let nf = res.next_formula.expect("expected compacted formula");
+    assert!(sub_scratch.work.literal_writes >= nf.lit_slab.len() as u64);
+}
+
+#[test]
+fn dl_early_exit_does_not_trigger_fallback_scan() {
+    use blackboard_sat::fl_probe::{fl_probe_double_lookahead, FlProbeScratch};
+
+    // Pure 3-SAT formula: `fl_probe_depth1` exits early with `NoBinsOrDerived` (0 binary clauses).
+    let f = parse("p cnf 4 2\n1 2 3 0\n-1 -2 4 0\n");
+    let mut scratch = FlProbeScratch::new(f.num_vars);
+    let bb = GlobalBlackboard::new(f.num_vars);
+    let _ = blackboard_sat::fl_probe::fl_probe_depth1(&f, &bb, &mut scratch);
+    let before = scratch.work;
+    let _ = fl_probe_double_lookahead(&f, &bb, &mut scratch);
+    let delta = scratch.work.delta(&before);
+    assert_eq!(delta.word_ops, 1);
+    assert_eq!(delta.clause_visits, 0);
+    assert_eq!(delta.literal_reads, 0);
+}
+
+#[test]
+fn fl_local_bills_two_watchlist_build_scans() {
+    // 2 binary clauses + 1 ternary clause -> m=3, lit_slab.len()=7.
+    let f = parse("p cnf 4 3\n1 2 0\n-2 3 0\n1 3 4 0\n");
+    let log = pilot(f, "fl-local cands hops=1 limit=4 1\nstatus\n");
+    let status = log
+        .lines()
+        .filter(|l| l.contains("\"event\":\"status\""))
+        .last()
+        .unwrap();
+    // 2 * m = 6 clause_visits (48 ticks) + 2 * L = 14 literal_reads (14 ticks) + neighborhood + probe.
+    assert!(!log.contains("\"event\":\"error\""), "unexpected error: {log}");
+    let cum_ticks: u64 = status
+        .split_once("\"cum_ticks\":")
+        .unwrap()
+        .1
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(cum_ticks >= 48 + 14, "expected >= 62 ticks, got {cum_ticks} in {status}");
+}
+
+#[test]
+fn work_v8_version_and_checkpoint_header() {
+    assert_eq!(blackboard_sat::work::ACCOUNTING_VERSION, "work-v8");
+    let f = parse("p cnf 3 1\n1 2 3 0\n");
+    let log = pilot(f, "solo on\neval-seq noop\n");
+    assert!(
+        log.contains("\"accounting_version\":\"work-v8\""),
+        "expected work-v8 in eval_seq JSON: {log}"
+    );
+    let path = std::env::temp_dir().join(format!("v37v-{}.pilotcp", std::process::id()));
+    let log = pilot(parse("p cnf 3 2\n1 2 0\n2 3 0\n"), &format!(
+        "solo on\nmacro p = solve-leaf\ncutoff 1\neval-seq split 1 recurse p\ncheckpoint a\nsave-checkpoint a {}\n",path.display()));
+    assert!(!log.contains(r#""event":"error""#), "{log}");
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(bytes.starts_with(b"Pilot-v38-work-v8\n"));
+}
+
+#[test]
+fn work_v5_legacy_scalar_predicates_bill_uniform_work() {
+    let f = parse("p cnf 4 3\n1 2 0\n-2 3 0\n1 3 4 0\n");
+    let log = pilot(
+        f,
+        "solo on\neval-seq if m2 > 0 then noop else noop\neval-seq if m2_eff > 0 then noop else noop\n",
+    );
+    let evals: Vec<&str> = log.lines().filter(|l| l.contains("\"event\":\"eval_seq\"")).collect();
+    assert_eq!(evals.len(), 2, "{log}");
+    let parse_sel = |row: &str| -> u64 {
+        row.split_once("\"selector_ticks\":")
+            .unwrap()
+            .1
+            .split([',', '}'])
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let m2_ticks = parse_sel(evals[0]);
+    let m2_eff_ticks = parse_sel(evals[1]);
+    assert!(m2_ticks > 0, "expected legacy `m2 > 0` predicate to bill > 0 ticks: {}", evals[0]);
+    assert!(m2_eff_ticks > m2_ticks, "expected `m2_eff > 0` ({m2_eff_ticks}) > `m2 > 0` ({m2_ticks})");
+}
+
+#[test]
+fn work_v5_legacy_selectors_bill_streaming_cache_hits() {
+    let f = parse("p cnf 5 4\n1 2 0\n-2 3 0\n1 3 4 0\n-1 4 5 0\n");
+    let log = pilot(
+        f,
+        "solo on\nmacro leaf = solve-leaf\nmacro one = split @top-var recurse leaf\nmacro two = if has @top-var then split @top-var recurse leaf else leaf\neval-seq one\neval-seq two\n",
+    );
+    let evals: Vec<&str> = log.lines().filter(|l| l.contains("\"event\":\"eval_seq\"")).collect();
+    assert_eq!(evals.len(), 2, "{log}");
+    let parse_sel = |row: &str| -> u64 {
+        row.split_once("\"selector_ticks\":")
+            .unwrap()
+            .1
+            .split([',', '}'])
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let once = parse_sel(evals[0]);
+    let twice = parse_sel(evals[1]);
+    assert!(once > 0, "expected discovery selector_ticks > 0: {}", evals[0]);
+    assert!(
+        twice > once && twice < once * 2,
+        "expected unified streaming cache-hit cost (once={once}, twice={twice})"
+    );
+}
+
+#[test]
+fn v6_board_binary_output_is_charged_once() {
+    use blackboard_sat::lit::lit_pos;
+    let f = parse("p cnf 3 1\n1 2 3 0\n");
+    let bb = Arc::new(GlobalBlackboard::new(3));
+    bb.publish_bin(lit_pos(1), lit_pos(2));
+    let (out, stats) = reduce_with_config(&f, &bb,
+        ReduceConfig::full().with_ladder(LadderSpec::parse("none").unwrap()));
+    let blackboard_sat::reduce::ReduceOutcome::Reduced(residual, _) = out else {panic!("expected residual")};
+    assert_eq!(residual.input_lits(), 5);
+    assert_eq!(stats.work.literal_writes, 3 + 2 + 2); // clause, published pair, adjacency
+    assert_eq!(stats.work.literal_reads, 3 + 2 + 2 + 3);
+}
+
+#[test]
+fn v6_conflicting_input_units_bill_the_visited_prefix() {
+    use blackboard_sat::lit::{lit_neg,lit_pos};
+    let mut f=parse("p cnf 3 0\n");
+    f.unit_lits=vec![lit_pos(1),lit_neg(lit_pos(1)),lit_pos(3)];
+    let (_,stats)=reduce_with_config(&f,&Arc::new(GlobalBlackboard::new(3)),ReduceConfig::full());
+    assert_eq!(stats.solved_by,Some("init_unit_unsat"));
+    assert_eq!(stats.work.literal_reads,2);
+    assert_eq!(stats.work.cache_ticks(),4);
 }

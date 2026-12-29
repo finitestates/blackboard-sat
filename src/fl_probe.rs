@@ -605,25 +605,6 @@ impl FlProbeScratch {
         self.run_residual_2sat_scc_counted(f, update_frontier).0
     }
 
-    fn verify_model(f: &Formula, model: &[u8]) -> bool {
-        let m = f.num_clauses();
-        for cid in 0..m {
-            let mut sat = false;
-            for &l in f.clause(cid) {
-                let v = lit_var(l);
-                let val = model[v] != 0;
-                if val == !lit_is_neg(l) {
-                    sat = true;
-                    break;
-                }
-            }
-            if !sat {
-                return false;
-            }
-        }
-        true
-    }
-
     fn try_capture_total_trail(&mut self, f: &Formula) -> bool {
         if f.num_vars < 16 {
             return false;
@@ -636,7 +617,7 @@ impl FlProbeScratch {
         for v in 1..=n {
             model[v] = if self.vals[v] > 0 { 1 } else { 0 };
         }
-        if Self::verify_model(f, &model) {
+        if f.verify_model(&model) {
             self.captured_sat_model = Some(model);
             self.captured_sat_kind = Some("t3_fl_trail_sat");
             return true;
@@ -676,7 +657,7 @@ impl FlProbeScratch {
                 };
             }
         }
-        if Self::verify_model(f, &model) {
+        if f.verify_model(&model) {
             self.captured_sat_model = Some(model);
             self.captured_sat_kind = Some(kind);
             return true;
@@ -929,6 +910,9 @@ impl FlProbeScratch {
 
 #[derive(Default)]
 pub struct FlProbeResult {
+    /// Depth-one candidates actually entered and signed probes attempted.
+    pub cands_probed: usize,
+    pub polarities_probed: usize,
     pub failed_lits: usize,
     pub backbone_units: usize,
     pub equivs: usize,
@@ -1080,6 +1064,19 @@ pub fn fl_probe_depth1(
     bb: &GlobalBlackboard,
     scratch: &mut FlProbeScratch,
 ) -> FlProbeResult {
+    fl_probe_depth1_with_cands(f, bb, scratch, None, MAX_FL_PROPS)
+}
+
+/// Depth-1 failed-literal probing with an optional caller-supplied candidate list
+/// (preserving caller priority order, filtered to active variables with binary degree > 0)
+/// and explicit propagation budget.
+pub fn fl_probe_depth1_with_cands(
+    f: &Formula,
+    bb: &GlobalBlackboard,
+    scratch: &mut FlProbeScratch,
+    explicit_cands: Option<&[usize]>,
+    max_props: usize,
+) -> FlProbeResult {
     scratch.cache_state = FlCacheState::NoBinsOrDerived;
     scratch.captured_sat_model = None;
     scratch.captured_sat_kind = None;
@@ -1113,23 +1110,34 @@ pub fn fl_probe_depth1(
         return res;
     }
 
-    // Collect and rank variables by binary degree descending (highest-connectivity 2-clause hubs first).
+    // Collect and rank variables by binary degree descending (or use explicit caller candidates).
     scratch.cands.clear();
-    for v in 1..=n {
-        if scratch.bin_deg[v] > 0 {
-            scratch.cands.push(v);
+    if let Some(cands) = explicit_cands {
+        for &v in cands {
+            if v >= 1 && v <= n && scratch.bin_deg[v] > 0 && !scratch.cands.contains(&v) {
+                scratch.cands.push(v);
+            }
         }
-    }
-    if scratch.cands.is_empty() {
-        return res;
-    }
-    scratch.cands.sort_unstable_by(|&a, &b| {
-        scratch.bin_deg[b]
-            .cmp(&scratch.bin_deg[a])
-            .then_with(|| a.cmp(&b))
-    });
-    if scratch.cands.len() > MAX_FL_CANDS {
-        scratch.cands.truncate(MAX_FL_CANDS);
+        if scratch.cands.is_empty() {
+            return res;
+        }
+    } else {
+        for v in 1..=n {
+            if scratch.bin_deg[v] > 0 {
+                scratch.cands.push(v);
+            }
+        }
+        if scratch.cands.is_empty() {
+            return res;
+        }
+        scratch.cands.sort_unstable_by(|&a, &b| {
+            scratch.bin_deg[b]
+                .cmp(&scratch.bin_deg[a])
+                .then_with(|| a.cmp(&b))
+        });
+        if scratch.cands.len() > MAX_FL_CANDS {
+            scratch.cands.truncate(MAX_FL_CANDS);
+        }
     }
 
     // Populate reusable binary adjacency & 2WL watches.
@@ -1170,7 +1178,7 @@ pub fn fl_probe_depth1(
 
     let num_cands = scratch.cands.len();
     for ci in 0..num_cands {
-        if props >= MAX_FL_PROPS {
+        if props >= max_props {
             break;
         }
         let v = scratch.cands[ci];
@@ -1181,6 +1189,9 @@ pub fn fl_probe_depth1(
         let lp = lit_pos(v);
         let ln = lit_neg(lp);
 
+        // Count after budget and level-zero skips, before any early exit.
+        res.cands_probed += 1;
+        res.polarities_probed += 1;
         // --- Probe +v ---
         let mut pos_new_bins = 0u32;
         let pos_ok = scratch.assign(lp, false)
@@ -1219,6 +1230,7 @@ pub fn fl_probe_depth1(
         }
         scratch.backtrack_to(level0_end);
 
+        res.polarities_probed += 1;
         // --- Probe -v ---
         let mut neg_new_bins = 0u32;
         let neg_ok = scratch.assign(ln, false)
@@ -1652,7 +1664,10 @@ pub fn fl_probe_double_lookahead(
     scratch: &mut FlProbeScratch,
 ) -> FlProbeResult {
     let mut res = match scratch.cache_state {
-        FlCacheState::NoBinsOrDerived => return FlProbeResult::default(),
+        FlCacheState::NoBinsOrDerived => {
+            scratch.work.word_ops += 1;
+            return FlProbeResult::default();
+        }
         FlCacheState::Empty => {
             let d1 = fl_probe_depth1(f, bb, scratch);
             if d1.unsat || d1.sat_model.is_some() || scratch.cache_state != FlCacheState::ReadyForDl {

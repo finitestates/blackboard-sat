@@ -4009,6 +4009,954 @@ Proof.
     exact (Hunsat rho (proj1 (rod_strike_sound F K rho H))).
 Qed.
 
+(* ========================================================================= *)
+(* 27. Pilot Policy-Independent Soundness (pi(F, H, B) -> A) &               *)
+(*     Extended Partition Operators (eqsplit, xorsplit, clausesplit,         *)
+(*     choicesplit with ALO Precondition) (`src/pilot/program.rs`,           *)
+(*     `src/pilot/search.rs`, `src/pilot/memory.rs`)                         *)
+(* ========================================================================= *)
+
+(* 27a. Extended Partition Soundness & Disjointness *)
+
+Definition eqsplit_branch_sat (rho : Env) (v1 v2 : Var) (neg : bool) : Prop :=
+  if neg then rho v1 = negb (rho v2) else rho v1 = rho v2.
+
+Theorem eqsplit_partition_iff : forall rho F v1 v2,
+  sat_cnf rho F <->
+  ((sat_cnf rho F /\ eqsplit_branch_sat rho v1 v2 false) \/
+   (sat_cnf rho F /\ eqsplit_branch_sat rho v1 v2 true)).
+Proof.
+  intros rho F v1 v2. unfold eqsplit_branch_sat. split.
+  - intro HF. destruct (rho v1), (rho v2); simpl; auto.
+  - intros [[HF _] | [HF _]]; exact HF.
+Qed.
+
+Theorem eqsplit_partition_disjoint : forall rho v1 v2,
+  eqsplit_branch_sat rho v1 v2 false ->
+  eqsplit_branch_sat rho v1 v2 true ->
+  False.
+Proof.
+  intros rho v1 v2 H1 H2. unfold eqsplit_branch_sat in *.
+  destruct (rho v1), (rho v2); simpl in *; discriminate.
+Qed.
+
+Theorem xorsplit_partition_iff : forall rho F ls,
+  sat_cnf rho F <->
+  ((sat_cnf rho F /\ eval_xor rho ls = false) \/
+   (sat_cnf rho F /\ eval_xor rho ls = true)).
+Proof.
+  intros rho F ls. split.
+  - intro HF. destruct (eval_xor rho ls); auto.
+  - intros [[HF _] | [HF _]]; exact HF.
+Qed.
+
+Theorem xorsplit_partition_disjoint : forall rho ls,
+  eval_xor rho ls = false ->
+  eval_xor rho ls = true ->
+  False.
+Proof.
+  intros rho ls H1 H2. congruence.
+Qed.
+
+Definition neg_cube (c : list Lit) : list Lit := map neg_lit c.
+
+Lemma sat_clause_dec_env : forall rho c,
+  sat_clause rho c \/ sat_cube rho (neg_cube c).
+Proof.
+  intros rho c. induction c as [| l rest IH].
+  - right. constructor.
+  - destruct (eval_lit rho l) eqn:Hl.
+    + left. unfold sat_clause. apply Exists_cons_hd. exact Hl.
+    + destruct IH as [Hsat | Hneg].
+      * left. unfold sat_clause. apply Exists_cons_tl. exact Hsat.
+      * right. unfold sat_cube, neg_cube in *. simpl. constructor.
+        -- rewrite eval_neg_lit, Hl. reflexivity.
+        -- exact Hneg.
+Qed.
+
+Theorem clausesplit_partition_iff : forall rho F c,
+  sat_cnf rho F <->
+  (sat_cnf rho (c :: F) \/ (sat_cnf rho F /\ sat_cube rho (neg_cube c))).
+Proof.
+  intros rho F c. split.
+  - intro HF. destruct (sat_clause_dec_env rho c) as [Hc | Hneg].
+    + left. unfold sat_cnf in *. constructor; assumption.
+    + right. split; assumption.
+  - intros [Hadd | [HF _]].
+    + inversion Hadd; assumption.
+    + exact HF.
+Qed.
+
+Theorem clausesplit_partition_disjoint : forall rho c,
+  sat_clause rho c ->
+  sat_cube rho (neg_cube c) ->
+  False.
+Proof.
+  intros rho c Hsat Hneg.
+  unfold sat_clause in Hsat. unfold sat_cube, neg_cube in Hneg.
+  apply Exists_exists in Hsat as [l [Hin Hl]].
+  rewrite Forall_map, Forall_forall in Hneg.
+  pose proof (Hneg l Hin) as Hnl.
+  rewrite eval_neg_lit, Hl in Hnl. discriminate.
+Qed.
+
+(* `choicesplit` soundness requires the At-Least-One (ALO) entailment `F |= \/ g`
+   (enforced in v38 by `choicesplit:verify` whenever `F` mutated since `let`). *)
+Theorem choicesplit_partition_iff : forall rho F g,
+  (forall r, sat_cnf r F -> sat_clause r g) ->
+  sat_cnf rho F <->
+  Exists (fun l => eval_lit rho l = true /\ sat_cnf rho (restrict_cnf l F)) g.
+Proof.
+  intros rho F g Halo. split.
+  - intro HF. pose proof (Halo rho HF) as Hg.
+    unfold sat_clause in Hg.
+    apply Exists_exists in Hg as [l [Hin Hl]].
+    apply Exists_exists. exists l. split; [exact Hin |].
+    split; [exact Hl | exact (restrict_cnf_complete rho l F Hl HF)].
+  - intro H. apply Exists_exists in H as [l [_ [Hl Hres]]].
+    exact (restrict_cnf_sound_lift rho l F Hl Hres).
+Qed.
+
+Definition pairwise_excluded (rho : Env) (g : list Lit) : Prop :=
+  forall i j a b,
+    nth_error g i = Some a ->
+    nth_error g j = Some b ->
+    i <> j ->
+    sat_bin rho (neg_lit a) (neg_lit b).
+
+Theorem choicesplit_partition_disjoint : forall rho g i j a b,
+  pairwise_excluded rho g ->
+  nth_error g i = Some a ->
+  nth_error g j = Some b ->
+  eval_lit rho a = true ->
+  eval_lit rho b = true ->
+  i = j.
+Proof.
+  intros rho g i j a b Hexc Hi Hj Ha Hb.
+  destruct (Nat.eq_dec i j) as [Heq | Hneq]; [exact Heq |].
+  exfalso.
+  pose proof (Hexc i j a b Hi Hj Hneq) as [Hna | Hnb];
+    rewrite eval_neg_lit in *; [rewrite Ha in Hna | rewrite Hb in Hnb];
+    discriminate.
+Qed.
+
+(* 27b. Controller-Kernel Separation: Policy-Independent Pilot Soundness *)
+
+Inductive PilotVerdict : Type :=
+| PV_Sat (rho : Env)
+| PV_Unsat
+| PV_Open.
+
+(* Soundness-preserving equisatisfiable kernel rewrite with chronological lift. *)
+Definition SoundRewrite (F F' : list (list Lit)) (lift : Env -> Env) : Prop :=
+  (forall r, sat_cnf r F' -> sat_cnf (lift r) F) /\
+  ((exists r, sat_cnf r F) -> (exists r', sat_cnf r' F')).
+
+(* Sound covering family of child subproblems `(F_i, lift_i)`. *)
+Definition SoundPartition
+    (F : list (list Lit)) (children : list (list (list Lit) * (Env -> Env))) : Prop :=
+  Forall (fun cl => forall r, sat_cnf r (fst cl) -> sat_cnf ((snd cl) r) F) children /\
+  (forall r, sat_cnf r F -> Exists (fun cl => exists r', sat_cnf r' (fst cl)) children).
+
+(* Operational soundness semantics of any Pilot policy `pi(F, H, B) -> A`.
+   `H : Type` is completely opaque: path/search register banks, child feedback,
+   SCC/probe rolling windows, fallback counters, `try` recovery, and `after`
+   hooks may transition `h -> h'` arbitrarily without affecting logical validity. *)
+Inductive PilotEval (H : Type) : list (list Lit) -> H -> PilotVerdict -> Prop :=
+| PE_StateStep : forall F h h' v,
+    PilotEval H F h' v ->
+    PilotEval H F h v
+| PE_SatVerified : forall F h rho,
+    sat_cnf rho F ->
+    PilotEval H F h (PV_Sat rho)
+| PE_UnsatEmpty : forall F h,
+    In [] F ->
+    PilotEval H F h PV_Unsat
+| PE_BudgetOpen : forall F h,
+    PilotEval H F h PV_Open
+| PE_RewriteSat : forall F F' lift h h' rho,
+    SoundRewrite F F' lift ->
+    PilotEval H F' h' (PV_Sat rho) ->
+    PilotEval H F h (PV_Sat (lift rho))
+| PE_RewriteUnsat : forall F F' lift h h',
+    SoundRewrite F F' lift ->
+    PilotEval H F' h' PV_Unsat ->
+    PilotEval H F h PV_Unsat
+| PE_RewriteOpen : forall F F' lift h h',
+    SoundRewrite F F' lift ->
+    PilotEval H F' h' PV_Open ->
+    PilotEval H F h PV_Open
+| PE_PartitionSat : forall F children F' lift h h' rho,
+    SoundPartition F children ->
+    In (F', lift) children ->
+    PilotEval H F' h' (PV_Sat rho) ->
+    PilotEval H F h (PV_Sat (lift rho))
+| PE_PartitionUnsat : forall F children h,
+    SoundPartition F children ->
+    Forall (fun cl => exists h', PilotEval H (fst cl) h' PV_Unsat) children ->
+    PilotEval H F h PV_Unsat
+| PE_PartitionOpen : forall F children h,
+    SoundPartition F children ->
+    PilotEval H F h PV_Open.
+
+Theorem pilot_sat_sound : forall (H : Type) F h rho,
+  PilotEval H F h (PV_Sat rho) ->
+  sat_cnf rho F.
+Proof.
+  intros H F h rho Hev.
+  remember (PV_Sat rho) as v eqn:Hv.
+  revert rho Hv.
+  induction Hev; intros rho0 Hv; try discriminate;
+    try (injection Hv as ?; subst).
+  - exact (IHHev rho0 Hv).
+  - exact H0.
+  - destruct H0 as [Hlift _].
+    apply Hlift. exact (IHHev rho eq_refl).
+  - destruct H0 as [Hlifts _].
+    rewrite Forall_forall in Hlifts.
+    apply (Hlifts (F', lift) H1).
+    exact (IHHev rho eq_refl).
+Qed.
+
+(* Direct mutual/nested induction for `pilot_unsat_sound` (without relying on
+   Forall induction principles over Prop). *)
+Theorem pilot_unsat_sound : forall (H : Type) F h,
+  PilotEval H F h PV_Unsat ->
+  forall rho, ~ sat_cnf rho F.
+Proof.
+  intros H F h Hev.
+  remember PV_Unsat as v eqn:Hv.
+  revert Hv.
+  refine (
+    (fix F_ind F0 h0 v0 (d : PilotEval H F0 h0 v0) {struct d} :
+        v0 = PV_Unsat -> forall rho, ~ sat_cnf rho F0 :=
+      match d in PilotEval _ F1 h1 v1 return v1 = PV_Unsat -> forall rho, ~ sat_cnf rho F1 with
+      | PE_StateStep _ F1 h1 h1' v1 d1 => fun Hv rho Hsat =>
+          F_ind F1 h1' v1 d1 Hv rho Hsat
+      | PE_SatVerified _ _ _ _ _ => fun Hv => ltac:(discriminate Hv)
+      | PE_UnsatEmpty _ F1 _ Hin => fun _ rho Hsat =>
+          match Forall_forall (sat_clause rho) F1 with
+          | conj Hfwd _ =>
+              match Hfwd Hsat [] Hin with
+              end
+          end
+      | PE_BudgetOpen _ _ _ => fun Hv => ltac:(discriminate Hv)
+      | PE_RewriteSat _ _ _ _ _ _ _ _ _ => fun Hv => ltac:(discriminate Hv)
+      | PE_RewriteUnsat _ F1 F1' lift h1 h1' Hrw d1 => fun _ rho Hsat =>
+          match Hrw with
+          | conj _ Hcomp =>
+              match Hcomp (ex_intro _ rho Hsat) with
+              | ex_intro _ r' Hr' => F_ind F1' h1' PV_Unsat d1 eq_refl r' Hr'
+              end
+          end
+      | PE_RewriteOpen _ _ _ _ _ _ _ _ => fun Hv => ltac:(discriminate Hv)
+      | PE_PartitionSat _ _ _ _ _ _ _ _ _ _ _ => fun Hv => ltac:(discriminate Hv)
+      | PE_PartitionUnsat _ F1 children h1 Hpart Hall => fun _ rho Hsat =>
+          match Hpart with
+          | conj _ Hcov =>
+              (fix check_children cs (Hc : Forall (fun cl => exists h', PilotEval H (fst cl) h' PV_Unsat) cs)
+                   (Hex : Exists (fun cl => exists r', sat_cnf r' (fst cl)) cs) {struct Hc} : False :=
+                 match Hc in Forall _ l return Exists (fun cl => exists r', sat_cnf r' (fst cl)) l -> False with
+                 | @Forall_nil _ _ => fun He => match He with end
+                 | @Forall_cons _ _ x l Hx Hl => fun He =>
+                     match He in Exists _ l0 return l0 = x :: l -> False with
+                     | @Exists_cons_hd _ _ y ys Hy => fun Heq =>
+                         ltac:(inversion Heq; subst;
+                               destruct Hx as [hx dx], Hy as [rx Hrx];
+                               exact (F_ind (fst x) hx PV_Unsat dx eq_refl rx Hrx))
+                     | @Exists_cons_tl _ _ y ys Hys => fun Heq =>
+                         ltac:(inversion Heq; subst; exact (check_children l Hl Hys))
+                     end eq_refl
+                 end Hex) children Hall (Hcov rho Hsat)
+          end
+      | PE_PartitionOpen _ _ _ _ _ => fun Hv => ltac:(discriminate Hv)
+      end) F h v Hev
+  ).
+Qed.
+
+Theorem pilot_policy_invariant_soundness : forall (H : Type) F h v,
+  PilotEval H F h v ->
+  match v with
+  | PV_Sat rho => sat_cnf rho F
+  | PV_Unsat   => forall rho, ~ sat_cnf rho F
+  | PV_Open    => True
+  end.
+Proof.
+  intros H F h [rho | | ] Hev.
+  - exact (pilot_sat_sound H F h rho Hev).
+  - exact (pilot_unsat_sound H F h Hev).
+  - exact I.
+Qed.
+
+(* Exploratory assumption isolation (`assume l` sets `exploratory = true`):
+   SAT lifts validly back to `F` (when `eval_lit rho l = true`), whereas UNSAT
+   on `restrict_cnf l F` refutes only the restricted slice `F /\ l`, never `F`. *)
+Theorem pilot_exploratory_isolation : forall (H : Type) F l h,
+  (forall rho, eval_lit rho l = true ->
+               PilotEval H (restrict_cnf l F) h (PV_Sat rho) ->
+               sat_cnf rho F) /\
+  (PilotEval H (restrict_cnf l F) h PV_Unsat ->
+   forall rho, sat_cnf rho F -> eval_lit rho l = false).
+Proof.
+  intros H F l h. split.
+  - intros rho Hl Hev.
+    apply (restrict_cnf_sound_lift rho l F Hl).
+    exact (pilot_sat_sound H (restrict_cnf l F) h rho Hev).
+  - intros Hev rho HF.
+    destruct (eval_lit rho l) eqn:Hl; [| reflexivity].
+    exfalso.
+    apply (pilot_unsat_sound H (restrict_cnf l F) h Hev rho).
+    exact (restrict_cnf_complete rho l F Hl HF).
+Qed.
+
+(* ========================================================================= *)
+(* 28. Programmable Tier-0 Normalization & `big_acyclic` No-Cycle Theorem    *)
+(*     (`src/reduce/normal.rs`, `src/pilot/program/normal.rs`)               *)
+(* ========================================================================= *)
+
+(* 28a. `big_acyclic`: No variable with both signs in binary clauses implies
+   no 2-hop BIG chain, no directed cycle, no nontrivial SCC, and pure-literal SAT. *)
+
+Definition var_has_sign (B : list (Lit * Lit)) (v : Var) (s : bool) : Prop :=
+  exists a b, In (a, b) B /\ (a = (v, s) \/ b = (v, s)).
+
+Definition big_acyclic_spec (B : list (Lit * Lit)) : Prop :=
+  forall v, ~ (var_has_sign B v true /\ var_has_sign B v false).
+
+Lemma big_edge_out_neg_sign : forall B u v,
+  big_edge B u v ->
+  var_has_sign B (fst u) (negb (snd u)).
+Proof.
+  intros B u v Hedge. destruct Hedge as [x y Hin | x y Hin].
+  - exists x, y. split; [exact Hin | left].
+    destruct x as [vx sx]; unfold neg_lit; simpl; rewrite negb_involutive; reflexivity.
+  - exists x, y. split; [exact Hin | right].
+    destruct y as [vy sy]; unfold neg_lit; simpl; rewrite negb_involutive; reflexivity.
+Qed.
+
+Lemma big_edge_in_pos_sign : forall B u v,
+  big_edge B u v ->
+  var_has_sign B (fst v) (snd v).
+Proof.
+  intros B u [vv sv] Hedge. inversion Hedge as [x y Hin | x y Hin]; subst.
+  - exists x, (vv, sv). split; [exact Hin | right; reflexivity].
+  - exists (vv, sv), y. split; [exact Hin | left; reflexivity].
+Qed.
+
+Theorem big_acyclic_no_2hop_chain : forall B u v w,
+  big_acyclic_spec B ->
+  big_edge B u v ->
+  big_edge B v w ->
+  False.
+Proof.
+  intros B u [vv sv] w Hacyc H1 H2.
+  pose proof (big_edge_in_pos_sign B u (vv, sv) H1) as Hin.
+  pose proof (big_edge_out_neg_sign B (vv, sv) w H2) as Hout.
+  simpl in Hin, Hout.
+  destruct sv; simpl in Hout; apply (Hacyc vv); split; assumption.
+Qed.
+
+Theorem big_acyclic_no_self_loop : forall B u,
+  big_acyclic_spec B ->
+  big_edge B u u ->
+  False.
+Proof.
+  intros B u Hacyc Hloop.
+  exact (big_acyclic_no_2hop_chain B u u u Hacyc Hloop Hloop).
+Qed.
+
+(* No non-empty directed cycle exists in G(B) when `big_acyclic = 1`. *)
+Theorem big_acyclic_no_cycle : forall B l,
+  big_acyclic_spec B ->
+  big_reach_plus B l l ->
+  False.
+Proof.
+  intros B l Hacyc Hcyc.
+  inversion Hcyc as [a b c Hab Hbc]; subst.
+  inversion Hbc as [| b' d c' Hbd Hdc]; subst.
+  - exact (big_acyclic_no_self_loop B l Hacyc Hab).
+  - exact (big_acyclic_no_2hop_chain B l b d Hacyc Hab Hbd).
+Qed.
+
+(* Consequently, no two distinct literals can be mutually reachable (no nontrivial SCC). *)
+Theorem big_acyclic_no_nontrivial_scc : forall B a b,
+  big_acyclic_spec B ->
+  a <> b ->
+  big_reach B a b ->
+  big_reach B b a ->
+  False.
+Proof.
+  intros B a b Hacyc Hneq Hab Hba.
+  inversion Hab as [| a' c b' Hac Hcb]; subst; [contradiction |].
+  apply (big_acyclic_no_cycle B a Hacyc).
+  apply big_reach_plus_intro with (b := c); [exact Hac |].
+  exact (big_reach_trans B c b a Hcb Hba).
+Qed.
+
+(* Executable polarity-flag check matching `normal.rs::operand("big_acyclic")`. *)
+Fixpoint var_has_sign_b (B : list (Lit * Lit)) (v : Var) (s : bool) : bool :=
+  match B with
+  | [] => false
+  | (a, b) :: rest =>
+      lit_eqb a (v, s) || lit_eqb b (v, s) || var_has_sign_b rest v s
+  end.
+
+Lemma var_has_sign_b_iff : forall B v s,
+  var_has_sign_b B v s = true <-> var_has_sign B v s.
+Proof.
+  intros B v s. induction B as [| [a b] rest IH]; simpl.
+  - split; [discriminate | intros [a [b [Hin _]]]; inversion Hin].
+  - rewrite !orb_true_iff, !lit_eqb_eq, IH. split.
+    + intros [[Ha | Hb] | [x [y [Hin Hxy]]]].
+      * exists a, b; split; [left; reflexivity | left; exact Ha].
+      * exists a, b; split; [left; reflexivity | right; exact Hb].
+      * exists x, y; split; [right; exact Hin | exact Hxy].
+    + intros [x [y [[Heq | Hin] Hxy]]].
+      * inversion Heq; subst. destruct Hxy; auto.
+      * right. exists x, y; split; assumption.
+Qed.
+
+(* Pure-literal satisfaction: any acyclic binary set is constructively SAT. *)
+Theorem big_acyclic_bins_satisfiable : forall B,
+  big_acyclic_spec B ->
+  exists rho, Forall (fun p => sat_bin rho (fst p) (snd p)) B.
+Proof.
+  intros B Hacyc.
+  exists (fun v => var_has_sign_b B v true).
+  rewrite Forall_forall.
+  intros [a b] Hin. simpl. unfold sat_bin. left.
+  destruct a as [va [|]]; unfold eval_lit; simpl.
+  - apply var_has_sign_b_iff. exists (va, true), b. split; [exact Hin | left; reflexivity].
+  - destruct (var_has_sign_b B va true) eqn:E; [| reflexivity].
+    exfalso. apply (Hacyc va). split.
+    + apply var_has_sign_b_iff; exact E.
+    + exists (va, false), b. split; [exact Hin | left; reflexivity].
+Qed.
+
+(* 28b. Programmable Tier-0 Recipe Soundness (`normal::Op` AST) *)
+
+Inductive NormRecipe : Type :=
+| NR_Compact (resolve : bool)
+| NR_Scc (publish_equiv : bool) (solve_2sat : bool)
+| NR_Seq (a b : NormRecipe)
+| NR_Guard (cond : bool) (yes : NormRecipe) (no : option NormRecipe)
+| NR_Fixpoint (fuel : nat) (body : NormRecipe).
+
+(* Any recipe interpreter whose atomic `compact` and `scc` primitives implement
+   sound equisatisfiable rewrites (or terminal SAT/UNSAT) preserves global soundness. *)
+Inductive NormExec
+    (compact_step : bool -> list (list Lit) -> list (list Lit) -> (Env -> Env) -> Prop)
+    (scc_step : bool -> bool -> list (list Lit) -> list (list Lit) -> (Env -> Env) -> Prop)
+  : NormRecipe -> list (list Lit) -> list (list Lit) -> (Env -> Env) -> Prop :=
+| NE_Compact : forall res F F' lift,
+    compact_step res F F' lift ->
+    NormExec compact_step scc_step (NR_Compact res) F F' lift
+| NE_Scc : forall pe sv F F' lift,
+    scc_step pe sv F F' lift ->
+    NormExec compact_step scc_step (NR_Scc pe sv) F F' lift
+| NE_Seq : forall a b F F1 F2 l1 l2,
+    NormExec compact_step scc_step a F F1 l1 ->
+    NormExec compact_step scc_step b F1 F2 l2 ->
+    NormExec compact_step scc_step (NR_Seq a b) F F2 (fun r => l1 (l2 r))
+| NE_GuardTrue : forall yes no F F' lift,
+    NormExec compact_step scc_step yes F F' lift ->
+    NormExec compact_step scc_step (NR_Guard true yes no) F F' lift
+| NE_GuardFalseSome : forall yes no F F' lift,
+    NormExec compact_step scc_step no F F' lift ->
+    NormExec compact_step scc_step (NR_Guard false yes (Some no)) F F' lift
+| NE_GuardFalseNone : forall yes F,
+    NormExec compact_step scc_step (NR_Guard false yes None) F F (fun r => r)
+| NE_FixZero : forall body F,
+    NormExec compact_step scc_step (NR_Fixpoint 0 body) F F (fun r => r)
+| NE_FixStep : forall k body F F1 F2 l1 l2,
+    NormExec compact_step scc_step body F F1 l1 ->
+    NormExec compact_step scc_step (NR_Fixpoint k body) F1 F2 l2 ->
+    NormExec compact_step scc_step (NR_Fixpoint (S k) body) F F2 (fun r => l1 (l2 r)).
+
+Lemma sound_rewrite_id : forall F, SoundRewrite F F (fun r => r).
+Proof.
+  intro F. split; [intros r H; exact H | intro H; exact H].
+Qed.
+
+Lemma sound_rewrite_comp : forall F F1 F2 l1 l2,
+  SoundRewrite F F1 l1 ->
+  SoundRewrite F1 F2 l2 ->
+  SoundRewrite F F2 (fun r => l1 (l2 r)).
+Proof.
+  intros F F1 F2 l1 l2 [H1s H1c] [H2s H2c]. split.
+  - intros r Hr. exact (H1s _ (H2s _ Hr)).
+  - intro Hsat. exact (H2c (H1c Hsat)).
+Qed.
+
+Theorem norm_recipe_sound : forall compact_step scc_step prog F F' lift,
+  (forall res A B l, compact_step res A B l -> SoundRewrite A B l) ->
+  (forall pe sv A B l, scc_step pe sv A B l -> SoundRewrite A B l) ->
+  NormExec compact_step scc_step prog F F' lift ->
+  SoundRewrite F F' lift.
+Proof.
+  intros compact_step scc_step prog F F' lift Hc Hs Hexec.
+  induction Hexec.
+  - exact (Hc _ _ _ _ H).
+  - exact (Hs _ _ _ _ _ H).
+  - exact (sound_rewrite_comp _ _ _ _ _ IHHexec1 IHHexec2).
+  - exact IHHexec.
+  - exact IHHexec.
+  - exact (sound_rewrite_id F).
+  - exact (sound_rewrite_id F).
+  - exact (sound_rewrite_comp _ _ _ _ _ IHHexec1 IHHexec2).
+Qed.
+
+(* ========================================================================= *)
+(* 29. Verified Symmetry Breaking (`src/pilot/symmetry.rs`):                 *)
+(*     Orbit Lex-Leader Prefix Equisatisfiability & `mode=compact`           *)
+(* ========================================================================= *)
+
+(* 29a. Lexicographic preorder on Boolean vectors (`true > false`). *)
+
+Fixpoint lex_cmp_bools (xs ys : list bool) : comparison :=
+  match xs, ys with
+  | [], [] => Eq
+  | x :: xs', y :: ys' =>
+      match x, y with
+      | true, false => Gt
+      | false, true => Lt
+      | _, _ => lex_cmp_bools xs' ys'
+      end
+  | _, _ => Eq
+  end.
+
+Definition lex_ge_bools (xs ys : list bool) : Prop :=
+  lex_cmp_bools xs ys <> Lt.
+
+Lemma lex_cmp_refl : forall xs, lex_cmp_bools xs xs = Eq.
+Proof.
+  induction xs as [| [|] xs IH]; simpl; auto.
+Qed.
+
+Lemma lex_ge_refl : forall xs, lex_ge_bools xs xs.
+Proof.
+  intro xs. unfold lex_ge_bools. rewrite lex_cmp_refl. discriminate.
+Qed.
+
+Lemma lex_cmp_antisym : forall xs ys,
+  length xs = length ys ->
+  lex_cmp_bools xs ys = Lt -> lex_cmp_bools ys xs = Gt.
+Proof.
+  induction xs as [| x xs IH]; intros [| y ys] Hlen Hlt; simpl in *; try discriminate.
+  destruct x, y; simpl in *; try discriminate; try reflexivity; apply IH; auto.
+Qed.
+
+Lemma lex_ge_total : forall xs ys,
+  length xs = length ys ->
+  lex_ge_bools xs ys \/ lex_ge_bools ys xs.
+Proof.
+  intros xs ys Hlen. unfold lex_ge_bools.
+  destruct (lex_cmp_bools xs ys) eqn:E.
+  - left; discriminate.
+  - right. rewrite (lex_cmp_antisym xs ys Hlen E). discriminate.
+  - left; discriminate.
+Qed.
+
+Lemma lex_ge_trans : forall xs ys zs,
+  length xs = length ys ->
+  length ys = length zs ->
+  lex_ge_bools xs ys ->
+  lex_ge_bools ys zs ->
+  lex_ge_bools xs zs.
+Proof.
+  induction xs as [| x xs IH];
+    intros [| y ys] [| z zs] H1 H2 Hxy Hyz;
+    unfold lex_ge_bools in *; simpl in *; try discriminate; try lia.
+  destruct x, y, z; simpl in *;
+    try discriminate; try contradiction;
+    apply (IH ys zs); auto.
+Qed.
+
+(* Permutation action on formulas and environments. *)
+
+Definition perm_lit (sigma : Var -> Var) (l : Lit) : Lit :=
+  (sigma (fst l), snd l).
+
+Definition perm_clause (sigma : Var -> Var) (c : list Lit) : list Lit :=
+  map (perm_lit sigma) c.
+
+Definition perm_cnf (sigma : Var -> Var) (F : list (list Lit)) : list (list Lit) :=
+  map (perm_clause sigma) F.
+
+Lemma eval_lit_perm : forall rho sigma l,
+  eval_lit rho (perm_lit sigma l) = eval_lit (fun v => rho (sigma v)) l.
+Proof.
+  intros rho sigma [v [|]]; reflexivity.
+Qed.
+
+Lemma sat_clause_perm : forall rho sigma c,
+  sat_clause rho (perm_clause sigma c) <-> sat_clause (fun v => rho (sigma v)) c.
+Proof.
+  intros rho sigma c. unfold sat_clause, perm_clause.
+  rewrite !Exists_exists. split.
+  - intros [l' [Hin Hev]].
+    apply in_map_iff in Hin as [l [Heql Hinl]].
+    subst l'. rewrite eval_lit_perm in Hev.
+    exists l. split; assumption.
+  - intros [l [Hinl Hev]].
+    exists (perm_lit sigma l). split.
+    + apply in_map. exact Hinl.
+    + rewrite eval_lit_perm. exact Hev.
+Qed.
+
+Theorem sat_cnf_perm : forall rho sigma F,
+  sat_cnf rho (perm_cnf sigma F) <-> sat_cnf (fun v => rho (sigma v)) F.
+Proof.
+  intros rho sigma F. unfold sat_cnf, perm_cnf.
+  rewrite !Forall_forall. split.
+  - intros H c Hin.
+    apply sat_clause_perm. apply H. apply in_map. exact Hin.
+  - intros H c' Hin'.
+    apply in_map_iff in Hin' as [c [Heqc Hinc]].
+    subst c'. apply sat_clause_perm. apply H. exact Hinc.
+Qed.
+
+(* Syntactic symmetry (clause-set preservation) implies semantic symmetry. *)
+Definition is_symmetry (sigma : Var -> Var) (F : list (list Lit)) : Prop :=
+  forall rho, sat_cnf rho F -> sat_cnf (fun v => rho (sigma v)) F.
+
+Theorem syntactic_symmetry_implies_semantic : forall sigma F,
+  (forall c, In c F -> exists c', In c' F /\
+      forall rho, sat_clause rho c' <-> sat_clause rho (perm_clause sigma c)) ->
+  is_symmetry sigma F.
+Proof.
+  intros sigma F Hsyn rho Hsat.
+  apply sat_cnf_perm. unfold sat_cnf in *.
+  rewrite Forall_forall in *.
+  intros c' Hin'. apply in_map_iff in Hin' as [c [Heq Hinc]].
+  subst c'.
+  destruct (Hsyn c Hinc) as [c0 [Hinc0 Heqv]].
+  apply Heqv. exact (Hsat c0 Hinc0).
+Qed.
+
+Fixpoint iter_perm (sigma : Var -> Var) (k : nat) (v : Var) : Var :=
+  match k with
+  | 0 => v
+  | S k' => sigma (iter_perm sigma k' v)
+  end.
+
+Lemma iter_perm_step_inner : forall sigma k v,
+  iter_perm sigma (S k) v = iter_perm sigma k (sigma v).
+Proof.
+  intros sigma k. induction k as [| k IH]; intro v; simpl.
+  - reflexivity.
+  - f_equal. exact (IH v).
+Qed.
+
+Definition orbit_env (rho : Env) (sigma : Var -> Var) (k : nat) : Env :=
+  fun v => rho (iter_perm sigma k v).
+
+Lemma orbit_env_sat : forall rho sigma F k,
+  is_symmetry sigma F ->
+  sat_cnf rho F ->
+  sat_cnf (orbit_env rho sigma k) F.
+Proof.
+  intros rho sigma F k Hsym Hsat.
+  induction k as [| k IH].
+  - exact Hsat.
+  - assert (Heq : forall v, orbit_env rho sigma (S k) v = orbit_env rho sigma k (sigma v)).
+    { intro v. unfold orbit_env. f_equal. apply iter_perm_step_inner. }
+    pose proof (Hsym (orbit_env rho sigma k) IH) as Hnext.
+    unfold sat_cnf in *. rewrite Forall_forall in *.
+    intros c Hinc.
+    pose proof (Hnext c Hinc) as Hc.
+    unfold sat_clause in *.
+    apply Exists_exists in Hc as [l [Hinl Hevl]].
+    apply Exists_exists. exists l. split; [exact Hinl |].
+    destruct l as [vl [|]]; unfold eval_lit in *; simpl in *;
+      rewrite Heq; exact Hevl.
+Qed.
+
+(* Constructive maximum over a finite orbit prefix `0..n`. *)
+Lemma orbit_has_lex_max : forall rho sigma xs n,
+  exists k, k <= n /\
+    forall j, j <= n ->
+      lex_ge_bools (map (orbit_env rho sigma k) xs) (map (orbit_env rho sigma j) xs).
+Proof.
+  intros rho sigma xs n. induction n as [| n IH].
+  - exists 0. split; [lia | intros j Hj; assert (j = 0) by lia; subst; apply lex_ge_refl].
+  - destruct IH as [k [Hk Hmax]].
+    destruct (lex_ge_total (map (orbit_env rho sigma k) xs)
+                           (map (orbit_env rho sigma (S n)) xs)) as [Hke | Hne].
+    + rewrite !map_length. reflexivity.
+    + exists k. split; [lia |].
+      intros j Hj. destruct (Nat.eq_dec j (S n)) as [-> | Hneq]; [exact Hke |].
+      apply Hmax. lia.
+    + exists (S n). split; [lia |].
+      intros j Hj. destruct (Nat.eq_dec j (S n)) as [-> | Hneq]; [apply lex_ge_refl |].
+      apply lex_ge_trans with (ys := map (orbit_env rho sigma k) xs);
+        try (rewrite !map_length; reflexivity).
+      * exact Hne.
+      * apply Hmax. lia.
+Qed.
+
+(* Theorem 29a: Orbit Lex-Leader Equisatisfiability for ANY variable list `xs`
+   (including arbitrary prefix truncation `prefix=K`, `blocks=COUNTxSTRIDE`, `skip=K`). *)
+Theorem sym_break_lex_prefix_equisat : forall sigma F m xs,
+  m >= 1 ->
+  (forall v, iter_perm sigma m v = v) ->
+  is_symmetry sigma F ->
+  (exists rho, sat_cnf rho F) <->
+  (exists rho, sat_cnf rho F /\ lex_ge_bools (map rho xs) (map rho (map sigma xs))).
+Proof.
+  intros sigma F m xs Hm Hper Hsym. split.
+  - intros [rho Hsat].
+    destruct (orbit_has_lex_max rho sigma xs (m - 1)) as [k [Hk Hmax]].
+    exists (orbit_env rho sigma k). split.
+    + exact (orbit_env_sat rho sigma F k Hsym Hsat).
+    + set (k_next := if Nat.eqb (S k) m then 0 else S k).
+      assert (Hkn_le : k_next <= m - 1).
+      { unfold k_next. destruct (Nat.eqb (S k) m) eqn:E.
+        - lia.
+        - apply Nat.eqb_neq in E. lia. }
+      pose proof (Hmax k_next Hkn_le) as Hge.
+      assert (Hmap_eq : map (orbit_env rho sigma k_next) xs =
+                        map (orbit_env rho sigma k) (map sigma xs)).
+      { rewrite map_map. apply map_ext. intro v.
+        unfold orbit_env, k_next.
+        destruct (Nat.eqb (S k) m) eqn:E.
+        - apply Nat.eqb_eq in E.
+          rewrite <- iter_perm_step_inner, E, Hper. reflexivity.
+        - rewrite iter_perm_step_inner. reflexivity. }
+      rewrite Hmap_eq in Hge. exact Hge.
+  - intros [rho [Hsat _]]. exists rho. exact Hsat.
+Qed.
+
+(* 29b. `sym-break mode=compact`: helper-free quadratic encoding equivalence
+   under explicit pairwise binary exclusions `(-x_i \/ -y_i)`. *)
+
+Fixpoint compact_lex_clauses_aux (prefix_x : list Var) (pairs : list (Var * Var))
+  : list (list Lit) :=
+  match pairs with
+  | [] => []
+  | (x, y) :: rest =>
+      (map (fun u => (u, true)) prefix_x ++ [(y, false)])
+        :: compact_lex_clauses_aux (prefix_x ++ [x]) rest
+  end.
+
+Definition compact_lex_clauses (pairs : list (Var * Var)) : list (list Lit) :=
+  compact_lex_clauses_aux [] pairs.
+
+Lemma sat_clause_app_iff : forall rho c1 c2,
+  sat_clause rho (c1 ++ c2) <-> sat_clause rho c1 \/ sat_clause rho c2.
+Proof.
+  intros rho c1 c2. unfold sat_clause. apply Exists_app.
+Qed.
+
+Lemma sat_prefix_of_exists_true : forall rho prefix_x,
+  Exists (fun u => rho u = true) prefix_x ->
+  sat_clause rho (map (fun u => (u, true)) prefix_x).
+Proof.
+  intros rho prefix_x Hex. unfold sat_clause.
+  apply Exists_exists in Hex as [u [Hin Hu]].
+  apply Exists_exists. exists (u, true). split; [apply (in_map (fun w => (w, true))); exact Hin | exact Hu].
+Qed.
+
+Lemma sat_prefix_false_of_forall_false : forall rho prefix_x,
+  Forall (fun u => rho u = false) prefix_x ->
+  ~ sat_clause rho (map (fun u => (u, true)) prefix_x).
+Proof.
+  intros rho prefix_x Hall Hsat.
+  unfold sat_clause in Hsat. apply Exists_exists in Hsat as [l [Hin Hl]].
+  apply in_map_iff in Hin as [u [Heq Hinu]]. subst l.
+  rewrite Forall_forall in Hall. pose proof (Hall u Hinu) as Hu.
+  unfold eval_lit in Hl. simpl in Hl. congruence.
+Qed.
+
+Lemma compact_lex_all_sat_when_prefix_true : forall rho pairs prefix_x,
+  Exists (fun u => rho u = true) prefix_x ->
+  sat_cnf rho (compact_lex_clauses_aux prefix_x pairs).
+Proof.
+  intros rho pairs. induction pairs as [| [x y] rest IH]; intros prefix_x Hpre; simpl.
+  - constructor.
+  - constructor.
+    + apply sat_clause_app_iff. left.
+      exact (sat_prefix_of_exists_true rho prefix_x Hpre).
+    + apply IH. apply Exists_app. left. exact Hpre.
+Qed.
+
+Lemma compact_lex_aux_iff : forall rho pairs prefix_x,
+  Forall (fun p => ~ (rho (fst p) = true /\ rho (snd p) = true)) pairs ->
+  Forall (fun u => rho u = false) prefix_x ->
+  sat_cnf rho (compact_lex_clauses_aux prefix_x pairs) <->
+  lex_ge_bools (map (fun p => rho (fst p)) pairs) (map (fun p => rho (snd p)) pairs).
+Proof.
+  intros rho pairs. induction pairs as [| [x y] rest IH]; intros prefix_x Hexc Hpre; simpl.
+  - split; intro H; [apply lex_ge_refl | constructor].
+  - inversion Hexc as [| ? ? Hxy Hrest]; subst. simpl in Hxy.
+    unfold lex_ge_bools. simpl.
+    destruct (rho x) eqn:Hx; destruct (rho y) eqn:Hy.
+    + exfalso. exact (Hxy (conj eq_refl eq_refl)).
+    + split; intro H.
+      * discriminate.
+      * constructor.
+        -- apply sat_clause_app_iff. right. unfold sat_clause.
+           apply Exists_cons_hd. unfold eval_lit. simpl. rewrite Hy. reflexivity.
+        -- apply compact_lex_all_sat_when_prefix_true.
+           apply Exists_app. right. apply Exists_cons_hd. exact Hx.
+    + split; intro H.
+      * inversion H as [| ? ? Hhd _]; subst.
+        apply sat_clause_app_iff in Hhd as [Hpre_sat | Hy_sat].
+        -- exfalso. exact (sat_prefix_false_of_forall_false rho prefix_x Hpre Hpre_sat).
+        -- unfold sat_clause in Hy_sat. inversion Hy_sat as [? ? Hlit | ? ? Hnil]; subst.
+           ++ unfold eval_lit in Hlit. simpl in Hlit. rewrite Hy in Hlit. discriminate.
+           ++ inversion Hnil.
+      * exfalso. exact (H eq_refl).
+    + assert (Hpre' : Forall (fun u => rho u = false) (prefix_x ++ [x])).
+      { apply Forall_app. split; [exact Hpre | constructor; [exact Hx | constructor]]. }
+      split; intro H.
+      * inversion H as [| ? ? _ Htl]; subst.
+        apply (proj1 (IH (prefix_x ++ [x]) Hrest Hpre')). exact Htl.
+      * constructor.
+        -- apply sat_clause_app_iff. right. unfold sat_clause.
+           apply Exists_cons_hd. unfold eval_lit. simpl. rewrite Hy. reflexivity.
+        -- apply (proj2 (IH (prefix_x ++ [x]) Hrest Hpre')). exact H.
+Qed.
+
+Theorem compact_lex_iff_lex_ge : forall rho pairs,
+  Forall (fun p => sat_bin rho (fst p, false) (snd p, false)) pairs ->
+  sat_cnf rho (compact_lex_clauses pairs) <->
+  lex_ge_bools (map (fun p => rho (fst p)) pairs) (map (fun p => rho (snd p)) pairs).
+Proof.
+  intros rho pairs Hbins.
+  apply compact_lex_aux_iff; [| constructor].
+  eapply Forall_impl; [| exact Hbins].
+  intros [x y] Hbin [Hx Hy]. simpl in *.
+  destruct Hbin as [Hnx | Hny]; unfold eval_lit in *; simpl in *;
+    [rewrite Hx in Hnx | rewrite Hy in Hny]; discriminate.
+Qed.
+
+(* ========================================================================= *)
+(* 30. Machine-Independent Work Accounting (`work-v8`, `src/work.rs`,        *)
+(*     `src/pilot/flight.rs::Profile::bill`): Streaming-Carry Conservation   *)
+(* ========================================================================= *)
+
+Record WorkVec := mkWork {
+  w_lit_r   : nat;
+  w_lit_w   : nat;
+  w_bin_e   : nat;
+  w_watch_v : nat;
+  w_cl_v    : nat;
+  w_scc_v   : nat;
+  w_scc_e   : nat;
+  w_t_push  : nat;
+  w_t_pop   : nat;
+  w_wops    : nat;
+  w_bytes   : nat;
+}.
+
+Definition work_zero : WorkVec := mkWork 0 0 0 0 0 0 0 0 0 0 0.
+
+Definition work_add (a b : WorkVec) : WorkVec :=
+  mkWork (w_lit_r a + w_lit_r b)
+         (w_lit_w a + w_lit_w b)
+         (w_bin_e a + w_bin_e b)
+         (w_watch_v a + w_watch_v b)
+         (w_cl_v a + w_cl_v b)
+         (w_scc_v a + w_scc_v b)
+         (w_scc_e a + w_scc_e b)
+         (w_t_push a + w_t_push b)
+         (w_t_pop a + w_t_pop b)
+         (w_wops a + w_wops b)
+         (w_bytes a + w_bytes b).
+
+Definition non_byte_cache_ticks (w : WorkVec) : nat :=
+  8 * w_cl_v w + 4 * w_watch_v w + w_lit_r w + 2 * w_lit_w w + w_bin_e w
+  + 2 * w_scc_v w + 2 * w_scc_e w + w_t_push w + w_t_pop w + w_wops w.
+
+Definition cache_ticks (w : WorkVec) : nat :=
+  non_byte_cache_ticks w + w_bytes w / 64.
+
+Definition bill_step (carry : nat) (w : WorkVec) : nat * nat :=
+  let total_bytes := carry + w_bytes w in
+  (non_byte_cache_ticks w + total_bytes / 64, total_bytes mod 64).
+
+Fixpoint bill_trace (carry : nat) (ws : list WorkVec) : nat * nat :=
+  match ws with
+  | [] => (0, carry)
+  | w :: rest =>
+      let '(c1, carry1) := bill_step carry w in
+      let '(c2, carry2) := bill_trace carry1 rest in
+      (c1 + c2, carry2)
+  end.
+
+Fixpoint work_sum (ws : list WorkVec) : WorkVec :=
+  match ws with
+  | [] => work_zero
+  | w :: rest => work_add w (work_sum rest)
+  end.
+
+Lemma div_mod_64_chain : forall a b,
+  a / 64 + (a mod 64 + b) / 64 = (a + b) / 64 /\
+  (a mod 64 + b) mod 64 = (a + b) mod 64.
+Proof.
+  intros a b.
+  pose proof (Nat.div_mod a 64 ltac:(lia)) as Hdm.
+  assert (Hsum : a + b = (a mod 64 + b) + (a / 64) * 64) by lia.
+  split.
+  - rewrite Hsum, Nat.div_add; lia.
+  - rewrite Hsum, Nat.Div0.mod_add; reflexivity.
+Qed.
+
+Lemma bill_trace_exact : forall ws carry,
+  carry < 64 ->
+  fst (bill_trace carry ws) =
+    non_byte_cache_ticks (work_sum ws) + (carry + w_bytes (work_sum ws)) / 64 /\
+  snd (bill_trace carry ws) =
+    (carry + w_bytes (work_sum ws)) mod 64.
+Proof.
+  induction ws as [| w rest IH]; intros carry Hc.
+  - cbn [bill_trace work_sum fst snd].
+    change (non_byte_cache_ticks work_zero) with 0.
+    change (w_bytes work_zero) with 0.
+    rewrite Nat.add_0_r. split.
+    + rewrite Nat.div_small by lia. lia.
+    + rewrite Nat.mod_small by lia. reflexivity.
+  - cbn [bill_trace work_sum]. unfold bill_step.
+    assert (Hmod : (carry + w_bytes w) mod 64 < 64) by (apply Nat.mod_upper_bound; lia).
+    destruct (bill_trace ((carry + w_bytes w) mod 64) rest) as [c2 carry2] eqn:Etr.
+    destruct (IH ((carry + w_bytes w) mod 64) Hmod) as [IH1 IH2].
+    rewrite Etr in IH1, IH2. cbn [fst snd] in *.
+    destruct (div_mod_64_chain (carry + w_bytes w) (w_bytes (work_sum rest))) as [Hd Hm].
+    unfold non_byte_cache_ticks, work_add in *. cbn [w_lit_r w_lit_w w_bin_e w_watch_v w_cl_v w_scc_v w_scc_e w_t_push w_t_pop w_wops w_bytes] in *.
+    split.
+    + rewrite IH1. rewrite <- Nat.add_assoc in Hd. lia.
+    + rewrite IH2, Hm, Nat.add_assoc. reflexivity.
+Qed.
+
+(* Theorem 30a (`audit-work` `policy_delta == 0` conservation law):
+   Streaming `bytes_copied % 64` across any sequence of operations produces the
+   exact same `CacheTicks` total as aggregating the raw `Work` vector once. *)
+Theorem streaming_carry_conservation : forall ws,
+  fst (bill_trace 0 ws) = cache_ticks (work_sum ws).
+Proof.
+  intro ws.
+  destruct (bill_trace_exact ws 0 ltac:(lia)) as [H1 _].
+  unfold cache_ticks. simpl in H1. exact H1.
+Qed.
+
+(* Theorem 30b (Checkpoint/Resume billing invariance):
+   Splitting a trace at any checkpoint boundary and resuming with the saved
+   `carry` produces the exact same total ticks and final carry as an uninterrupted run. *)
+Theorem streaming_carry_checkpoint_invariant : forall ws1 ws2 carry,
+  let '(t1, c1) := bill_trace carry ws1 in
+  let '(t2, c2) := bill_trace c1 ws2 in
+  bill_trace carry (ws1 ++ ws2) = (t1 + t2, c2).
+Proof.
+  induction ws1 as [| w ws1 IH]; intros ws2 carry; cbn [app bill_trace].
+  - destruct (bill_trace carry ws2) as [t2 c2]. reflexivity.
+  - unfold bill_step.
+    specialize (IH ws2 ((carry + w_bytes w) mod 64)).
+    destruct (bill_trace ((carry + w_bytes w) mod 64) ws1) as [t1 c1].
+    destruct (bill_trace c1 ws2) as [t2 c2].
+    rewrite IH. f_equal. lia.
+Qed.
+
 (* --- Native OCaml Extraction for Differential Fuzzing -------------------- *)
 
 Extraction "spec/blackboard_oracle.ml"

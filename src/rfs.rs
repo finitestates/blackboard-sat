@@ -30,6 +30,9 @@ const MASK128: [u128; 7] = [
 /// Maximum active variables supported by `bit_leaf_solve` (3-tier SWAR: 8 top + 7 mid + 7 inner).
 pub const MAX_LEAF_LIMIT: usize = 22;
 
+mod leaf_stats;
+pub use leaf_stats::{LeafStats, measured_leaf};
+
 /// Selectable split decision rule behind the `reduce`/`split` firewall.
 /// Every rule has read-only access only to `(&Formula, &mut SplitScratch)` and emits a
 /// disjoint cube partition (`SplitPlan`) covering all models of `Formula`.
@@ -123,6 +126,8 @@ impl SplitRule {
 pub struct RfsConfig {
     /// Active-variable threshold for the bit-parallel truth-table leaf solver (0 disables, max 22).
     pub leaf_limit: usize,
+    /// Opt in to the pre-reduction bit solver at depth zero.
+    pub root_leaf: bool,
     /// Optional trace depth limit (`Some(d)` prints 1-line node traces for `depth <= d`).
     pub trace_depth: Option<usize>,
     /// Optional custom reduction ladder ordering (`None` uses `LadderSpec::default_ladder()`).
@@ -144,6 +149,7 @@ pub struct RfsConfig {
 impl Default for RfsConfig {
     fn default() -> Self {
         Self {
+            root_leaf: false,
             leaf_limit: 12,
             trace_depth: None,
             ladder: None,
@@ -186,6 +192,7 @@ pub struct RfsStats {
     pub comp_splits: u64,
     /// Child jobs handed to another worker. Also distinguishes local completion from proof.
     pub delegated_jobs: u64,
+    pub leaf_stats: LeafStats,
     pub leaf_calls: u64,
     pub leaf_sat: u64,
     pub leaf_unsat: u64,
@@ -199,7 +206,7 @@ pub struct RfsStats {
     pub peak_queue_len: usize,
     /// Aggregated pass counters across all descendant (`depth > 0`) reductions.
     pub tree_reduce: ReduceStats,
-    /// Total machine-independent computational work vector (`work-v2`).
+    /// Total machine-independent computational work vector (`work-v7`).
     pub work: Work,
 }
 
@@ -213,6 +220,7 @@ impl RfsStats {
         self.cut_splits += other.cut_splits;
         self.comp_splits += other.comp_splits;
         self.delegated_jobs += other.delegated_jobs;
+        self.leaf_stats.merge(&other.leaf_stats);
         self.leaf_calls += other.leaf_calls;
         self.leaf_sat += other.leaf_sat;
         self.leaf_unsat += other.leaf_unsat;
@@ -537,6 +545,7 @@ fn partition_leaf_vars_greedy(
     active: &[(u32, usize)],
     var_to_act: &[u8],
     local_to_var: &mut [usize; MAX_LEAF_LIMIT],
+    stats: &mut LeafStats,
 ) {
     let k = active.len();
     let m = formula.num_clauses();
@@ -577,6 +586,8 @@ fn partition_leaf_vars_greedy(
             let cand_mask = picked_mask | bit;
             let mut completed = 0u32;
             let mut touched = 0u32;
+            stats.partition_checks += cl_masks.len() as u64;
+            stats.work.bytes_copied += (cl_masks.len() as u64).saturating_mul(8);
             for &(cm, w) in &cl_masks {
                 if (cm & bit) != 0 {
                     if (cm & !cand_mask) == 0 {
@@ -625,26 +636,36 @@ fn partition_leaf_vars_greedy(
 ///   `inner` 7 vars in `u128`), iterating only over surviving set bits (`trailing_zeros`).
 ///
 /// Returns `Some(model)` (length `formula.num_vars + 1`) if SAT, or `None` if UNSAT.
+#[allow(dead_code)] // Public library entry point. The CLI also collects counters.
 pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
+    measured_leaf(formula).0
+}
+
+fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
     if formula.unsat_on_load {
+        stats.legacy = estimate_leaf_work(formula, formula.active_vars());
         return None;
     }
 
     let n = formula.num_vars;
     let mut deg = vec![0u32; n + 1];
     for &u in &formula.unit_lits {
+        stats.work.literal_reads += 1;
         let v = lit_var(u);
         if v <= n {
             deg[v] = deg[v].saturating_add(1);
         }
     }
     for cid in 0..formula.num_clauses() {
+        stats.work.clause_visits += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
+            stats.legacy = estimate_leaf_work(formula, formula.active_vars());
             return None;
         }
         let w = if cl.len() == 2 { 2u32 } else { 1u32 };
         for &l in cl {
+            stats.work.literal_reads += 1;
             let v = lit_var(l);
             if v <= n {
                 deg[v] = deg[v].saturating_add(w);
@@ -660,6 +681,7 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
     }
 
     let k = active.len();
+    stats.legacy = estimate_leaf_work(formula, k);
     if k == 0 {
         return Some(vec![0u8; n + 1]);
     }
@@ -668,6 +690,8 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
         "bit_leaf_solve supports at most {MAX_LEAF_LIMIT} active variables"
     );
 
+    stats.tiers[if k <= 7 { 0 } else if k <= 14 { 1 } else { 2 }] = 1;
+    stats.possible_blocks = 1u64 << k.saturating_sub(7);
     active.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut local_to_var = [0usize; MAX_LEAF_LIMIT];
@@ -680,6 +704,7 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
             var_to_local[v] = idx as u8;
         }
 
+        stats.tested_blocks = 1;
         let mut sat: u128 = if k == 7 {
             u128::MAX
         } else {
@@ -687,22 +712,30 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
         };
 
         for &u in &formula.unit_lits {
+            stats.work.literal_reads += 1;
             let idx = var_to_local[lit_var(u)] as usize;
             let m = if lit_is_neg(u) { !MASK128[idx] } else { MASK128[idx] };
+            stats.intersections += 1;
             sat &= m;
             if sat == 0 {
+                stats.early_breaks += 1;
                 return None;
             }
         }
 
         for cid in 0..formula.num_clauses() {
+            stats.work.clause_visits += 1;
             let mut cmask = 0u128;
             for &l in formula.clause(cid) {
+                stats.work.literal_reads += 1;
                 let idx = var_to_local[lit_var(l)] as usize;
+                stats.mask_unions += 1;
                 cmask |= if lit_is_neg(l) { !MASK128[idx] } else { MASK128[idx] };
             }
+            stats.intersections += 1;
             sat &= cmask;
             if sat == 0 {
+                stats.early_breaks += 1;
                 return None;
             }
         }
@@ -719,7 +752,8 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
     for (ai, &(_, v)) in active.iter().enumerate() {
         var_to_local[v] = ai as u8;
     }
-    partition_leaf_vars_greedy(formula, &active, &var_to_local, &mut local_to_var);
+    stats.work.literal_reads += formula.lit_slab.len() as u64;
+    partition_leaf_vars_greedy(formula, &active, &var_to_local, &mut local_to_var, stats);
     for idx in 0..k {
         var_to_local[local_to_var[idx]] = idx as u8;
     }
@@ -735,16 +769,21 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
         let mut base_inner: u128 = u128::MAX;
 
         for &u in &formula.unit_lits {
+            stats.work.literal_reads += 1;
             let idx = var_to_local[lit_var(u)] as usize;
             if idx < 7 {
+                stats.intersections += 1;
                 base_inner &= if lit_is_neg(u) { !MASK128[idx] } else { MASK128[idx] };
                 if base_inner == 0 {
+                    stats.early_breaks += 1;
                     return None;
                 }
             } else {
                 let mb = idx - 7;
+                stats.intersections += 1;
                 mid_valid &= if lit_is_neg(u) { !MASK128[mb] } else { MASK128[mb] };
                 if mid_valid == 0 {
+                    stats.early_breaks += 1;
                     return None;
                 }
             }
@@ -768,13 +807,16 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
             let mut inner_mask = 0u128;
 
             for &l in formula.clause(cid) {
+                stats.work.literal_reads += 1;
                 let idx = var_to_local[lit_var(l)] as usize;
                 if idx < 7 {
                     has_inner = true;
+                    stats.mask_unions += 1;
                     inner_mask |= if lit_is_neg(l) { !MASK128[idx] } else { MASK128[idx] };
                 } else {
                     has_mid = true;
                     let mb = idx - 7;
+                    stats.mask_unions += 1;
                     mid_cmask |= if lit_is_neg(l) { !MASK128[mb] } else { MASK128[mb] };
                     if lit_is_neg(l) {
                         neg_mid |= 1u8 << mb;
@@ -785,13 +827,17 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
             }
 
             if !has_inner {
+                stats.intersections += 1;
                 mid_valid &= mid_cmask;
                 if mid_valid == 0 {
+                    stats.early_breaks += 1;
                     return None;
                 }
             } else if !has_mid {
+                stats.intersections += 1;
                 base_inner &= inner_mask;
                 if base_inner == 0 {
+                    stats.early_breaks += 1;
                     return None;
                 }
             } else if (pos_mid & neg_mid) == 0 && inner_mask != u128::MAX {
@@ -806,18 +852,24 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
 
         mixed.sort_unstable_by_key(|c| (c.mid_pop, c.inner_mask.count_ones()));
 
+        stats.mid_survivors = mid_valid.count_ones() as u64;
+        stats.sieved_blocks = stats.possible_blocks - stats.mid_survivors;
         let mut mv = mid_valid;
         while mv != 0 {
+            stats.tested_blocks += 1;
             let m = mv.trailing_zeros() as u8;
             mv &= mv - 1;
             let not_m = !m;
             let mut sat = base_inner;
             for c in &mixed {
+                stats.clause_checks += 1;
                 if (m & c.pos_mid) != 0 || (not_m & c.neg_mid) != 0 {
                     continue;
                 }
+                stats.intersections += 1;
                 sat &= c.inner_mask;
                 if sat == 0 {
+                    stats.early_breaks += 1;
                     break;
                 }
             }
@@ -849,23 +901,30 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
     let mut base_inner: u128 = u128::MAX;
 
     for &u in &formula.unit_lits {
+        stats.work.literal_reads += 1;
         let idx = var_to_local[lit_var(u)] as usize;
         if idx < 7 {
+            stats.intersections += 1;
             base_inner &= if lit_is_neg(u) { !MASK128[idx] } else { MASK128[idx] };
             if base_inner == 0 {
+                stats.early_breaks += 1;
                 return None;
             }
         } else if idx < 14 {
             let mb = idx - 7;
+            stats.intersections += 1;
             base_mid &= if lit_is_neg(u) { !MASK128[mb] } else { MASK128[mb] };
             if base_mid == 0 {
+                stats.early_breaks += 1;
                 return None;
             }
         } else {
             let tb = idx - 14;
             if tb < 7 {
                 let m = if lit_is_neg(u) { !MASK128[tb] } else { MASK128[tb] };
+                stats.intersections += 1;
                 top_valid[0] &= m;
+                stats.intersections += 1;
                 top_valid[1] &= m;
             } else if lit_is_neg(u) {
                 top_valid[1] = 0;
@@ -873,6 +932,7 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
                 top_valid[0] = 0;
             }
             if (top_valid[0] | top_valid[1]) == 0 {
+                stats.early_breaks += 1;
                 return None;
             }
         }
@@ -911,13 +971,16 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
         let mut inner_mask = 0u128;
 
         for &l in formula.clause(cid) {
+            stats.work.literal_reads += 1;
             let idx = var_to_local[lit_var(l)] as usize;
             if idx < 7 {
                 has_inner = true;
+                stats.mask_unions += 1;
                 inner_mask |= if lit_is_neg(l) { !MASK128[idx] } else { MASK128[idx] };
             } else if idx < 14 {
                 has_mid = true;
                 let mb = idx - 7;
+                stats.mask_unions += 1;
                 mid_mask |= if lit_is_neg(l) { !MASK128[mb] } else { MASK128[mb] };
                 if lit_is_neg(l) {
                     neg_mid |= 1u8 << mb;
@@ -934,7 +997,9 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
                 }
                 if tb < 7 {
                     let m = if lit_is_neg(l) { !MASK128[tb] } else { MASK128[tb] };
+                    stats.mask_unions += 1;
                     top_cmask0 |= m;
+                    stats.mask_unions += 1;
                     top_cmask1 |= m;
                 } else if lit_is_neg(l) {
                     top_cmask0 = u128::MAX;
@@ -945,14 +1010,19 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
         }
 
         if !has_inner && !has_mid {
+            stats.intersections += 1;
             top_valid[0] &= top_cmask0;
+            stats.intersections += 1;
             top_valid[1] &= top_cmask1;
             if (top_valid[0] | top_valid[1]) == 0 {
+                stats.early_breaks += 1;
                 return None;
             }
         } else if !has_inner && !has_top {
+            stats.intersections += 1;
             base_mid &= mid_mask;
             if base_mid == 0 {
+                stats.early_breaks += 1;
                 return None;
             }
         } else if !has_inner {
@@ -965,8 +1035,10 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
                 });
             }
         } else if !has_top && !has_mid {
+            stats.intersections += 1;
             base_inner &= inner_mask;
             if base_inner == 0 {
+                stats.early_breaks += 1;
                 return None;
             }
         } else {
@@ -987,9 +1059,12 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
     mixed_clauses.sort_unstable_by_key(|c| (c.tm_pop, c.inner_mask.count_ones()));
 
     let num_chunks = if top_k == 8 { 2 } else { 1 };
+    let valid_top = (top_valid[0].count_ones() + top_valid[1].count_ones()) as u64;
+    stats.sieved_blocks = stats.possible_blocks - valid_top * 128;
     for chunk in 0..num_chunks {
         let mut tv = top_valid[chunk];
         while tv != 0 {
+            stats.top_visited += 1;
             let tb = tv.trailing_zeros() as u8;
             tv &= tv - 1;
             let t = ((chunk as u8) << 7) | tb;
@@ -997,17 +1072,24 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
 
             let mut mid_sat = base_mid;
             for c in &top_mid_clauses {
+                stats.clause_checks += 1;
                 if (t & c.pos_top) != 0 || (not_t & c.neg_top) != 0 {
                     continue;
                 }
+                stats.intersections += 1;
                 mid_sat &= c.mid_mask;
                 if mid_sat == 0 {
+                    stats.early_breaks += 1;
                     break;
                 }
             }
 
+            let survivors = mid_sat.count_ones() as u64;
+            stats.mid_survivors += survivors;
+            stats.sieved_blocks += 128 - survivors;
             let t_shifted = (t as u16) << 7;
             while mid_sat != 0 {
+                stats.tested_blocks += 1;
                 let m = mid_sat.trailing_zeros() as u8;
                 mid_sat &= mid_sat - 1;
                 let tm = t_shifted | (m as u16);
@@ -1015,11 +1097,14 @@ pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
 
                 let mut inner_sat = base_inner;
                 for c in &mixed_clauses {
+                    stats.clause_checks += 1;
                     if (tm & c.pos_tm) != 0 || (not_tm & c.neg_tm) != 0 {
                         continue;
                     }
+                    stats.intersections += 1;
                     inner_sat &= c.inner_mask;
                     if inner_sat == 0 {
+                        stats.early_breaks += 1;
                         break;
                     }
                 }
@@ -3657,9 +3742,11 @@ fn pick_split_sp_beam(
     })
 }
 
+/// Worst-case upper bound assuming no pre-sieving or early exit.
+/// Retained solely for diagnostic `legacy_ticks`; `work.cache_ticks()` uses `measured_leaf`.
 #[inline]
-fn estimate_leaf_work(f: &Formula) -> Work {
-    let k = f.active_vars().min(22);
+fn estimate_leaf_work(f: &Formula, k: usize) -> Work {
+    let k = k.min(MAX_LEAF_LIMIT);
     let inner_words = if k <= 7 { 1u64 } else { 1u64 << (k - 7) };
     Work {
         clause_visits: f.num_clauses() as u64,
@@ -3832,11 +3919,13 @@ fn solve_rfs_node(
     let leaf_cap = cfg.leaf_limit.min(MAX_LEAF_LIMIT);
 
     // Step 2: Fast bit-parallel leaf shortcut before reduction when already tiny.
-    if depth > 0 && leaf_cap > 0 && work.active_vars() <= leaf_cap {
+    if (depth > 0 || cfg.root_leaf) && leaf_cap > 0 && work.active_vars() <= leaf_cap {
         stats.leaf_calls += 1;
-        let lw = estimate_leaf_work(work);
+        let (model, leaf) = measured_leaf(work);
+        stats.leaf_stats.merge(&leaf);
+        let lw = leaf.work;
         stats.work += lw;
-        let res = match bit_leaf_solve(work) {
+        let res = match model {
             Some(m) => {
                 stats.leaf_sat += 1;
                 if let Some(o) = obs {
@@ -4012,9 +4101,11 @@ fn solve_rfs_node(
     // Post-reduction leaf check.
     if leaf_cap > 0 && cur.active_vars() <= leaf_cap {
         stats.leaf_calls += 1;
-        let lw = estimate_leaf_work(&cur);
+        let (model, leaf) = measured_leaf(&cur);
+        stats.leaf_stats.merge(&leaf);
+        let lw = leaf.work;
         stats.work += lw;
-        return match bit_leaf_solve(&cur) {
+        return match model {
             Some(m) => {
                 stats.leaf_sat += 1;
                 if let Some(o) = obs {
@@ -4683,11 +4774,13 @@ fn solve_rfs_parallel_inner(
     let leaf_cap = cfg.leaf_limit.min(MAX_LEAF_LIMIT);
 
     // Step 2: Fast pre-reduction leaf shortcut when starting in-tree on a tiny node.
-    if start_depth > 0 && leaf_cap > 0 && work.active_vars() <= leaf_cap {
+    if (start_depth > 0 || cfg.root_leaf) && leaf_cap > 0 && work.active_vars() <= leaf_cap {
         stats.leaf_calls += 1;
-        let lw = estimate_leaf_work(work);
+        let (model, leaf) = measured_leaf(work);
+        stats.leaf_stats.merge(&leaf);
+        let lw = leaf.work;
         stats.work += lw;
-        return match bit_leaf_solve(work) {
+        return match model {
             Some(m) => {
                 stats.leaf_sat += 1;
                 if let Some(o) = obs {
@@ -4799,9 +4892,11 @@ fn solve_rfs_parallel_inner(
     // Post-reduction leaf check at root.
     if leaf_cap > 0 && cur.active_vars() <= leaf_cap {
         stats.leaf_calls += 1;
-        let lw = estimate_leaf_work(&cur);
+        let (model, leaf) = measured_leaf(&cur);
+        stats.leaf_stats.merge(&leaf);
+        let lw = leaf.work;
         stats.work += lw;
-        return match bit_leaf_solve(&cur) {
+        return match model {
             Some(m) => {
                 stats.leaf_sat += 1;
                 if let Some(o) = obs {
@@ -5447,11 +5542,13 @@ fn solve_rfs_node_par(
     let work: &Formula = work_owned.as_ref().unwrap_or(input);
     let leaf_cap = cfg.leaf_limit.min(MAX_LEAF_LIMIT);
 
-    if depth > 0 && leaf_cap > 0 && work.active_vars() <= leaf_cap {
+    if (depth > 0 || cfg.root_leaf) && leaf_cap > 0 && work.active_vars() <= leaf_cap {
         stats.leaf_calls += 1;
-        let lw = estimate_leaf_work(work);
+        let (model, leaf) = measured_leaf(work);
+        stats.leaf_stats.merge(&leaf);
+        let lw = leaf.work;
         stats.work += lw;
-        return match bit_leaf_solve(work) {
+        return match model {
             Some(m) => {
                 stats.leaf_sat += 1;
                 if let Some(o) = obs {
@@ -5558,9 +5655,11 @@ fn solve_rfs_node_par(
 
     if leaf_cap > 0 && cur.active_vars() <= leaf_cap {
         stats.leaf_calls += 1;
-        let lw = estimate_leaf_work(&cur);
+        let (model, leaf) = measured_leaf(&cur);
+        stats.leaf_stats.merge(&leaf);
+        let lw = leaf.work;
         stats.work += lw;
-        return match bit_leaf_solve(&cur) {
+        return match model {
             Some(m) => {
                 stats.leaf_sat += 1;
                 if let Some(o) = obs {

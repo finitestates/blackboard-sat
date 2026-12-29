@@ -1,0 +1,617 @@
+//! Structural choices and per-policy instrumentation.
+use super::*;
+
+#[derive(Clone, Default)]
+pub(super) struct Counter {
+    pub calls: u64,
+    pub ticks: u64,
+    pub hits: u64,
+    pub misses: u64,
+}
+#[derive(Clone, Default)]
+pub(super) struct Profile {
+    pub metered: Work,
+    pub billed: u64,
+    pub carry: u64,
+    pub rows: BTreeMap<String, Counter>,
+    pub invocations: BTreeMap<String, u64>,
+    pub probes: BTreeMap<String, u64>,
+    pub last: String,
+    pub last_ticks: u64,
+}
+impl Profile {
+    pub fn bill(&mut self, name: &str, owner: &str, w: Work, ticks: &mut u64, hit: bool) {
+        // Stream partial cache lines across operations and recursive nodes.
+        self.metered += w;
+        let mut delta = w;
+        delta.bytes_copied += self.carry;
+        self.carry = delta.bytes_copied % 64;
+        let cost = delta.cache_ticks();
+        self.billed += cost;
+        *ticks += cost;
+        self.charge(name, owner, cost);
+        if hit {
+            self.rows.get_mut(name).unwrap().hits += 1;
+        }
+    }
+    pub fn charge(&mut self, name: &str, owner: &str, ticks: u64) {
+        for key in [name.to_owned(), format!("macro:{owner}")] {
+            let c = self.rows.entry(key).or_default();
+            c.calls += 1;
+            c.ticks += ticks;
+        }
+        self.last = name.into();
+        self.last_ticks = ticks;
+    }
+    pub fn merge(&mut self, other: &Self) {
+        self.metered += other.metered;
+        // bill() already streamed partial lines in execution order. A depth
+        // aggregate is a report, never the owner of the next node's carry.
+        self.billed += other.billed;
+        for (key, v) in &other.rows {
+            let c = self.rows.entry(key.clone()).or_default();
+            c.ticks += v.ticks;
+            c.calls += v.calls;
+            c.hits += v.hits;
+            c.misses += v.misses;
+        }
+        for (k, v) in &other.invocations {
+            *self.invocations.entry(k.clone()).or_default() += v;
+        }
+        for (k, v) in &other.probes {
+            *self.probes.entry(k.clone()).or_default() += v;
+        }
+        if !other.last.is_empty() {
+            self.last.clone_from(&other.last);
+            self.last_ticks = other.last_ticks;
+        }
+    }
+    pub fn json(&self) -> String {
+        let rows = self
+            .rows
+            .iter()
+            .map(|(k, c)| {
+                format!(
+                    r#""{}":{{"calls":{},"ticks":{},"cache_hits":{},"no_candidate":{}}}"#,
+                    json_escape(k),
+                    c.calls,
+                    c.ticks,
+                    c.hits,
+                    c.misses
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let calls = self
+            .invocations
+            .iter()
+            .map(|(k, v)| format!(r#""{}":{v}"#, json_escape(k)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let probes = self
+            .probes
+            .iter()
+            .map(|(k, v)| format!(r#""{}":{v}"#, json_escape(k)))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"{{"costs":{{{rows}}},"macro_calls":{{{calls}}},"probing":{{{probes}}},"last_operation":"{}","policy_work":{},"billed_policy_ticks":{}}}"#,
+            json_escape(&self.last),
+            self.metered.to_json_object(),
+            self.billed
+        )
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Cache {
+    // Ceiling for this node, after prior work and current solver work.
+    pub ceiling: Option<u64>,
+    pub scratch: adaptive::Scratch,
+    pub values: BTreeMap<(String, usize), Option<SelectorValue>>,
+    pub profile: Profile,
+    pub owner: String,
+}
+
+// A binary (!a OR !b) is evidence of mutual exclusion, even for signed choices.
+// Only a matching at-least-one clause and ALL pair edges permit a multiway split.
+pub(super) fn group(
+    f: &Formula,
+    sel: &str,
+    index: usize,
+    work: &mut Work,
+    scratch: &mut adaptive::Scratch,
+) -> Option<SelectorValue> {
+    work.word_ops += 1;
+    if sel != "@top-amo-var" {
+        if let Some(g) = &scratch.groups {
+            return g.pick(sel, index, work);
+        }
+    }
+    *work += transform_work(f, None);
+    work.bytes_copied += 8 * (f.num_vars + 1) as u64;
+    work.word_ops += f.input_lits() as u64;
+    let mut edges = BTreeSet::new();
+    let mut degree = vec![0usize; f.num_vars + 1];
+
+    let pair = |a: Lit, b: Lit| (a.min(b), a.max(b));
+    for id in 0..f.num_clauses() {
+        let cl = f.clause(id);
+        for &l in cl {
+            degree[lit_var(l)] += 1;
+        }
+        if let &[a, b] = cl {
+            if lit_var(a) != lit_var(b) {
+                edges.insert(pair(lit_neg(a), lit_neg(b)));
+            }
+        }
+    }
+    work.bytes_copied += 8 * edges.len() as u64;
+    let ranked = |scores: Vec<usize>| {
+        let mut vars: Vec<_> = (1..scores.len()).filter(|&v| scores[v] > 0).collect();
+        vars.sort_unstable_by_key(|&v| (std::cmp::Reverse(scores[v]), v));
+        vars.get(index).copied().map(SelectorValue::Var)
+    };
+    if sel == "@top-amo-var" {
+        // Orient the exclusion graph by literal ID to visit each triangle once.
+        let mut forward = BTreeMap::<Lit, Vec<Lit>>::new();
+        let mut amo = vec![0usize; f.num_vars + 1];
+        for &(a, b) in &edges {
+            forward.entry(a).or_default().push(b);
+        }
+        work.bytes_copied += 4 * edges.len() as u64 + 16 * (f.num_vars + 1) as u64;
+        for (&a, next) in &forward {
+            for (i, &b) in next.iter().enumerate() {
+                for &c in &next[i + 1..] {
+                    work.binary_edges += 1;
+                    if lit_var(b) != lit_var(c) && edges.contains(&(b, c)) {
+                        for l in [a, b, c] {
+                            amo[lit_var(l)] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        work.word_ops += amo.iter().sum::<usize>() as u64 + amo.len() as u64;
+        adaptive::rank_work(work, amo.iter().filter(|&&v| v > 0).count(), 8);
+        return ranked(amo);
+    }
+    let mut groups = BTreeSet::new();
+    *work += transform_work(f, None);
+    for id in 0..f.num_clauses() {
+        let cl = f.clause(id);
+        if cl.len() < 2 {
+            continue;
+        }
+        if cl.iter().enumerate().all(|(i, &a)| {
+            cl[..i].iter().all(|&b| {
+                work.binary_edges += 1;
+                lit_var(a) != lit_var(b) && edges.contains(&pair(a, b))
+            })
+        }) {
+            work.bytes_copied += 4 * cl.len() as u64 + 24;
+            work.word_ops += cl.len() as u64 * (1 + cl.len().ilog2() as u64);
+            let mut g = cl.to_vec();
+            g.sort_unstable();
+            groups.insert(g);
+        }
+    }
+    let catalog = Arc::new(adaptive::Groups {
+        degree,
+        sets: groups.into_iter().collect(),
+    });
+    let val = catalog.pick(sel, index, work);
+    scratch.groups = Some(catalog);
+    val
+}
+
+fn positive_budget(s: &str) -> Result<u64, String> {
+    s.parse()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or("Expected positive portfolio budget".into())
+}
+pub(super) fn portfolio<W: Write>(
+    out: &mut W,
+    frame: &PilotFrame,
+    cfg: &PilotConfig,
+    macros: &program::Macros,
+    limit: Option<u64>,
+    mut rest: &str,
+    checkpoints: &mut BTreeMap<String, Arc<Checkpoint>>,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut details = false;
+    let mut keep = None;
+    while let Some(flag) = rest.split_whitespace().next() {
+        if flag == "--stats" {
+            details = true;
+        } else if let Some(value) = flag.strip_prefix("--keep=") {
+            if !cfg.solo || keep.is_some() {
+                return Err("Use one --keep=INDEX:NAME in Solo mode".into());
+            }
+            let (i, key) = value.split_once(':').ok_or("Expected --keep=INDEX:NAME")?;
+            if key.is_empty() || checkpoints.contains_key(key) || checkpoints.len() >= 8 {
+                return Err(
+                    "Use a new checkpoint name with fewer than eight named snapshots".into(),
+                );
+            }
+            keep = Some((
+                i.parse::<usize>()
+                    .map_err(|_| "Expected a 1-based attempt index")?,
+                key.to_string(),
+            ));
+        } else {
+            break;
+        }
+        rest = rest.trim_start()[flag.len()..].trim_start();
+    }
+    let mut retained = None;
+    let mut plans = vec![];
+    let mut planning = Work::default();
+    let words = rest.split_whitespace();
+    if words.clone().any(|t| t.contains('=')) {
+        let mut schedule = None;
+        let mut fields = Vec::new();
+        for word in words {
+            if let Some(spec) = word.strip_prefix("budget=") {
+                if schedule.is_some() {
+                    return Err("Duplicate portfolio budget".into());
+                }
+                schedule = Some(params::values(spec)?);
+            } else {
+                fields.push(word);
+            }
+        }
+        let budgets = schedule.ok_or("Expected portfolio NAME PARAM=VALUES budget=TICKS")?;
+        let names = params::grid(macros, fields.into_iter(), &mut planning)?;
+        if names.len().saturating_mul(budgets.len()) > 1024 {
+            return Err("Portfolio exceeds 1024 trials".into());
+        }
+        for n in budgets {
+            let budget = positive_budget(&n)?;
+            planning.bytes_copied += 24 + n.len() as u64;
+            planning.word_ops += 2;
+            for name in &names {
+                planning.word_ops += 2;
+                planning.bytes_copied += 32 + name.len() as u64;
+                plans.push((name.clone(), budget));
+            }
+        }
+    } else {
+        for token in words {
+            let (name, n) = token
+                .rsplit_once(':')
+                .ok_or("Expected portfolio CALL:TICKS ...")?;
+            params::bind(macros, name)?;
+            plans.push((name.to_string(), positive_budget(n)?));
+        }
+    }
+    if plans.is_empty() {
+        return Err("Expected portfolio CALL:TICKS ...".into());
+    }
+    if keep
+        .as_ref()
+        .is_some_and(|(i, _)| *i == 0 || *i > plans.len())
+    {
+        return Err("Attempt index outside portfolio".into());
+    }
+    let (mut solver, mut selectors, mut native) = (0u64, planning.cache_ticks(), 0u64);
+    let mut verdict = "INCOMPLETE";
+    let mut attempts = vec![];
+    let mut model = None;
+    for (name, budget) in plans {
+        if cfg.flight.stop(limit, solver, selectors).is_some() {
+            verdict = "CUTOFF";
+            break;
+        }
+        let mut local = cfg.clone();
+        let lim = limit.map(|n| n.saturating_sub(solver));
+        local.flight.selector = cfg.flight.selector.map(|n| n.saturating_sub(selectors));
+        local.flight.total = Some(
+            budget.min(
+                cfg.flight
+                    .total
+                    .unwrap_or(u64::MAX)
+                    .saturating_sub(solver.saturating_add(selectors)),
+            ),
+        );
+        let start = Instant::now();
+        let p = program::Program::run(frame, &local, macros, &name, lim)?;
+        if p.exploratory {
+            return Err("Portfolio requires problem-preserving policies".into());
+        }
+        let mut run = search::Search::evaluate(&p, frame, &local, macros, lim, None, details)?;
+        let cost = run.score.ticks();
+        let total = cost.saturating_add(run.selector_ticks);
+        solver = solver.saturating_add(cost);
+        selectors = selectors.saturating_add(run.selector_ticks);
+        native += run.native_calls;
+        verdict = run.score.verdict();
+        let mut extra = if details {
+            run.attempt_json(&local, lim)
+        } else {
+            String::new()
+        };
+        let wall_ns = start.elapsed().as_nanos();
+        let selected = keep.as_ref().filter(|(i, _)| *i == attempts.len() + 1);
+        if details {
+            extra.push_str(&run.samples_json(local.flight.sample));
+        }
+        if cfg.solo && verdict == "CUTOFF" && (details || selected.is_some()) {
+            let summary = run.frontier_summary(&frame.formula);
+            if details {
+                extra.push_str(&format!(r#","frontier":{}"#, summary.json()));
+            }
+            if let Some((_, key)) = selected {
+                extra.push_str(&format!(r#","checkpoint":"{}""#, json_escape(key)));
+                retained = Some((
+                    key.clone(),
+                    Arc::new(Checkpoint {
+                        summary,
+                        hash: formula_fingerprint(&frame.formula),
+                        depth: frame.depth,
+                        flags: frame.subtree_flags,
+                        config: local.clone(),
+                        macros: macros.clone(),
+                        body: name.clone(),
+                        root: run.paused.as_ref().map(|_| p),
+                        frontier: run.paused.take(),
+                        ticks: cost,
+                        selectors: run.selector_ticks,
+                        solver_budget: lim,
+                        selector_ns: run.selector_ns,
+                        wall_ns,
+                    }),
+                ));
+            }
+        }
+        attempts.push(format!(r#"{{"call":"{}","budget":{},"verdict":"{}","cache_ticks":{},"selector_ticks":{},"total_ticks":{},"policy_nodes":{}{extra},"profile":{}}}"#,json_escape(&name),local.flight.total.unwrap(),verdict,cost,run.selector_ticks,total,run.policy_nodes,run.profile_json(&local,lim)));
+        model = run.witness;
+        if model.is_some() {
+            verdict = "SAT";
+            break;
+        }
+        if matches!(verdict, "SAT" | "UNSAT") {
+            break;
+        }
+    }
+    let total = solver.saturating_add(selectors);
+    // Publish only after all attempted policies have succeeded.
+    if let Some((key, cp)) = retained {
+        checkpoints.insert(key, cp);
+    }
+    let attempts = attempts.join(",");
+    let plan = planning.to_json_object();
+    if cfg.json_mode {
+        let _ = writeln!(
+            out,
+            r#"{{"event":"portfolio","verdict":"{verdict}","cache_ticks":{solver},"selector_ticks":{selectors},"total_ticks":{total},"native_calls":{native},"model_available":{},"planning_work":{plan},"attempts":[{attempts}]}}"#,
+            model.is_some()
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "portfolio -> {verdict} total={total} planning={plan} [{attempts}]"
+        );
+    }
+    Ok(model)
+}
+pub(super) fn neighborhood(
+    cur: &Formula,
+    spec: &FlLocalSpec,
+    work: &mut Work,
+) -> (Vec<u8>, Vec<bool>, Vec<u32>) {
+    let (n, m) = (cur.num_vars, cur.num_clauses());
+    work.bytes_copied += (5 * (n + 1) + m) as u64;
+    work.word_ops += spec.seeds.len() as u64;
+    let mut var_dist = vec![u8::MAX; n + 1];
+    for &s in &spec.seeds {
+        if s <= n {
+            var_dist[s] = 0;
+        }
+    }
+    let mut clause_in_cone = vec![false; m];
+    let mut bin_deg = vec![0u32; n + 1];
+
+    if spec.mode == FlLocalMode::Cands && spec.hops == 0 {
+        for cid in 0..m {
+            let cl = cur.clause(cid);
+            work.clause_visits += 1;
+            work.literal_reads += cl.len() as u64;
+            if cl.len() == 2 {
+                let v0 = lit_var(cl[0]);
+                let v1 = lit_var(cl[1]);
+                if v0 <= n {
+                    bin_deg[v0] += 1;
+                }
+                if v1 <= n {
+                    bin_deg[v1] += 1;
+                }
+            }
+        }
+    } else {
+        let passes = if spec.hops == 0 { 1 } else { spec.hops };
+        let mut newly_reached: Vec<usize> = Vec::new();
+        for hop in 0..passes {
+            newly_reached.clear();
+            let frontier_max = hop as u8;
+            for cid in 0..m {
+                let cl = cur.clause(cid);
+                work.clause_visits += 1;
+                work.literal_reads += cl.len() as u64;
+                if hop == 0 && cl.len() == 2 {
+                    let v0 = lit_var(cl[0]);
+                    let v1 = lit_var(cl[1]);
+                    if v0 <= n {
+                        bin_deg[v0] += 1;
+                    }
+                    if v1 <= n {
+                        bin_deg[v1] += 1;
+                    }
+                }
+                if !clause_in_cone[cid]
+                    && cl.iter().any(|&l| {
+                        let v = lit_var(l);
+                        v <= n && var_dist[v] <= frontier_max
+                    })
+                {
+                    clause_in_cone[cid] = true;
+                    for &l in cl {
+                        let v = lit_var(l);
+                        if v <= n && var_dist[v] == u8::MAX {
+                            work.bytes_copied += 8;
+                            work.word_ops += 1;
+                            newly_reached.push(v);
+                        }
+                    }
+                }
+            }
+            let next_dist = (hop + 1) as u8;
+            for &v in &newly_reached {
+                if var_dist[v] == u8::MAX {
+                    var_dist[v] = next_dist;
+                }
+            }
+        }
+    }
+
+    (var_dist, clause_in_cone, bin_deg)
+}
+pub(super) fn cone_counts(
+    cur: &Formula,
+    spec: &FlLocalSpec,
+    work: &mut Work,
+    var_dist: &[u8],
+    clause_in_cone: &mut [bool],
+) -> (Vec<bool>, usize) {
+    let (n, m) = (cur.num_vars, cur.num_clauses());
+    // Induced H-hop subgraph closure: include any clause whose variables are all
+    // within distance <= hops (e.g., catches 1-hop triangle contradictions (-2, -3)
+    // between two 1-hop neighbors of seed 1 without expanding to hop H+1).
+    if spec.hops >= 1 {
+        let max_d = spec.hops as u8;
+        for cid in 0..m {
+            if clause_in_cone[cid] {
+                continue;
+            }
+            let cl = cur.clause(cid);
+            work.clause_visits += 1;
+            work.literal_reads += cl.len() as u64;
+            if !cl.is_empty()
+                && cl.iter().all(|&l| {
+                    let v = lit_var(l);
+                    v <= n && var_dist[v] <= max_d
+                })
+            {
+                clause_in_cone[cid] = true;
+            }
+        }
+    }
+    work.bytes_copied += (n + 1) as u64;
+    work.word_ops += m as u64;
+    let mut orig_in_cone = vec![false; n + 1];
+    let mut cone_clauses = 0usize;
+    for cid in 0..m {
+        if clause_in_cone[cid] {
+            cone_clauses += 1;
+            work.clause_visits += 1;
+            work.literal_reads += cur.clause(cid).len() as u64;
+            for &l in cur.clause(cid) {
+                let v = lit_var(l);
+                if v <= n {
+                    orig_in_cone[v] = true;
+                }
+            }
+        }
+    }
+    (orig_in_cone, cone_clauses)
+}
+
+/// Each entry starts with a fresh history and the same frame and limits.
+pub(super) fn compare_policy(
+    frame: &PilotFrame,
+    cfg: &PilotConfig,
+    macros: &program::Macros,
+    args: &str,
+    limit: Option<u64>,
+) -> Result<String, String> {
+    let names: Vec<_> = args.split_whitespace().collect();
+    if names.len() < 2 {
+        return Err("Expected compare-policy NAME NAME [...]".into());
+    }
+    let mut baseline = None;
+    let mut decided = BTreeSet::new();
+    let mut completed = 0;
+    let mut base_nodes = None;
+    let mut rows = vec![];
+    for (i, name) in names.iter().enumerate() {
+        if !macros.contains_key(*name) && !name.contains('(') {
+            return Err(format!("Expected a named policy: {name}"));
+        }
+        let p = program::Program::run(frame, cfg, macros, name, limit)?;
+        if p.exploratory {
+            return Err("Cannot compare exploratory policies".into());
+        }
+        let run = search::Search::evaluate(&p, frame, cfg, macros, limit, None, true)?;
+        let verdict = run.score.verdict();
+        let solver = run.score.ticks();
+        let selectors = run.selector_ticks;
+        let total = solver.saturating_add(selectors);
+        let complete = matches!(verdict, "SAT" | "UNSAT");
+        if complete {
+            completed += 1;
+            decided.insert(verdict);
+        }
+        if i == 0 && complete && total > 0 {
+            baseline = Some(total)
+        }
+        let ratio = baseline
+            .filter(|_| complete)
+            .map_or("null".to_string(), |b| {
+                format!("{:.9}", total as f64 / b as f64)
+            });
+        let verified = if verdict == "SAT" {
+            if run.witness.is_some() {
+                "true"
+            } else {
+                "false"
+            }
+        } else {
+            "null"
+        };
+        let nodes = run.score.nodes;
+        let splits = run.score.splits;
+        if i == 0 && complete && nodes > 0 {
+            base_nodes = Some(nodes);
+        }
+        let node_ratio = base_nodes
+            .filter(|_| complete)
+            .map_or("null".to_string(), |b| {
+                format!("{:.9}", nodes as f64 / b as f64)
+            });
+        if cfg.json_mode {
+            rows.push(format!(r#"{{"policy":"{}","verdict":"{verdict}","verified":{verified},"nodes":{nodes},"splits":{splits},"solver_ticks":{solver},"selector_ticks":{selectors},"total_ticks":{total},"ratio":{ratio},"node_ratio":{node_ratio},"native_calls":{},"profile":{},"audit":{}}}"#,json_escape(name),run.native_calls,run.profile_json(cfg,limit),run.audit_json(total)));
+        } else {
+            rows.push(format!("{name} {verdict} verified={verified} nodes={nodes} splits={splits} solver={solver} selectors={selectors} total={total} ratio={ratio} node_ratio={node_ratio}\n{}",run.profile_json(cfg,limit)))
+        }
+    }
+    let complete_agreement = completed == names.len() && decided.len() == 1;
+    let agree = if decided.len() > 1 {
+        "false"
+    } else if decided.is_empty() {
+        "null"
+    } else {
+        "true"
+    };
+    Ok(if cfg.json_mode {
+        format!(
+            r#"{{"event":"compare_policy","agreement":{agree},"complete_agreement":{complete_agreement},"completed":{completed},"rows":[{}]}}"#,
+            rows.join(",")
+        )
+    } else {
+        format!(
+            "Agreement among decided policies {agree} complete_agreement={complete_agreement} completed={completed}\n{}",
+            rows.join("\n")
+        )
+    })
+}

@@ -1,5 +1,6 @@
 use crate::blackboard::{GlobalBlackboard, PublishRes};
 use crate::lit::{lit_is_neg, lit_neg, lit_var, Formula, Lit};
+use crate::work::Work;
 
 /// Maximum propagations per vivification pass (keeps in-tree latency sub-millisecond).
 const MAX_VIVIFY_PROPS: usize = 50_000;
@@ -20,6 +21,7 @@ pub struct VivifyScratch {
     mod_clauses: Vec<Vec<Lit>>,
     kept: Vec<Lit>,
     has_bin: Vec<bool>,
+    pub work: Work,
 }
 
 impl VivifyScratch {
@@ -37,6 +39,7 @@ impl VivifyScratch {
             mod_clauses: Vec::new(),
             kept: Vec::with_capacity(8),
             has_bin: vec![false; max_vars + 1],
+            work: Work::default(),
         }
     }
 
@@ -71,11 +74,13 @@ impl VivifyScratch {
         }
         self.vals[lit_var(l)] = if lit_is_neg(l) { -1 } else { 1 };
         self.trail.push(l);
+        self.work.trail_pushes += 1;
         true
     }
 
     #[inline]
     fn backtrack(&mut self) {
+        self.work.trail_pops += self.trail.len() as u64;
         for &l in &self.trail {
             self.vals[lit_var(l)] = 0;
         }
@@ -92,6 +97,7 @@ impl VivifyScratch {
             // 1. Direct binary implications `p -> q` (skipping `skip_cid` and deleted clauses).
             let b_len = self.bin_adj[p as usize].len();
             for i in 0..b_len {
+                self.work.binary_edges += 1;
                 let (q, bcid) = self.bin_adj[p as usize][i];
                 if bcid == skip_cid || self.deleted[bcid] {
                     continue;
@@ -106,6 +112,7 @@ impl VivifyScratch {
             let fi = falsified as usize;
             let mut i = 0usize;
             while i < self.watches[fi].len() {
+                self.work.watch_visits += 1;
                 let (cid, blocker) = self.watches[fi][i];
                 if cid == skip_cid || self.deleted[cid] {
                     i += 1;
@@ -120,6 +127,7 @@ impl VivifyScratch {
                     continue;
                 }
 
+                self.work.clause_visits += 1;
                 let cl: &[Lit] = if self.mod_idx[cid] != u32::MAX {
                     &self.mod_clauses[self.mod_idx[cid] as usize]
                 } else {
@@ -143,6 +151,7 @@ impl VivifyScratch {
 
                 let mut replacement = 0u32;
                 for &r in cl {
+                    self.work.literal_reads += 1;
                     if r != other_w && r != falsified && self.eval(r) >= 0 {
                         replacement = r;
                         break;
@@ -254,6 +263,7 @@ pub fn vivify_clauses(
     }
 
     let mut target_cnt = 0usize;
+    scratch.work.clause_visits += m as u64;
     for cid in 0..m {
         let len = f.clause(cid).len();
         if (3..=MAX_VIVIFY_LEN).contains(&len) {

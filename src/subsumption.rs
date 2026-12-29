@@ -1,5 +1,6 @@
 use crate::blackboard::{GlobalBlackboard, PublishRes};
 use crate::lit::{lit_is_neg, lit_var, Formula, Lit};
+use crate::work::Work;
 
 /// Maximum length of a subsumer / SSR-pivot clause `C1` (targets `C2` may have any length >= `|C1|`).
 const MAX_SUBSUMER_LEN: usize = 8;
@@ -16,6 +17,7 @@ pub struct SubsumptionScratch {
     deleted: Vec<bool>,
     mod_idx: Vec<u32>,
     mod_clauses: Vec<Vec<Lit>>,
+    pub work: Work,
 }
 
 impl SubsumptionScratch {
@@ -26,6 +28,7 @@ impl SubsumptionScratch {
             deleted: Vec::new(),
             mod_idx: Vec::new(),
             mod_clauses: Vec::new(),
+            work: Work::default(),
         }
     }
 }
@@ -140,6 +143,8 @@ pub fn forward_subsumption_and_ssr(
     scratch.mod_clauses.clear();
     scratch.order.clear();
 
+    scratch.work.clause_visits += m as u64;
+    scratch.work.literal_reads += f.input_lits() as u64;
     for cid in 0..m {
         let cl = f.clause(cid);
         scratch.sigs[cid] = clause_var_sig(cl);
@@ -230,6 +235,7 @@ pub fn forward_subsumption_and_ssr(
                 if work >= MAX_SUB_WORK {
                     break;
                 }
+                scratch.work.word_ops += 1;
                 if (sig1 & !scratch.sigs[c2_id]) != 0 {
                     continue;
                 }
@@ -248,6 +254,8 @@ pub fn forward_subsumption_and_ssr(
                     if c1.len() > c2.len() {
                         continue;
                     }
+                    scratch.work.clause_visits += 1;
+                    scratch.work.literal_reads += (c1.len() + c2.len()) as u64;
                     (c2.len(), classify_subsumption(c1, c2))
                 };
 
@@ -267,6 +275,7 @@ pub fn forward_subsumption_and_ssr(
                             new_i
                         };
                         scratch.mod_clauses[mi].retain(|&x| x != drop_l);
+                        scratch.work.literal_writes += scratch.mod_clauses[mi].len() as u64;
                         scratch.sigs[c2_id] = clause_var_sig(&scratch.mod_clauses[mi]);
                         ssr_lits += 1;
 
@@ -338,6 +347,7 @@ pub fn forward_subsumption_and_ssr(
         lit_slab.extend_from_slice(cl);
         clause_offs.push(lit_slab.len() as u32);
     }
+    scratch.work.literal_writes += lit_slab.len() as u64;
 
     SubsumptionResult {
         subsumed,
