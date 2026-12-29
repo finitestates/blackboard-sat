@@ -83,11 +83,11 @@ def score(args, case):
         reason = "verdict_mismatch"
     elif base["profile"] != move["profile"]:
         reason = "profile_mismatch"
-    elif min(base["cache_ticks"], move["cache_ticks"]) <= 0:
+    elif min(base["mem_cost"], move["total_cost"]) <= 0:
         reason = "zero_cost"
-    ratio = move["cache_ticks"] / base["cache_ticks"] if reason == "compared" else None
+    ratio = move["total_cost"] / base["mem_cost"] if reason == "compared" else None
     return dict(case, status=reason, ratio=ratio, hash=by_name["status"]["hash"],
-                baseline=base, policy=move, budget=by_name["cutoff"]["effective_ticks"])
+                baseline=base, policy=move, budget=by_name["cutoff"]["effective_cost"])
 
 
 def summarize(rows):
@@ -107,7 +107,7 @@ def summarize(rows):
             {key: row[key] for key in ("cnf", "trace", "node", "ratio") if key in row}
             for row in worst
         ],
-        "compared_selector_ticks": sum(row["policy"].get("selector_ticks", 0) for row in valid),
+        "compared_selector_cost": sum(row["policy"].get("selector_cost", 0) for row in valid),
         "compared_selector_ns": sum(row["policy"]["selector_ns"] for row in valid),
     }
 

@@ -1,12 +1,24 @@
-//! Machine-independent computational accounting (`work-v10`).
+//! Machine-independent computational accounting (`work-v11`).
 //!
 //! Collects modeled work counters locally per worker (zero atomics on the hot path)
-//! so offline analyzers can evaluate multiple abstract-machine cost models (`Uniform`, `CacheTicks`,
-//! `MemTraffic`) retrospectively without rerunning benchmarks.
+//! so offline analyzers can evaluate multiple abstract-machine cost models (`Uniform`, `MemCost`,
+//! `BusTraffic`) retrospectively without rerunning benchmarks.
 
 use std::ops::AddAssign;
 
-pub const ACCOUNTING_VERSION: &str = "work-v10";
+/// A separately computed result is only exposed by settling its charge.
+#[must_use = "merge the child work with settle()"]
+pub(crate) struct Metered<T>(T, Work);
+impl<T> Metered<T> {
+    pub(crate) fn new(value: T, work: Work) -> Self {
+        Self(value, work)
+    }
+    pub(crate) fn settle(self, parent: &mut Work) -> T {
+        *parent += self.1;
+        self.0
+    }
+}
+pub const ACCOUNTING_VERSION: &str = "work-v11";
 
 /// Built-in abstract-machine cost models over the raw `Work` vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,9 +28,9 @@ pub enum CostModel {
     Uniform,
     /// Kissat-style cache-line approximation: penalizes scattered clause/watch dereferences
     /// relative to contiguous binary edges and register-width SWAR/bitset word ops.
-    CacheTicks,
+    MemCost,
     /// Knuth-style memory-traffic approximation weighted by memory bus accesses.
-    MemTraffic,
+    BusTraffic,
 }
 
 /// Modeled work with exact traversal counters and batched scan and split estimates, and measured leaf events.
@@ -83,6 +95,21 @@ impl Work {
 
     /// Evaluates a scalar work estimate $W = \sum_i w_i C_i$ under the chosen abstract machine.
     #[inline]
+    pub fn cost(&self, model: CostModel) -> u64 {
+        self.weighted_cost(model)
+    }
+
+    /// Project a delta without losing a partially consumed logical line.
+    pub fn stream_cost(&self, model: CostModel, carry: &mut u64) -> u64 {
+        let width = match model {
+            CostModel::BusTraffic => 8,
+            _ => 64,
+        };
+        assert!(*carry < width);
+        let remainder = self.bytes_copied % width + *carry;
+        *carry = remainder % width;
+        self.cost(model).saturating_add(remainder / width)
+    }
     pub fn weighted_cost(&self, model: CostModel) -> u64 {
         match model {
             CostModel::Uniform => self
@@ -97,7 +124,7 @@ impl Work {
                 .saturating_add(self.trail_pops)
                 .saturating_add(self.word_ops)
                 .saturating_add(self.bytes_copied / 64),
-            CostModel::CacheTicks => self
+            CostModel::MemCost => self
                 .clause_visits
                 .saturating_mul(8)
                 .saturating_add(self.watch_visits.saturating_mul(4))
@@ -110,7 +137,7 @@ impl Work {
                 .saturating_add(self.trail_pops)
                 .saturating_add(self.word_ops)
                 .saturating_add(self.bytes_copied / 64),
-            CostModel::MemTraffic => self
+            CostModel::BusTraffic => self
                 .literal_reads
                 .saturating_add(self.literal_writes.saturating_mul(2))
                 .saturating_add(self.binary_edges.saturating_mul(2))
@@ -126,13 +153,13 @@ impl Work {
     }
 
     #[inline]
-    pub fn cache_ticks(&self) -> u64 {
-        self.weighted_cost(CostModel::CacheTicks)
+    pub fn mem_cost(&self) -> u64 {
+        self.weighted_cost(CostModel::MemCost)
     }
 
     pub fn to_json_object(&self) -> String {
         format!(
-            "{{\"lit_r\":{},\"lit_w\":{},\"bin_e\":{},\"watch_v\":{},\"cl_v\":{},\"scc_v\":{},\"scc_e\":{},\"t_push\":{},\"t_pop\":{},\"wops\":{},\"bytes\":{},\"ticks\":{}}}",
+            "{{\"lit_r\":{},\"lit_w\":{},\"bin_e\":{},\"watch_v\":{},\"cl_v\":{},\"scc_v\":{},\"scc_e\":{},\"t_push\":{},\"t_pop\":{},\"wops\":{},\"bytes\":{},\"cost\":{}}}",
             self.literal_reads,
             self.literal_writes,
             self.binary_edges,
@@ -144,14 +171,14 @@ impl Work {
             self.trail_pops,
             self.word_ops,
             self.bytes_copied,
-            self.cache_ticks(),
+            self.mem_cost(),
         )
     }
 
     pub fn format_compact(&self) -> String {
         format!(
-            "ticks={} (lit_r:{},lit_w:{},bin_e:{},w_v:{},cl_v:{},scc:{}/{},tr:{}/{},wops:{},cp_kb:{})",
-            self.cache_ticks(),
+            "cost={} (lit_r:{},lit_w:{},bin_e:{},w_v:{},cl_v:{},scc:{}/{},tr:{}/{},wops:{},cp_kb:{})",
+            self.mem_cost(),
             self.literal_reads,
             self.literal_writes,
             self.binary_edges,

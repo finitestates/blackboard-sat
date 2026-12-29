@@ -73,7 +73,7 @@ struct Visit {
     path: memory::Bank,
     trail: memory::TrailLits,
     lit: i64,
-    ticks: u64,
+    cost: u64,
     nodes: u64,
     open: u64,
     satisfied: bool,
@@ -104,7 +104,7 @@ struct Depth {
 #[derive(Clone, Default)]
 struct Branch {
     step: BranchStep,
-    ticks: u64,
+    cost: u64,
     nodes: u64,
     splits: u64,
     sat: bool,
@@ -113,9 +113,9 @@ struct Branch {
 
 #[derive(Default, Clone)]
 pub(super) struct Search {
-    scc_ticks: u64,
+    scc_cost: u64,
     equivs: u64,
-    leaf_ticks: u64,
+    leaf_cost: u64,
     pub memory: memory::Memory,
     visits: Vec<Visit>,
     and_stack: Vec<AndGroup>,
@@ -124,7 +124,7 @@ pub(super) struct Search {
     counts: BTreeMap<String, u64>,
     pub score: Score,
     last: String,
-    last_ticks: u64,
+    last_cost: u64,
     last_depth: usize,
     completed: u64,
     covered: f64,
@@ -134,7 +134,7 @@ pub(super) struct Search {
     sampled_bucket: u64,
     dropped_samples: u64,
     pub selector_ns: u128,
-    pub selector_ticks: u64,
+    pub selector_cost: u64,
     pub policy_nodes: u64,
     pub policy_splits: u64,
     pub leaf_calls: u64,
@@ -145,7 +145,7 @@ pub(super) struct Search {
     stack: Vec<Edge>,
     branch: Option<Branch>,
     graph_node: u64,
-    graph_ticks: u64,
+    graph_cost: u64,
     scc_history: adaptive::Window,
     probes: adaptive::Window,
     carry: u64,
@@ -169,10 +169,10 @@ impl Search {
             solver_limit,
             carry: self.carry,
             work,
-            selectors: self.selector_ticks,
+            selectors: self.selector_cost,
             nodes: self.policy_nodes,
             graph_node: self.graph_node,
-            graph_ticks: self.graph_ticks,
+            graph_cost: self.graph_cost,
             scc_history: self.scc_history.clone(),
             probes: self.probes.clone(),
             bits: self.recent,
@@ -200,18 +200,10 @@ impl Search {
     pub fn profile_json(&self, cfg: &PilotConfig, limit: Option<u64>) -> String {
         let mut all = self.combined_profile();
         all.last.clone_from(&self.last);
-        let solver = self.score.ticks();
+        let solver = self.score.cost();
         let excess = solver
-            .saturating_sub(limit.unwrap_or(u64::MAX))
-            .max(
-                self.selector_ticks
-                    .saturating_sub(cfg.flight.selector.unwrap_or(u64::MAX)),
-            )
-            .max(
-                solver
-                    .saturating_add(self.selector_ticks)
-                    .saturating_sub(cfg.flight.total.unwrap_or(u64::MAX)),
-            );
+            .saturating_add(self.selector_cost)
+            .saturating_sub(cfg.flight.budget(limit).unwrap_or(u64::MAX));
         let mut json = all.json();
         json.pop();
         json.push_str(&format!(
@@ -219,7 +211,7 @@ impl Search {
             self.memory.json(),
             self.memory.child.json()
         ));
-        json.push_str(&format!(r#","overshoot_ticks":{excess}}}"#));
+        json.push_str(&format!(r#","overshoot_cost":{excess}}}"#));
         json
     }
     pub(in crate::pilot) fn operations(&self) -> BTreeMap<String, u64> {
@@ -227,7 +219,7 @@ impl Search {
             .rows
             .into_iter()
             .filter(|(k, _)| !k.starts_with("macro:"))
-            .map(|(k, v)| (k, v.ticks))
+            .map(|(k, v)| (k, v.cost))
             .collect()
     }
     pub(in crate::pilot) fn breakdown(&self) -> String {
@@ -236,7 +228,7 @@ impl Search {
             .rows
             .iter()
             .filter(|(k, _)| !k.starts_with("macro:"))
-            .map(|(k, v)| format!(r#""{}":{}"#, json_escape(k), v.ticks))
+            .map(|(k, v)| format!(r#""{}":{}"#, json_escape(k), v.cost))
             .collect::<Vec<_>>()
             .join(",");
         let mut sizes = BTreeMap::new();
@@ -251,8 +243,8 @@ impl Search {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            r#""selector_ticks":{},"operations":{{{ops}}},"leaf_sizes":{{{hist}}},"registers":{}"#,
-            self.selector_ticks,
+            r#""selector_cost":{},"operations":{{{ops}}},"leaf_sizes":{{{hist}}},"registers":{}"#,
+            self.selector_cost,
             self.memory.json()
         )
     }
@@ -279,12 +271,12 @@ impl Search {
         let r = self.depths.entry(d).or_default();
         self.max_depth = self.max_depth.max(d);
         self.memory = p.memory.clone();
-        self.scc_ticks += p
+        self.scc_cost += p
             .selector_cache
             .profile
             .rows
             .get("scc")
-            .map_or(0, |r| r.ticks);
+            .map_or(0, |r| r.cost);
         self.equivs += p
             .selector_cache
             .profile
@@ -298,7 +290,7 @@ impl Search {
         r.removed += p.removed;
         self.carry = p.selector_cache.profile.carry;
         self.graph_node = p.graph_node;
-        self.graph_ticks = p.graph_ticks;
+        self.graph_cost = p.graph_cost;
         self.scc_history = p.scc_history.clone();
         self.probes = p.probes.clone();
         r.profile.merge(&p.selector_cache.profile);
@@ -316,7 +308,7 @@ impl Search {
         }
         if !p.selector_cache.profile.last.is_empty() {
             self.last.clone_from(&p.selector_cache.profile.last);
-            self.last_ticks = p.selector_cache.profile.last_ticks;
+            self.last_cost = p.selector_cache.profile.last_cost;
             self.last_depth = d;
         }
         r.owner.clone_from(&p.owner);
@@ -329,7 +321,7 @@ impl Search {
                 .into();
         }
         self.selector_ns += p.selectors.as_nanos();
-        self.selector_ticks += p.selector_ticks;
+        self.selector_cost += p.selector_cost;
         let t0 = u64::from(p.steps.last().is_some_and(|s| s == "pass:t0"));
         match p.terminal {
             Some("SAT") => {
@@ -397,7 +389,7 @@ impl Search {
         self.score.incomplete = true;
         self.score.open_branches += count;
         if self.score.residual.is_none() {
-            self.score.residual = Some(ResidualSummary::of(f, d, self.score.ticks()));
+            self.score.residual = Some(ResidualSummary::of(f, d, self.score.cost()));
         }
     }
 
@@ -410,20 +402,20 @@ impl Search {
         d: usize,
         base: usize,
     ) {
-        let before = self.score.ticks();
-        if mode == Some(Finish::Leaf) {
+        let before = self.score.cost();
+        if let Some(Finish::Leaf(active)) = mode {
             self.leaf_calls += 1;
             *self
                 .depths
                 .entry(d)
                 .or_default()
                 .leaves
-                .entry(f.active_vars())
+                .entry(active)
                 .or_default() += 1;
             let (model, leaf) = measured_leaf(f);
             self.score.leaf.merge(&leaf);
             self.score.downstream += leaf.work;
-            self.leaf_ticks += self.score.ticks() - before;
+            self.leaf_cost += self.score.cost() - before;
             self.score.sat |= model.is_some();
             self.score.model = model;
         } else if solo {
@@ -432,20 +424,19 @@ impl Search {
             self.native_calls += 1;
             self.score.solve(f, config);
         }
-        if mode == Some(Finish::Leaf) || !solo {
+        if matches!(mode, Some(Finish::Leaf(_))) || !solo {
             if mode.is_some() {
-                trace::attribute(d, self.score.ticks() - before);
+                trace::attribute(d, self.score.cost() - before);
             }
             let r = self.depths.entry(d).or_default();
-            let name = if mode == Some(Finish::Leaf) {
+            let name = if matches!(mode, Some(Finish::Leaf(_))) {
                 "solve-leaf"
             } else {
                 "solve"
             };
-            r.profile
-                .charge(name, &r.owner, self.score.ticks() - before);
+            r.profile.charge(name, &r.owner, self.score.cost() - before);
             self.last = name.into();
-            self.last_ticks = self.score.ticks() - before;
+            self.last_cost = self.score.cost() - before;
             self.last_depth = d;
         }
     }
@@ -492,11 +483,11 @@ impl Search {
                     bytes_copied: n,
                     ..Default::default()
                 },
-                &mut self.selector_ticks,
+                &mut self.selector_cost,
                 false,
             );
             self.carry = row.carry;
-            trace::attribute(group.depth, row.last_ticks);
+            trace::attribute(group.depth, row.last_cost);
             let comp_floor = group.stack_base + group.remaining - 1;
             self.stack.truncate(comp_floor);
             group.remaining -= 1;
@@ -549,16 +540,17 @@ impl Search {
             };
             let profile = &mut self.depths.entry(0).or_default().profile;
             profile.carry = self.carry;
-            profile.bill("restart", "restart", w, &mut self.selector_ticks, false);
+            profile.bill("restart", "restart", w, &mut self.selector_cost, false);
             self.carry = profile.carry;
             self.last = "restart".into();
-            self.last_ticks = profile.last_ticks;
+            self.last_cost = profile.last_cost;
             self.last_depth = 0;
 
-            if let Some(reason) = cfg
-                .flight
-                .stop(limit, self.score.ticks(), self.selector_ticks)
-            {
+            if let Some(reason) = cfg.flight.stop(
+                limit,
+                self.score.cost(),
+                self.selector_cost + self.rounding(),
+            ) {
                 self.score.stopped = true;
                 self.incomplete(&frame.formula, reason, frame.depth, 1);
                 return Ok(false);
@@ -614,10 +606,11 @@ impl Search {
                 );
                 return Ok(true);
             }
-            if let Some(reason) = cfg
-                .flight
-                .stop(limit, self.score.ticks(), self.selector_ticks)
-            {
+            if let Some(reason) = cfg.flight.stop(
+                limit,
+                self.score.cost(),
+                self.selector_cost + self.rounding(),
+            ) {
                 self.score.stopped = true;
                 self.incomplete(&new_root.formula, reason, frame.depth, 1);
                 return Ok(false);
@@ -629,7 +622,7 @@ impl Search {
                     frame,
                     cfg,
                     false,
-                    cfg.flight.solver_limit(limit, self.selector_ticks),
+                    cfg.flight.solver_limit(limit, self.selector_cost),
                 ),
                 cfg.solo,
                 0,
@@ -645,10 +638,10 @@ impl Search {
             let s = &mut self.score;
             s.branches.push((
                 b.step.label(),
-                s.verdict().into(),
+                if matches!(b.step,BranchStep::Component{index,..} if !s.stopped && self.and_stack.first().is_some_and(|g| g.depth==0 && g.cur_comp>index)) { "SAT".into() } else { s.verdict().into() },
                 s.nodes - b.nodes,
                 s.splits - b.splits,
-                s.ticks() - b.ticks,
+                s.cost() - b.cost,
             ));
             s.sat |= b.sat;
             s.incomplete |= b.incomplete;
@@ -673,8 +666,11 @@ impl Search {
         let reason = partial
             .and_then(|p| p.stop_reason)
             .or_else(|| {
-                cfg.flight
-                    .stop(limit, self.score.ticks(), self.selector_ticks)
+                cfg.flight.stop(
+                    limit,
+                    self.score.cost(),
+                    self.selector_cost + self.rounding(),
+                )
             })
             .unwrap_or("cutoff");
         if cfg.solo && (reason.ends_with("cutoff") || reason.ends_with("_fuel")) {
@@ -758,7 +754,7 @@ impl Search {
                 if !cfg.solo && root.recurse.is_none() {
                     s.score.splits = 0;
                 }
-            } else if let Some(reason) = cfg.flight.stop(limit, s.score.ticks(), s.selector_ticks) {
+            } else if let Some(reason) = cfg.flight.stop(limit, s.score.cost(), s.selector_cost) {
                 s.score.stopped = true;
                 s.incomplete(&root.formula, reason, frame.depth, 1);
             } else {
@@ -769,7 +765,7 @@ impl Search {
                         frame,
                         cfg,
                         false,
-                        cfg.flight.solver_limit(limit, s.selector_ticks),
+                        cfg.flight.solver_limit(limit, s.selector_cost),
                     ),
                     cfg.solo,
                     0,
@@ -788,6 +784,24 @@ impl Search {
             run.covered = 1.0;
         }
         run.drive(frame, cfg, macros, &root.source, limit)?;
+        run.commit_outcome(cfg, limit);
+        // The two reporting categories can jointly complete one more line.
+        let residual = run.rounding();
+        if residual != 0 {
+            let owner = run
+                .depths
+                .get(&0)
+                .map(|d| d.owner.clone())
+                .unwrap_or_default();
+            let profile = &mut run.depths.entry(0).or_default().profile;
+            profile.charge("stream-carry", &owner, residual);
+            trace::attribute(0, residual);
+            trace::record(0, frame.depth, "stream", residual, || {
+                "shared byte carry".into()
+            });
+            profile.billed += residual;
+            run.selector_cost += residual;
+        }
         if let Some(interval) = cfg.flight.sample {
             run.sample(interval, true);
             if let Some(saved) = &mut run.paused {
@@ -807,6 +821,31 @@ impl Search {
         Ok(run)
     }
 
+    fn rounding(&self) -> u64 {
+        ((self.score.opening.bytes_copied % 64 + self.score.downstream.bytes_copied % 64) % 64
+            + self.carry)
+            / 64
+    }
+    // Every candidate outcome, including final AND merges and hook returns,
+    // passes here before it can become a published result.
+    fn commit_outcome(&mut self, cfg: &PilotConfig, limit: Option<u64>) -> bool {
+        if !self.score.stopped {
+            if let Some(reason) = cfg.flight.stop(
+                limit,
+                self.score.cost(),
+                self.selector_cost + self.rounding(),
+            ) {
+                self.score.stopped = true;
+                self.score.stop_reason = Some(reason);
+                self.score.sat = false;
+                self.score.model = None;
+                self.witness = None;
+                self.score.incomplete = true;
+            }
+        }
+        self.score.stopped
+    }
+
     fn drive(
         &mut self,
         frame: &PilotFrame,
@@ -823,7 +862,11 @@ impl Search {
             let d = edge.depth;
             if cfg
                 .flight
-                .stop(limit, self.score.ticks(), self.selector_ticks)
+                .stop(
+                    limit,
+                    self.score.cost(),
+                    self.selector_cost + self.rounding(),
+                )
                 .is_some()
             {
                 self.pause(edge, frame, cfg, None, limit);
@@ -832,7 +875,7 @@ impl Search {
             if d == 1 && self.branch.is_none() {
                 self.branch = Some(Branch {
                     step: edge.step.clone(),
-                    ticks: self.score.ticks(),
+                    cost: self.score.cost(),
                     nodes: self.score.nodes,
                     splits: self.score.splits,
                     sat: std::mem::take(&mut self.score.sat),
@@ -867,10 +910,10 @@ impl Search {
                 let size = child.as_ref().map_or(0, Formula::input_lits);
                 self.visits.push(Visit {
                     before: memory::Child {
-                        solver_ticks: self.score.ticks(),
-                        selector_ticks: self.selector_ticks,
-                        leaf_ticks: self.leaf_ticks,
-                        scc_ticks: self.scc_ticks,
+                        solver_cost: self.score.cost(),
+                        selector_cost: self.selector_cost,
+                        leaf_cost: self.leaf_cost,
+                        scc_cost: self.scc_cost,
                         equivs: self.equivs,
                         splits: self.score.splits,
                         leaf_calls: self.leaf_calls,
@@ -879,7 +922,7 @@ impl Search {
                     path: edge.path.clone(),
                     trail: edge.trail_lits.clone(),
                     lit: step_lit,
-                    ticks: self.score.ticks() + self.selector_ticks,
+                    cost: self.score.cost() + self.selector_cost,
                     nodes: self.score.nodes,
                     open: self.score.open_branches,
                     satisfied: false,
@@ -890,7 +933,7 @@ impl Search {
                     after: edge.after.clone(),
                 });
 
-                let before = self.score.ticks();
+                let before = self.score.cost();
                 let mut cost = match &edge.component {
                     Some(f) => transform_work(f, Some(f)),
                     None => transform_work(&edge.parent, child.as_ref()),
@@ -911,10 +954,10 @@ impl Search {
                 let (name, owner) = (parent.split_name.clone(), parent.owner.clone());
                 let row = self.depths.entry(d).or_default();
                 row.profile
-                    .charge(&name, &owner, self.score.ticks() - before);
-                trace::attribute(d - 1, self.score.ticks() - before);
+                    .charge(&name, &owner, self.score.cost() - before);
+                trace::attribute(d - 1, self.score.cost() - before);
                 self.last = name;
-                self.last_ticks = self.score.ticks() - before;
+                self.last_cost = self.score.cost() - before;
                 self.last_depth = d;
                 let size = child.as_ref().map_or(0, Formula::input_lits);
                 if let Some(first) = row.first_size.take() {
@@ -946,7 +989,11 @@ impl Search {
                     self.incomplete(&formula, "eval_var_boundary", frame.depth + d, 1);
                 } else if cfg
                     .flight
-                    .stop(limit, self.score.ticks(), self.selector_ticks)
+                    .stop(
+                        limit,
+                        self.score.cost(),
+                        self.selector_cost + self.rounding(),
+                    )
                     .is_some()
                 {
                     edge.ready = Some(formula);
@@ -1017,7 +1064,7 @@ impl Search {
                                 &cf,
                                 cfg,
                                 false,
-                                cfg.flight.solver_limit(limit, self.selector_ticks),
+                                cfg.flight.solver_limit(limit, self.selector_cost),
                             ),
                             cfg.solo,
                             d,
@@ -1034,7 +1081,7 @@ impl Search {
                             frame,
                             cfg,
                             true,
-                            cfg.flight.solver_limit(limit, self.selector_ticks),
+                            cfg.flight.solver_limit(limit, self.selector_cost),
                         ),
                         false,
                         d,
@@ -1080,17 +1127,17 @@ impl Search {
                     }
                     self.memory.child = memory::Child {
                         decision,
-                        solver_ticks: self.score.ticks().saturating_sub(v.before.solver_ticks),
-                        selector_ticks: self.selector_ticks.saturating_sub(v.before.selector_ticks),
-                        leaf_ticks: self.leaf_ticks.saturating_sub(v.before.leaf_ticks),
-                        scc_ticks: self.scc_ticks.saturating_sub(v.before.scc_ticks),
+                        solver_cost: self.score.cost().saturating_sub(v.before.solver_cost),
+                        selector_cost: self.selector_cost.saturating_sub(v.before.selector_cost),
+                        leaf_cost: self.leaf_cost.saturating_sub(v.before.leaf_cost),
+                        scc_cost: self.scc_cost.saturating_sub(v.before.scc_cost),
                         equivs: self.equivs.saturating_sub(v.before.equivs),
                         splits: self.score.splits.saturating_sub(v.before.splits),
                         leaf_calls: self.leaf_calls.saturating_sub(v.before.leaf_calls),
 
                         depth,
                         lit: v.lit,
-                        ticks: (self.score.ticks() + self.selector_ticks).saturating_sub(v.ticks),
+                        cost: (self.score.cost() + self.selector_cost).saturating_sub(v.cost),
                         nodes: self.score.nodes.saturating_sub(v.nodes),
                         conflict: !v.satisfied,
                         removed: v.removed,
@@ -1112,24 +1159,29 @@ impl Search {
                             .ok_or("Invalid hook depth")?
                             .profile;
                         profile.carry = self.carry;
-                        profile.bill("after", &name, w, &mut self.selector_ticks, false);
+                        profile.bill("after", &name, w, &mut self.selector_cost, false);
                         *profile.invocations.entry(name.clone()).or_default() += 1;
                         self.carry = profile.carry;
                         self.last = "after".into();
-                        self.last_ticks = profile.last_ticks;
+                        self.last_cost = profile.last_cost;
                         self.last_depth = depth;
-                        trace::attribute(depth - 1, self.last_ticks);
+                        trace::attribute(depth - 1, self.last_cost);
                         self.selector_ns += start.elapsed().as_nanos();
                         trace::record(
                             self.policy_nodes.saturating_sub(1),
                             frame.depth + depth,
                             "after",
-                            self.last_ticks,
+                            self.last_cost,
                             || format!("{name} {} {}", self.memory.child.json(), writes.join(", ")),
                         );
                     }
                 }
             }
+            let stop = if stop || self.stack.is_empty() {
+                self.commit_outcome(cfg, limit) || stop
+            } else {
+                false
+            };
             if stop || self.stack.last().is_none_or(|e| e.depth == 1) {
                 self.close_branch();
             }

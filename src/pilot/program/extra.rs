@@ -7,6 +7,7 @@ pub(super) struct Extra {
     parts: Option<Parts>,
     largest: (usize, usize, usize),
     pub active: Option<Arc<Vec<i64>>>,
+    pub bitmap: Arc<Vec<bool>>,
 }
 impl Extra {
     pub fn parts(&mut self, f: &Formula, w: &mut Work) -> Parts {
@@ -22,7 +23,7 @@ impl Extra {
                 .collect(),
         );
         if parts.is_empty() {
-            let n = active_count(f, None, w);
+            let n = self.active(f, w).len();
             self.largest = (usize::from(n > 0), n, f.input_lits());
         } else {
             self.largest.0 = parts.len();
@@ -51,12 +52,13 @@ impl Extra {
         }
         let mut seen = vec![false; f.num_vars + 1];
         w.bytes_copied += seen.len() as u64;
-        for &l in f.unit_lits.iter().chain(&f.lit_slab) {
-            crate::lit::mark_active(l, &mut seen, w);
-        }
+        crate::lit::MeteredFormula::new(f, w).mark_active(&mut seen);
         w.word_ops += seen.len() as u64;
-        let ids: Vec<_> = seen
-            .into_iter()
+        self.bitmap = Arc::new(seen);
+        let ids: Vec<_> = self
+            .bitmap
+            .iter()
+            .copied()
             .enumerate()
             .filter_map(|(i, v)| v.then_some(i as i64))
             .collect();
@@ -303,9 +305,7 @@ impl Program {
                     .candidate
                     .as_ref()
                     .ok_or("Run candidate-init first")?;
-                w += transform_work(&self.formula, None);
-                w.word_ops += 2 * self.formula.input_lits() as u64;
-                if self.formula.verify_model(&c.model) {
+                if crate::lit::MeteredFormula::new(&self.formula, &mut w).verify(&c.model) {
                     w.bytes_copied += c.model.len() as u64;
                     self.model = Some(c.model.clone());
                     self.terminal = Some("SAT");
@@ -336,7 +336,30 @@ impl Program {
                     return Ok(());
                 }
                 let len = self.memory.table_len(name, &mut w)?;
-                self.memory.decay(name, a, b, len, &mut w, false)?;
+                let mut start = 0;
+                while start < len {
+                    let count = (len - start)
+                        .min(64)
+                        .min(self.compute_fuel.min(self.bulk.fuel) as i64);
+                    if count == 0 {
+                        self.bill_work(ctx, op, w);
+                        if !self.stopped {
+                            self.stopped = true;
+                            self.stop_reason = Some("compute_fuel");
+                        }
+                        return Ok(());
+                    }
+                    self.compute_fuel = self.compute_fuel.min(self.bulk.fuel) - count as usize;
+                    self.memory
+                        .decay(name, a, b, start, start + count, &mut w, false)?;
+                    start += count;
+                    if start < len {
+                        self.bill_work(ctx, op, std::mem::take(&mut w));
+                        if self.stopped {
+                            return Ok(());
+                        }
+                    }
+                }
             }
             _ => unreachable!(),
         }

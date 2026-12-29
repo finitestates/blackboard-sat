@@ -2773,7 +2773,7 @@ fn test_v32_lazy_ms_prefix_and_xor_rref_budget() {
     wx.max_rref_bytes = 16; // Force budget bailout cleanly
     let mut trail = Trail::new(xf.num_vars);
     let bb = GlobalBlackboard::new(xf.num_vars);
-    let res = wx.run_gauss_exit(&mut trail, &xf.lit_slab, &xf.clause_offs, &bb);
+    let res = wx.run_gauss_exit(&mut trail, xf.raw_parts().0, xf.raw_parts().1, &bb);
     assert!(matches!(res, PropResult::NoChange));
     assert_eq!(wx.gauss_budget_skips, 1);
 }
@@ -3018,16 +3018,16 @@ fn test_v33_work_accounting_nonzero_and_cost_models() {
     );
 
     let u = rfs_stats.work.weighted_cost(CostModel::Uniform);
-    let c = rfs_stats.work.weighted_cost(CostModel::CacheTicks);
-    let mt = rfs_stats.work.weighted_cost(CostModel::MemTraffic);
+    let c = rfs_stats.work.weighted_cost(CostModel::MemCost);
+    let mt = rfs_stats.work.weighted_cost(CostModel::BusTraffic);
     assert!(u > 0 && c > 0 && mt > 0, "All 3 abstract cost models must be > 0");
     assert!(
         c >= u,
-        "CacheTicks ({c}) should be >= Uniform ({u}) due to clause/watch weights"
+        "MemCost ({c}) should be >= Uniform ({u}) due to clause/watch weights"
     );
     assert!(
-        rfs_stats.work.format_compact().contains("ticks="),
-        "format_compact should include ticks="
+        rfs_stats.work.format_compact().contains("cost="),
+        "format_compact should include cost="
     );
 }
 
@@ -3625,7 +3625,7 @@ fn test_v35_substitute_equiv_units_and_pilot_bounds_safety() {
     // 1. UNSAT formula whose contradiction depends on a unit clause in `formula.unit_lits`.
     let unsat_with_unit = "p cnf 4 5\n1 0\n-1 2 0\n-2 3 0\n-3 4 0\n-4 -1 0\n";
     let f_unsat = Formula::parse_dimacs(unsat_with_unit).unwrap();
-    assert_eq!(f_unsat.unit_lits.len(), 1);
+    assert_eq!(f_unsat.raw_parts().2.len(), 1);
     let cfg = RfsConfig::default();
 
     for (v1, v2) in [(1, 2), (2, 1), (1, 4), (2, 3)] {
@@ -4008,7 +4008,7 @@ quit\n";
 }
 
 #[test]
-fn test_xor_cache_ticks_determinism() {
+fn test_xor_mem_cost_determinism() {
     use blackboard_sat::rfs::{solve_rfs_parallel_obs, RfsConfig};
 
     let cnf = "\
@@ -4031,8 +4031,8 @@ p cnf 6 12
     let (_, s1, _) = solve_rfs_parallel_obs(&f, cfg, 1, None);
     let (_, s2, _) = solve_rfs_parallel_obs(&f, cfg, 1, None);
     let (_, s3, _) = solve_rfs_parallel_obs(&f, cfg, 1, None);
-    assert_eq!(s1.work.cache_ticks(), s2.work.cache_ticks());
-    assert_eq!(s2.work.cache_ticks(), s3.work.cache_ticks());
+    assert_eq!(s1.work.mem_cost(), s2.work.mem_cost());
+    assert_eq!(s2.work.mem_cost(), s3.work.mem_cost());
 }
 
 #[test]
@@ -4239,7 +4239,7 @@ fn test_v36_pilot_faithful_in_tree_profile_cutoff_wave_vars_and_preview_er() {
     let f = Formula::parse_dimacs(&make_dimacs(n, &clauses)).unwrap();
 
     // Record obs-v1 trace to find a genuine mid-search node (depth >= 1).
-    let trace_path = std::env::temp_dir().join("bb_v36_pilot_profile_test.jsonl");
+    let trace_path = std::env::temp_dir().join(format!("bb_v36_pilot_profile_test_{}.jsonl", std::process::id()));
     let trace_path_str = trace_path.to_string_lossy().to_string();
     let obs = Arc::new(Observatory::from_file(&trace_path_str, ObsLevel::Nodes).unwrap());
     let cfg = RfsConfig {
@@ -4313,7 +4313,7 @@ quit
             start_depth: replayed.depth,
             start_flags: replayed.subtree_flags,
             profile_mode: PilotProfileMode::Auto,
-            cutoff_ticks: None,
+            cutoff_cost: None,
             ..PilotConfig::default()
         },
         Cursor::new(script.as_bytes()),

@@ -45,8 +45,8 @@ fn sat_short_circuit_is_distinct_from_sieving() {
     assert_eq!(s.partition_checks, (8..=22).sum::<u64>());
     assert_eq!(s.clause_checks, 1);
     assert_eq!(s.work.literal_reads, 66);
-    assert_eq!(s.legacy.cache_ticks(), 32768 + 22 + 8);
-    assert!(s.work.cache_ticks() < s.legacy.cache_ticks());
+    assert_eq!(s.legacy.mem_cost(), 32768 + 22 + 8);
+    assert!(s.work.mem_cost() < s.legacy.mem_cost());
 }
 
 #[test]

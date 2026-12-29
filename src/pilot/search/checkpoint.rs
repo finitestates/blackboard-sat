@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v40-a-work-v10";
+const VERSION: &str = "Pilot-v41-work-v11";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -227,14 +227,14 @@ impl Disk for memory::Decision {
 fields!(
     memory::Child,
     decision,
-    solver_ticks,
-    selector_ticks,
-    leaf_ticks,
-    scc_ticks,
+    solver_cost,
+    selector_cost,
+    leaf_cost,
+    scc_cost,
     equivs,
     splits,
     leaf_calls,
-    ticks,
+    cost,
     removed,
     conflict,
     nodes,
@@ -242,7 +242,7 @@ fields!(
     depth,
     lit
 );
-fields!(Visit, before, path, trail, lit, ticks, nodes, open, satisfied, removed, imbalance, after);
+fields!(Visit, before, path, trail, lit, cost, nodes, open, satisfied, removed, imbalance, after);
 impl Disk for memory::Bank {
     fn put(&self, s: &mut String) {
         self.as_ref().put(s)
@@ -328,7 +328,7 @@ impl Disk for memory::Memory {
         })
     }
 }
-fields!(adaptive::Sample, conflicts, forced, ticks, removed);
+fields!(adaptive::Sample, conflicts, forced, cost, removed);
 impl Disk for adaptive::Window {
     fn put(&self, s: &mut String) {
         self.0.put(s);
@@ -354,7 +354,7 @@ fields!(
     History,
     memory,
     graph_node,
-    graph_ticks,
+    graph_cost,
     scc_history,
     counts,
     limits,
@@ -395,13 +395,13 @@ fields!(
     bins,
     max_len,
     depth,
-    ticks
+    cost
 );
 fields!(
     Depth, weight, profile, owner, split_name, nodes, splits, conflicts, sat, unsat, t0_sat,
     t0_unsat, removed, leaves, pairs, imbalance, first_size
 );
-fields!(flight::Counter, calls, ticks, hits, misses);
+fields!(flight::Counter, calls, cost, hits, misses);
 fields!(
     flight::Profile,
     carry,
@@ -410,10 +410,10 @@ fields!(
     rows,
     invocations,
     probes,
-    last_ticks,
+    last_cost,
     last
 );
-fields!(Branch, step, ticks, nodes, splits, sat, incomplete);
+fields!(Branch, step, cost, nodes, splits, sat, incomplete);
 fields!(
     Score,
     leaf,
@@ -444,20 +444,20 @@ fields!(
 // The stack is rebuilt separately. A live frontier has no nested paused search.
 fields!(
     Search,
-    scc_ticks,
+    scc_cost,
     equivs,
-    leaf_ticks,
+    leaf_cost,
     memory,
     visits,
     and_stack,
     restarts,
     root_prior,
     graph_node,
-    graph_ticks,
+    graph_cost,
     scc_history,
     counts,
     last,
-    last_ticks,
+    last_cost,
     last_depth,
     completed,
     covered,
@@ -465,7 +465,7 @@ fields!(
     sampled_bucket,
     score,
     selector_ns,
-    selector_ticks,
+    selector_cost,
     policy_nodes,
     policy_splits,
     leaf_calls,
@@ -659,7 +659,7 @@ impl Checkpoint {
         self.flags.put(s);
         self.depth.put(s);
         self.summary.put(s);
-        self.ticks.put(s);
+        self.cost.put(s);
         self.selectors.put(s);
         self.wall_ns.put(s);
         self.selector_ns.put(s);
@@ -725,7 +725,7 @@ impl Checkpoint {
         if !(0.0..=1.0).contains(&summary.coverage) {
             return Err("Invalid coverage".into());
         }
-        let ticks = u64::get(l)?;
+        let cost = u64::get(l)?;
         let selectors = u64::get(l)?;
         let wall_ns = u128::get(l)?;
         let selector_ns = u128::get(l)?;
@@ -783,7 +783,7 @@ impl Checkpoint {
             summary,
             flags,
             depth,
-            ticks,
+            cost,
             selectors,
             wall_ns,
             selector_ns,

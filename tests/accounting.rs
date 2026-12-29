@@ -50,8 +50,8 @@ fn xor_exit_and_copy_cost_are_independent_of_allocation() {
     x.propagate(&mut trail);
     x.run_gauss_exit(
         &mut trail,
-        &f.lit_slab,
-        &f.clause_offs,
+        f.raw_parts().0,
+        f.raw_parts().1,
         &GlobalBlackboard::new(f.num_vars),
     );
     assert!(x.rref_word_ops > 0);
@@ -66,9 +66,7 @@ fn xor_exit_and_copy_cost_are_independent_of_allocation() {
         ReduceConfig::full().with_ladder(LadderSpec::parse("none").unwrap())).1;
     assert_eq!(before.work.word_ops, t0.work.word_ops + x.rref_word_ops);
     let hash = formula_fingerprint(&f);
-    f.lit_slab.reserve_exact(4096);
-    f.unit_lits.reserve(2048);
-    f.clause_offs.reserve(1024);
+    f.raw_reserve_for_test(4096);
     assert_eq!(formula_fingerprint(&f), hash);
     assert_eq!(before.work, solve_rfs(&f, cfg).1.work);
 }
@@ -147,10 +145,10 @@ fn pilot_preserves_sibling_order_and_undoable_terminal_costs() {
         .lines()
         .filter(|l| l.contains("\"event\":\"status\""))
         .rev();
-    assert!(statuses.next().unwrap().contains("\"cum_ticks\":0,"));
+    assert!(statuses.next().unwrap().contains("\"cum_cost\":0,"));
     let terminal = statuses.next().unwrap();
     assert!(terminal.contains("pass:full:SAT"));
-    assert!(!terminal.contains("\"cum_ticks\":0,"));
+    assert!(!terminal.contains("\"cum_cost\":0,"));
 }
 
 #[test]
@@ -207,11 +205,11 @@ fn rod_visits_and_cutoff_are_separate_from_rfs_nodes() {
     let r = rep.unwrap();
     assert!(matches!(out, SolveOutcome::Sat(m) if f.verify_model(&m)));
     assert_eq!((r.dfs_visits, r.fl_used, st.nodes), (1, 0, 0));
-    assert_eq!(r.ticks, st.work.cache_ticks());
-    assert!(r.ticks > 0);
+    assert_eq!(r.cost, st.work.mem_cost());
+    assert!(r.cost > 0);
     for mode in [SatRodMode::Off, SatRodMode::Budget(8)] {
         let cfg = RfsConfig {
-            max_cache_ticks: Some(0),
+            max_mem_cost: Some(0),
             ..config()
         };
         let (out, st, _, _) = solve_rfs_parallel_obs_with_rod(&f, cfg, 4, None, mode);
@@ -273,7 +271,7 @@ fn pilot_respects_configured_split_rule_and_ladder() {
     let log = String::from_utf8(buf).unwrap();
     let auto_line = log.lines().find(|l| l.contains("\"event\":\"autopilot\"")).unwrap();
     assert!(auto_line.contains("\"split\":\"vanilla-ms\""));
-    assert!(auto_line.contains(&format!("\"cache_ticks\":{}", expected.work.cache_ticks())));
+    assert!(auto_line.contains(&format!("\"mem_cost\":{}", expected.work.mem_cost())));
 }
 
 #[test]
@@ -411,7 +409,7 @@ fn tier0_up_scc_does_not_double_count_clause_scan() {
     assert_eq!(stats.work.clause_visits, 3 + 1 + 3 + 3);
     assert_eq!(stats.work.literal_reads, 6 + 6);
     assert_eq!(stats.work.literal_writes, 6 + 6);
-    assert_eq!(stats.work.cache_ticks(), 228);
+    assert_eq!(stats.work.mem_cost(), 228);
     assert_eq!(stats.work.scc_vertices, 8);
     assert_eq!(stats.work.scc_edges, 6);
 }
@@ -433,7 +431,7 @@ fn swar_leaf_early_exit_and_partition_checks_bill_fairly() {
     // NOT 1:1 `word_ops`.
     assert!(s.work.bytes_copied >= s.partition_checks * 8);
     assert!(s.work.word_ops < s.partition_checks);
-    assert!(s.work.cache_ticks() < s.legacy.cache_ticks());
+    assert!(s.work.mem_cost() < s.legacy.mem_cost());
     // Cold clause_visits should be billed only once (11 clauses), not 3x (33).
     assert_eq!(s.work.clause_visits, 11);
 }
@@ -452,7 +450,7 @@ fn oneway_bin_and_subsumption_charge_proportional_work() {
     assert!(ow_res.subsumed + ow_res.strengthened > 0);
     assert!(ow_scratch.work.binary_edges > 0);
     assert!(ow_scratch.work.clause_visits >= f_ow.num_clauses() as u64);
-    assert!(ow_scratch.work.cache_ticks() > 0);
+    assert!(ow_scratch.work.mem_cost() > 0);
 
     // Subsumption + SSR formula: (1 2) subsumes (1 2 3)
     let f_sub = parse("p cnf 4 3\n1 2 0\n1 2 3 0\n-1 2 4 0\n");
@@ -469,7 +467,7 @@ fn oneway_bin_and_subsumption_charge_proportional_work() {
     assert_eq!(sub_res.subsumed, 1);
     assert!(sub_scratch.work.word_ops > 0);
     assert!(sub_scratch.work.clause_visits >= f_sub.num_clauses() as u64);
-    assert!(sub_scratch.work.cache_ticks() > 0);
+    assert!(sub_scratch.work.mem_cost() > 0);
 }
 
 #[test]
@@ -505,7 +503,7 @@ fn subsumption_compaction_bills_literal_writes() {
     );
     assert_eq!(res.subsumed, 1);
     let nf = res.next_formula.expect("expected compacted formula");
-    assert!(sub_scratch.work.literal_writes >= nf.lit_slab.len() as u64);
+    assert!(sub_scratch.work.literal_writes >= nf.raw_parts().0.len() as u64);
 }
 
 #[test]
@@ -535,10 +533,10 @@ fn fl_local_bills_two_watchlist_build_scans() {
         .filter(|l| l.contains("\"event\":\"status\""))
         .last()
         .unwrap();
-    // 2 * m = 6 clause_visits (48 ticks) + 2 * L = 14 literal_reads (14 ticks) + neighborhood + probe.
+    // 2 * m = 6 clause_visits (48 cost) + 2 * L = 14 literal_reads (14 cost) + neighborhood + probe.
     assert!(!log.contains("\"event\":\"error\""), "unexpected error: {log}");
-    let cum_ticks: u64 = status
-        .split_once("\"cum_ticks\":")
+    let cum_cost: u64 = status
+        .split_once("\"cum_cost\":")
         .unwrap()
         .1
         .split([',', '}'])
@@ -546,17 +544,17 @@ fn fl_local_bills_two_watchlist_build_scans() {
         .unwrap()
         .parse()
         .unwrap();
-    assert!(cum_ticks >= 48 + 14, "expected >= 62 ticks, got {cum_ticks} in {status}");
+    assert!(cum_cost >= 48 + 14, "expected >= 62 cost, got {cum_cost} in {status}");
 }
 
 #[test]
 fn work_v10_version_and_checkpoint_header() {
-    assert_eq!(blackboard_sat::work::ACCOUNTING_VERSION, "work-v10");
+    assert_eq!(blackboard_sat::work::ACCOUNTING_VERSION, "work-v11");
     let f = parse("p cnf 3 1\n1 2 3 0\n");
     let log = pilot(f, "solo on\neval-seq noop\n");
     assert!(
-        log.contains("\"accounting_version\":\"work-v10\""),
-        "expected work-v10 in eval_seq JSON: {log}"
+        log.contains("\"accounting_version\":\"work-v11\""),
+        "expected work-v11 in eval_seq JSON: {log}"
     );
     let path = std::env::temp_dir().join(format!("v40-{}.pilotcp", std::process::id()));
     let log = pilot(parse("p cnf 3 2\n1 2 0\n2 3 0\n"), &format!(
@@ -564,7 +562,7 @@ fn work_v10_version_and_checkpoint_header() {
     assert!(!log.contains(r#""event":"error""#), "{log}");
     let bytes = std::fs::read(&path).unwrap();
     std::fs::remove_file(path).unwrap();
-    assert!(bytes.starts_with(b"Pilot-v40-a-work-v10\n"));
+    assert!(bytes.starts_with(b"Pilot-v41-work-v11\n"));
 }
 
 #[test]
@@ -577,7 +575,7 @@ fn work_v5_legacy_scalar_predicates_bill_uniform_work() {
     let evals: Vec<&str> = log.lines().filter(|l| l.contains("\"event\":\"eval_seq\"")).collect();
     assert_eq!(evals.len(), 2, "{log}");
     let parse_sel = |row: &str| -> u64 {
-        row.split_once("\"selector_ticks\":")
+        row.split_once("\"selector_cost\":")
             .unwrap()
             .1
             .split([',', '}'])
@@ -586,10 +584,10 @@ fn work_v5_legacy_scalar_predicates_bill_uniform_work() {
             .parse()
             .unwrap()
     };
-    let m2_ticks = parse_sel(evals[0]);
-    let m2_eff_ticks = parse_sel(evals[1]);
-    assert!(m2_ticks > 0, "expected legacy `m2 > 0` predicate to bill > 0 ticks: {}", evals[0]);
-    assert!(m2_eff_ticks > m2_ticks, "expected `m2_eff > 0` ({m2_eff_ticks}) > `m2 > 0` ({m2_ticks})");
+    let m2_cost = parse_sel(evals[0]);
+    let m2_eff_cost = parse_sel(evals[1]);
+    assert!(m2_cost > 0, "expected legacy `m2 > 0` predicate to bill > 0 cost: {}", evals[0]);
+    assert!(m2_eff_cost > m2_cost, "expected `m2_eff > 0` ({m2_eff_cost}) > `m2 > 0` ({m2_cost})");
 }
 
 #[test]
@@ -602,7 +600,7 @@ fn work_v5_legacy_selectors_bill_streaming_cache_hits() {
     let evals: Vec<&str> = log.lines().filter(|l| l.contains("\"event\":\"eval_seq\"")).collect();
     assert_eq!(evals.len(), 2, "{log}");
     let parse_sel = |row: &str| -> u64 {
-        row.split_once("\"selector_ticks\":")
+        row.split_once("\"selector_cost\":")
             .unwrap()
             .1
             .split([',', '}'])
@@ -613,7 +611,7 @@ fn work_v5_legacy_selectors_bill_streaming_cache_hits() {
     };
     let once = parse_sel(evals[0]);
     let twice = parse_sel(evals[1]);
-    assert!(once > 0, "expected discovery selector_ticks > 0: {}", evals[0]);
+    assert!(once > 0, "expected discovery selector_cost > 0: {}", evals[0]);
     assert!(
         twice > once && twice < once * 2,
         "expected unified streaming cache-hit cost (once={once}, twice={twice})"
@@ -638,9 +636,9 @@ fn v6_board_binary_output_is_charged_once() {
 fn v6_conflicting_input_units_bill_the_visited_prefix() {
     use blackboard_sat::lit::{lit_neg,lit_pos};
     let mut f=parse("p cnf 3 0\n");
-    f.unit_lits=vec![lit_pos(1),lit_neg(lit_pos(1)),lit_pos(3)];
+    f.raw_units_for_test(vec![lit_pos(1),lit_neg(lit_pos(1)),lit_pos(3)]);
     let (_,stats)=reduce_with_config(&f,&Arc::new(GlobalBlackboard::new(3)),ReduceConfig::full());
     assert_eq!(stats.solved_by,Some("init_unit_unsat"));
     assert_eq!(stats.work.literal_reads,2);
-    assert_eq!(stats.work.cache_ticks(),4);
+    assert_eq!(stats.work.mem_cost(),4);
 }

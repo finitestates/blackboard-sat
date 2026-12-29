@@ -158,16 +158,16 @@ fn both_solo_var_forms_charge_the_satisfied_child_and_stop() {
     let rows: Vec<_> = log.lines().filter(|l| l.contains(r#""event":"eval_var""#)
         || l.contains(r#""event":"eval_seq""#)).collect();
     assert_eq!(rows.len(), 3, "{log}");
-    let ticks = |row: &str| row.split_once(r#""cache_ticks":"#).unwrap().1
+    let cost = |row: &str| row.split_once(r#""mem_cost":"#).unwrap().1
         .split(',').next().unwrap().parse::<u64>().unwrap();
     for row in &rows {
         assert!(row.contains(r#""logical_verdict":"SAT""#), "{row}");
         assert!(row.contains(r#""native_calls":0"#));
-        assert!(row.contains(r#""downstream_ticks":0"#));
+        assert!(row.contains(r#""downstream_cost":0"#));
     }
-    assert!(ticks(rows[0]) > 0);
-    assert_eq!(ticks(rows[0]), ticks(rows[1]));
-    assert!(ticks(rows[2]) > ticks(rows[1]));
+    assert!(cost(rows[0]) > 0);
+    assert_eq!(cost(rows[0]), cost(rows[1]));
+    assert!(cost(rows[2]) > cost(rows[1]));
     assert!(rows[0].contains(r#""complete":true"#));
     assert!(rows[2].contains(r#""open_branches":1"#));
     assert!(rows[2].contains(r#""residual":{"vars":2"#));
@@ -190,6 +190,6 @@ fn solo_limits_stop_before_the_next_restriction() {
         "cutoff 1\neval-seq eval-var 1\n");
     assert!(log.contains(r#""verdict":"CUTOFF""#), "{log}");
     assert!(log.contains(r#""stop_reason":"cutoff""#));
-    assert!(log.contains(r#""open_branches":2"#));
-    assert!(log.contains(r#""accounting_version":"work-v10""#));
+    assert!(log.contains(r#""open_branches":1"#));
+    assert!(log.contains(r#""accounting_version":"work-v11""#));
 }

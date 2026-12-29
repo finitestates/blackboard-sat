@@ -1,4 +1,4 @@
-//! Integration and regression tests for v40 / work-v10:
+//! Integration and regression tests for v40 / work-v11:
 //! 1. AND-component factoring (`factor recurse`, `components`, witness merge, UNSAT short-circuit, checkpoint parity)
 //! 2. Multi-literal cube partitions (`cubesplit @split:<rule>`, verified explicit & RUP covers, checkpoint parity)
 //! 3. Composable read-only `probe { ... }` blocks (zero-UP `assume`, lookahead, verified-model SAT shortcut, exploratory safety)
@@ -31,8 +31,8 @@ fn assert_audit_ok(log: &str) {
         .unwrap_or_else(|| panic!("audit_work missing in:\n{log}"));
     assert!(line.contains(r#""consistent":true"#), "audit failed: {line}");
     assert!(
-        line.contains(r#""accounting_version":"work-v10""#),
-        "expected work-v10 in audit: {line}"
+        line.contains(r#""accounting_version":"work-v11""#),
+        "expected work-v11 in audit: {line}"
     );
     for delta in [
         r#""total_delta":0"#,
@@ -218,12 +218,12 @@ p cnf 14 16
          eval-seq factor recurse comp_solve\n\
          audit-work\n",
     );
-    let full_ticks = eval_seq_field(&full, "total_ticks").unwrap();
+    let full_cost = eval_seq_field(&full, "total_cost").unwrap();
     assert!(full.contains(r#""verdict":"SAT""#), "{full}");
     assert_audit_ok(&full);
 
     let cp_path = std::env::temp_dir().join(format!("v40-factor-{}.pilotcp", std::process::id()));
-    let cut = (full_ticks / 2).max(1);
+    let cut = (full_cost / 2).max(1);
     let paused = run_log(
         cnf_sat,
         &format!(
@@ -253,8 +253,8 @@ p cnf 14 16
     assert!(!resumed.contains(r#""event":"error""#), "{resumed}");
     assert!(resumed.contains(r#""verdict":"SAT""#), "{resumed}");
     assert!(resumed.contains(r#""event":"verify_model","message":"verified""#), "{resumed}");
-    let resumed_ticks = eval_seq_field(&resumed, "total_ticks").unwrap();
-    assert_eq!(full_ticks, resumed_ticks, "factor checkpoint tick parity mismatch");
+    let resumed_cost = eval_seq_field(&resumed, "total_cost").unwrap();
+    assert_eq!(full_cost, resumed_cost, "factor checkpoint cost parity mismatch");
     assert_audit_ok(&resumed);
 }
 
@@ -320,9 +320,9 @@ fn v40_cubesplit_rule_explicit_rup_cover_rejection_and_checkpoint_parity() {
          eval-seq s\n\
          audit-work\n",
     );
-    let full_ticks = eval_seq_field(&full, "total_ticks").unwrap();
+    let full_cost = eval_seq_field(&full, "total_cost").unwrap();
     let cp_path = std::env::temp_dir().join(format!("v40-cube-{}.pilotcp", std::process::id()));
-    let cut = (full_ticks / 2).max(1);
+    let cut = (full_cost / 2).max(1);
     let paused = run_log(
         &php,
         &format!(
@@ -348,7 +348,7 @@ fn v40_cubesplit_rule_explicit_rup_cover_rejection_and_checkpoint_parity() {
     let _ = std::fs::remove_file(&cp_path);
     assert!(!resumed.contains(r#""event":"error""#), "{resumed}");
     assert!(resumed.contains(r#""verdict":"UNSAT""#), "{resumed}");
-    assert_eq!(full_ticks, eval_seq_field(&resumed, "total_ticks").unwrap());
+    assert_eq!(full_cost, eval_seq_field(&resumed, "total_cost").unwrap());
     assert_audit_ok(&resumed);
 }
 
@@ -718,11 +718,11 @@ macro step = \
     assert!(full.contains(r#""verdict":"UNSAT""#), "{full}");
     assert!(full.contains(r#""restarts":2"#), "{full}");
     assert_audit_ok(&full);
-    let full_ticks = eval_seq_field(&full, "total_ticks").unwrap();
+    let full_cost = eval_seq_field(&full, "total_cost").unwrap();
 
     // Checkpoint/resume AFTER restart has already fired!
     let cp_path = std::env::temp_dir().join(format!("v40-restart-{}.pilotcp", std::process::id()));
-    let cut = (full_ticks * 2 / 3).max(1);
+    let cut = (full_cost * 2 / 3).max(1);
     let paused = run_log(
         &php,
         &format!(
@@ -744,7 +744,7 @@ macro step = \
     assert!(!resumed.contains(r#""event":"error""#), "{resumed}");
     assert!(resumed.contains(r#""verdict":"UNSAT""#), "{resumed}");
     assert!(resumed.contains(r#""restarts":2"#), "{resumed}");
-    assert_eq!(full_ticks, eval_seq_field(&resumed, "total_ticks").unwrap());
+    assert_eq!(full_cost, eval_seq_field(&resumed, "total_cost").unwrap());
     assert_audit_ok(&resumed);
 
     // `portfolio --keep-tables` threads `table.*` and `search.*` across attempts; default resets.

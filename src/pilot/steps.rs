@@ -63,12 +63,16 @@ pub(super) fn parse_fl_local_spec(rest: &str, max_var: usize) -> Result<FlLocalS
         let low = tok.to_ascii_lowercase();
         if low == "cands" {
             if mode.is_some() {
-                return Err("fl-local: duplicate mode specifier (use cands or cone once)".to_string());
+                return Err(
+                    "fl-local: duplicate mode specifier (use cands or cone once)".to_string(),
+                );
             }
             mode = Some(FlLocalMode::Cands);
         } else if low == "cone" {
             if mode.is_some() {
-                return Err("fl-local: duplicate mode specifier (use cands or cone once)".to_string());
+                return Err(
+                    "fl-local: duplicate mode specifier (use cands or cone once)".to_string(),
+                );
             }
             mode = Some(FlLocalMode::Cone);
         } else if let Some(val) = low.strip_prefix("hops=") {
@@ -130,9 +134,15 @@ pub(super) fn remap_local_lit(l: Lit, local_to_orig: &[usize]) -> Lit {
 // Temporary HBR/C3 edges never enter this list. Count only published pairs
 // still present verbatim after reduction, excluding unrelated T0 shortenings.
 pub(super) fn finish_fl_local(
-    cur: &Formula, frame: &PilotFrame, cfg: &PilotConfig,
-    bb: Arc<GlobalBlackboard>, mut work: Work, lbl: String, mut stats: FlLocalStats,
-    undo: &mut crate::reduce::UndoStack, model: &mut Option<Vec<u8>>,
+    cur: &Formula,
+    frame: &PilotFrame,
+    cfg: &PilotConfig,
+    bb: Arc<GlobalBlackboard>,
+    mut work: Work,
+    lbl: String,
+    mut stats: FlLocalStats,
+    undo: &mut crate::reduce::UndoStack,
+    model: &mut Option<Vec<u8>>,
 ) -> Result<(SeqStepOutcome, FlLocalStats), String> {
     if bb.epoch() == 0 {
         stats.unchanged = true;
@@ -156,10 +166,11 @@ pub(super) fn finish_fl_local(
         ReduceOutcome::Reduced(nf, u) => {
             if !published.is_empty() {
                 use crate::lit::pack_bin;
-                let mut pending: BTreeSet<_> = published.into_iter().map(|(a,b)| pack_bin(a,b)).collect();
+                let mut pending: BTreeSet<_> =
+                    published.into_iter().map(|(a, b)| pack_bin(a, b)).collect();
                 for cid in 0..nf.num_clauses() {
                     if let [a, b] = nf.clause(cid) {
-                        stats.materialized_bins += usize::from(pending.remove(&pack_bin(*a,*b)));
+                        stats.materialized_bins += usize::from(pending.remove(&pack_bin(*a, *b)));
                     }
                 }
             }
@@ -262,7 +273,10 @@ pub(super) fn run_fl_local(
             }
             if let Some(m) = res.sat_model.filter(|m| cur.verify_model(m)) {
                 *model = Some(m);
-                return Ok((SeqStepOutcome::Terminal("SAT", work, format!("{lbl}:sat")), stats));
+                return Ok((
+                    SeqStepOutcome::Terminal("SAT", work, format!("{lbl}:sat")),
+                    stats,
+                ));
             }
             finish_fl_local(cur, frame, cfg, bb, work, lbl, stats, undo, model)
         }
@@ -454,6 +468,7 @@ pub(super) fn run_fl_local(
 }
 
 pub(super) fn apply_seq_step(
+    meter: &mut Work,
     cur: &Formula,
     frame: &PilotFrame,
     cfg: &PilotConfig,
@@ -508,7 +523,7 @@ pub(super) fn apply_seq_step(
             {
                 return Err("Usage in seq: def-ite <c> <t> <e> (three distinct vars)".to_string());
             }
-            match define_ite(cur, lits[0], lits[1], lits[2]) {
+            match crate::pilot_ops::metered_define_ite(cur, lits[0], lits[1], lits[2],meter) {
                 None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), "def-ite:unsat".to_string())),
                 Some((nf, z, pairs)) => {
                     let w = transform_work(cur, Some(&nf));
@@ -521,7 +536,7 @@ pub(super) fn apply_seq_step(
             if lits.len() < 2 {
                 return Err("Usage in seq: bva <l1> <l2> [l3 ...]".to_string());
             }
-            let (nf, z, matched, q) = define_bva(cur, &lits)
+            let (nf, z, matched, q) = crate::pilot_ops::metered_define_bva(cur, &lits,meter)
                 .ok_or_else(|| "bva found no complete biclique (or duplicate vars)".to_string())?;
             let w = transform_work(cur, Some(&nf));
             Ok(SeqStepOutcome::Next(nf, w, format!("bva:z{z}({matched}->{})", lits.len() + q)))
@@ -557,7 +572,7 @@ pub(super) fn apply_seq_step(
             let toks: Vec<&str> = rest.split_whitespace().collect();
             if toks.is_empty() || toks[0].eq_ignore_ascii_case("all") {
                 let limit = toks.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(256);
-                match apply_hbr_all(cur, limit) {
+                match crate::pilot_ops::metered_apply_hbr_all(cur, limit,meter) {
                     None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), "hbr:all:unsat".to_string())),
                     Some((nf, ab, au)) => {
                         let w = transform_work(cur, Some(&nf));
@@ -603,7 +618,7 @@ pub(super) fn apply_seq_step(
             Ok(SeqStepOutcome::Next(nf, w, format!("del-clause({cid}:{})", rup.status.as_str())))
         }
         "assume" => {
-            let lits = parse_assumptions(rest, cur)?;
+            let lits = parse_lits_in_range(rest,cur.num_vars)?;
             for &l in &lits { undo.push(crate::reduce::UndoOp::SetLit(l)); }
             match restrict_formula_lits(cur, &lits) {
                 None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), format!("assume{}:unsat", format_cube(&lits)))),
@@ -653,14 +668,19 @@ pub(super) fn apply_seq_step(
             if v == 0 || v > cur.num_vars {
                 return Err(format!("resolve var must be in 1..={}", cur.num_vars));
             }
-            match resolve_var(cur, v, max_res) {
+            match crate::rfs::metered_resolve_var(cur, v, max_res,meter) {
                 Err(e) => Err(e),
                 Ok(None) => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), format!("resolve({v}):unsat"))),
                 Ok(Some((nf, res_cnt, _))) => {
                     let w = transform_work(cur, Some(&nf));
-                    let pos_clauses = (0..cur.num_clauses()).map(|i| cur.clause(i))
-                        .filter(|c| c.contains(&lit_pos(v)))
-                        .map(|c| c.iter().copied().filter(|&l| l != lit_pos(v)).collect()).collect();
+                    let mut pos_clauses=Vec::new();
+                    let mut view=crate::lit::MeteredFormula::new(cur,meter);
+                    for i in 0..cur.num_clauses(){
+                        let mut clause=view.clause(i);
+                        if clause.iter().any(|l|l==lit_pos(v)){
+                            pos_clauses.push(clause.iter().filter(|&l|l!=lit_pos(v)).collect());
+                        }
+                    }
                     undo.push(crate::reduce::UndoOp::ElimVar { var: v, pos_clauses });
                     Ok(SeqStepOutcome::Next(nf, w, format!("resolve({v},res={res_cnt})")))
                 }
@@ -690,4 +710,3 @@ pub(super) fn apply_seq_step(
         )),
     }
 }
-

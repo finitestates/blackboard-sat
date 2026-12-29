@@ -29,11 +29,11 @@ pub(super) struct Memory {
 #[derive(Default, Clone)]
 pub(super) struct Child {
     pub decision: Decision,
-    pub ticks: u64,
-    pub solver_ticks: u64,
-    pub selector_ticks: u64,
-    pub leaf_ticks: u64,
-    pub scc_ticks: u64,
+    pub cost: u64,
+    pub solver_cost: u64,
+    pub selector_cost: u64,
+    pub leaf_cost: u64,
+    pub scc_cost: u64,
     pub equivs: u64,
     pub splits: u64,
     pub leaf_calls: u64,
@@ -48,11 +48,11 @@ pub(super) struct Child {
 pub(super) fn feedback(x: &str) -> bool {
     matches!(
         x,
-        "last_child_ticks"
-            | "last_child_solver_ticks"
-            | "last_child_selector_ticks"
-            | "last_child_leaf_ticks"
-            | "last_child_scc_ticks"
+        "last_child_cost"
+            | "last_child_solver_cost"
+            | "last_child_selector_cost"
+            | "last_child_leaf_cost"
+            | "last_child_scc_cost"
             | "last_child_equivs"
             | "last_child_splits"
             | "last_child_leaf_calls"
@@ -202,6 +202,7 @@ impl Memory {
         name: &str,
         a: i64,
         b: i64,
+        start: i64,
         len: i64,
         w: &mut Work,
         hook: bool,
@@ -209,7 +210,7 @@ impl Memory {
         if b == 0 {
             return Err("Zero decay divisor".into());
         }
-        for i in 0..len {
+        for i in start..len {
             if hook && i > 0 {
                 trace::hook_start(*w)
             }
@@ -296,11 +297,11 @@ impl Memory {
         let n = match k {
             "last_child_kind" => c.decision.kind as u64,
             "last_child_cube_len" => c.decision.literals(&c.lit).len() as u64,
-            "last_child_ticks" => c.ticks,
-            "last_child_solver_ticks" => c.solver_ticks,
-            "last_child_selector_ticks" => c.selector_ticks,
-            "last_child_leaf_ticks" => c.leaf_ticks,
-            "last_child_scc_ticks" => c.scc_ticks,
+            "last_child_cost" => c.cost,
+            "last_child_solver_cost" => c.solver_cost,
+            "last_child_selector_cost" => c.selector_cost,
+            "last_child_leaf_cost" => c.leaf_cost,
+            "last_child_scc_cost" => c.scc_cost,
             "last_child_equivs" => c.equivs,
             "last_child_splits" => c.splits,
             "last_child_leaf_calls" => c.leaf_calls,
@@ -843,7 +844,7 @@ fn exec_hook_stmts(
                 if *ops > MAX_HOOK_OPS {
                     return Err("Hook decay exceeds operation limit".into());
                 }
-                mem.decay(name, a, b, len, w, true)?;
+                mem.decay(name, a, b, 0, len, w, true)?;
                 writes.push(format!("decay table.{name} {a}/{b}"));
             }
             HookStmt::Set(assign) => {
@@ -971,17 +972,17 @@ impl Decision {
 impl Child {
     pub fn json(&self) -> String {
         format!(
-            r#"{{"depth":{},"ticks":{},"nodes":{},"removed":{},"conflict":{},"imbalance":{},"solver_ticks":{},"selector_ticks":{},"leaf_ticks":{},"scc_ticks":{},"equivs":{},"splits":{},"leaf_calls":{},"lit":{},"kind":{},"cube":{:?}}}"#,
+            r#"{{"depth":{},"cost":{},"nodes":{},"removed":{},"conflict":{},"imbalance":{},"solver_cost":{},"selector_cost":{},"leaf_cost":{},"scc_cost":{},"equivs":{},"splits":{},"leaf_calls":{},"lit":{},"kind":{},"cube":{:?}}}"#,
             self.depth,
-            self.ticks,
+            self.cost,
             self.nodes,
             self.removed,
             self.conflict,
             self.imbalance,
-            self.solver_ticks,
-            self.selector_ticks,
-            self.leaf_ticks,
-            self.scc_ticks,
+            self.solver_cost,
+            self.selector_cost,
+            self.leaf_cost,
+            self.scc_cost,
             self.equivs,
             self.splits,
             self.leaf_calls,

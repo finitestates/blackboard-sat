@@ -1,7 +1,7 @@
 //! Metered structural caches, polynomial exits (2-SAT / Horn),
 //! candidate-model verification (`try-model`), and cube-cover verification (`cubesplit`).
 use super::*;
-use crate::pilot_ops::check_clause_rup;
+
 
 /// Lazily built per-formula occurrence-list, degree, and polynomial-class cache.
 /// Cleared automatically whenever `Program::formula_gen` advances or `probe` restores.
@@ -524,7 +524,7 @@ pub(super) fn verify_cube_cover(
             if blocking.is_empty() {
                 return false;
             }
-            let rup = check_clause_rup(f, &blocking);
+            let rup = crate::pilot_ops::strict_rup(f, &blocking);
             *w += rup.move_work(f, None);
             return rup.is_rup();
         }

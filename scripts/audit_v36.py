@@ -70,21 +70,21 @@ def audit(tmp, args):
     r = pilot(tiny,"eval-all on\neval-var 1\ncutoff 1\neval-var 1\nsweep 1")
     full, partial = ev(r,"eval_var")
     check("all-branch completion", partial["verdict"]=="CUTOFF" or partial.get("complete") is False
-          or partial["cache_ticks"]==full["cache_ticks"],
-          f"full={full['cache_ticks']}, limited={partial['cache_ticks']}, verdict={partial['verdict']}")
+          or partial["mem_cost"]==full["mem_cost"],
+          f"full={full['mem_cost']}, limited={partial['mem_cost']}, verdict={partial['verdict']}")
     rank = [v for v in ev(r,"sweep")[0]["ranked"] if v["move"]=="var:1"]
     check("partial score excluded from ratios", not rank or rank[0].get("ratio") is None
-          or rank[0]["cache_ticks"]==full["cache_ticks"], rank)
+          or rank[0]["mem_cost"]==full["mem_cost"], rank)
     r = pilot(tiny,"branch 1 | -1 2 | -1 -2\nnext\nnext")
     labels = [s["label"] for s in ev(r,"status")]
     check("next reaches third sibling", any("b2" in s for s in labels),labels)
     r = pilot(tiny,"pass full\nstatus",0)
-    check("terminal pass cumulative ticks", ev(r,"pass")[0]["cum_ticks"]==ev(r,"status")[-1]["cum_ticks"],
-          [ev(r,"pass")[0]["cum_ticks"],ev(r,"status")[-1]["cum_ticks"]])
+    check("terminal pass cumulative cost", ev(r,"pass")[0]["cum_cost"]==ev(r,"status")[-1]["cum_cost"],
+          [ev(r,"pass")[0]["cum_cost"],ev(r,"status")[-1]["cum_cost"]])
     r = pilot(tiny,"eval-split vanilla-ms",0)
     score = ev(r,"eval_split")[0]
-    check("split total includes opening move", score["move_ticks"]>0 and score["cache_ticks"]==score["move_ticks"]+score["downstream_ticks"],
-          f"nodes={score['nodes']}, ticks={score['cache_ticks']}")
+    check("split total includes opening move", score["move_cost"]>0 and score["mem_cost"]==score["move_cost"]+score["downstream_cost"],
+          f"nodes={score['nodes']}, cost={score['mem_cost']}")
 
     opts = ["--leaf-limit",0,"--ladder","none","--split","vanilla-ms"]
     pair = cnf("pair",[[1,2,3],[4,5,6]])
@@ -94,8 +94,8 @@ def audit(tmp, args):
     expected = 1-(1-p)**2
     check("AND coverage after SAT", p==0.125 and abs(both[-1]["space_closed"]-expected)<1e-6,
           f"single={p}, pair={both[-1]['space_closed']}, expected={expected}")
-    ticks = [e["cum_work"]["ticks"] for e in both if "cum_work" in e]
-    check("global serial clock never decreases",ticks==sorted(ticks),ticks)
+    cost = [e["cum_work"]["cost"] for e in both if "cum_work" in e]
+    check("global serial clock never decreases",cost==sorted(cost),cost)
     ob = trace("bin",cnf("bin",[[1,2]]),"--leaf-limit",0)
     last = ev(ob,"pass_end")[-1]["after"]
     final = ev(ob,"node_exit")[-1]["state"]
@@ -114,7 +114,7 @@ def audit(tmp, args):
           f"node counts={list(map(len,trees))}")
     vectors = [t[-1]["total_work"] for t in ts]
     check("same tree, same raw work", vectors[0]==vectors[1]==vectors[2],
-          f"1T/2T/4T ticks={[v['ticks'] for v in vectors]}")
+          f"1T/2T/4T cost={[v['cost'] for v in vectors]}")
     replay = ["--replay",u,tmp/"u1.jsonl","--at-node","0.b0","--counterfactual",*opts]
     cut = [trace(f"limit{n}",*replay,"--threads",n,"--cutoff",0) for n in (1,2)]
     check("zero budget before dispatch",all(t[-1]["nodes"]==0 for t in cut),
@@ -162,7 +162,7 @@ def audit(tmp, args):
     check("deep replay preserves the starting depth", depths == (2, 2), depths)
     zero = trace("zero", u, *opts, "--threads", 4, "--cutoff", 0)[-1]
     check("ordinary solve respects zero cutoff",
-          zero["nodes"] == zero["total_work"]["ticks"] == 0
+          zero["nodes"] == zero["total_work"]["cost"] == 0
           and zero["verdict"] not in ("sat", "unsat"), zero["verdict"])
     rod = cnf("rod", [list(range(1,42))] + [[i] for i in range(1,42)])
     hit = trace("rod", rod, "--sat-rod", 8)
@@ -175,14 +175,14 @@ def audit(tmp, args):
     records = [ev(rewrites, "eval_"+name)[0]
                for name in ("def_or", "def_and", "def_xor", "resolve", "pass")]
     check("Pilot scores include the opening rewrite or pass",
-          all(e["complete"] and e["move_ticks"] > 0 and
-              e["cache_ticks"] == e["move_ticks"] + e["downstream_ticks"] for e in records),
-          [e["move_ticks"] for e in records])
+          all(e["complete"] and e["move_cost"] > 0 and
+              e["mem_cost"] == e["move_cost"] + e["downstream_cost"] for e in records),
+          [e["move_cost"] for e in records])
 
     nodes = tmp/"nodes.jsonl"
     run(u, *opts, "--threads", 4, "--observe", nodes, "--obs-level", "nodes")
     check("node-only trace reconciles with pass-level totals",
-          load_trace(nodes)["footer"]["total_work"] == vectors[0], vectors[0]["ticks"])
+          load_trace(nodes)["footer"]["total_work"] == vectors[0], vectors[0]["cost"])
     def analyze(*args):
         return subprocess.run([sys.executable, Path(__file__).with_name("analyze_observatory.py").resolve(), *args],
                               text=True, capture_output=True, timeout=30, check=True).stdout
@@ -202,7 +202,7 @@ def audit(tmp, args):
         report = analyze("--compare", tmp/"one.jsonl", other)
         check("incompatible ratios suppressed", "suppressed" in report and "B / A" not in report, label)
     invalid = dict(one[-1]["total_work"])
-    invalid["ticks"] += 1
+    invalid["cost"] += 1
     write_rows([*one[:-1], dict(one[-1], total_work=invalid)])
     try:
         load_trace(other)
@@ -210,7 +210,7 @@ def audit(tmp, args):
         rejected = "Work mismatch" in str(exc)
     else:
         rejected = False
-    check("wrong footer total rejected", rejected, "ticks + 1")
+    check("wrong footer total rejected", rejected, "cost + 1")
     print(f"{len(failures)} failed checks. Related failures can share one cause.")
     return int(bool(failures))
 

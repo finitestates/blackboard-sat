@@ -36,7 +36,7 @@ struct Log {
     compare: bool,
     nodes: Vec<Node>,
     scc: u64,
-    scc_ticks: u64,
+    scc_cost: u64,
     productive: u64,
     equivs: u64,
     conflicts: u64,
@@ -50,13 +50,13 @@ impl Drop for Reset {
 }
 // Charge restrictions and hooks to their split, and leaf work to the
 // requesting node. Ignore owners outside the diagnostic prefix.
-pub(super) fn attribute(depth: usize, ticks: u64) {
+pub(super) fn attribute(depth: usize, cost: u64) {
     LOG.with(|c| {
         let mut slot = c.borrow_mut();
         if let Some(log) = slot.as_mut() {
             if let Some(&owner) = log.owners.get(depth) {
                 if let Some(n) = log.nodes.get_mut(owner as usize) {
-                    n.direct += ticks
+                    n.direct += cost
                 }
             }
         }
@@ -89,7 +89,7 @@ pub(super) fn begin(node: u64, depth: usize, formula: &Formula, work: &Work, sel
                 input: formula_fingerprint(formula),
                 prior: *work,
                 depth,
-                before: work.cache_ticks().saturating_add(selectors),
+                before: work.mem_cost().saturating_add(selectors),
                 ..Default::default()
             });
         }
@@ -105,17 +105,17 @@ pub(super) fn end(p: &program::Program) {
         let n = l.nodes.last_mut().unwrap();
         let mut after = n.prior;
         after += p.work;
-        n.direct = after.cache_ticks() - n.prior.cache_ticks() + p.selector_ticks;
+        n.direct = after.mem_cost() - n.prior.mem_cost() + p.selector_cost;
         n.state = format!(
-            r#"{{"registers":{},"child":{},"graph_node":{},"graph_ticks":{},"history":[{}]}}"#,
+            r#"{{"registers":{},"child":{},"graph_node":{},"graph_cost":{},"history":[{}]}}"#,
             p.memory.json(),
             p.memory.child.json(),
             p.graph_node,
-            p.graph_ticks,
+            p.graph_cost,
             p.scc_history
                 .0
                 .iter()
-                .map(|s| format!("[{},{},{},{}]", s.ticks, s.removed, s.forced, s.conflicts))
+                .map(|s| format!("[{},{},{},{}]", s.cost, s.removed, s.forced, s.conflicts))
                 .collect::<Vec<_>>()
                 .join(",")
         );
@@ -144,7 +144,7 @@ pub(super) fn end(p: &program::Program) {
             }
         } else {
             match p.finish {
-                Some(program::Finish::Leaf) => "leaf",
+                Some(program::Finish::Leaf(_)) => "leaf",
                 Some(program::Finish::Native) => "native",
                 None => p.terminal.unwrap_or("open"),
             }
@@ -182,7 +182,7 @@ pub(crate) fn primitive(
     node: u64,
     depth: usize,
     step: &'static str,
-    ticks: u64,
+    cost: u64,
     units: usize,
     equivs: usize,
     clauses: usize,
@@ -195,7 +195,7 @@ pub(crate) fn primitive(
         }
         if step.starts_with("scc") {
             l.scc += 1;
-            l.scc_ticks += ticks;
+            l.scc_cost += cost;
             l.equivs += equivs as u64;
         }
         if node < l.count {
@@ -204,7 +204,7 @@ pub(crate) fn primitive(
         true
     });
     if !compare {
-        record(node, depth, "primitive", ticks, || {
+        record(node, depth, "primitive", cost, || {
             format!("{step} units={units} equivs={equivs} clauses={clauses}")
         })
     }
@@ -213,7 +213,7 @@ pub(crate) fn record(
     node: u64,
     depth: usize,
     kind: &str,
-    ticks: u64,
+    cost: u64,
     detail: impl FnOnce() -> String,
 ) {
     LOG.with(|cell| {
@@ -266,7 +266,7 @@ pub(crate) fn record(
             l.truncated = true;
         }
         l.rows.push_back(format!(
-            r#"{{"node":{node},"depth":{depth},"kind":"{kind}","ticks":{ticks},"detail":"{}"}}"#,
+            r#"{{"node":{node},"depth":{depth},"kind":"{kind}","cost":{cost},"detail":"{}"}}"#,
             json_escape(&msg)
         ));
     })
@@ -360,21 +360,21 @@ pub(super) fn run(
     let (run, log) = evaluate(frame, cfg, macros, name, limit, log)?;
     let truncated = log.truncated || run.policy_nodes > log.from.saturating_add(log.count);
     let verdict = run.score.verdict();
-    let solver = run.score.ticks();
-    let selectors = run.selector_ticks;
+    let solver = run.score.cost();
+    let selectors = run.selector_cost;
     let total = solver.saturating_add(selectors);
     let nodes = run.policy_nodes;
     let rows = log.rows.into_iter().collect::<Vec<_>>();
     Ok(if cfg.json_mode {
         format!(
-            r#"{{"event":"trace_policy","policy":"{}","verdict":"{verdict}","policy_nodes":{nodes},"solver_ticks":{solver},"selector_ticks":{selectors},"total_ticks":{total},"truncated":{truncated},"audit":{},"trace":[{}]}}"#,
+            r#"{{"event":"trace_policy","policy":"{}","verdict":"{verdict}","policy_nodes":{nodes},"solver_cost":{solver},"selector_cost":{selectors},"total_cost":{total},"truncated":{truncated},"audit":{},"trace":[{}]}}"#,
             json_escape(name),
             run.audit_json(total),
             rows.join(",")
         )
     } else {
         format!(
-            "{name} {verdict} ticks={total} policy_nodes={nodes} truncated={truncated}\n{}",
+            "{name} {verdict} cost={total} policy_nodes={nodes} truncated={truncated}\n{}",
             rows.join("\n")
         )
     })
@@ -525,26 +525,26 @@ pub(super) fn diff(
         let breakdown = r.breakdown();
         let outside = r
             .score
-            .ticks()
-            .saturating_add(r.selector_ticks)
+            .cost()
+            .saturating_add(r.selector_cost)
             .saturating_sub(direct);
-        let total = r.score.ticks().saturating_add(r.selector_ticks);
+        let total = r.score.cost().saturating_add(r.selector_cost);
         let (before, after) = divergence.map_or(("null".into(), "null".into()), |idx| {
             let t = l.nodes[at(pairs[idx])].before;
             (t.to_string(), total.saturating_sub(t).to_string())
         });
         format!(
-            r#"{{"policy":{},"verdict":"{}","policy_nodes":{},"outside_node_ticks":{outside},"common_node_ticks":{shared},"other_node_ticks":{divergent},{breakdown},"total_ticks":{total},"before_ticks":{before},"from_divergence_ticks":{after},"scc_calls":{},"scc_ticks":{},"scc_productive":{},"scc_equivs":{},"scc_conflicts":{},"leaf_calls":{},"leaf_ticks":{},"audit":{}}}"#,
+            r#"{{"policy":{},"verdict":"{}","policy_nodes":{},"outside_node_cost":{outside},"common_node_cost":{shared},"other_node_cost":{divergent},{breakdown},"total_cost":{total},"before_cost":{before},"from_divergence_cost":{after},"scc_calls":{},"scc_cost":{},"scc_productive":{},"scc_equivs":{},"scc_conflicts":{},"leaf_calls":{},"leaf_cost":{},"audit":{}}}"#,
             quote(name),
             r.score.verdict(),
             r.policy_nodes,
             l.scc,
-            l.scc_ticks,
+            l.scc_cost,
             l.productive,
             l.equivs,
             l.conflicts,
             r.leaf_calls,
-            r.score.leaf.work.cache_ticks(),
+            r.score.leaf.work.mem_cost(),
             r.audit_json(total)
         )
     };
@@ -563,7 +563,7 @@ pub(super) fn diff(
         })
         .collect::<Vec<_>>()
         .join(",");
-    let selector_delta = rb.selector_ticks as i128 - ra.selector_ticks as i128;
+    let selector_delta = rb.selector_cost as i128 - ra.selector_cost as i128;
     Ok(format!(
         r#"{{"event":"diff_policy","selector_delta":{selector_delta},"operation_deltas":{{{deltas}}},"alignment":"{mode}","first_state":{state},"paired_nodes":{paired},"common_nodes":{},"truncated":{truncated},"same_decisions":{same},"first_normalization":{normal},"first_residual":{residual},"first_branch":{branch},"left":{},"right":{}}}"#,
         common.len(),
@@ -590,7 +590,7 @@ struct RegisterStats {
     min: i64,
     max: i64,
     last: i64,
-    hook_ticks: u64,
+    hook_cost: u64,
 }
 #[derive(Default)]
 struct Strategy {
@@ -633,12 +633,12 @@ pub(super) fn returned(depth: usize, c: &memory::Child, carry: u64) {
         };
         let s = l.strategies.entry(arm).or_default();
         s.children += 1;
-        s.work += c.ticks as u128;
+        s.work += c.cost as u128;
         s.reward += c.removed as u128;
         l.nested.resize(depth + 1, 0);
-        s.direct += c.ticks.saturating_sub(l.nested[depth]) as u128;
+        s.direct += c.cost.saturating_sub(l.nested[depth]) as u128;
         l.nested[depth] = 0;
-        l.nested[depth - 1] += c.ticks;
+        l.nested[depth - 1] += c.cost;
     })
 }
 // Measure a single instruction with the incoming streaming carry. Skipped
@@ -647,7 +647,7 @@ pub(super) fn hook_start(mut work: Work) {
     LOG.with(|cell| {
         if let Some(log) = cell.borrow_mut().as_mut() {
             work.bytes_copied += log.hook_carry;
-            log.hook_previous = work.cache_ticks();
+            log.hook_previous = work.mem_cost();
         }
     })
 }
@@ -656,9 +656,9 @@ pub(super) fn write(key: &str, old: i64, v: i64, hook: bool, mut work: Work) {
         let mut slot = cell.borrow_mut();
         let Some(log) = slot.as_mut() else { return };
         let depth = if hook { log.returning } else { log.depth };
-        let ticks = if hook {
+        let cost = if hook {
             work.bytes_copied += log.hook_carry;
-            let now = work.cache_ticks();
+            let now = work.mem_cost();
             let delta = now.saturating_sub(log.hook_previous);
             log.hook_previous = now;
             delta
@@ -676,14 +676,14 @@ pub(super) fn write(key: &str, old: i64, v: i64, hook: bool, mut work: Work) {
             r.min = r.min.min(v);
             r.max = r.max.max(v);
             r.last = v;
-            r.hook_ticks += ticks;
+            r.hook_cost += cost;
             if l.filter.as_ref().is_none_or(|filter| filter == key) {
                 if log.rows.len() == log.tail {
                     log.rows.pop_front();
                     log.truncated = true;
                 }
                 let row = format!(
-                    r#"{{"node":{},"depth":{depth},"register":{},"old":{old},"value":{v},"hook":{hook},"hook_ticks":{ticks}}}"#,
+                    r#"{{"node":{},"depth":{depth},"register":{},"old":{old},"value":{v},"hook":{hook},"hook_cost":{cost}}}"#,
                     log.node,
                     quote(key)
                 );
@@ -692,7 +692,7 @@ pub(super) fn write(key: &str, old: i64, v: i64, hook: bool, mut work: Work) {
         } else if hook && log.filter == "register" {
             let node = log.node;
             drop(slot);
-            record(node, depth, "register", ticks, || format!("after {key} {old} -> {v}"));
+            record(node, depth, "register", cost, || format!("after {key} {old} -> {v}"));
         }
     })
 }
@@ -743,30 +743,30 @@ pub(super) fn inspect(
         .iter()
         .map(|(k, r)| {
             format!(
-                r#"{}:{{"writes":{},"changes":{},"min":{},"max":{},"last":{},"hook_ticks":{}}}"#,
+                r#"{}:{{"writes":{},"changes":{},"min":{},"max":{},"last":{},"hook_cost":{}}}"#,
                 quote(k),
                 r.writes,
                 r.changes,
                 r.min,
                 r.max,
                 r.last,
-                r.hook_ticks
+                r.hook_cost
             )
         })
         .collect::<Vec<_>>()
         .join(",");
     let strategies = l.strategies.iter().map(|(k,s)| {
         format!(
-            r#""{k}":{{"decisions":{},"children":{},"total_ticks":{},"direct_ticks":{},"mean_reward":{}}}"#,
+            r#""{k}":{{"decisions":{},"children":{},"total_cost":{},"direct_cost":{},"mean_reward":{}}}"#,
             s.decisions,s.children,s.work,s.direct,s.reward as f64/s.children.max(1) as f64
         )
     }).collect::<Vec<_>>().join(",");
-    let total = run.score.ticks() + run.selector_ticks;
+    let total = run.score.cost() + run.selector_cost;
     let hooks = run.operations().get("after").copied().unwrap_or(0);
-    let overhead = hooks.saturating_sub(l.registers.values().map(|r| r.hook_ticks).sum::<u64>());
+    let overhead = hooks.saturating_sub(l.registers.values().map(|r| r.hook_cost).sum::<u64>());
     let rows = log.rows.into_iter().collect::<Vec<_>>().join(",");
     Ok(format!(
-        r#"{{"event":"inspect_learning","policy":{},"verdict":"{}","total_ticks":{total},"audit":{},"arm":{},"transitions":{},"hook_ticks":{hooks},"hook_overhead":{overhead},"hook_overhead_ticks":{overhead},"registers":{{{registers}}},"strategies":{{{strategies}}},"truncated":{},"trajectory":[{rows}]}}"#,
+        r#"{{"event":"inspect_learning","policy":{},"verdict":"{}","total_cost":{total},"audit":{},"arm":{},"transitions":{},"hook_cost":{hooks},"hook_overhead":{overhead},"hook_overhead_cost":{overhead},"registers":{{{registers}}},"strategies":{{{strategies}}},"truncated":{},"trajectory":[{rows}]}}"#,
         quote(name),
         run.score.verdict(),
         run.audit_json(total),

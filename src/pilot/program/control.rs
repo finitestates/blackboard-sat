@@ -17,7 +17,7 @@ pub(in crate::pilot) struct EvalEnv<'a> {
     pub formula: Option<&'a Formula>,
     pub(super) extra: Option<&'a mut extra::Extra>,
     pub fuel: (usize, usize),
-    pub active: Option<&'a mut Option<Vec<bool>>>,
+    pub(super) bulk: Option<&'a mut Bulk>,
     pub occ: Option<&'a mut Option<poly::OccCache>>,
     pub bindings: Option<&'a BTreeMap<String, Binding>>,
     pub scratch: Option<&'a mut Vec<i64>>,
@@ -98,27 +98,10 @@ impl Expr<'_, '_> {
             self.work.word_ops += 2;
             return Ok(0);
         }
-        let slot = self
-            .env
-            .active
-            .as_deref_mut()
-            .ok_or("var_active requires active cache")?;
-        if slot.is_none() {
-            let mut seen = vec![false; f.num_vars + 1];
-            self.work.bytes_copied += seen.len() as u64;
-            for cid in 0..f.num_clauses() {
-                self.work.clause_visits += 1;
-                for &l in f.clause(cid) {
-                    crate::lit::mark_active(l, &mut seen, &mut self.work);
-                }
-            }
-            for &l in &f.unit_lits {
-                crate::lit::mark_active(l, &mut seen, &mut self.work);
-            }
-            *slot = Some(seen);
-        }
+        let summary = self.env.extra.as_deref_mut().ok_or("No active formula")?;
+        summary.active(f, &mut self.work);
         self.work.word_ops += 2;
-        Ok(i64::from(slot.as_ref().unwrap()[v as usize]))
+        Ok(i64::from(summary.bitmap[v as usize]))
     }
 
     fn binding_scalar(&mut self, name: &str, signed: bool) -> Result<i64, String> {
@@ -381,6 +364,13 @@ impl Expr<'_, '_> {
                         }
                     }
                 }
+            } else if word == "n" && !self.validate_only && self.env.extra.is_some() {
+                self.env
+                    .extra
+                    .as_deref_mut()
+                    .unwrap()
+                    .active(self.env.formula.unwrap(), &mut self.work)
+                    .len() as i64
             } else if matches!(word, "argmax_active" | "argmin_active" | "sum")
                 && self.tail.starts_with('(')
             {
@@ -407,6 +397,14 @@ impl Expr<'_, '_> {
                     }
                     let mut total = 0i64;
                     for i in lo..=hi {
+                        let gate = self.env.bulk.as_deref_mut().ok_or("sum requires a node")?;
+                        if gate.fuel == 0
+                            || gate.remaining.is_some_and(|cap| self.work.mem_cost() > cap)
+                        {
+                            gate.interrupted = Some(self.work);
+                            return Err("Interrupted array reduction".into());
+                        }
+                        gate.fuel -= 1;
                         let x = self.memory.table_get(&name, i, &mut self.work)?;
                         self.work.word_ops += 3;
                         total = total.checked_add(x).ok_or("Array sum overflow")?;
@@ -421,6 +419,18 @@ impl Expr<'_, '_> {
                         .active(self.env.formula.ok_or("Missing formula")?, &mut self.work);
                     let (mut best, mut score) = (0, 0);
                     for &v in ids.iter() {
+                        let gate = self
+                            .env
+                            .bulk
+                            .as_deref_mut()
+                            .ok_or("active reduction requires a node")?;
+                        if gate.fuel == 0
+                            || gate.remaining.is_some_and(|cap| self.work.mem_cost() > cap)
+                        {
+                            gate.interrupted = Some(self.work);
+                            return Err("Interrupted array reduction".into());
+                        }
+                        gate.fuel -= 1;
                         let x = self.memory.table_get(&name, v, &mut self.work)?;
                         self.work.word_ops += 3;
                         if best == 0
@@ -1037,6 +1047,13 @@ pub(in crate::pilot) fn value_in(
     Ok(x)
 }
 
+#[derive(Clone, Default)]
+pub(super) struct Bulk {
+    pub fuel: usize,
+    pub remaining: Option<u64>,
+    pub interrupted: Option<Work>,
+}
+
 impl Program {
     pub(super) fn control_bill(&mut self, ctx: &Context, label: &str, ops: u64, bytes: u64) {
         self.selector_cache.profile.bill(
@@ -1047,7 +1064,7 @@ impl Program {
                 bytes_copied: bytes,
                 ..Default::default()
             },
-            &mut self.selector_ticks,
+            &mut self.selector_cost,
             false,
         );
         let mut spent = ctx.prior.work;
@@ -1060,7 +1077,7 @@ impl Program {
             label,
             &self.selector_cache.owner,
             w,
-            &mut self.selector_ticks,
+            &mut self.selector_cost,
             false,
         );
         let mut spent = ctx.prior.work;
@@ -1095,7 +1112,7 @@ impl Program {
             "active",
             &self.selector_cache.owner,
             *w,
-            &mut self.selector_ticks,
+            &mut self.selector_cost,
             cached.is_some(),
         );
         Ok(alive)
@@ -1110,9 +1127,9 @@ impl Program {
             let probes = &self.probes;
             let rows = &self.selector_cache.profile.rows;
             let work = self.work;
-            let selector_ticks = self.selector_ticks;
+            let selector_cost = self.selector_cost;
             let graph_node = self.graph_node;
-            let graph_ticks = self.graph_ticks;
+            let graph_cost = self.graph_cost;
             let mut metric_fn = |word: &str, mw: &mut Work| -> Result<i64, String> {
                 eval_exact_int_metric(
                     ctx,
@@ -1122,21 +1139,21 @@ impl Program {
                     probes,
                     rows,
                     work,
-                    selector_ticks,
+                    selector_cost,
                     graph_node,
-                    graph_ticks,
+                    graph_cost,
                     word,
                     mw,
                 )
             };
             let mut env = EvalEnv {
                 formula: Some(formula),
-                active: Some(&mut self.active_cache),
                 occ: Some(&mut self.occ_cache),
                 bindings: Some(&self.bindings),
                 scratch: Some(&mut self.scratch),
                 extra: Some(&mut self.extra),
                 fuel: (self.fuel, self.compute_fuel),
+                bulk: Some(&mut self.bulk),
             };
             value_in(
                 s,

@@ -1,5 +1,5 @@
 //! Regression tests for `fl-local` (candidate-scoped and cone-scoped failed-literal probing),
-//! `work-v7` tick accounting, soundness (no false SAT from sub-formula cones), witness lifting,
+//! `work-v7` cost accounting, soundness (no false SAT from sub-formula cones), witness lifting,
 //! selector integration, comma-ladder `pass fl1,dl`, and argument validation.
 use blackboard_sat::{
     lit::Formula,
@@ -75,9 +75,9 @@ fn fl_local_cands_vs_cone_deduction_work_accounting_and_witness_lifting() {
     assert!(ev_cands[0].contains(r#""mode":"cands""#), "{}", ev_cands[0]);
     assert!(ev_cands[0].contains(r#""outcome":"REDUCED""#), "{}", ev_cands[0]);
     assert!(count(ev_cands[0], "units") >= 1, "{}", ev_cands[0]);
-    let cands_ticks = count(ev_cands[0], "ticks");
-    assert!(cands_ticks > 0, "cands mode must bill positive ticks");
-    assert_eq!(cands_ticks, count(ev_cands[0], "cum_ticks"));
+    let cands_cost = count(ev_cands[0], "cost");
+    assert!(cands_cost > 0, "cands mode must bill positive cost");
+    assert_eq!(cands_cost, count(ev_cands[0], "cum_cost"));
 
     // 2) Cone-scoped in REPL: extracts compact local sub-formula, strictly cheaper than cands mode.
     let log_cone = run_pilot(&cnf, false, "fl-local cone hops=1 1\n");
@@ -89,11 +89,11 @@ fn fl_local_cands_vs_cone_deduction_work_accounting_and_witness_lifting() {
     assert!(count(ev_cone[0], "units") >= 1, "{}", ev_cone[0]);
     assert!(count(ev_cone[0], "cone_clauses") < clauses.len() as u64);
     assert!(count(ev_cone[0], "cone_vars") < 45);
-    let cone_ticks = count(ev_cone[0], "ticks");
-    assert!(cone_ticks > 0, "cone mode must bill positive ticks");
-    assert_eq!(cone_ticks, count(ev_cone[0], "cum_ticks"));
+    let cone_cost = count(ev_cone[0], "cost");
+    assert!(cone_cost > 0, "cone mode must bill positive cost");
+    assert_eq!(cone_cost, count(ev_cone[0], "cum_cost"));
     // On a larger connected formula with binary chains radiating from the local cone,
-    // cone mode avoids propagating down distant chains and costs strictly fewer ticks than cands mode.
+    // cone mode avoids propagating down distant chains and costs strictly fewer cost than cands mode.
     let mut wide: Vec<String> = vec![
         "1 2 0".into(),
         "-1 3 0".into(),
@@ -111,11 +111,11 @@ fn fl_local_cands_vs_cone_deduction_work_accounting_and_witness_lifting() {
 "), "fl_local")[0].to_string();
     let wc_cone = events(&run_pilot(&wide_cnf, false, "fl-local cone hops=1 1
 "), "fl_local")[0].to_string();
-    let wt_cands = count(&wc_cands, "ticks");
-    let wt_cone = count(&wc_cone, "ticks");
+    let wt_cands = count(&wc_cands, "cost");
+    let wt_cone = count(&wc_cone, "cost");
     assert!(
         wt_cone < wt_cands,
-        "cone mode ({wt_cone}) should cost strictly fewer ticks than cands mode ({wt_cands}) on a wide binary-chain graph"
+        "cone mode ({wt_cone}) should cost strictly fewer cost than cands mode ({wt_cands}) on a wide binary-chain graph"
     );
 
     // 3) Witness lifting through UndoStack in both modes under Solo + verify-model.
@@ -203,7 +203,7 @@ p cnf 8 7
     let ev_u = events(&log_unsat, "fl_local");
     assert_eq!(ev_u.len(), 1, "{log_unsat}");
     assert!(ev_u[0].contains(r#""outcome":"UNSAT""#), "{}", ev_u[0]);
-    assert!(count(ev_u[0], "ticks") > 0, "{}", ev_u[0]);
+    assert!(count(ev_u[0], "cost") > 0, "{}", ev_u[0]);
 }
 
 #[test]
@@ -264,24 +264,24 @@ eval-seq pass fl1,dl ; solve-leaf
 
     for (idx, row) in es.iter().enumerate() {
         assert!(row.contains(r#""verdict":"SAT""#), "row {idx}: {row}");
-        let move_tk = count(row, "move_ticks");
-        let sel_tk = count(row, "selector_ticks");
-        let down_tk = count(row, "downstream_ticks");
-        let cache_tk = count(row, "cache_ticks");
-        let total_tk = count(row, "total_ticks");
-        assert!(move_tk > 0, "row {idx} must bill move_ticks > 0: {row}");
+        let move_tk = count(row, "move_cost");
+        let sel_tk = count(row, "selector_cost");
+        let down_tk = count(row, "downstream_cost");
+        let cache_tk = count(row, "mem_cost");
+        let total_tk = count(row, "total_cost");
+        assert!(move_tk > 0, "row {idx} must bill move_cost > 0: {row}");
         if idx < 2 {
-            assert!(sel_tk > 0, "row {idx} used @top-big-var so selector_ticks must be > 0: {row}");
+            assert!(sel_tk > 0, "row {idx} used @top-big-var so selector_cost must be > 0: {row}");
         }
         assert_eq!(
             cache_tk,
             move_tk + down_tk,
-            "work-v7 cache_ticks conservation violated on row {idx}: {row}"
+            "work-v7 mem_cost conservation violated on row {idx}: {row}"
         );
         assert_eq!(
             total_tk,
             cache_tk + sel_tk,
-            "work-v7 total_ticks conservation violated on row {idx}: {row}"
+            "work-v7 total_cost conservation violated on row {idx}: {row}"
         );
     }
 }
@@ -356,7 +356,7 @@ fn selected_candidates_are_distinct_from_probes_and_polarities() {
         assert_eq!(count(rows[1], "cands_selected"), 1);
         assert_eq!(count(rows[0], "cands_probed"), 1);
         assert_eq!(count(rows[0], "polarities_probed"), 1);
-        assert_eq!(count(rows[0], "ticks"), count(rows[1], "ticks"));
+        assert_eq!(count(rows[0], "cost"), count(rows[1], "cost"));
     }
     let log = run_pilot(
         "p cnf 3 2\n1 2 0\n-1 3 0\n",

@@ -3,7 +3,7 @@
 /// Variables are 1-indexed (`1..=num_vars`); `0` is reserved as invalid/sentinel.
 pub type Lit = u32;
 
-/// Shared work-v10 price for each inspected occurrence and first bitmap mark.
+/// Shared work-v11 price for each inspected occurrence and first bitmap mark.
 pub(crate) fn mark_active(lit: Lit, seen: &mut [bool], w: &mut crate::work::Work) -> bool {
     w.literal_reads += 1;
     w.word_ops += 2;
@@ -40,20 +40,32 @@ pub fn lit_is_neg(lit: Lit) -> bool {
 
 #[inline(always)]
 pub fn lit_sign_i8(lit: Lit) -> i8 {
-    if lit_is_neg(lit) { -1 } else { 1 }
+    if lit_is_neg(lit) {
+        -1
+    } else {
+        1
+    }
 }
 
 #[inline(always)]
 pub fn lit_from_dimacs(signed: i32) -> Lit {
     debug_assert!(signed != 0);
     let v = signed.unsigned_abs() as usize;
-    if signed > 0 { lit_pos(v) } else { lit_neg(lit_pos(v)) }
+    if signed > 0 {
+        lit_pos(v)
+    } else {
+        lit_neg(lit_pos(v))
+    }
 }
 
 #[inline(always)]
 pub fn lit_to_dimacs(lit: Lit) -> i32 {
     let v = lit_var(lit) as i32;
-    if lit_is_neg(lit) { -v } else { v }
+    if lit_is_neg(lit) {
+        -v
+    } else {
+        v
+    }
 }
 
 #[inline(always)]
@@ -95,7 +107,11 @@ impl XorCut {
         for slot in vars.iter_mut().skip(k) {
             *slot = 0;
         }
-        Self { vars, k: k as u8, rhs }
+        Self {
+            vars,
+            k: k as u8,
+            rhs,
+        }
     }
 }
 
@@ -110,9 +126,9 @@ pub struct CardStab {
 #[derive(Clone, Debug)]
 pub struct Formula {
     pub num_vars: usize,
-    pub lit_slab: Vec<Lit>,
-    pub clause_offs: Vec<u32>, // length = num_clauses + 1
-    pub unit_lits: Vec<Lit>,
+    pub(crate) lit_slab: Vec<Lit>,
+    pub(crate) clause_offs: Vec<u32>, // length = num_clauses + 1
+    pub(crate) unit_lits: Vec<Lit>,
     pub unsat_on_load: bool,
 }
 
@@ -226,7 +242,27 @@ impl Formula {
     }
 
     #[inline]
-    pub fn clause(&self, cid: usize) -> &[Lit] {
+    /// Escape hatch for serialization, diagnostics and independent test oracles.
+    pub fn raw_parts(&self) -> (&[Lit], &[u32], &[Lit]) {
+        (&self.lit_slab, &self.clause_offs, &self.unit_lits)
+    }
+    #[doc(hidden)]
+    pub fn raw_reserve_for_test(&mut self, n: usize) {
+        self.lit_slab.reserve_exact(n);
+        self.unit_lits.reserve(n);
+        self.clause_offs.reserve(n)
+    }
+    #[doc(hidden)]
+    pub fn raw_units_for_test(&mut self, units: Vec<Lit>) {
+        assert!(units
+            .iter()
+            .all(|&l| (1..=self.num_vars).contains(&lit_var(l))));
+        self.unit_lits = units
+    }
+    pub fn raw_clause(&self, id: usize) -> &[Lit] {
+        self.clause(id)
+    }
+    pub(crate) fn clause(&self, cid: usize) -> &[Lit] {
         let s = self.clause_offs[cid] as usize;
         let e = self.clause_offs[cid + 1] as usize;
         &self.lit_slab[s..e]
@@ -292,7 +328,9 @@ impl Formula {
         if !cur.is_empty() {
             cur.sort_unstable();
             cur.dedup();
-            let taut = cur.windows(2).any(|w| lit_var(w[0]) == lit_var(w[1]) && w[0] != w[1]);
+            let taut = cur
+                .windows(2)
+                .any(|w| lit_var(w[0]) == lit_var(w[1]) && w[0] != w[1]);
             if !taut {
                 if cur.len() == 1 {
                     unit_lits.push(cur[0]);
@@ -525,3 +563,82 @@ impl ArticulationScratch {
     }
 }
 
+/// A read capability. No raw clause or meter escapes this view.
+pub struct MeteredFormula<'a> {
+    formula: &'a Formula,
+    work: &'a mut crate::work::Work,
+}
+pub struct MeteredClause<'a> {
+    lits: &'a [Lit],
+    work: &'a mut crate::work::Work,
+}
+impl<'a> MeteredFormula<'a> {
+    pub fn new(formula: &'a Formula, work: &'a mut crate::work::Work) -> Self {
+        Self { formula, work }
+    }
+    pub fn clause(&mut self, id: usize) -> MeteredClause<'_> {
+        self.work.clause_visits += 1;
+        MeteredClause {
+            lits: self.formula.clause(id),
+            work: self.work,
+        }
+    }
+    pub fn mark_active(&mut self, seen: &mut [bool]) {
+        for &l in &self.formula.unit_lits {
+            mark_active(l, seen, self.work);
+        }
+        for id in 0..self.formula.num_clauses() {
+            let c = self.clause(id);
+            for &l in c.lits {
+                mark_active(l, seen, c.work);
+            }
+        }
+    }
+    pub fn units(&mut self) -> MeteredClause<'_> {
+        MeteredClause {
+            lits: &self.formula.unit_lits,
+            work: self.work,
+        }
+    }
+    pub fn verify(&mut self, model: &[u8]) -> bool {
+        self.work.word_ops += 2;
+        if self.formula.unsat_on_load || model.len() <= self.formula.num_vars {
+            return false;
+        }
+        for i in 0..self.formula.unit_lits.len() {
+            let u = self.units().read(i);
+            self.work.word_ops += 2;
+            if (model[lit_var(u)] != 0) == lit_is_neg(u) {
+                return false;
+            }
+        }
+        for id in 0..self.formula.num_clauses() {
+            let mut clause = self.clause(id);
+            let mut ok = false;
+            for i in 0..clause.lits.len() {
+                let l = clause.read(i);
+                clause.work.word_ops += 2;
+                if (model[lit_var(l)] != 0) != lit_is_neg(l) {
+                    ok = true;
+                    break;
+                }
+            }
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+}
+impl MeteredClause<'_> {
+    pub fn read(&mut self, i: usize) -> Lit {
+        self.work.literal_reads += 1;
+        self.lits[i]
+    }
+    pub fn iter(&mut self) -> impl Iterator<Item = Lit> + '_ {
+        self.lits
+            .iter()
+            .copied()
+            .inspect(|_| self.work.literal_reads += 1)
+    }
+}

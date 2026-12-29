@@ -49,7 +49,7 @@ impl Cone {
 pub(super) struct Sample {
     pub conflicts: u64,
     pub forced: u64,
-    pub ticks: u64,
+    pub cost: u64,
     pub removed: u64,
 }
 #[derive(Clone, Default)]
@@ -84,7 +84,7 @@ impl Window {
             .map(|s| match name {
                 "recent_probe_conflicts" => s.conflicts,
                 "recent_probe_forced" => s.forced,
-                "recent_probe_ticks" => s.ticks,
+                "recent_probe_cost" => s.cost,
                 "recent_probe_lits_removed" => s.removed,
                 _ => unreachable!(),
             } as f64)

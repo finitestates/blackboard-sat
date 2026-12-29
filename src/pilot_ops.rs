@@ -10,14 +10,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::blackboard::GlobalBlackboard;
+use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, pack_bin, Formula, Lit};
 use crate::prop::{cnf_2wl::Cnf2WL, PropResult};
+use crate::reduce::{reduce_with_config, LadderSpec, ReduceConfig, ReduceOutcome};
+use crate::rfs::{add_clause_to_formula, add_xor3_parity, restrict_formula_lits, transform_work};
 use crate::trail::Trail;
 use crate::work::Work;
-use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, pack_bin, Formula, Lit};
-use crate::reduce::{
-    effective_binary_count, reduce_with_config, LadderSpec, ReduceConfig, ReduceOutcome,
-};
-use crate::rfs::{add_clause_to_formula, add_xor3_parity, restrict_formula_lits, transform_work};
 
 // ============================================================================
 // 1. Extended-Resolution / BVA / ITE Rewrites (audited & fixed)
@@ -100,12 +98,20 @@ pub fn define_or_onesided(formula: &Formula, l1: Lit, l2: Lit) -> Option<(Formul
 /// clauses (including duplicates) with `p` binaries `(~z \/ l)` and `q` clauses `(z \/ R)`.
 /// Returns `None` if invalid or no biclique (`q == 0`); otherwise `Some((new_formula, z, consumed, q))`.
 pub fn define_bva(formula: &Formula, lits: &[Lit]) -> Option<(Formula, usize, usize, usize)> {
+    metered_define_bva(formula, lits, &mut Work::default())
+}
+pub(crate) fn metered_define_bva(
+    formula: &Formula,
+    lits: &[Lit],
+    meter: &mut Work,
+) -> Option<(Formula, usize, usize, usize)> {
     if formula.unsat_on_load || lits.len() < 2 {
         return None;
     }
     let p = lits.len();
     let mut vars: Vec<usize> = Vec::with_capacity(p);
     for &l in lits {
+        meter.word_ops += 1;
         let v = lit_var(l);
         if v == 0 || v > formula.num_vars || vars.contains(&v) {
             return None;
@@ -116,12 +122,17 @@ pub fn define_bva(formula: &Formula, lits: &[Lit]) -> Option<(Formula, usize, us
     // Map canonical remainder R -> [Vec<cid>; p] so duplicate copies of (l_i \/ R) are all consumed.
     let mut by_rem: BTreeMap<Vec<Lit>, Vec<Vec<usize>>> = BTreeMap::new();
     for cid in 0..formula.num_clauses() {
+        meter.word_ops += 1;
         let cl = formula.clause(cid);
         let mut matched_idx: Option<usize> = None;
         let mut multi_or_neg = false;
         for &l in cl {
+            meter.word_ops += 1;
             let v = lit_var(l);
-            if let Some(pos) = vars.iter().position(|&vv| vv == v) {
+            if let Some(pos) = vars.iter().position(|&vv| {
+                meter.word_ops += 1;
+                vv == v
+            }) {
                 if l == lits[pos] && (matched_idx.is_none() || matched_idx == Some(pos)) {
                     matched_idx = Some(pos);
                 } else {
@@ -136,8 +147,12 @@ pub fn define_bva(formula: &Formula, lits: &[Lit]) -> Option<(Formula, usize, us
         if let Some(idx) = matched_idx {
             let target_lit = lits[idx];
             let mut rem: Vec<Lit> = cl.iter().copied().filter(|&l| l != target_lit).collect();
-            rem.sort_unstable();
+            rem.sort_unstable_by(|a, b| {
+                meter.word_ops += 1;
+                a.cmp(b)
+            });
             rem.dedup();
+            meter.bytes_copied += 4 * rem.len() as u64;
             let slots = by_rem.entry(rem).or_insert_with(|| vec![Vec::new(); p]);
             slots[idx].push(cid);
         }
@@ -154,9 +169,12 @@ pub fn define_bva(formula: &Formula, lits: &[Lit]) -> Option<(Formula, usize, us
     let mut q = 0usize;
 
     for (rem, slots) in by_rem {
+        meter.word_ops += 1;
         if slots.iter().all(|s| !s.is_empty()) {
             for s in slots {
+                meter.word_ops += 1;
                 for cid in s {
+                    meter.word_ops += 1;
                     if !consumed[cid] {
                         consumed[cid] = true;
                         consumed_count += 1;
@@ -187,16 +205,19 @@ pub fn define_bva(formula: &Formula, lits: &[Lit]) -> Option<(Formula, usize, us
     clause_offs.push(0);
 
     for cid in 0..formula.num_clauses() {
+        meter.word_ops += 1;
         if !consumed[cid] {
             lit_slab.extend_from_slice(formula.clause(cid));
             clause_offs.push(lit_slab.len() as u32);
         }
     }
     for cl in &rem_clauses {
+        meter.word_ops += 1;
         lit_slab.extend_from_slice(cl);
         clause_offs.push(lit_slab.len() as u32);
     }
     for &l in lits {
+        meter.word_ops += 1;
         lit_slab.extend_from_slice(&[zn, l]);
         clause_offs.push(lit_slab.len() as u32);
     }
@@ -233,6 +254,15 @@ fn is_tautology(cl: &[Lit]) -> bool {
 /// Returns `None` if invalid or an immediate unit contradiction on `z` is derived; otherwise
 /// `Some((new_formula, z, compressed_pairs))`.
 pub fn define_ite(formula: &Formula, c: Lit, t: Lit, e: Lit) -> Option<(Formula, usize, usize)> {
+    metered_define_ite(formula, c, t, e, &mut Work::default())
+}
+pub(crate) fn metered_define_ite(
+    formula: &Formula,
+    c: Lit,
+    t: Lit,
+    e: Lit,
+    meter: &mut Work,
+) -> Option<(Formula, usize, usize)> {
     if formula.unsat_on_load {
         return None;
     }
@@ -264,20 +294,20 @@ pub fn define_ite(formula: &Formula, c: Lit, t: Lit, e: Lit) -> Option<(Formula,
     // Slots: 0 = (~c, t), 1 = (c, e), 2 = (~c, ~t), 3 = (c, ~e)
     let mut by_rem: BTreeMap<Vec<Lit>, [Option<usize>; 4]> = BTreeMap::new();
     for cid in 0..formula.num_clauses() {
+        meter.word_ops += 1;
         let cl = formula.clause(cid);
         if is_tautology(cl) {
             continue;
         }
-        let pairs: [(Lit, Lit, usize); 4] = [
-            (cn, tp, 0),
-            (cp, ep, 1),
-            (cn, tn, 2),
-            (cp, en, 3),
-        ];
+        let pairs: [(Lit, Lit, usize); 4] = [(cn, tp, 0), (cp, ep, 1), (cn, tn, 2), (cp, en, 3)];
         for (a, b, slot) in pairs {
+            meter.word_ops += 1;
             if cl.contains(&a) && cl.contains(&b) {
                 let mut rem: Vec<Lit> = cl.iter().copied().filter(|&l| l != a && l != b).collect();
-                rem.sort_unstable();
+                rem.sort_unstable_by(|a, b| {
+                    meter.word_ops += 1;
+                    a.cmp(b)
+                });
                 rem.dedup();
                 let entry = by_rem.entry(rem).or_insert([None; 4]);
                 if entry[slot].is_none() {
@@ -294,6 +324,7 @@ pub fn define_ite(formula: &Formula, c: Lit, t: Lit, e: Lit) -> Option<(Formula,
     let mut compressed_pairs = 0usize;
 
     for (rem, slots) in by_rem {
+        meter.word_ops += 1;
         if let (Some(c0), Some(c1)) = (slots[0], slots[1]) {
             if c0 != c1 && !consumed[c0] && !consumed[c1] {
                 consumed[c0] = true;
@@ -343,24 +374,22 @@ pub fn define_ite(formula: &Formula, c: Lit, t: Lit, e: Lit) -> Option<(Formula,
     clause_offs.push(0);
 
     for cid in 0..formula.num_clauses() {
+        meter.word_ops += 1;
         if !consumed[cid] {
             lit_slab.extend_from_slice(formula.clause(cid));
             clause_offs.push(lit_slab.len() as u32);
         }
     }
     for cl in &extra_clauses {
+        meter.word_ops += 1;
         lit_slab.extend_from_slice(cl);
         clause_offs.push(lit_slab.len() as u32);
     }
 
     // Tseitin ITE clauses for z <-> (c /\ t) \/ (~c /\ e)
-    let def_clauses: [[Lit; 3]; 4] = [
-        [cn, tn, zp],
-        [cn, tp, zn],
-        [cp, en, zp],
-        [cp, ep, zn],
-    ];
+    let def_clauses: [[Lit; 3]; 4] = [[cn, tn, zp], [cn, tp, zn], [cp, en, zp], [cp, ep, zn]];
     for dc in &def_clauses {
+        meter.word_ops += 1;
         lit_slab.extend_from_slice(dc);
         clause_offs.push(lit_slab.len() as u32);
     }
@@ -405,13 +434,18 @@ impl RupStatus {
 pub struct RupCheckResult {
     pub status: RupStatus,
     pub probe_status: String,
-    pub ticks: u64,
+    pub cost: u64,
     pub work: Work,
 }
 
 impl RupCheckResult {
     fn new(status: RupStatus, probe: &str, work: Work) -> Self {
-        Self { status, probe_status: probe.into(), ticks: work.cache_ticks(), work }
+        Self {
+            status,
+            probe_status: probe.into(),
+            cost: work.mem_cost(),
+            work,
+        }
     }
 
     pub fn is_rup(&self) -> bool {
@@ -427,22 +461,34 @@ impl RupCheckResult {
 
 /// Strict RUP requires a unit-propagation conflict under the negated clause.
 /// A separate T0 fallback can give additional evidence for exploratory use.
+#[allow(dead_code)]
 pub fn check_clause_rup(f: &Formula, lits: &[Lit]) -> RupCheckResult {
+    rup_mode(f, lits, false)
+}
+pub(crate) fn strict_rup(f: &Formula, lits: &[Lit]) -> RupCheckResult {
+    rup_mode(f, lits, true)
+}
+fn rup_mode(f: &Formula, lits: &[Lit], strict: bool) -> RupCheckResult {
+    let mut validation = Work::default();
     let mut seen = BTreeSet::new();
     for &l in lits {
+        validation.literal_reads += 1;
+        validation.word_ops += 4;
         if lit_var(l) == 0 || lit_var(l) > f.num_vars {
-            return RupCheckResult::new(RupStatus::Unverified, "INVALID", Work::default());
+            return RupCheckResult::new(RupStatus::Unverified, "INVALID", validation);
         }
         if seen.contains(&lit_neg(l)) {
-            return RupCheckResult::new(RupStatus::Tautology, "TAUTOLOGY", Work::default());
+            return RupCheckResult::new(RupStatus::Tautology, "TAUTOLOGY", validation);
         }
         seen.insert(l);
     }
     let neg: Vec<_> = seen.into_iter().map(lit_neg).collect();
     let Some(rf) = restrict_formula_lits(f, &neg) else {
-        return RupCheckResult::new(RupStatus::Rup, "UNSAT(restrict)", transform_work(f, None));
+        validation += transform_work(f, None);
+        return RupCheckResult::new(RupStatus::Rup, "UNSAT(restrict)", validation);
     };
     let mut work = transform_work(f, Some(&rf));
+    work += validation;
     if !rf.unit_lits.is_empty() {
         let mut trail = Trail::new(rf.num_vars);
         let mut conflict = rf.unit_lits.iter().any(|&u| trail.enqueue(u).is_err());
@@ -451,6 +497,7 @@ pub fn check_clause_rup(f: &Formula, lits: &[Lit]) -> RupCheckResult {
             // SCC, equivalence substitution or resolution is permitted here.
             let mut cnf = Cnf2WL::from_formula(&rf);
             conflict = matches!(cnf.propagate(&mut trail), PropResult::Conflict);
+            work += cnf.work;
             work.literal_reads += rf.lit_slab.len() as u64;
             work.clause_visits += rf.num_clauses() as u64;
             work.bytes_copied += rf.payload_bytes();
@@ -459,6 +506,9 @@ pub fn check_clause_rup(f: &Formula, lits: &[Lit]) -> RupCheckResult {
         if conflict {
             return RupCheckResult::new(RupStatus::Rup, "UNSAT(up)", work);
         }
+    }
+    if strict {
+        return RupCheckResult::new(RupStatus::Unverified, "NO_CONFLICT(up)", work);
     }
     let bb = Arc::new(GlobalBlackboard::new(rf.num_vars));
     let rcfg = ReduceConfig::full()
@@ -491,7 +541,7 @@ pub fn add_lemma_clause(
             return Err(format!("Literal var {v} out of range 1..={}", f.num_vars));
         }
     }
-    let rup = check_clause_rup(f, lits);
+    let rup = rup_mode(f, lits, require_rup);
     if require_rup && !rup.is_rup() {
         return Err(format!(
             "Clause refused under --rup: probe returned {} (not RUP)",
@@ -520,10 +570,16 @@ pub fn resolve_clause_pair(
         return Ok(None);
     }
     if cid1 >= f.num_clauses() {
-        return Err(format!("Clause ID {cid1} out of range 0..{}", f.num_clauses()));
+        return Err(format!(
+            "Clause ID {cid1} out of range 0..{}",
+            f.num_clauses()
+        ));
     }
     if cid2 >= f.num_clauses() {
-        return Err(format!("Clause ID {cid2} out of range 0..{}", f.num_clauses()));
+        return Err(format!(
+            "Clause ID {cid2} out of range 0..{}",
+            f.num_clauses()
+        ));
     }
     if cid1 == cid2 {
         return Err("Cannot resolve a clause with itself".to_string());
@@ -747,6 +803,13 @@ pub fn apply_hbr_pair(
 /// Scan all clauses of length `3..=6` and derive new hyper-binary / unit consequences
 /// up to `max_add` total additions. Returns `None` on immediate unit contradiction.
 pub fn apply_hbr_all(f: &Formula, max_add: usize) -> Option<(Formula, usize, usize)> {
+    metered_apply_hbr_all(f, max_add, &mut Work::default())
+}
+pub(crate) fn metered_apply_hbr_all(
+    f: &Formula,
+    max_add: usize,
+    meter: &mut Work,
+) -> Option<(Formula, usize, usize)> {
     if f.unsat_on_load {
         return None;
     }
@@ -756,14 +819,17 @@ pub fn apply_hbr_all(f: &Formula, max_add: usize) -> Option<(Formula, usize, usi
     let mut added_units = 0usize;
 
     'outer: for cid in 0..f.num_clauses() {
+        meter.word_ops += 1;
         let cl = f.clause(cid);
         if !(3..=6).contains(&cl.len()) || is_tautology(cl) {
             continue;
         }
         for j in 0..cl.len() {
+            meter.word_ops += 1;
             let w = cl[j];
             let mut inter: Option<Vec<Lit>> = None;
             for (i, &l) in cl.iter().enumerate() {
+                meter.word_ops += 1;
                 if i == j {
                     continue;
                 }
@@ -774,8 +840,18 @@ pub fn apply_hbr_all(f: &Formula, max_add: usize) -> Option<(Formula, usize, usi
                     break;
                 }
                 inter = Some(match inter {
-                    None => adj.iter().copied().collect(),
-                    Some(prev) => prev.into_iter().filter(|u| adj.contains(u)).collect(),
+                    None => adj
+                        .iter()
+                        .copied()
+                        .inspect(|_| meter.binary_edges += 1)
+                        .collect(),
+                    Some(prev) => prev
+                        .into_iter()
+                        .filter(|u| {
+                            meter.binary_edges += 1;
+                            adj.contains(u)
+                        })
+                        .collect(),
                 });
                 if inter.as_ref().is_some_and(|v| v.is_empty()) {
                     break;
@@ -783,6 +859,7 @@ pub fn apply_hbr_all(f: &Formula, max_add: usize) -> Option<(Formula, usize, usi
             }
             if let Some(u_list) = inter {
                 for u in u_list {
+                    meter.word_ops += 1;
                     if new_bins.len() + added_units >= max_add {
                         break 'outer;
                     }
@@ -811,6 +888,7 @@ pub fn apply_hbr_all(f: &Formula, max_add: usize) -> Option<(Formula, usize, usi
     lit_slab.reserve(added_bins * 2);
     clause_offs.reserve(added_bins);
     for b in &new_bins {
+        meter.word_ops += 1;
         lit_slab.extend_from_slice(b);
         clause_offs.push(lit_slab.len() as u32);
     }
@@ -931,7 +1009,16 @@ pub fn apply_bridge(f: &Formula, l1: Lit, l2: Lit) -> Result<Option<BridgeResult
 
 /// Discover top-`k` bipolar bridge candidates ranked by exact `Delta m2_eff`.
 pub fn discover_bridges(f: &Formula, k: usize) -> Vec<BridgeCandidate> {
-    let base_eff = effective_binary_count(f);
+    metered_bridges(f, k, &mut Work::default(), |_| false)
+}
+pub(crate) fn metered_bridges(
+    f: &Formula,
+    k: usize,
+    w: &mut Work,
+    stop: impl Fn(Work) -> bool,
+) -> Vec<BridgeCandidate> {
+    *w += transform_work(f, None);
+    let base_eff = crate::reduce::metered_binary_count(f, w);
     let (bin_by_lit, _) = build_bin_adj_and_set(f);
     let mut pair_w: BTreeMap<(Lit, Lit), BTreeSet<Lit>> = BTreeMap::new();
 
@@ -945,9 +1032,18 @@ pub fn discover_bridges(f: &Formula, k: usize) -> Vec<BridgeCandidate> {
         if lit_var(lits[0]) == lit_var(lits[1]) || lit_var(lits[1]) == lit_var(lits[2]) {
             continue;
         }
-        pair_w.entry((lits[0], lits[1])).or_default().insert(lits[2]);
-        pair_w.entry((lits[0], lits[2])).or_default().insert(lits[1]);
-        pair_w.entry((lits[1], lits[2])).or_default().insert(lits[0]);
+        pair_w
+            .entry((lits[0], lits[1]))
+            .or_default()
+            .insert(lits[2]);
+        pair_w
+            .entry((lits[0], lits[2]))
+            .or_default()
+            .insert(lits[1]);
+        pair_w
+            .entry((lits[1], lits[2]))
+            .or_default()
+            .insert(lits[0]);
     }
 
     let mut raw: Vec<(Lit, Lit, usize, usize)> = Vec::new();
@@ -977,13 +1073,19 @@ pub fn discover_bridges(f: &Formula, k: usize) -> Vec<BridgeCandidate> {
 
     let mut out: Vec<BridgeCandidate> = Vec::with_capacity(raw.len());
     for (l1, l2, c_pos, c_neg) in raw {
+        if stop(*w) {
+            break;
+        }
+        w.word_ops += 4;
+        *w += transform_work(f, None);
         let hbr_pairs = c_pos * c_neg;
         let factor_bins = c_pos + c_neg;
         let use_factorize = hbr_pairs > factor_bins;
         let d_m2_eff = match apply_bridge(f, l1, l2) {
             Ok(Some(BridgeResult::Hbr { formula, .. }))
             | Ok(Some(BridgeResult::Factorized { formula, .. })) => {
-                effective_binary_count(&formula) - base_eff
+                *w += transform_work(f, Some(&formula));
+                crate::reduce::metered_binary_count(&formula, w) - base_eff
             }
             _ => 0.0,
         };
@@ -1015,8 +1117,19 @@ pub fn delete_clause(
     cid: usize,
     require_rup: bool,
 ) -> Result<(Formula, Vec<Lit>, RupCheckResult), String> {
+    delete_mode(f, cid, require_rup, require_rup)
+}
+pub(crate) fn delete_mode(
+    f: &Formula,
+    cid: usize,
+    require_rup: bool,
+    strict: bool,
+) -> Result<(Formula, Vec<Lit>, RupCheckResult), String> {
     if cid >= f.num_clauses() {
-        return Err(format!("Clause ID {cid} out of range 0..{}", f.num_clauses()));
+        return Err(format!(
+            "Clause ID {cid} out of range 0..{}",
+            f.num_clauses()
+        ));
     }
     let removed = f.clause(cid).to_vec();
     let mut lit_slab: Vec<Lit> = Vec::with_capacity(f.lit_slab.len().saturating_sub(removed.len()));
@@ -1036,7 +1149,7 @@ pub fn delete_clause(
         unit_lits: f.unit_lits.clone(),
         unsat_on_load: f.unsat_on_load,
     };
-    let rup = check_clause_rup(&nf, &removed);
+    let rup = rup_mode(&nf, &removed, strict);
     if require_rup && !rup.is_rup() {
         return Err(format!(
             "Clause deletion refused under --rup: clause {cid} is not RUP ({})",
@@ -1101,7 +1214,12 @@ pub fn is_autarky(f: &Formula, lits: &[Lit]) -> bool {
 // 5. Generalized k-XOR & Cardinality Constraints
 // ============================================================================
 
-fn append_xor_exact_clauses(lit_slab: &mut Vec<Lit>, clause_offs: &mut Vec<u32>, vars: &[usize], odd: bool) -> usize {
+fn append_xor_exact_clauses(
+    lit_slab: &mut Vec<Lit>,
+    clause_offs: &mut Vec<u32>,
+    vars: &[usize],
+    odd: bool,
+) -> usize {
     let k = vars.len();
     let target_parity = u32::from(odd);
     let total = 1u32 << k;
@@ -1153,8 +1271,7 @@ pub fn add_xor_parity(
     }
     let k = vars.len();
     if k == 3 {
-        return Ok(add_xor3_parity(f, vars[0], vars[1], vars[2], odd)
-            .map(|nf| (nf, Vec::new(), 4)));
+        return Ok(add_xor3_parity(f, vars[0], vars[1], vars[2], odd).map(|nf| (nf, Vec::new(), 4)));
     }
     if k == 2 || k == 4 {
         let mut nf = f.clone();
@@ -1242,7 +1359,8 @@ pub fn add_at_most_k(
         let mut added = 0usize;
         for i in 0..k {
             for j in (i + 1)..k {
-                nf.lit_slab.extend_from_slice(&[lit_neg(lits[i]), lit_neg(lits[j])]);
+                nf.lit_slab
+                    .extend_from_slice(&[lit_neg(lits[i]), lit_neg(lits[j])]);
                 nf.clause_offs.push(nf.lit_slab.len() as u32);
                 added += 1;
             }
@@ -1351,6 +1469,7 @@ pub struct ComponentsReport {
 }
 
 struct Dsu {
+    work: Work,
     parent: Vec<usize>,
     rank: Vec<u8>,
 }
@@ -1358,13 +1477,20 @@ struct Dsu {
 impl Dsu {
     fn new(n: usize) -> Self {
         Self {
+            work: Work {
+                bytes_copied: 9 * (n + 1) as u64,
+                ..Default::default()
+            },
             parent: (0..=n).collect(),
             rank: vec![0u8; n + 1],
         }
     }
 
     fn find(&mut self, mut x: usize) -> usize {
+        self.work.word_ops += 1;
         while self.parent[x] != x {
+            self.work.word_ops += 3;
+            self.work.bytes_copied += 8;
             let p = self.parent[x];
             self.parent[x] = self.parent[p];
             x = p;
@@ -1379,31 +1505,42 @@ impl Dsu {
             return;
         }
         if self.rank[ra] < self.rank[rb] {
+            self.work.bytes_copied += 8;
             self.parent[ra] = rb;
         } else if self.rank[ra] > self.rank[rb] {
+            self.work.bytes_copied += 8;
             self.parent[rb] = ra;
         } else {
+            self.work.bytes_copied += 8;
             self.parent[rb] = ra;
             self.rank[ra] += 1;
         }
     }
 }
 
-fn analyze_components_with_mask(f: &Formula, excluded: &[bool]) -> ComponentsReport {
+fn analyze_components_with_mask(
+    f: &Formula,
+    excluded: &[bool],
+    meter: &mut Work,
+) -> ComponentsReport {
     let n = f.num_vars;
     let mut active = vec![false; n + 1];
     let mut dsu = Dsu::new(n);
 
     for &u in &f.unit_lits {
+        meter.literal_reads += 1;
         let v = lit_var(u);
         if v >= 1 && v <= n && !excluded[v] {
             active[v] = true;
         }
     }
     for cid in 0..f.num_clauses() {
+        meter.clause_visits += 1;
         let cl = f.clause(cid);
         let mut first_v: Option<usize> = None;
         for &l in cl {
+            meter.literal_reads += 1;
+            meter.word_ops += 3;
             let v = lit_var(l);
             if v >= 1 && v <= n && !excluded[v] {
                 active[v] = true;
@@ -1431,6 +1568,7 @@ fn analyze_components_with_mask(f: &Formula, excluded: &[bool]) -> ComponentsRep
     let mut total_clauses = 0usize;
 
     for &u in &f.unit_lits {
+        meter.literal_reads += 1;
         let v = lit_var(u);
         if v >= 1 && v <= n && !excluded[v] {
             let r = dsu.find(v);
@@ -1439,8 +1577,11 @@ fn analyze_components_with_mask(f: &Formula, excluded: &[bool]) -> ComponentsRep
         }
     }
     for cid in 0..f.num_clauses() {
+        meter.clause_visits += 1;
         let cl = f.clause(cid);
         if let Some(&l) = cl.iter().find(|&&l| {
+            meter.literal_reads += 1;
+            meter.word_ops += 2;
             let v = lit_var(l);
             v >= 1 && v <= n && !excluded[v]
         }) {
@@ -1485,6 +1626,9 @@ fn analyze_components_with_mask(f: &Formula, excluded: &[bool]) -> ComponentsRep
         0.0
     };
 
+    *meter += dsu.work;
+    meter.bytes_copied += 2 * (n + 1) as u64;
+    meter.word_ops += n as u64;
     ComponentsReport {
         active_vars,
         total_clauses,
@@ -1498,18 +1642,28 @@ fn analyze_components_with_mask(f: &Formula, excluded: &[bool]) -> ComponentsRep
 /// Report connected components of the clause-variable primal graph of `f`.
 pub fn analyze_components(f: &Formula) -> ComponentsReport {
     let excluded = vec![false; f.num_vars + 1];
-    analyze_components_with_mask(f, &excluded)
+    analyze_components_with_mask(f, &excluded, &mut Work::default())
 }
 
 /// Analyze how removing `cut_vars` partitions the clause-variable primal graph of `f`.
-pub fn analyze_structural_cut(f: &Formula, cut_vars: &[usize]) -> (ComponentsReport, ComponentsReport) {
-    let before = analyze_components(f);
+pub fn analyze_structural_cut(
+    f: &Formula,
+    cut_vars: &[usize],
+) -> (ComponentsReport, ComponentsReport) {
+    metered_cut(f, cut_vars, &mut Work::default())
+}
+pub(crate) fn metered_cut(
+    f: &Formula,
+    cut_vars: &[usize],
+    meter: &mut Work,
+) -> (ComponentsReport, ComponentsReport) {
+    let before = analyze_components_with_mask(f, &vec![false; f.num_vars + 1], meter);
     let mut excluded = vec![false; f.num_vars + 1];
     for &v in cut_vars {
         if v >= 1 && v <= f.num_vars {
             excluded[v] = true;
         }
     }
-    let after = analyze_components_with_mask(f, &excluded);
+    let after = analyze_components_with_mask(f, &excluded, meter);
     (before, after)
 }

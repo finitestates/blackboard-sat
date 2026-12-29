@@ -66,16 +66,16 @@ fn outer_and_recipe_m2_have_identical_header_scan_work() {
         .filter(|l| l.contains(r#""event":"eval_seq""#))
         .collect();
     assert_eq!(evals.len(), 2, "{log}");
-    // Outer `if m2 > 0` and recipe `if m2 > 0` must bill the exact same selector_ticks!
-    let outer_sel = field_u64(evals[0], "selector_ticks");
-    let recipe_sel = field_u64(evals[1], "selector_ticks");
+    // Outer `if m2 > 0` and recipe `if m2 > 0` must bill the exact same selector_cost!
+    let outer_sel = field_u64(evals[0], "selector_cost");
+    let recipe_sel = field_u64(evals[1], "selector_cost");
     assert_eq!(
         outer_sel, recipe_sel,
         "outer m2 ({outer_sel}) != recipe m2 ({recipe_sel})\nouter={}\nrecipe={}",
         evals[0], evals[1]
     );
-    // 4 clause_visits (32) + 2 bin word_ops + 2 operand word_ops + 1 cmp word_op = 37 ticks.
-    assert_eq!(outer_sel, 37, "unexpected m2 scan ticks: {}", evals[0]);
+    // 4 clause_visits (32) + 2 bin word_ops + 2 operand word_ops + 1 cmp word_op = 37 cost.
+    assert_eq!(outer_sel, 37, "unexpected m2 scan cost: {}", evals[0]);
     assert_audit_ok(&log);
 }
 
@@ -208,7 +208,7 @@ fn eager_indexed_get_and_nested_if_try_syntax_are_rejected() {
 }
 
 #[test]
-fn track_window_checkpoint_resume_preserves_exact_total_ticks() {
+fn track_window_checkpoint_resume_preserves_exact_total_cost() {
     // Complete 4-CNF UNSAT on 4 vars (16 clauses) so normalize track pushes
     // multiple SCC history samples across multiple DFS splits.
     let mut cnf = String::from("p cnf 4 16\n");
@@ -228,10 +228,10 @@ fn track_window_checkpoint_resume_preserves_exact_total_ticks() {
         .lines()
         .find(|l| l.contains(r#""event":"eval_seq""#))
         .unwrap();
-    let full_ticks = field_u64(full_row, "total_ticks");
-    assert!(full_ticks > 2000, "{full_row}");
+    let full_cost = field_u64(full_row, "total_cost");
+    assert!(full_cost > 2000, "{full_row}");
 
-    let cut = full_ticks / 2;
+    let cut = full_cost / 2;
     let resumed = run_log(
         &cnf,
         &format!(
@@ -249,10 +249,10 @@ fn track_window_checkpoint_resume_preserves_exact_total_ticks() {
         .lines()
         .find(|l| l.contains(r#""event":"resume""#))
         .unwrap();
-    let res_ticks = field_u64(res_row, "total_ticks");
+    let res_cost = field_u64(res_row, "total_cost");
     assert_eq!(
-        res_ticks, full_ticks,
-        "checkpoint resume ticks ({res_ticks}) != full ticks ({full_ticks})\nfull={full_row}\nresumed={res_row}"
+        res_cost, full_cost,
+        "checkpoint resume cost ({res_cost}) != full cost ({full_cost})\nfull={full_row}\nresumed={res_row}"
     );
 }
 
@@ -322,7 +322,7 @@ fn v38_1_multi_set_or_hooks_and_else_try_chains() {
     let hlog = run_log(
         unsat,
         "macro leaf = solve-leaf\n\
-         macro learn = if (last_child_conflict == 1 or last_child_depth == 99) and last_child_ticks > 0 then { set search.pulls = get(search.pulls) + 1 ; set search[18] = get(search, 18) + 7 } else set search.skip = 1\n\
+         macro learn = if (last_child_conflict == 1 or last_child_depth == 99) and last_child_cost > 0 then { set search.pulls = get(search.pulls) + 1 ; set search[18] = get(search, 18) + 7 } else set search.skip = 1\n\
          macro go = split 1 recurse leaf after learn\n\
          eval-seq go\n\
          registers\n\
@@ -332,13 +332,13 @@ fn v38_1_multi_set_or_hooks_and_else_try_chains() {
     assert!(!hlog.contains(r#""event":"error""#), "{hlog}");
     assert!(hlog.contains(r#""pulls":2"#), "{hlog}");
     assert!(hlog.contains(r#""_18":14"#), "{hlog}");
-    assert!(hlog.contains(r#""hook_overhead_ticks":"#), "{hlog}");
+    assert!(hlog.contains(r#""hook_overhead_cost":"#), "{hlog}");
     let il_line = hlog
         .lines()
         .find(|l| l.contains(r#""event":"inspect_learning""#))
         .unwrap();
     assert!(
-        field_u64(il_line, "hook_ticks") >= field_u64(il_line, "hook_overhead_ticks"),
+        field_u64(il_line, "hook_cost") >= field_u64(il_line, "hook_overhead_cost"),
         "{il_line}"
     );
     assert_audit_ok(&hlog);
@@ -359,7 +359,7 @@ fn v38_1_symbolic_macro_parameters_and_portfolio_audit() {
     assert!(!log.contains(r#""event":"error""#), "{log}");
     assert!(log.contains(r#""event":"portfolio""#), "{log}");
     assert!(log.contains(r#""logical_verdict":"UNSAT""#), "{log}");
-    assert!(log.contains(r#""solver_ticks":"#), "{log}");
+    assert!(log.contains(r#""solver_cost":"#), "{log}");
     assert_audit_ok(&log);
 }
 
@@ -501,7 +501,7 @@ fn v38_1_brace_blocks_and_sweep_param_budget() {
     assert!(tlog.contains(r#""logical_verdict":"SAT""#), "{tlog}");
     assert_audit_ok(&tlog);
 
-    // `sweep-param --budget=TICKS` caps each trial independently.
+    // `sweep-param --budget=COST` caps each trial independently.
     let slog = run_log(
         cnf,
         "macro leaf = solve-leaf\n\

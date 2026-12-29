@@ -36,24 +36,34 @@ pub(super) struct WaveEntry {
     pub(super) fss_deficit: f64,
     pub(super) d_deficit: f64,
     pub(super) fl_open: bool,
-    pub(super) ticks: u64,
+    pub(super) cost: u64,
 }
 
 pub(super) fn discover_pairs(f: &Formula, k: usize) -> (Vec<CoPair>, Vec<BridgePair>) {
+    pairs(f, k, true, true, &mut Work::default())
+}
+fn pairs(
+    f: &Formula,
+    k: usize,
+    co: bool,
+    bridge: bool,
+    cost: &mut Work,
+) -> (Vec<CoPair>, Vec<BridgePair>) {
     let mut pair_counts: BTreeMap<(usize, usize), (usize, usize)> = BTreeMap::new();
-    let mut lit_pair_counts: BTreeMap<(usize, usize), BTreeMap<(i32, i32), usize>> = BTreeMap::new();
+    let mut lit_pair_counts: BTreeMap<(usize, usize), BTreeMap<(i32, i32), usize>> =
+        BTreeMap::new();
     let mut bin_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); f.num_vars + 1];
 
     for cid in 0..f.num_clauses() {
         let cl = f.clause(cid);
-        if cl.len() == 2 {
+        if bridge && cl.len() == 2 {
             let v1 = lit_var(cl[0]);
             let v2 = lit_var(cl[1]);
             if v1 != v2 && v1 <= f.num_vars && v2 <= f.num_vars {
                 bin_adj[v1].insert(v2);
                 bin_adj[v2].insert(v1);
             }
-        } else if (3..=6).contains(&cl.len()) {
+        } else if co && (3..=6).contains(&cl.len()) {
             let w = 60usize / (cl.len() - 1);
             let mut lits: [i32; 6] = [0; 6];
             let len = cl.len();
@@ -63,6 +73,8 @@ pub(super) fn discover_pairs(f: &Formula, k: usize) -> (Vec<CoPair>, Vec<BridgeP
             lits[..len].sort_by_key(|x| x.unsigned_abs());
             for i in 0..len {
                 for j in (i + 1)..len {
+                    cost.word_ops += 5;
+                    cost.bytes_copied += 16;
                     let u = lits[i].unsigned_abs() as usize;
                     let v = lits[j].unsigned_abs() as usize;
                     if u < v {
@@ -105,7 +117,13 @@ pub(super) fn discover_pairs(f: &Formula, k: usize) -> (Vec<CoPair>, Vec<BridgeP
         })
         .collect();
     co_pairs.sort_by(|a, b| {
-        (b.weight, b.count, b.dom_count, a.v1, a.v2).cmp(&(a.weight, a.count, a.dom_count, b.v1, b.v2))
+        (b.weight, b.count, b.dom_count, a.v1, a.v2).cmp(&(
+            a.weight,
+            a.count,
+            a.dom_count,
+            b.v1,
+            b.v2,
+        ))
     });
     co_pairs.truncate(k);
 
@@ -118,6 +136,7 @@ pub(super) fn discover_pairs(f: &Formula, k: usize) -> (Vec<CoPair>, Vec<BridgeP
         }
         for i in 0..nbrs.len() {
             for j in (i + 1)..nbrs.len() {
+                cost.word_ops += 3;
                 let u = nbrs[i];
                 let v = nbrs[j];
                 if !bin_adj[u].contains(&v) {
@@ -128,7 +147,11 @@ pub(super) fn discover_pairs(f: &Formula, k: usize) -> (Vec<CoPair>, Vec<BridgeP
     }
     let mut bridge_pairs: Vec<BridgePair> = shared
         .into_iter()
-        .map(|((v1, v2), shared_bins)| BridgePair { v1, v2, shared_bins })
+        .map(|((v1, v2), shared_bins)| BridgePair {
+            v1,
+            v2,
+            shared_bins,
+        })
         .collect();
     bridge_pairs.sort_by(|a, b| (b.shared_bins, a.v1, a.v2).cmp(&(a.shared_bins, b.v1, b.v2)));
     bridge_pairs.truncate(k);
@@ -137,12 +160,16 @@ pub(super) fn discover_pairs(f: &Formula, k: usize) -> (Vec<CoPair>, Vec<BridgeP
 }
 
 pub(super) fn discover_motifs(f: &Formula, k: usize) -> (Vec<PartialXor3>, usize, usize) {
+    motifs(f, k, true, &mut Work::default())
+}
+fn motifs(f: &Formula, k: usize, graph: bool, cost: &mut Work) -> (Vec<PartialXor3>, usize, usize) {
     let mut groups3: BTreeMap<[usize; 3], u8> = BTreeMap::new();
     let mut bin_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); f.num_vars + 1];
 
     for cid in 0..f.num_clauses() {
         let cl = f.clause(cid);
-        if cl.len() == 2 {
+        cost.word_ops += 1;
+        if graph && cl.len() == 2 {
             let v1 = lit_var(cl[0]);
             let v2 = lit_var(cl[1]);
             if v1 != v2 && v1 <= f.num_vars && v2 <= f.num_vars {
@@ -156,7 +183,13 @@ pub(super) fn discover_motifs(f: &Formula, k: usize) -> (Vec<PartialXor3>, usize
                 let mut mask = 0u8;
                 for &l in cl {
                     let v = lit_var(l);
-                    let pos = if v == vs[0] { 0 } else if v == vs[1] { 1 } else { 2 };
+                    let pos = if v == vs[0] {
+                        0
+                    } else if v == vs[1] {
+                        1
+                    } else {
+                        2
+                    };
                     if lit_is_neg(l) {
                         mask |= 1 << pos;
                     }
@@ -183,9 +216,21 @@ pub(super) fn discover_motifs(f: &Formula, k: usize) -> (Vec<PartialXor3>, usize
                     if (bits & (1u8 << m)) != 0 {
                         present += 1;
                     } else {
-                        let l0 = if (m & 1) != 0 { -(vs[0] as i32) } else { vs[0] as i32 };
-                        let l1 = if (m & 2) != 0 { -(vs[1] as i32) } else { vs[1] as i32 };
-                        let l2 = if (m & 4) != 0 { -(vs[2] as i32) } else { vs[2] as i32 };
+                        let l0 = if (m & 1) != 0 {
+                            -(vs[0] as i32)
+                        } else {
+                            vs[0] as i32
+                        };
+                        let l1 = if (m & 2) != 0 {
+                            -(vs[1] as i32)
+                        } else {
+                            vs[1] as i32
+                        };
+                        let l2 = if (m & 4) != 0 {
+                            -(vs[2] as i32)
+                        } else {
+                            vs[2] as i32
+                        };
                         missing.push([l0, l1, l2]);
                     }
                 }
@@ -205,7 +250,11 @@ pub(super) fn discover_motifs(f: &Formula, k: usize) -> (Vec<PartialXor3>, usize
     partials.sort_by(|a, b| {
         (b.present, a.v1, a.v2, a.v3, a.rhs).cmp(&(a.present, b.v1, b.v2, b.v3, b.rhs))
     });
+    adaptive::rank_work(cost, partials.len(), 32);
     partials.truncate(k);
+    if !graph {
+        return (partials, 0, 0);
+    }
 
     let mut triangles = 0usize;
     let mut diamonds = 0usize;
@@ -237,28 +286,69 @@ impl DiscoveryLimit {
     pub(super) fn reached(self, mut work: Work) -> bool {
         self.remaining.is_some_and(|cap| {
             work.bytes_copied += self.carry;
-            work.cache_ticks() >= cap
+            work.mem_cost() > cap
         })
     }
 }
 
-pub(super) fn discover_wave(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric, cap: DiscoveryLimit, cost: &mut Work) -> Vec<WaveEntry> {
-    let (sn0, _, _, def0, _, _) = formula_metrics(f, reach, metric);
+// Compute the gate from the already measured inputs. No second BIG rebuild.
+fn preview_metrics(
+    f: &Formula,
+    reach: Option<f64>,
+    metric: FlFssMetric,
+    w: &mut Work,
+) -> (FormulaSnap, f64, f64, f64, bool, f64) {
+    let snap = FormulaSnap::of(f);
+    w.clause_visits += f.num_clauses() as u64;
+    w.literal_reads += f.input_lits() as u64;
+    w.bytes_copied += (f.num_vars + 1 + snap.vars) as u64;
+    w.word_ops += (f.input_lits() + f.num_vars + f.num_clauses() + 6) as u64;
+    let n = snap.vars.max(1) as f64;
+    let effective = crate::reduce::metered_binary_count(f, w);
+    let bins = match metric {
+        FlFssMetric::Raw => snap.bins as f64,
+        FlFssMetric::Effective => effective,
+    };
+    let required = FL_FSS_CRITICAL_ALPHA2 * snap.vars as f64;
+    let open = reach.is_none_or(|r| snap.vars != 0 && bins >= required - r);
+    (
+        snap,
+        snap.clauses as f64 / n,
+        snap.bins as f64 / n,
+        required - bins,
+        open,
+        effective,
+    )
+}
+
+pub(super) fn discover_wave(
+    f: &Formula,
+    k: usize,
+    reach: Option<f64>,
+    metric: FlFssMetric,
+    cap: DiscoveryLimit,
+    cost: &mut Work,
+) -> Vec<WaveEntry> {
+    let (sn0, _, _, def0, _, _) = preview_metrics(f, reach, metric, cost);
     // Keep the candidate pool independent of the requested rank.
+    cost.bytes_copied += 16 * (f.num_vars + 1) as u64;
+    cost.word_ops += (f.num_vars + f.input_lits()) as u64;
     let cand_vars = 32;
     let (vars, _, _) = top_degree_vars(f, cand_vars);
     let mut entries = Vec::with_capacity(vars.len() * 2);
 
     for v in vars {
         for &l in &[lit_pos(v), lit_neg(lit_pos(v))] {
-            if cap.reached(*cost) { return vec![]; }
+            if cap.reached(*cost) {
+                return vec![];
+            }
             let (status, maybe_rf, work) = run_t0_probe(f, &[l]);
             *cost += work;
-            let ticks = work.cache_ticks();
+            let trial_cost = work.mem_cost();
             let dlit = lit_to_dimacs(l);
             match maybe_rf {
                 Some(rf) => {
-                    let (sn1, _, _, def1, fl_open, _) = formula_metrics(&rf, reach, metric);
+                    let (sn1, _, _, def1, fl_open, _) = preview_metrics(&rf, reach, metric, cost);
                     entries.push(WaveEntry {
                         lit: dlit,
                         status: "UNDECIDED".to_string(),
@@ -269,7 +359,7 @@ pub(super) fn discover_wave(f: &Formula, k: usize, reach: Option<f64>, metric: F
                         fss_deficit: def1,
                         d_deficit: def1 - def0,
                         fl_open,
-                        ticks,
+                        cost: trial_cost,
                     });
                 }
                 None => {
@@ -283,7 +373,7 @@ pub(super) fn discover_wave(f: &Formula, k: usize, reach: Option<f64>, metric: F
                         fss_deficit: -9999.0,
                         d_deficit: -9999.0,
                         fl_open: true,
-                        ticks,
+                        cost: trial_cost,
                     });
                 }
             }
@@ -312,12 +402,21 @@ pub(super) struct WaveVarEntry {
     pub(super) worst_def: f64,
     pub(super) d_worst_def: f64,
     pub(super) both_open: bool,
-    pub(super) ticks: u64,
+    pub(super) cost: u64,
 }
 
-pub(super) fn discover_wave_vars(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric, cap: DiscoveryLimit, cost: &mut Work) -> Vec<WaveVarEntry> {
-    let (_, _, _, def0, _, _) = formula_metrics(f, reach, metric);
+pub(super) fn discover_wave_vars(
+    f: &Formula,
+    k: usize,
+    reach: Option<f64>,
+    metric: FlFssMetric,
+    cap: DiscoveryLimit,
+    cost: &mut Work,
+) -> Vec<WaveVarEntry> {
+    let (_, _, _, def0, _, _) = preview_metrics(f, reach, metric, cost);
     // Keep the candidate pool independent of the requested rank.
+    cost.bytes_copied += 16 * (f.num_vars + 1) as u64;
+    cost.word_ops += (f.num_vars + f.input_lits()) as u64;
     let cand_vars = 32;
     let (vars, _, _) = top_degree_vars(f, cand_vars);
     let mut entries = Vec::with_capacity(vars.len());
@@ -325,24 +424,28 @@ pub(super) fn discover_wave_vars(f: &Formula, k: usize, reach: Option<f64>, metr
     for v in vars {
         let lp = lit_pos(v);
         let ln = lit_neg(lp);
-        if cap.reached(*cost) { return vec![]; }
+        if cap.reached(*cost) {
+            return vec![];
+        }
         let (st_p, rf_p, tk_p) = run_t0_probe(f, &[lp]);
         *cost += tk_p;
-        if cap.reached(*cost) { return vec![]; }
+        if cap.reached(*cost) {
+            return vec![];
+        }
         let (st_n, rf_n, tk_n) = run_t0_probe(f, &[ln]);
         let mut pair_work = tk_p;
         pair_work += tk_n;
         *cost += tk_n;
         let (pos_def, pos_open) = match rf_p {
             Some(rf) => {
-                let (_, _, _, d, op, _) = formula_metrics(&rf, reach, metric);
+                let (_, _, _, d, op, _) = preview_metrics(&rf, reach, metric, cost);
                 (d, op)
             }
             None => (-9999.0, true),
         };
         let (neg_def, neg_open) = match rf_n {
             Some(rf) => {
-                let (_, _, _, d, op, _) = formula_metrics(&rf, reach, metric);
+                let (_, _, _, d, op, _) = preview_metrics(&rf, reach, metric, cost);
                 (d, op)
             }
             None => (-9999.0, true),
@@ -359,7 +462,7 @@ pub(super) fn discover_wave_vars(f: &Formula, k: usize, reach: Option<f64>, metr
             worst_def,
             d_worst_def: worst_def - def0,
             both_open: pos_open && neg_open,
-            ticks: pair_work.cache_ticks(),
+            cost: pair_work.mem_cost(),
         });
     }
 
@@ -393,7 +496,12 @@ pub(super) struct ErPreviewEntry {
     pub(super) fl_open: bool,
 }
 
-pub(super) fn discover_er_previews(f: &Formula, k: usize, reach: Option<f64>, metric: FlFssMetric) -> Vec<ErPreviewEntry> {
+pub(super) fn discover_er_previews(
+    f: &Formula,
+    k: usize,
+    reach: Option<f64>,
+    metric: FlFssMetric,
+) -> Vec<ErPreviewEntry> {
     let (sn0, _, _, def0, _, _) = formula_metrics(f, reach, metric);
     let (co_pairs, _) = discover_pairs(f, k);
     let mut out = Vec::new();
@@ -453,11 +561,15 @@ pub(super) fn discover_bva_previews(
     k: usize,
     reach: Option<f64>,
     metric: FlFssMetric,
-    cap: DiscoveryLimit, cost: &mut Work,
+    cap: DiscoveryLimit,
+    cost: &mut Work,
 ) -> Vec<BvaPreviewEntry> {
-    let (base_snap, _, _, base_def, _, _) = formula_metrics(f, reach, metric);
+    let (base_snap, _, _, base_def, _, _) = preview_metrics(f, reach, metric, cost);
     let mut by_rem: BTreeMap<Vec<Lit>, Vec<Lit>> = BTreeMap::new();
     for cid in 0..f.num_clauses() {
+        if cap.reached(*cost) {
+            return vec![];
+        }
         let cl = f.clause(cid);
         if cl.len() < 2 || cl.len() > 6 {
             continue;
@@ -466,14 +578,20 @@ pub(super) fn discover_bva_previews(
             let l = cl[i];
             let mut rem: Vec<Lit> = Vec::with_capacity(cl.len() - 1);
             for (j, &x) in cl.iter().enumerate() {
+                cost.literal_reads += 1;
+                cost.word_ops += 1;
                 if j != i {
+                    cost.bytes_copied += 4;
                     rem.push(x);
                 }
             }
             rem.sort_unstable();
             rem.dedup();
             let entry = by_rem.entry(rem).or_default();
-            if !entry.contains(&l) {
+            if !entry.iter().any(|&x| {
+                cost.word_ops += 1;
+                x == l
+            }) {
                 entry.push(l);
             }
         }
@@ -487,6 +605,10 @@ pub(super) fn discover_bva_previews(
         sorted.sort_unstable();
         for i in 0..sorted.len() {
             for j in (i + 1)..sorted.len() {
+                cost.word_ops += 4;
+                if cap.reached(*cost) {
+                    return vec![];
+                }
                 let (a, b) = (sorted[i], sorted[j]);
                 if lit_var(a) != lit_var(b) {
                     *pair_counts.entry((a, b)).or_insert(0) += 1;
@@ -494,10 +616,8 @@ pub(super) fn discover_bva_previews(
             }
         }
     }
-    let mut top_pairs: Vec<((Lit, Lit), usize)> = pair_counts
-        .into_iter()
-        .filter(|&(_, q)| q >= 2)
-        .collect();
+    let mut top_pairs: Vec<((Lit, Lit), usize)> =
+        pair_counts.into_iter().filter(|&(_, q)| q >= 2).collect();
     top_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     top_pairs.truncate(128); // Fixed shortlist for all preview sizes and selector ranks.
 
@@ -510,7 +630,16 @@ pub(super) fn discover_bva_previews(
         }
         let mut ext_counts: BTreeMap<Lit, usize> = BTreeMap::new();
         for lits in by_rem.values() {
-            if lits.contains(a) && lits.contains(b) {
+            if cap.reached(*cost) {
+                return vec![];
+            }
+            if lits.iter().any(|x| {
+                cost.word_ops += 1;
+                x == a
+            }) && lits.iter().any(|x| {
+                cost.word_ops += 1;
+                x == b
+            }) {
                 for &c in lits {
                     if lit_var(c) != lit_var(*a) && lit_var(c) != lit_var(*b) {
                         *ext_counts.entry(c).or_insert(0) += 1;
@@ -531,11 +660,13 @@ pub(super) fn discover_bva_previews(
 
     let mut out = Vec::new();
     for lset in candidate_sets {
-        if cap.reached(*cost) { return vec![]; }
-        let preview = define_bva(f, &lset);
+        if cap.reached(*cost) {
+            return vec![];
+        }
+        let preview = crate::pilot_ops::metered_define_bva(f, &lset, cost);
         *cost += transform_work(f, preview.as_ref().map(|entry| &entry.0));
         if let Some((nf, _z, matched, q)) = preview {
-            let (ns, _, _, ndef, fl_open, _) = formula_metrics(&nf, reach, metric);
+            let (ns, _, _, ndef, fl_open, _) = preview_metrics(&nf, reach, metric, cost);
             let p = lset.len();
             let net_clause_delta = (p + q) as isize - matched as isize;
             out.push(BvaPreviewEntry {
@@ -628,7 +759,11 @@ pub(super) fn format_components_json(rep: &ComponentsReport) -> String {
 pub(super) fn format_components_text(rep: &ComponentsReport) -> String {
     let mut s = format!(
         "components: {} (disconnected={}) | active_vars={} clauses={} largest_frac={:.3}",
-        rep.num_components, rep.disconnected, rep.active_vars, rep.total_clauses, rep.largest_var_frac
+        rep.num_components,
+        rep.disconnected,
+        rep.active_vars,
+        rep.total_clauses,
+        rep.largest_var_frac
     );
     for c in rep.components.iter().take(12) {
         s.push_str(&format!(
@@ -660,14 +795,20 @@ pub(super) enum StepError {
     Fatal(String),
 }
 impl From<String> for StepError {
-    fn from(s: String) -> Self { Self::Fatal(s) }
+    fn from(s: String) -> Self {
+        Self::Fatal(s)
+    }
 }
 impl From<&str> for StepError {
-    fn from(s: &str) -> Self { Self::Fatal(s.into()) }
+    fn from(s: &str) -> Self {
+        Self::Fatal(s.into())
+    }
 }
 impl From<StepError> for String {
     fn from(e: StepError) -> Self {
-        match e { StepError::Fatal(s) | StepError::Target(_, s) => s }
+        match e {
+            StepError::Fatal(s) | StepError::Target(_, s) => s,
+        }
     }
 }
 
@@ -678,10 +819,18 @@ impl SelectorValue {
             Self::Var(v) => vec![*v as i64],
             Self::Lit(l) => vec![*l],
             Self::Lits(ls) => ls.clone(),
-            Self::ErPair {v1,v2,dom_l1,dom_l2} =>
+            Self::ErPair {
+                v1,
+                v2,
+                dom_l1,
+                dom_l2,
+            } => {
                 if matches!(op, "def-xor" | "eqsplit" | "xorsplit" | "fl-local") {
-                    vec![*v1 as i64,*v2 as i64]
-                } else { vec![*dom_l1,*dom_l2] },
+                    vec![*v1 as i64, *v2 as i64]
+                } else {
+                    vec![*dom_l1, *dom_l2]
+                }
+            }
         }
     }
 }
@@ -699,7 +848,9 @@ pub(super) fn is_single_lit_selector(sel: &str) -> bool {
             | "@top-big-var"
             | "@top-bve-var"
             | "@top-bve-shrink"
-            | "@top-amo-var" | "@top-eo-var" | "@top-cut-var"
+            | "@top-amo-var"
+            | "@top-eo-var"
+            | "@top-cut-var"
             | "@top-wave"
             | "@top-wave-var"
     ) || sel.starts_with("@split:")
@@ -733,10 +884,13 @@ pub(super) fn parse_selector_token(tok: &str) -> Result<(&str, usize, bool), Str
             | "@top-big-var"
             | "@top-bve-var"
             | "@top-bve-shrink"
-            | "@top-amo-var" | "@top-eo-var" | "@top-cut-var"
+            | "@top-amo-var"
+            | "@top-eo-var"
+            | "@top-cut-var"
             | "@top-wave"
             | "@top-wave-var"
-            | "@smallest-eo" | "@tightest-eo"
+            | "@smallest-eo"
+            | "@tightest-eo"
             | "@top-er"
             | "@top-eq"
             | "@top-sim-eq"
@@ -918,8 +1072,16 @@ pub(super) fn splitmix64(mut x: u64) -> u64 {
 
 #[derive(Clone, Copy)]
 pub(super) enum SimGate {
-    And { l_out: Lit, l_a: Lit, l_b: Lit },
-    Xor { v_a: usize, v_b: usize, odd_rhs: bool },
+    And {
+        l_out: Lit,
+        l_a: Lit,
+        l_b: Lit,
+    },
+    Xor {
+        v_a: usize,
+        v_b: usize,
+        odd_rhs: bool,
+    },
 }
 
 pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize)> {
@@ -960,7 +1122,13 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
                 let mut mask = 0u8;
                 for &l in cl {
                     let v = lit_var(l);
-                    let pos = if v == vs[0] { 0 } else if v == vs[1] { 1 } else { 2 };
+                    let pos = if v == vs[0] {
+                        0
+                    } else if v == vs[1] {
+                        1
+                    } else {
+                        2
+                    };
                     if lit_is_neg(l) {
                         mask |= 1 << pos;
                     }
@@ -970,9 +1138,7 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
         }
     }
 
-    let has_bin = |a: Lit, b: Lit| -> bool {
-        bins.contains(&if a <= b { (a, b) } else { (b, a) })
-    };
+    let has_bin = |a: Lit, b: Lit| -> bool { bins.contains(&if a <= b { (a, b) } else { (b, a) }) };
 
     let mut gates: Vec<Option<SimGate>> = vec![None; n + 1];
     let mut num_gates = 0u64;
@@ -1041,6 +1207,7 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
     let mut indeg = vec![0usize; n + 1];
     let mut fanout: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
     for v in 1..=n {
+        cost.word_ops += 1;
         if let Some(g) = gates[v] {
             let (a, b) = match g {
                 SimGate::And { l_a, l_b, .. } => (lit_var(l_a), lit_var(l_b)),
@@ -1058,12 +1225,19 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
     let mut queue = std::collections::VecDeque::new();
 
     for v in 1..=n {
+        cost.word_ops += 1;
         if is_unit[v] {
-            sig[v] = if unit_val[v] { [!0u64, !0u64] } else { [0u64, 0u64] };
+            sig[v] = if unit_val[v] {
+                [!0u64, !0u64]
+            } else {
+                [0u64, 0u64]
+            };
             evaluated[v] = true;
             queue.push_back(v);
         } else if indeg[v] == 0 {
-            let s0 = splitmix64(0x51A7_E012_3456_789Au64 ^ (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let s0 = splitmix64(
+                0x51A7_E012_3456_789Au64 ^ (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            );
             let s1 = splitmix64(s0 ^ 0xD1B5_4A32_D192_ED03u64);
             sig[v] = [s0, s1];
             evaluated[v] = true;
@@ -1074,14 +1248,22 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
     let eval_gate = |g: SimGate, sig: &[[u64; 2]]| -> [u64; 2] {
         let lit_sig = |l: Lit| -> [u64; 2] {
             let s = sig[lit_var(l)];
-            if lit_is_neg(l) { [!s[0], !s[1]] } else { s }
+            if lit_is_neg(l) {
+                [!s[0], !s[1]]
+            } else {
+                s
+            }
         };
         match g {
             SimGate::And { l_out, l_a, l_b } => {
                 let sa = lit_sig(lit_neg(l_a));
                 let sb = lit_sig(lit_neg(l_b));
                 let out = [sa[0] & sb[0], sa[1] & sb[1]];
-                if lit_is_neg(l_out) { [!out[0], !out[1]] } else { out }
+                if lit_is_neg(l_out) {
+                    [!out[0], !out[1]]
+                } else {
+                    out
+                }
             }
             SimGate::Xor { v_a, v_b, odd_rhs } => {
                 let sa = sig[v_a];
@@ -1093,7 +1275,9 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
     };
 
     while let Some(u) = queue.pop_front() {
+        cost.word_ops += 1;
         for &w in &fanout[u] {
+            cost.word_ops += 3;
             if indeg[w] > 0 {
                 indeg[w] -= 1;
                 if indeg[w] == 0 && !evaluated[w] {
@@ -1114,6 +1298,7 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
 
     let mut buckets: BTreeMap<[u64; 2], Vec<usize>> = BTreeMap::new();
     for v in 1..=n {
+        cost.word_ops += 1;
         if deg[v] == 0 || is_unit[v] || !evaluated[v] {
             continue;
         }
@@ -1133,6 +1318,7 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
         }
         for i in 0..vs.len() {
             for j in (i + 1)..vs.len() {
+                cost.word_ops += 3;
                 let (v1, v2) = (vs[i], vs[j]);
                 let p1 = lit_from_dimacs(v1 as i32);
                 let p2 = lit_from_dimacs(v2 as i32);
@@ -1272,7 +1458,7 @@ pub(super) fn probe_selector(
     cfg: &PilotConfig,
     sel: &str,
     rank: usize,
-    ticks: &mut u64,
+    cost: &mut u64,
     mut cache: Option<&mut SelectorCache>,
 ) -> Result<Option<SelectorValue>, String> {
     let key = format!("{sel}#{rank}");
@@ -1300,7 +1486,7 @@ pub(super) fn probe_selector(
                     ..Default::default()
                 },
             };
-            c.profile.bill(&key, &c.owner, w, ticks, false);
+            c.profile.bill(&key, &c.owner, w, cost, false);
             let row = c.profile.rows.get_mut(&key).unwrap();
             row.hits += 1;
             row.misses += u64::from(hit.is_none());
@@ -1320,15 +1506,18 @@ pub(super) fn probe_selector(
             if value.is_some() {
                 w.bytes_copied += 16;
             }
-            c.profile.bill(&key, &c.owner, w, ticks, false);
+            c.profile.bill(&key, &c.owner, w, cost, false);
             c.profile.rows.get_mut(&key).unwrap().misses += u64::from(value.is_none());
             c.values.insert((sel.to_owned(), rank), value.clone());
             return Ok(value);
         }
-        *ticks += w.cache_ticks();
+        *cost += w.mem_cost();
         return Ok(value);
     }
-    if matches!(sel, "@top-amo-var" | "@top-eo-var" | "@smallest-eo" | "@tightest-eo") {
+    if matches!(
+        sel,
+        "@top-amo-var" | "@top-eo-var" | "@smallest-eo" | "@tightest-eo"
+    ) {
         let mut w = Work::default();
         if let Some(c) = cache {
             let hit = sel != "@top-amo-var" && c.scratch.groups.is_some();
@@ -1336,13 +1525,13 @@ pub(super) fn probe_selector(
             if let Some(SelectorValue::Lits(xs)) = &value {
                 w.bytes_copied += 8 * xs.len() as u64;
             }
-            c.profile.bill(&key, &c.owner, w, ticks, hit);
+            c.profile.bill(&key, &c.owner, w, cost, hit);
             c.profile.rows.get_mut(&key).unwrap().misses += u64::from(value.is_none());
             c.values.insert((sel.to_owned(), rank), value.clone());
             return Ok(value);
         }
         let value = flight::group(cur, sel, idx, &mut w, &mut Default::default());
-        *ticks += w.cache_ticks();
+        *cost += w.mem_cost();
         return Ok(value);
     }
     if matches!(
@@ -1380,13 +1569,17 @@ pub(super) fn probe_selector(
                         ..Default::default()
                     },
                 };
-                c.profile.bill(&key, &c.owner, w, ticks, true);
+                c.profile.bill(&key, &c.owner, w, cost, true);
                 c.profile.rows.get_mut(&key).unwrap().misses += u64::from(hit.is_none());
                 c.values.insert((sel.to_owned(), rank), hit.clone());
                 return Ok(hit);
             }
         }
-        let mut base_w = transform_work(cur, None);
+        let mut base_w = if sel == "@top-sim-eq" {
+            Work::default()
+        } else {
+            transform_work(cur, None)
+        };
         let list: Vec<SelectorValue> = match sel {
             "@top-var" => {
                 let (vars, _, _) = top_degree_vars(cur, cur.num_vars.max(rank));
@@ -1422,42 +1615,49 @@ pub(super) fn probe_selector(
                 .collect(),
             _ => unreachable!(),
         };
+        if !matches!(sel, "@top-sim-eq" | "@top-cut-var") {
+            base_w.word_ops += (cur.num_vars + cur.input_lits()) as u64;
+            base_w.bytes_copied += 8 * (cur.num_vars + 1) as u64;
+            adaptive::rank_work(&mut base_w, list.len(), 8);
+        }
         let val = list.get(idx).cloned();
         if let Some(c) = cache {
             if let Some(SelectorValue::Lits(xs)) = &val {
                 base_w.bytes_copied += 8 * xs.len() as u64;
             }
-            c.profile.bill(&key, &c.owner, base_w, ticks, false);
-            if c.ceiling.is_some_and(|limit| *ticks >= limit) {
+            c.profile.bill(&key, &c.owner, base_w, cost, false);
+            if c.ceiling.is_some_and(|limit| *cost > limit) {
                 return Ok(None);
             }
             c.profile.rows.get_mut(&key).unwrap().misses += u64::from(val.is_none());
             c.scratch.ranked.insert(sel.to_owned(), Arc::new(list));
             c.values.insert((sel.to_owned(), rank), val.clone());
         } else {
-            *ticks += base_w.cache_ticks();
+            *cost += base_w.mem_cost();
         }
         return Ok(val);
     }
     let mut base_w = transform_work(cur, None);
     let cap = DiscoveryLimit {
-        remaining: cache.as_ref().and_then(|c| c.ceiling.map(|v| v.saturating_sub(*ticks))),
+        remaining: cache
+            .as_ref()
+            .and_then(|c| c.ceiling.map(|v| v.saturating_sub(*cost))),
         carry: cache.as_ref().map_or(0, |c| c.profile.carry),
     };
     let val = if cap.reached(base_w) && matches!(sel, "@top-wave" | "@top-wave-var" | "@top-bva") {
         None
     } else if let Some(rule_name) = sel.strip_prefix("@split:") {
-        let rule = SplitRule::parse(rule_name).map_err(|e| format!("Unknown selector '{sel}': {e}"))?;
-        let rule_w = crate::rfs::estimate_split_work(cur, rule);
-        if rule_w.cache_ticks() > base_w.cache_ticks() {
-            base_w = rule_w;
-        }
+        let rule =
+            SplitRule::parse(rule_name).map_err(|e| format!("Unknown selector '{sel}': {e}"))?;
+        let mut rule_w = Work::default();
+        let cubes = metered_split(cur, rule).settle(&mut rule_w);
+        base_w = rule_w;
         if cur.unsat_on_load || cur.input_lits() == 0 {
             None
         } else {
             let mut seen = BTreeSet::new();
             let mut lits = Vec::new();
-            for cube in split_cubes(cur, rule).take(64) {
+            for cube in cubes.take(64) {
                 if let Some(&l) = cube.first() {
                     let d = lit_to_dimacs(l) as i64;
                     if seen.insert(d) {
@@ -1470,15 +1670,29 @@ pub(super) fn probe_selector(
     } else {
         match sel {
             "@top-wave" => {
-                let entries = discover_wave(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, cap, &mut base_w);
+                let entries = discover_wave(
+                    cur,
+                    rank,
+                    cfg.fl_fss_reach,
+                    cfg.fl_fss_metric,
+                    cap,
+                    &mut base_w,
+                );
                 entries.get(idx).map(|e| SelectorValue::Lit(e.lit as i64))
             }
             "@top-wave-var" => {
-                let entries = discover_wave_vars(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, cap, &mut base_w);
+                let entries = discover_wave_vars(
+                    cur,
+                    rank,
+                    cfg.fl_fss_reach,
+                    cfg.fl_fss_metric,
+                    cap,
+                    &mut base_w,
+                );
                 entries.get(idx).map(|e| SelectorValue::Var(e.var))
             }
             "@top-er" => {
-                let (co_pairs, _) = discover_pairs(cur, rank);
+                let (co_pairs, _) = pairs(cur, rank, true, false, &mut base_w);
                 co_pairs.get(idx).map(|cp| SelectorValue::ErPair {
                     v1: cp.v1,
                     v2: cp.v2,
@@ -1487,19 +1701,19 @@ pub(super) fn probe_selector(
                 })
             }
             "@top-eq" => {
-                let (_, bridge_pairs) = discover_pairs(cur, rank);
+                let (_, bridge_pairs) = pairs(cur, rank, false, true, &mut base_w);
                 bridge_pairs
                     .get(idx)
                     .map(|bp| SelectorValue::Lits(vec![bp.v1 as i64, bp.v2 as i64]))
             }
             "@top-xor3" => {
-                let (partials, _, _) = discover_motifs(cur, rank);
+                let (partials, _, _) = motifs(cur, rank, false, &mut base_w);
                 partials
                     .get(idx)
                     .map(|p| SelectorValue::Lits(vec![p.v1 as i64, p.v2 as i64, p.v3 as i64]))
             }
             "@top-xor3-miss" => {
-                let (partials, _, _) = discover_motifs(cur, rank);
+                let (partials, _, _) = motifs(cur, rank, false, &mut base_w);
                 partials.get(idx).and_then(|p| {
                     p.missing
                         .first()
@@ -1507,16 +1721,26 @@ pub(super) fn probe_selector(
                 })
             }
             "@top-bva" => {
-                let entries =
-                    discover_bva_previews(cur, rank, cfg.fl_fss_reach, cfg.fl_fss_metric, cap, &mut base_w);
+                let entries = discover_bva_previews(
+                    cur,
+                    rank,
+                    cfg.fl_fss_reach,
+                    cfg.fl_fss_metric,
+                    cap,
+                    &mut base_w,
+                );
                 entries.get(idx).map(|e| {
                     SelectorValue::Lits(e.lits.iter().map(|&l| lit_to_dimacs(l) as i64).collect())
                 })
             }
             "@top-bridge" => {
-                let entries = discover_bridges(cur, rank);
+                let entries =
+                    crate::pilot_ops::metered_bridges(cur, rank, &mut base_w, |w| cap.reached(w));
                 entries.get(idx).map(|e| {
-                    SelectorValue::Lits(vec![lit_to_dimacs(e.l1) as i64, lit_to_dimacs(e.l2) as i64])
+                    SelectorValue::Lits(vec![
+                        lit_to_dimacs(e.l1) as i64,
+                        lit_to_dimacs(e.l2) as i64,
+                    ])
                 })
             }
             other => {
@@ -1530,13 +1754,15 @@ pub(super) fn probe_selector(
         if let Some(SelectorValue::Lits(xs)) = &val {
             base_w.bytes_copied += 8 * xs.len() as u64;
         }
-        c.profile.bill(&key, &c.owner, base_w, ticks, false);
+        c.profile.bill(&key, &c.owner, base_w, cost, false);
         // Never reuse an incomplete ranking or report a spurious miss.
-        if c.ceiling.is_some_and(|limit| *ticks >= limit) { return Ok(None); }
+        if c.ceiling.is_some_and(|limit| *cost > limit) {
+            return Ok(None);
+        }
         c.profile.rows.get_mut(&key).unwrap().misses += u64::from(val.is_none());
         c.values.insert((sel.to_string(), rank), val.clone());
     } else {
-        *ticks += base_w.cache_ticks();
+        *cost += base_w.mem_cost();
     }
     Ok(val)
 }
@@ -1546,9 +1772,11 @@ pub(super) fn resolve_seq_selectors(
     cfg: &PilotConfig,
     op: &str,
     rest: &str,
-    ticks: &mut u64,
+    cost: &mut u64,
 ) -> Result<String, String> {
-    Ok(resolve_seq_selectors_cached(cur, cfg, op, rest, ticks, None)?)
+    Ok(resolve_seq_selectors_cached(
+        cur, cfg, op, rest, cost, None,
+    )?)
 }
 
 pub(super) fn resolve_seq_selectors_cached(
@@ -1556,7 +1784,7 @@ pub(super) fn resolve_seq_selectors_cached(
     cfg: &PilotConfig,
     op: &str,
     rest: &str,
-    ticks: &mut u64,
+    cost: &mut u64,
     mut cache: Option<&mut SelectorCache>,
 ) -> Result<String, StepError> {
     if !rest.contains('@') {
@@ -1570,18 +1798,29 @@ pub(super) fn resolve_seq_selectors_cached(
             continue;
         }
         let (sel, rank, negate) = parse_selector_token(tok)?;
-        let val = probe_selector(cur, cfg, sel, rank, ticks, cache.as_deref_mut())?;
-        if cache.as_ref().and_then(|c| c.ceiling).is_some_and(|limit| *ticks >= limit) {
+        let val = probe_selector(cur, cfg, sel, rank, cost, cache.as_deref_mut())?;
+        if cache
+            .as_ref()
+            .and_then(|c| c.ceiling)
+            .is_some_and(|limit| *cost > limit)
+        {
             // Caller checks the budget before interpreting the arguments.
             return Ok(String::new());
         }
-        let val = val.ok_or_else(|| StepError::Target("missing_candidate", format!("Selector '{raw}' found no candidate")))?;
+        let val = val.ok_or_else(|| {
+            StepError::Target(
+                "missing_candidate",
+                format!("Selector '{raw}' found no candidate"),
+            )
+        })?;
         out_tokens.extend(val.operands(op).into_iter().map(|v| v.to_string()));
         if negate {
             let last = out_tokens.last_mut().unwrap();
-            *last = (-last.parse::<i64>().map_err(|_| "Invalid selector literal")?).to_string();
+            *last = (-last
+                .parse::<i64>()
+                .map_err(|_| "Invalid selector literal")?)
+            .to_string();
         }
     }
     Ok(out_tokens.join(" "))
 }
-

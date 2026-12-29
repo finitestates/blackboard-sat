@@ -1,0 +1,41 @@
+# Accounting in v41
+
+Use the [Pilot manual](PILOT_MANUAL.md#pilot-v41-and-work-v11) for commands, checkpoint compatibility and JSON examples. The [v10 archive](baselines/work-v10/README.md) preserves the old measurements. Compare completed runs with matching accounting version, projection and task.
+
+## What a cost measures
+
+`Work` counts logical events. Add the eleven counters first, then project the sum. These weights describe the abstract machine. They do not measure CPU instructions, resident memory or elapsed time.
+
+| Event | MemCost | Uniform | BusTraffic |
+| --- | ---: | ---: | ---: |
+| Literal read, trail pop or word operation | 1 | 1 | 1 |
+| Literal write, SCC vertex or SCC edge | 2 | 1 | 2 |
+| Binary edge or trail push | 1 | 1 | 2 |
+| Watch visit | 4 | 1 | 2 |
+| Clause visit | 8 | 1 | 2 |
+| Copied payload | 1 per 64 bytes | 1 per 64 bytes | 1 per 8 bytes |
+
+Pilot uses MemCost. Retain partial lines across calls. A combined 64-byte copy costs one even if split into 63 bytes of solver work and one byte of policy work. Repricing a saved vector answers what that execution would cost under a different projection. A budget-aware policy might choose a different execution under those prices.
+
+## What is enforced
+
+* Metered clause iterators charge the consumed prefix. Native splits return a value and its work together. Settle child work before testing success, failure or absence of a plan. Strict RUP includes watched propagation even on rejection.
+* Active summaries belong to a formula generation. Structural edits invalidate the summary. Repeated reads on one generation reuse the bitmap and IDs. A transient residual must have its own summary.
+* The statement and search return gates include policy and solver work. Test equality, overshoot and the zero limit separately. Atomic calls can overshoot. The [manual](PILOT_MANUAL.md#interruptions-and-replay) describes the replay boundary.
+* The Rocq development states conditions on abstract commits and replay. It does not prove that the Rust implementation emits all events or that prices predict time.
+
+## Review and tests
+
+Run `sh scripts/check_v41.sh` with Rust, Python 3, Coq and OCaml available. The deterministic checks fail on accounting drift or an inadmissible completion. The timing report is diagnostic. It compares the median of three runs per selector on one seeded random formula to the median across selectors. A tenfold deviation warrants investigation on representative inputs before changing any weights.
+
+In the initial release run, bridge and BVA returned about 51k and 47k cost/ms respectively. The low outlier was `@top-er` at about 9k cost/ms. Its nested ordered maps and ranking deserve further study. The pure Pilot all-false check agreed with the native count at 9.66 times the cost. This compares one task and includes interpreter work. The script samples selectors and split rules. It does not calibrate every native primitive.
+
+The source inventory limits raw access counts by file, function and member. It includes existing hand-metered kernels, diagnostics and test code. It cannot detect a change in loop multiplicity at an existing site. Some formula storage remains crate-visible. Bulk rewrite charges and logical payload counts still abstract over allocator, sort and map internals. Ledger conservation alone cannot detect missing events.
+
+### Contributor checklist
+
+1. Meter each new loop through a metered view or an explicit work accumulator. Avoid new estimate functions.
+2. Inspect raw access changes with `python3 scripts/check_meter.py`. Document any exemption before changing the inventory.
+3. Settle child work on every return path. Test a failed attempt and an early exit against a full scan.
+4. Route terminal results through budget checks after verification, hooks and merges. Test the exact cost and both neighbors.
+5. Extend `scripts/work_guard.py` with the operation and a reproducible fixture. Check cache hits, replay and scaling as applicable. Keep timing observations separate from deterministic assertions.

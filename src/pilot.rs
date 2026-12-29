@@ -25,7 +25,7 @@ use crate::rfs::{
 };
 use crate::scheduler::SolveOutcome;
 use crate::work::Work;
-use crate::rfs::{estimate_split_work, split_cubes, transform_work, SplitCubes};
+use crate::rfs::{metered_split, split_cubes, transform_work, SplitCubes};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PilotProfileMode {
@@ -63,7 +63,7 @@ impl PilotProfileMode {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PilotCutoff {
     Off,
-    Ticks(u64),
+    Cost(u64),
     Ratio(f64),
 }
 
@@ -80,14 +80,14 @@ impl PilotCutoff {
             }
             return Ok(Self::Ratio(r));
         }
-        let ticks: u64 = t.parse().map_err(|_| format!("Invalid cutoff '{s}'. Use off, <ticks>, or <ratio>x"))?;
-        Ok(Self::Ticks(ticks))
+        let cost: u64 = t.parse().map_err(|_| format!("Invalid cutoff '{s}'. Use off, <cost>, or <ratio>x"))?;
+        Ok(Self::Cost(cost))
     }
 
     pub fn resolve(self, baseline: Option<u64>) -> Option<u64> {
         match self {
             Self::Off => None,
-            Self::Ticks(t) => Some(t),
+            Self::Cost(t) => Some(t),
             Self::Ratio(r) => baseline.map(|b| ((b as f64) * r).round().max(1.0) as u64),
         }
     }
@@ -95,7 +95,7 @@ impl PilotCutoff {
     pub fn display(self) -> String {
         match self {
             Self::Off => "off".to_string(),
-            Self::Ticks(t) => format!("{t}"),
+            Self::Cost(t) => format!("{t}"),
             Self::Ratio(r) => format!("{r:.2}x"),
         }
     }
@@ -105,7 +105,7 @@ impl PilotCutoff {
 struct History {
     memory:memory::Memory,
     graph_node: u64,
-    graph_ticks: u64,
+    graph_cost: u64,
     scc_history: adaptive::Window,
     counts: BTreeMap<String, u64>,
     limits: FlightLimits,
@@ -132,14 +132,16 @@ impl Default for FlightLimits {
     fn default() -> Self { Self { control:4096,compute:262144,sample: None, max_depth: 256, selector: None, total: None } }
 }
 impl FlightLimits {
-    fn stop(self, limit: Option<u64>, solver: u64, selectors: u64) -> Option<&'static str> {
-        if limit.is_some_and(|v| solver >= v) { Some("cutoff") }
-        else if self.selector.is_some_and(|v| selectors >= v) { Some("selector_cutoff") }
-        else if self.total.is_some_and(|v| solver.saturating_add(selectors) >= v) { Some("total_cutoff") }
-        else { None }
+    fn budget(self,limit:Option<u64>)->Option<u64>{
+        limit.into_iter().chain(self.total).chain(self.selector).min()
     }
-    fn solver_limit(self, limit: Option<u64>, selectors: u64) -> Option<u64> {
-        limit.into_iter().chain(self.total.map(|v|v.saturating_sub(selectors))).min()
+    fn stop(self,limit:Option<u64>,solver:u64,selectors:u64)->Option<&'static str>{
+        let cap=self.budget(limit)?;
+        if cap!=0 && solver.saturating_add(selectors)<=cap{return None}
+        Some(if self.total==Some(cap){"total_cutoff"}else if limit==Some(cap){"cutoff"}else{"selector_cutoff"})
+    }
+    fn solver_limit(self,limit:Option<u64>,selectors:u64)->Option<u64>{
+        self.budget(limit).map(|v|v.saturating_sub(selectors))
     }
 }
 
@@ -157,7 +159,7 @@ pub struct PilotConfig {
     pub start_depth: usize,
     pub start_flags: SubtreeFlags,
     pub profile_mode: PilotProfileMode,
-    pub cutoff_ticks: Option<u64>,
+    pub cutoff_cost: Option<u64>,
     pub split_rule: SplitRule,
     pub ladder: Option<LadderSpec>,
     pub solo: bool,
@@ -177,7 +179,7 @@ impl Default for PilotConfig {
             start_depth: 0,
             start_flags: SubtreeFlags::default(),
             profile_mode: PilotProfileMode::Auto,
-            cutoff_ticks: None,
+            cutoff_cost: None,
             split_rule: SplitRule::SpCube4,
             ladder: None,
             solo: false,
@@ -366,7 +368,7 @@ fn make_rfs_cfg(
     frame: &PilotFrame,
     cfg: &PilotConfig,
     is_child: bool,
-    max_cache_ticks: Option<u64>,
+    max_mem_cost: Option<u64>,
 ) -> RfsConfig {
     RfsConfig {
         leaf_limit: cfg.leaf_limit,
@@ -377,7 +379,7 @@ fn make_rfs_cfg(
         fl_fss_reach: cfg.fl_fss_reach,
         fl_fss_metric: cfg.fl_fss_metric,
         start_in_tree: active_in_tree_flags(frame, cfg, is_child),
-        max_cache_ticks,
+        max_mem_cost,
     }
 }
 
@@ -481,7 +483,7 @@ fn json_branches(per: &[(String, String, u64, u64, u64)]) -> String {
             s.push(',');
         }
         s.push_str(&format!(
-            "{{\"label\":\"{}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{}}}",
+            "{{\"label\":\"{}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{}}}",
             json_escape(lbl),
             json_escape(v),
             n,
@@ -550,11 +552,14 @@ fn parse_assumptions(spec: &str, f: &Formula) -> Result<Vec<Lit>, String> {
 }
 
 fn policy_assumptions(spec: &str, f: &Formula) -> Result<Vec<Lit>, StepError> {
-    let lits = policy_lits(spec, f.num_vars)?;
     let mut active = vec![false; f.num_vars + 1];
     for &l in f.unit_lits.iter().chain(&f.lit_slab) {
         active[lit_var(l)] = true;
     }
+    checked_assumptions(&active,spec,f)
+}
+fn checked_assumptions(active:&[bool],spec:&str,f:&Formula)->Result<Vec<Lit>,StepError>{
+    let lits=policy_lits(spec,f.num_vars)?;
     for &l in &lits {
         let v = lit_var(l);
         if !active[v] {
@@ -618,30 +623,30 @@ struct ResidualSummary {
     bins: usize,
     max_len: usize,
     depth: usize,
-    ticks: u64,
+    cost: u64,
 }
 
 impl ResidualSummary {
-    fn of(f: &Formula, depth: usize, ticks: u64) -> Self {
+    fn of(f: &Formula, depth: usize, cost: u64) -> Self {
         let s = FormulaSnap::of(f);
         let mut max_len = 0usize;
         for cid in 0..f.num_clauses() {
             max_len = max_len.max(f.clause(cid).len());
         }
-        Self { vars: s.vars, clauses: s.clauses, lits: s.lits, bins: s.bins, max_len, depth, ticks }
+        Self { vars: s.vars, clauses: s.clauses, lits: s.lits, bins: s.bins, max_len, depth, cost }
     }
 
     fn json(&self) -> String {
         format!(
-            r#"{{"vars":{},"clauses":{},"lits":{},"bins":{},"max_len":{},"depth":{},"ticks":{}}}"#,
-            self.vars, self.clauses, self.lits, self.bins, self.max_len, self.depth, self.ticks
+            r#"{{"vars":{},"clauses":{},"lits":{},"bins":{},"max_len":{},"depth":{},"cost":{}}}"#,
+            self.vars, self.clauses, self.lits, self.bins, self.max_len, self.depth, self.cost
         )
     }
 
     fn summary(&self) -> String {
         format!(
-            "residual vars={} clauses={} lits={} bins={} max_len={} depth={} ticks={}",
-            self.vars, self.clauses, self.lits, self.bins, self.max_len, self.depth, self.ticks
+            "residual vars={} clauses={} lits={} bins={} max_len={} depth={} cost={}",
+            self.vars, self.clauses, self.lits, self.bins, self.max_len, self.depth, self.cost
         )
     }
 }
@@ -666,10 +671,10 @@ struct Score {
 }
 
 impl Score {
-    fn ticks(&self) -> u64 {
+    fn cost(&self) -> u64 {
         let mut total = self.opening;
         total += self.downstream;
-        total.cache_ticks()
+        total.mem_cost()
     }
 
     fn verdict(&self) -> &'static str {
@@ -682,14 +687,14 @@ impl Score {
     }
 
     fn details(&self) -> String {
-        let mv = self.opening.cache_ticks();
+        let mv = self.opening.mem_cost();
         // Assign the final partial cache-line carry to the downstream cost.
-        let down = self.ticks().saturating_sub(mv);
+        let down = self.cost().saturating_sub(mv);
         let logical = if self.sat { "SAT" }
             else if self.stopped || self.partial_cover || self.incomplete { "UNKNOWN" }
             else { "UNSAT" };
         let complete = !self.stopped && !self.incomplete;
-        let mut out = format!("\"move_ticks\":{mv},\"downstream_ticks\":{down},\"complete\":{complete},\"logical_verdict\":\"{logical}\"");
+        let mut out = format!("\"move_cost\":{mv},\"downstream_cost\":{down},\"complete\":{complete},\"logical_verdict\":\"{logical}\"");
         if self.incomplete {
             out.push_str(&format!(",\"incomplete\":true,\"open_branches\":{}", self.open_branches));
         }
@@ -704,8 +709,8 @@ impl Score {
     }
 
     fn solve(&mut self, f: &Formula, mut cfg: RfsConfig) -> (&'static str, u64, u64) {
-        if let Some(limit) = cfg.max_cache_ticks {
-            cfg.max_cache_ticks = Some(limit.saturating_sub(self.ticks()));
+        if let Some(limit) = cfg.max_mem_cost {
+            cfg.max_mem_cost = Some(limit.saturating_sub(self.cost()));
         }
         let (out, stats, _) = solve_rfs_parallel_obs(f, cfg, 1, None);
         self.nodes += stats.nodes;
@@ -745,8 +750,8 @@ fn eval_branches(
     let mut branches = branches.into_iter();
     loop {
         if branches.size_hint().1 == Some(0) { break; }
-        let before = score.ticks();
-        if cfg.max_cache_ticks.is_some_and(|lim| before >= lim) {
+        let before = score.cost();
+        if cfg.max_mem_cost.is_some_and(|lim| before >= lim) {
             score.stopped = true;
             break;
         }
@@ -756,7 +761,7 @@ fn eval_branches(
             None => ("UNSAT(imm)", 0, 0),
             Some(f) => score.solve(&f, cfg),
         };
-        let cost = score.ticks().saturating_sub(before);
+        let cost = score.cost().saturating_sub(before);
         score.branches.push((label, verdict.into(), n, sp, cost));
         if score.stopped || (score.sat && !eval_all) { break; }
     }
@@ -801,7 +806,7 @@ struct Checkpoint {
     body: String,
     root: Option<program::Program>,
     frontier: Option<Box<search::Search>>,
-    ticks: u64,
+    cost: u64,
     selectors: u64,
     solver_budget: Option<u64>,
     selector_ns: u128,

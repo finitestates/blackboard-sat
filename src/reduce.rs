@@ -539,7 +539,7 @@ pub struct ReduceStats {
     pub t4_horn_runs: usize,
     pub final_has_xor: bool,
     pub final_has_amo: bool,
-    /// Machine-independent computational work vector (`work-v10`).
+    /// Machine-independent computational work vector (`work-v11`).
     pub work: Work,
 }
 
@@ -589,7 +589,7 @@ impl ReduceStats {
 
     pub fn format_summary(&self) -> String {
         format!(
-            "rounds={} stop={} vars={}->{} cls={}->{} lits={}->{} solved_by={} t0=(runs:{},u_rem:{},eq_sub:{},ow_u:{},ow_sub:{},ow_str:{},trd:{}) t1=(xor:{}/{},amo:{}/{},amk:{}) t2=(runs:{},eo_xor:{},xor3_bin:{},amo_bin_u:{},amo_bin_eq:{},amo_xor_u:{},stab:{}) t3=(gate_eq:{},ple:{},aut:{},bve:{}(gate:{}),bce:{},sub:{},ssr:{},viv:({}/{}),fl:({}/{}/{}),hbr_sub:{},p_u:{},p_eq:{},p_bin:{}) t4=(horn:{}) ticks={}",
+            "rounds={} stop={} vars={}->{} cls={}->{} lits={}->{} solved_by={} t0=(runs:{},u_rem:{},eq_sub:{},ow_u:{},ow_sub:{},ow_str:{},trd:{}) t1=(xor:{}/{},amo:{}/{},amk:{}) t2=(runs:{},eo_xor:{},xor3_bin:{},amo_bin_u:{},amo_bin_eq:{},amo_xor_u:{},stab:{}) t3=(gate_eq:{},ple:{},aut:{},bve:{}(gate:{}),bce:{},sub:{},ssr:{},viv:({}/{}),fl:({}/{}/{}),hbr_sub:{},p_u:{},p_eq:{},p_bin:{}) t4=(horn:{}) cost={}",
             self.rounds,
             self.stop_reason.as_str(),
             self.init_vars,
@@ -636,7 +636,7 @@ impl ReduceStats {
             self.t3_probe_equivs,
             self.t3_probe_bins,
             self.t4_horn_runs,
-            self.work.cache_ticks(),
+            self.work.mem_cost(),
         )
     }
 }
@@ -1005,18 +1005,20 @@ impl FlFssMetric {
 /// inputs can create artificial cross terms even when z has none itself.
 /// Keep other edges (including rewritten clauses and bipolar bridges).
 /// This changes the heuristic only, never the CNF or the propagation graph.
-pub fn effective_binary_count(f: &Formula) -> f64 {
-    if !(0..f.num_clauses()).any(|cid| f.clause(cid).len() == 2) {
+pub fn effective_binary_count(f: &Formula) -> f64 { metered_binary_count(f,&mut Work::default()) }
+pub(crate) fn metered_binary_count(f:&Formula,w:&mut Work)->f64{
+    if !(0..f.num_clauses()).any(|cid| {w.clause_visits+=1;w.word_ops+=1;f.clause(cid).len()==2}) {
         return 0.0;
     }
+    w.bytes_copied+=24*(f.num_vars+1) as u64;
     let mut degree = vec![0usize; 2 * (f.num_vars + 1)];
     let mut occurrences = vec![0usize; f.num_vars + 1];
     let mut binaries = HashSet::new();
     for &l in f.unit_lits.iter().chain(&f.lit_slab) {
-        occurrences[lit_var(l)] += 1;
+        w.literal_reads+=1;w.word_ops+=1;w.bytes_copied+=8;occurrences[lit_var(l)] += 1;
     }
-    for cid in 0..f.num_clauses() {
-        if let &[a, b] = f.clause(cid) {
+    for cid in 0..f.num_clauses() {w.clause_visits+=1;
+        if let &[a, b] = f.clause(cid) {w.literal_reads+=2;w.word_ops+=3;
             if lit_var(a) != lit_var(b) {
                 degree[a as usize] += 1;
                 degree[b as usize] += 1;
@@ -1025,10 +1027,10 @@ pub fn effective_binary_count(f: &Formula) -> f64 {
         }
     }
     let mut excluded = HashSet::new();
-    for cid in 0..f.num_clauses() {
-        if let &[a, b, c] = f.clause(cid) {
+    for cid in 0..f.num_clauses() {w.clause_visits+=1;
+        if let &[a, b, c] = f.clause(cid) {w.literal_reads+=3;
             for (nz, x, y) in [(a, b, c), (b, c, a), (c, a, b)] {
-                let z = lit_neg(nz);
+                w.word_ops+=4;let z = lit_neg(nz);
                 if degree[nz as usize] != 0 || degree[z as usize] < 2 || lit_var(x) == lit_var(y) {
                     continue;
                 }
@@ -1046,8 +1048,8 @@ pub fn effective_binary_count(f: &Formula) -> f64 {
         }
     }
     let mut m2 = 0usize;
-    for cid in 0..f.num_clauses() {
-        if let &[a, b] = f.clause(cid) {
+    for cid in 0..f.num_clauses() {w.clause_visits+=1;
+        if let &[a, b] = f.clause(cid) {w.literal_reads+=2;w.word_ops+=3;
             if lit_var(a) == lit_var(b) {
                 continue;
             }
@@ -1062,7 +1064,7 @@ pub fn effective_binary_count(f: &Formula) -> f64 {
     if m2 == 0 {
         return 0.0;
     }
-    let n = occurrences.iter().filter(|&&d| d != 0).count();
+    w.word_ops+=3*occurrences.len() as u64;let n = occurrences.iter().filter(|&&d| d != 0).count();
     let cross: f64 = degree.chunks_exact(2).map(|d| d[0] as f64 * d[1] as f64).sum();
     n as f64 * cross / m2 as f64
 }
@@ -1984,7 +1986,7 @@ fn finalize_reduce_stats(
 
 /// Returns whether `pid` is active under the current `ReduceConfig` and dynamic state.
 /// Disabled passes short-circuit in O(1) before work accounting or `pass_end` emission so
-/// inactive passes never incur spurious fallback clause-scan ticks.
+/// inactive passes never incur spurious fallback clause-scan cost.
 #[inline]
 fn is_pass_active(pid: PassId, ctx: &mut ReduceCtx<'_>) -> bool {
     match pid {

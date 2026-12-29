@@ -3,7 +3,7 @@
 //! - Factor-graph, binding, math, and decision-trail introspection
 //! - Pure-Pilot Belief Propagation decimation (`BP-Decide`)
 //! - Pure-Pilot Conflict-Driven VSIDS + Phase Saving (`Pilot-VSIDS`) over stateless RFS
-//! - Mid-flight `.pilotcp` checkpoint/resume exact tick & table parity
+//! - Mid-flight `.pilotcp` checkpoint/resume exact cost & table parity
 //! - True integer UCB1 bandit with `isqrt`
 use blackboard_sat::{
     lit::Formula,
@@ -33,8 +33,8 @@ fn assert_audit_ok(log: &str) {
         .unwrap_or_else(|| panic!("audit_work missing in:\n{log}"));
     assert!(line.contains(r#""consistent":true"#), "audit failed: {line}");
     assert!(
-        line.contains(r#""accounting_version":"work-v10""#),
-        "expected work-v10 in audit: {line}"
+        line.contains(r#""accounting_version":"work-v11""#),
+        "expected work-v11 in audit: {line}"
     );
     for delta in [
         r#""total_delta":0"#,
@@ -353,12 +353,12 @@ macro vsids = \
         .lines()
         .find(|l| l.contains(r#""event":"eval_seq""#))
         .unwrap();
-    let full_ticks = field_u64(full_eval, "total_ticks");
-    assert!(full_ticks > 10_000, "unexpectedly tiny run: {full_eval}");
+    let full_cost = field_u64(full_eval, "total_cost");
+    assert!(full_cost > 10_000, "unexpectedly tiny run: {full_eval}");
 
-    // 2. Mid-flight checkpoint save & resume in a fresh session must match total_ticks exactly!
+    // 2. Mid-flight checkpoint save & resume in a fresh session must match total_cost exactly!
     let cp_path = std::env::temp_dir().join(format!("v39-vsids-{}.pilotcp", std::process::id()));
-    let cut = full_ticks / 2;
+    let cut = full_cost / 2;
     let paused = run_log(
         &unsat_cnf,
         &format!(
@@ -384,10 +384,10 @@ macro vsids = \
         .lines()
         .find(|l| l.contains(r#""event":"resume""#))
         .unwrap();
-    let res_ticks = field_u64(res_row, "total_ticks");
+    let res_cost = field_u64(res_row, "total_cost");
     assert_eq!(
-        res_ticks, full_ticks,
-        "VSIDS checkpoint resume ticks ({res_ticks}) != uninterrupted ticks ({full_ticks})"
+        res_cost, full_cost,
+        "VSIDS checkpoint resume cost ({res_cost}) != uninterrupted cost ({full_cost})"
     );
 
     // 3. Also verify SAT + witness lifting with Pilot-VSIDS on a planted 3-SAT instance.
@@ -549,8 +549,8 @@ fn v39_shared_ranked_selector_cache_for_top_selectors() {
     assert_audit_ok(&four);
     let row1 = one.lines().find(|l| l.contains(r#""event":"eval_seq""#)).unwrap();
     let row4 = four.lines().find(|l| l.contains(r#""event":"eval_seq""#)).unwrap();
-    let sel1 = field_u64(row1, "selector_ticks");
-    let sel4 = field_u64(row4, "selector_ticks");
+    let sel1 = field_u64(row1, "selector_cost");
+    let sel4 = field_u64(row4, "selector_cost");
     // Shared ranked discovery means ranks #2..#4 pay only O(1) cache hits instead of 4x rescans.
     assert!(
         sel4 < sel1 * 2,

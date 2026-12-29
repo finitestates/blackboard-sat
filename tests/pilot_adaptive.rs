@@ -58,14 +58,14 @@ fn numeric_bindings_recursive_forwarding_and_cartesian_sweep() {
         assert!(r.contains(call) && r.contains(r#""verdict":"SAT""#));
         assert_eq!(count(r, "native_calls"), 0);
         assert_eq!(
-            count(r, "total_ticks"),
-            count(r, "cache_ticks") + count(r, "selector_ticks")
+            count(r, "total_cost"),
+            count(r, "mem_cost") + count(r, "selector_cost")
         );
     }
     let r = events(&log, "eval_seq")[0];
     assert!(r.contains("split -1 recurse mix(2,1)"));
-    assert_eq!(count(r, "cache_ticks"), count(rows[2], "cache_ticks"));
-    assert_ne!(count(rows[0], "cache_ticks"), count(rows[2], "cache_ticks"));
+    assert_eq!(count(r, "mem_cost"), count(rows[2], "mem_cost"));
+    assert_ne!(count(rows[0], "mem_cost"), count(rows[2], "mem_cost"));
 }
 #[test]
 fn malformed_sweeps_do_not_run() {
@@ -80,13 +80,13 @@ fn independent_selector_and_combined_caps_are_resumable() {
         assert!(events(&log, "expand_seq")[0].contains("split 1"));
         let evals = events(&log, "eval_seq");
         assert!(evals[0].contains(reason), "{log}");
-        assert_eq!(count(evals[0], "cache_ticks"), 0);
-        assert!(count(evals[0], "selector_ticks") > 0);
+        assert_eq!(count(evals[0], "mem_cost"), 0);
+        assert!(count(evals[0], "selector_cost") > 0);
         let resumed = events(&log, "resume")[0];
         assert!(resumed.contains(r#""verdict":"SAT""#));
         assert_eq!(
-            count(resumed, "total_ticks"),
-            count(evals[1], "total_ticks")
+            count(resumed, "total_cost"),
+            count(evals[1], "total_cost")
         );
     }
 }
@@ -94,13 +94,13 @@ fn independent_selector_and_combined_caps_are_resumable() {
 fn combined_cap_includes_prior_node_work() {
     let log = run(
         FORCED,
-        &format!("{POLICY}eval-all on\ncutoff-total 100\neval-seq p\nresume-latest 1000\n"),
+        &format!("{POLICY}eval-all on\ncutoff-cost 240\neval-seq p\nresume-latest 1000\n"),
     );
     let r = events(&log, "eval_seq")[0];
     assert!(
         r.contains("total_cutoff")
-            && count(r, "total_ticks") >= 100
-            && count(r, "selector_ticks") < 100,
+            && count(r, "total_cost") >= 240
+            && count(r, "selector_cost") < 240,
         "{log}"
     );
     assert!(events(&log, "resume")[0].contains(r#""logical_verdict":"SAT""#));
@@ -159,8 +159,8 @@ fn disk_frontier_preserves_history_branch_and_witness_across_sessions() {
     let file = path.display();
     let initial = run(FORCED, &format!("{MIX}eval-all on\neval-seq mix(0,1)\n"));
     let expected = events(&initial, "eval_seq")[0];
-    for ticks in [0, 1, 50, 110, 140] {
-        let first=run(FORCED,&format!("{MIX}eval-all on\ncutoff {ticks}\neval-seq mix(0,1)\ncheckpoint a\ncheckpoints\ncheckpoint-info a\nsave-checkpoint a {file}\ndrop-checkpoint a\ncheckpoints\n"));
+    for cost in [0, 1, 50, 110, 140] {
+        let first=run(FORCED,&format!("{MIX}eval-all on\ncutoff {cost}\neval-seq mix(0,1)\ncheckpoint a\ncheckpoints\ncheckpoint-info a\nsave-checkpoint a {file}\ndrop-checkpoint a\ncheckpoints\n"));
         assert!(
             first.contains(r#""names":["a"]"#)
                 && first.contains(r#""names":[]"#)
@@ -177,7 +177,7 @@ fn disk_frontier_preserves_history_branch_and_witness_across_sessions() {
             expected.split_once(r#""branches":"#).unwrap().1,
             r.split_once(r#""branches":"#).unwrap().1
         );
-        assert_eq!(count(r, "total_ticks"), count(expected, "total_ticks"));
+        assert_eq!(count(r, "total_cost"), count(expected, "total_cost"));
         assert_eq!(
             count(r, "wall_ns"),
             count(events(&first, "eval_seq")[0], "wall_ns") + count(r, "command_wall_ns")

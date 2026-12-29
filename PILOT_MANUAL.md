@@ -1,6 +1,50 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v40-a)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v41)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
+
+## Pilot v41 and work-v11
+
+### Run a budgeted experiment
+
+```text
+macro fly = pass t0 ; if n <= 14 then solve-leaf else split @top-var recurse fly
+cutoff-cost 1000000
+eval-seq --model fly
+audit-work
+```
+
+Start with `blackboard_sat --pilot-solo --json problem.cnf`. A positive cap admits a completed answer at exactly that cost. A zero cap stops before the first instruction. Over-budget completion gives `CUTOFF` and `complete: false`. Check `complete` before comparing results. In exhaustive mode a prior branch may have a logical witness while the requested traversal remains incomplete.
+
+Use `cutoff-cost` alone to inspect the setting and `cutoff-cost off` to clear it. The older `cutoff-total` spelling sets the same slot. The `cutoff` and `cutoff-selector` compatibility settings now also constrain combined expenditure. The lowest enabled cap wins. Clear all three settings when switching experiments in the same session. The stop reason identifies the originating setting. The diagnostic scope is total.
+
+### Read the result
+
+| Field | Meaning |
+| --- | --- |
+| `accounting_version`, `cost_model` | `work-v11` and `MemCost` for policy evaluation |
+| `total_work` | Eleven additive counters across the solver and policy, plus the projected `cost` |
+| `solver_cost`, `mem_cost` | The solver contribution. Includes restrictions and downstream solves |
+| `selector_cost` | Discovery, policy computation, hook work and any final shared line |
+| `total_cost` | Projected combined work. Use this for policy comparisons |
+| `cutoff_info` | Effective budget, expenditure, overshoot, depth and last operation |
+| `policy_profile.costs` | Operation and macro attribution. Sum each view separately |
+
+A 40-byte solver write and a 40-byte table write together complete one 64-byte line. The `stream-carry` row assigns this extra unit to the policy side at reporting time. The per-category byte remainders are recoverable from solver work and policy carry at checkpoints. The combined raw vector is authoritative. Summing independent projections can lose one unit. During a policy, reported prefix metrics use category projections and can differ from the final combined projection by this unit.
+
+Use `remaining_total_cost` to steer a policy. The old solver and selector remaining-cost names read the same effective cap. Spend on selectors, probes, failed attempts and verification competes with spend on solving. `solver_cost` and `selector_cost` still explain the allocation.
+
+### Interruptions and replay
+
+* Scalar operations are atomic. Native reductions, leaf calls and several discovery and rewrite kernels also finish their current operation before the next budget check. Overshoot is measured. A cap controls admission of a result and does not enforce a wall-time limit.
+* `sum` and active array reductions check compute fuel per element. Node-level `decay` processes up to 64 entries between budget checks, with one compute unit per entry. Hooks have their own bounded operation allowance.
+* Solo keeps completed search progress where a frontier is available. It replays an interrupted node from its input. An interrupted opening or final return without a frontier can rerun from the root. Scratch, an array cursor and partially executed updates do not form a continuation. A resumed cost describes the logical run. Timing also includes replay overhead.
+* Use `checkpoint a`, `save-checkpoint a FILE`, `load-checkpoint a FILE` and `resume a EXTRA_COST`. Raise fuel first for a fuel stop. The file header is `Pilot-v41-work-v11`. Files from older binaries require their original reader.
+
+### Policy migration
+
+Rename scalar fields ending in `_ticks` to `_cost`, including hook feedback. Replace `cache_ticks` with `mem_cost`. For policy comparisons use `total_cost`. Both `try-model` and `candidate-init` require exactly one entry per variable. `try-model` counts all falsified constraints. `candidate-verify` stops at the first failure. A strict RUP refusal stops after propagation. Exploratory checks may still request stronger T0 evidence.
+
+The following versioned chapters retain earlier examples and historical measurements. Recompute numeric thresholds under v41. See the [archived v10 evidence](baselines/work-v10/README.md) and [accounting guide](WORK_V11.md).
 
 ## Pilot v40-a
 
@@ -32,7 +76,7 @@ eval-seq if component_count > 1 and largest_component_n <= 14 then factor compac
 
 ### Fuel and resuming a Solo run
 
-`set-fuel` prints the current per-node control and compute allowances. `set-fuel CONTROL COMPUTE` accepts integers from 1 through 100000000. `set-fuel default` restores 4096 and 262144. Inspect `remaining_control_fuel` and `remaining_compute_fuel` before optional work. These instruction limits are independent of CacheTicks.
+`set-fuel` prints the current per-node control and compute allowances. `set-fuel CONTROL COMPUTE` accepts integers from 1 through 100000000. `set-fuel default` restores 4096 and 262144. Inspect `remaining_control_fuel` and `remaining_compute_fuel` before optional work. These instruction limits are independent of MemCost.
 
 ```text
 set-fuel 5 3
@@ -43,7 +87,7 @@ resume low 100000
 audit-work
 ```
 
-Fuel exhaustion reports `STOPPED` with `control_fuel` or `compute_fuel`. Solo can save this point just like a tick cutoff. Resume uses the larger of the saved and current allowances for each pool. It re-executes the interrupted node from its input. Loop counters, scratch and candidate state inside an interrupted instruction are not serialized. Raise the exhausted limit before resuming. Checkpoint files require `Pilot-v40-a-work-v10`.
+Fuel exhaustion reports `STOPPED` with `control_fuel` or `compute_fuel`. Solo can save this point just like a cost cutoff. Resume uses the larger of the saved and current allowances for each pool. It re-executes the interrupted node from its input. Loop counters, scratch and candidate state inside an interrupted instruction are not serialized. Raise the exhausted limit before resuming. Checkpoint files require `Pilot-v41-work-v11`.
 
 ### Active variables and table operations
 
@@ -65,7 +109,7 @@ Pilot v40 adds the following operations under `work-v10`. The replay rules and a
 
 - **AND-component factoring (`factor recurse NAME [after HOOK]`) & `components`:**
   - `components` returns the number of variable-connected components of the current formula (lazily cached per formula generation).
-  - `factor recurse NAME [after HOOK]` splits `F` into pairwise variable-disjoint connected components preserving original variable IDs `1..=num_vars`, sorted smallest-first. Pilot solves components iteratively on an AND–OR stack: each SAT component merges its disjoint variables into the parent witness (discarding inner OR-siblings), and any UNSAT component immediately short-circuits the entire AND-group without visiting remaining components. Returns recoverable `single_component` if `F` has $\le 1$ component. Fully supported across `.pilotcp` checkpoint/resume with exact tick parity.
+  - `factor recurse NAME [after HOOK]` splits `F` into pairwise variable-disjoint connected components preserving original variable IDs `1..=num_vars`, sorted smallest-first. Pilot solves components iteratively on an AND–OR stack: each SAT component merges its disjoint variables into the parent witness (discarding inner OR-siblings), and any UNSAT component immediately short-circuits the entire AND-group without visiting remaining components. Returns recoverable `single_component` if `F` has $\le 1$ component. Fully supported across `.pilotcp` checkpoint/resume with exact cost parity.
 - **Multi-literal cube partitions (`cubesplit`):**
   - `cubesplit @split:<rule> recurse NAME [after HOOK]` exposes all native multi-literal splitters (`@split:sp-cube4`, `@split:sp-tau4`, `@split:beam2-tau4`, `@split:big-ms`, etc.) directly as $d$-way cube partitions.
   - `cubesplit L1 ... | L2 ... recurse NAME [after HOOK]` accepts arbitrary user-constructed cube covers (up to 16 cubes, 12 distinct variables; supports `let` bindings and `@selectors`) and verifies exhaustiveness (`F |= K_1 \/ ... \/ K_d`) with a metered DPLL + RUP kernel verifier (accepting both pure tautologies like 2-ply covers and RUP-entailed covers like Monien–Speckenmeyer). Incomplete covers return recoverable `incomplete_cover`.
@@ -101,13 +145,13 @@ audit-work
 ```
 
 * **Component feedback.** A component's own hook can see a successful witness. A hook above the AND group sees success only after all required components succeed. If a later component refutes the group, the parent receives `last_child_conflict == 1`. An unfinished child still sends no completion hook.
-* **Probe isolation.** A probe starts with private formula caches. Returning restores the parent caches, SCC and local-probe windows, and SCC retry timestamps. Policy work and elapsed ticks still advance. The probe exports local integers, scratch values and its documented result metrics. A verified witness can finish the parent.
+* **Probe isolation.** A probe starts with private formula caches. Returning restores the parent caches, SCC and local-probe windows, and SCC retry timestamps. Policy work and elapsed cost still advance. The probe exports local integers, scratch values and its documented result metrics. A verified witness can finish the parent.
 * **Portfolio replay.** With `portfolio --keep-tables --keep=2:pick first:100 second:200`, a cutoff in attempt two saves the registers and tables it inherited. Both `resume` and disk replay can rerun an interrupted opening with those initial values. The retained checkpoint covers the selected attempt. It does not rerun the preceding portfolio.
 * **Candidate bounds.** Both endpoints of a `try-model` slice must be valid array indices in 0–1,048,575. Reversed ranges and overflowing inclusive lengths fail before allocation.
 
-### Comparing work-v10 runs
+### Comparing work-v11 runs
 
-The counter weights are unchanged. Regenerate baselines collected with the earlier v40 preview. Its checkpoints lack the new replay state. The first line is `Pilot-v40-a-work-v10` and the second line is `and-feedback-2`. Use the original binary to resume older snapshots.
+Use the same cost model and version. The [v41 guide](#pilot-v41-and-work-v11) defines checkpoint compatibility.
 
 | Operation | What the work counters include |
 |---|---|
@@ -151,7 +195,7 @@ audit-work
 - **Upgraded `after` hooks:** Now support `set table.NAME[EXPR] = VAL`, direct `table.NAME[EXPR]` / `path[EXPR]` / `search[EXPR]` reads, local `int NAME = EXPR`, `for VAR = LO..HI do { ... }` loops, and nested `if ... then ... else ...` arms (still strictly non-recursive, validated eagerly at split time, rejecting formula/`scratch`-only functions, and bounded by `MAX_HOOK_OPS = 65_536`).
 - **Budget-governed loops & mutable local `int` accumulators:**
   - `int NAME = EXPR` can rebind existing local integers (except active `for` loop variables, which are locked until loop exit) and is directly usable in `if` / `while` conditions alongside DSL calls (`var_active(v)`, `scratch[i]`, `table.act[v]`, `abs(x)`, `isqrt(x)`). Locals bound in both arms of an `if ... else ...` remain visible in subsequent guards, and helper macros inherit active caller `int` locals.
-  - `for VAR = LO..HI do ...` supports up to `65,536` iterations (empty ranges `HI < LO` execute `0` iterations cleanly). Pure compute instructions (`int`, `set`, `clear scratch`, `for`, `{ ... }`, and `if`/`noop` inside `for` loops) draw from a `262,144`-step compute fuel pool governed by tick budgets, while formula/control instructions and `while` retain a default `4,096` control fuel cap.
+  - `for VAR = LO..HI do ...` supports up to `65,536` iterations (empty ranges `HI < LO` execute `0` iterations cleanly). Pure compute instructions (`int`, `set`, `clear scratch`, `for`, `{ ... }`, and `if`/`noop` inside `for` loops) draw from a `262,144`-step compute fuel pool governed by cost budgets, while formula/control instructions and `while` retain a default `4,096` control fuel cap.
 - **`work-v9` & Coq Section 31 (`240 Qed.`, `0 Admitted.`, `0 Axiom`):** Checkpoints use `Pilot-v39-work-v9`. Section 31 of `spec/BlackboardSpec.v` certifies trail-conflict clause entailment (`trail_conflict_clause_entailed`), learned-clause equisatisfiability (`trail_learned_clause_equisat`), sibling-unit implication (`trail_conflict_forces_sibling_unit`), and conflict-driven refutation-tree UNSAT soundness (`conflict_driven_root_unsat_sound`) for arbitrary stateful Pilot strategies over the stateless RFS kernel.
 
 ### Example: Pure-Pilot Belief Propagation Decimation (`BP-Decide`)
@@ -177,23 +221,23 @@ audit-work
 - **Uncapped metered register banks (`path` and `search`):** Removed the 16-register ceiling and 0..15 index limit. Policies can initialize any number of named registers and any non-negative indexed slot (`search[EXPR]`, `path[EXPR]`, `get(search, EXPR)`). Every write copies on write and charges work linearly in bank size (`3 + key_len + bank.len()` word ops + full bank bytes copied); reads on banks larger than 16 entries additionally charge B-tree lookup depth (`ceil(log2(len))` word ops and 8 bytes/level). Negative indices are rejected cleanly.
 - **Richer `after` return hooks:** Hook guards now support `or`, `and`, and parentheses `(...)` with left-to-right short-circuiting. `then` and `else` arms accept either a single `set` or a brace-grouped sequence `{ set search.a = ... ; set search.b = ... }` (up to 64 total `set` assignments across a hook, still strictly non-recursive and restricted to `search` registers).
 - **Right-recursive `else if` / `else try` chains & `{ ... }` statement blocks:** Inline chains like `if active-at-most 14 then solve-leaf else try choicesplit @smallest-eo recurse go else split @top-bal-var recurse go` parse cleanly without boilerplate helper macros. Brace-grouped blocks `{ step1 ; step2 }` work inside `if`/`try`/`while`/`repeat`/`for` arms — enabling multi-statement arms and unambiguous nested conditionals like `if active x then { try sym-break auto else split x recurse leaf } else solve-leaf` and `try { if n > 0 then ... } else ...` (while unbraced dangling-`else` forms like `if C then try A else B` are still rejected eagerly).
-- **Symbolic macro parameters & `sweep-param --budget=TICKS`:** Parameterized macros (`macro arm(ID, SEL) = ...`), `sweep-param`, and `portfolio` now accept `@selector`, `-@selector`, and identifier arguments in addition to finite numbers (while still rejecting `NaN`/`inf` and syntax-smuggling characters). `sweep-param --budget=TICKS NAME ...` caps each trial independently so slow selectors hit `CUTOFF` cleanly without stalling the sweep.
+- **Symbolic macro parameters & `sweep-param --budget=COST`:** Parameterized macros (`macro arm(ID, SEL) = ...`), `sweep-param`, and `portfolio` now accept `@selector`, `-@selector`, and identifier arguments in addition to finite numbers (while still rejecting `NaN`/`inf` and syntax-smuggling characters). `sweep-param --budget=COST NAME ...` caps each trial independently so slow selectors hit `CUTOFF` cleanly without stalling the sweep.
 - **Metered automatic symmetry discovery (`sym-break auto` and `@top-sym`):**
   - `sym-break [mode=compact|auto] [prefix=K] [limit=L] auto` (default `limit=32`, range `1..=256`) deterministically discovers verified direct transpositions (locally pre-filtered in $O(\deg)$), uniform-stride and contiguous $k$-cycles ($3 \le k \le 8$, e.g., 3-color cycles on Schur/VdW/Grötzsch and cyclic pigeon shifts on PHP), uniform-stride block involutions, intra-block mirrors (N-Queens), and block-reversal mirrors (palindromic VdW reversal), verifying every candidate against the exact sorted clause multiset before emitting lex clauses. If no verified symmetry is found within `limit`, it returns recoverable target error `no_symmetry` (use with `try sym-break auto else noop`).
   - The `@top-sym` selector returns the leading variable pair of a discovered verified symmetry (usable with `has @top-sym` to guard probes or `sym-break auto`).
   - **Composing multiple `sym-break` steps:** Because lex-leader clauses added by a first `sym-break` break any subsequent permutation that does not preserve those new clauses, compose multiple breaks using (1) **disjoint cycles/pairs** (e.g., `(0↔1)`, `(2↔3)`), (2) a **single multi-element cycle** (`1:2:3` or `blocks=Hx1 1:7:13:...`), or (3) **orthogonal axes via `skip=` + `prefix=`** (e.g., breaking color symmetry on a graph-automorphism fixed point first with `skip=10 prefix=2`, leaving the dihedral vertex symmetry intact for the next `sym-break`).
 - **JSON schema consistency & `.pilotcp` framing (`Pilot-v38.1-work-v8`):**
-  - `autopilot`, `eval-seq`/`resume`, and `portfolio` (including per-attempt entries) now consistently include `verdict`, `logical_verdict`, `cache_ticks`, `solver_ticks`, `selector_ticks`, and `total_ticks`.
-  - `portfolio` populates `audit-work` (verifying `planning_ticks + attempts_total_ticks == total_ticks` and per-attempt consistency).
-  - `inspect-learning` emits `hook_overhead_ticks` alongside `hook_overhead` (integer ticks spent in hook dispatch/guards outside per-register writes).
+  - `autopilot`, `eval-seq`/`resume`, and `portfolio` (including per-attempt entries) now consistently include `verdict`, `logical_verdict`, `mem_cost`, `solver_cost`, `selector_cost`, and `total_cost`.
+  - `portfolio` populates `audit-work` (verifying `planning_cost + attempts_total_cost == total_cost` and per-attempt consistency).
+  - `inspect-learning` emits `hook_overhead_cost` alongside `hook_overhead` (integer cost spent in hook dispatch/guards outside per-register writes).
   - Note: `.pilotcp` files begin with an ASCII header line (`Pilot-v38.1-work-v8\n`) followed by binary-framed checksum/payload data; read them as binary bytes rather than raw UTF-8 text.
 
 | Command (`--json`) | Verdict fields | Work fields | `audit-work` |
 |---|---|---|---|
-| `autopilot` | `verdict`, `logical_verdict` | `cache_ticks`, `solver_ticks`, `selector_ticks` (`0`), `total_ticks` | — |
-| `eval-seq` / `resume` | `verdict`, `logical_verdict` | `cache_ticks`, `solver_ticks`, `selector_ticks`, `total_ticks` | Yes |
-| `portfolio` (+ attempts) | `verdict`, `logical_verdict` | `cache_ticks`, `solver_ticks`, `selector_ticks`, `total_ticks`, `planning_work` | Yes |
-| `inspect-learning` | `verdict` | `total_ticks`, `hook_ticks`, `hook_overhead`, `hook_overhead_ticks` | Embedded (`audit`) |
+| `autopilot` | `verdict`, `logical_verdict` | `mem_cost`, `solver_cost`, `selector_cost` (`0`), `total_cost` | — |
+| `eval-seq` / `resume` | `verdict`, `logical_verdict` | `mem_cost`, `solver_cost`, `selector_cost`, `total_cost` | Yes |
+| `portfolio` (+ attempts) | `verdict`, `logical_verdict` | `mem_cost`, `solver_cost`, `selector_cost`, `total_cost`, `planning_work` | Yes |
+| `inspect-learning` | `verdict` | `total_cost`, `hook_cost`, `hook_overhead`, `hook_overhead_cost` | Embedded (`audit`) |
 
 ## v38 · Compiled AST, `work-v8`, and Coq certification
 
@@ -201,8 +245,8 @@ audit-work
 - **Eager hook & indexed-`get` validation:** `split ... after HOOK` statically validates every condition, comparison, indexed LHS `search[EXPR]`, and RHS integer expression at split time while still permitting runtime-guarded expressions (such as short-circuited division by zero). Indexed `get(scope, expr)` inside guards is likewise validated at parse time.
 - **Bound-EO `choicesplit` ALO re-verification:** Binding `let g = @smallest-eo` records the formula generation. If an intervening formula-mutating step (such as `pass bce`) runs before `choicesplit g recurse ...`, Pilot runs a metered `choicesplit:verify` check to ensure the At-Least-One clause $\bigvee g$ is still present in the current formula, recovering cleanly via `try` (`non_eo`) if it was removed.
 - **`work-v8` reconciliations & `Pilot-v38.1-work-v8` checkpoints:**
-  - Outer `m2`, `m3` (length ≥ 3; distinct from strictly ternary `residual_m3`), `m4` (length ≥ 4), and `max_len` now use direct clause-header scans (matching normalization recipe `m2` tick-for-tick), and `avg_len` runs in $O(1)$.
-  - `adaptive::Window::push` now always copies on write and charges `32 + 32 * len` logical bytes independently of host `Arc` reference counts, matching `Memory::assign` and preserving exact ticks across checkpoint save/resume.
+  - Outer `m2`, `m3` (length ≥ 3; distinct from strictly ternary `residual_m3`), `m4` (length ≥ 4), and `max_len` now use direct clause-header scans (matching normalization recipe `m2` cost-for-cost), and `avg_len` runs in $O(1)$.
+  - `adaptive::Window::push` now always copies on write and charges `32 + 32 * len` logical bytes independently of host `Arc` reference counts, matching `Memory::assign` and preserving exact cost across checkpoint save/resume.
   - Budget stops in `and`/`or`/`not` guards now return immediately without emitting spurious `short_circuit` trace events.
 - **Rocq/Coq certification (`spec/BlackboardSpec.v`, Sections 27–30, 233 `Qed.`, 0 `Admitted.`, 0 `Axiom`):** Formally certifies Pilot policy-independent soundness ($\pi(F, H, B) \to A$) and extended partitions (`eqsplit`, `xorsplit`, `clausesplit`, `choicesplit` under ALO entailment), programmable Tier-0 recipes and `big_acyclic` (no 2-hop chain, no directed cycle, no nontrivial SCC, pure-literal SAT), verified `sym-break` orbit lex-leader prefix equisatisfiability and `mode=compact` equivalence, and `work-v8` streaming-carry conservation / checkpoint billing invariance.
 
@@ -212,7 +256,7 @@ A split can choose a strategy, remember its index on the path and update that st
 
 ```text
 macro sail = fixpoint compact ; if scc_calls == 0 then scc
-macro learn = if last_child_conflict == 1 and last_child_depth <= 8 then set search[get(path.arm)] = clamp((4 * get(search,get(path.arm)) + last_child_ticks) / 5,0,1000000000) else set search.skipped = get(search.skipped) + 1
+macro learn = if last_child_conflict == 1 and last_child_depth <= 8 then set search[get(path.arm)] = clamp((4 * get(search,get(path.arm)) + last_child_cost) / 5,0,1000000000) else set search.skipped = get(search.skipped) + 1
 macro balanced = set path.arm = 0 ; try split @top-bal-var recurse fly after learn else split @top-var recurse fly after learn
 macro big = set path.arm = 1 ; try split @top-big-var recurse fly after learn else split @top-var recurse fly after learn
 macro choose = if get(search,1) < get(search,0) then big else balanced
@@ -226,7 +270,7 @@ Slot 0 follows the balanced selector and slot 1 follows BIG. Both start at zero,
 
 ### Store measurements and address slots
 
-* In an ordinary `set`, use scalar policy metrics directly. Examples include `set search.size = n`, `set search.y = last_scc_equivs`, `set search.cost = recent_scc_ticks` and `set path.bins = residual_m2` after caching the required field. Recent SCC windows accept 1–32 attempts. A local integer of the same name takes precedence. The metric must be available, finite, integral and strictly between −2^53 and 2^53. A fractional result fails before integer arithmetic. Integer literals, registers and feedback retain checked signed 64-bit arithmetic.
+* In an ordinary `set`, use scalar policy metrics directly. Examples include `set search.size = n`, `set search.y = last_scc_equivs`, `set search.cost = recent_scc_cost` and `set path.bins = residual_m2` after caching the required field. Recent SCC windows accept 1–32 attempts. A local integer of the same name takes precedence. The metric must be available, finite, integral and strictly between −2^53 and 2^53. A fractional result fails before integer arithmetic. Integer literals, registers and feedback retain checked signed 64-bit arithmetic.
 * Write `set search[EXPR] = VALUE` and read `get(search,EXPR)`. The same syntax works for `path`. Indices are checked from 0 through 15, with no wraparound. The canonical names `_0` through `_15` identify these slots in reports, filters and checkpoints. For example, `get(path._2)` reads slot 2. Named and indexed writes share the 16-entry limit in each bank. An unwritten slot reads as zero. In guards, use an integer index, register or child feedback expression. Compute metric-dependent indices in an ordinary assignment first.
 * Use `min(a,b)`, `max(a,b)` or `clamp(value,low,high)` in integer expressions. All arguments are checked before selection. Inverted bounds and intermediate overflow fail.
 * A hook instruction accepts `if A OP B and C OP D then set search.x = E else set search.y = F`. Additional comparisons are allowed. Tests short-circuit left to right and only the selected arm executes. Both destinations must be search registers. A conditional counts as one instruction. Hooks have access to the parent's path, search state and child feedback. Use a path register to capture a node metric before splitting.
@@ -237,21 +281,21 @@ The following values describe the entire decided child, including restriction an
 
 | Operand | Measurement |
 |---|---|
-| `last_child_solver_ticks`, `last_child_selector_ticks` | Their sum is `last_child_ticks`. Inner hooks contribute to selector work. |
-| `last_child_leaf_ticks`, `last_child_leaf_calls` | Solver ticks and calls for explicit Pilot leaf solves |
-| `last_child_scc_ticks`, `last_child_equivs` | Explicit normalization SCC work and equivalences published by those steps |
+| `last_child_solver_cost`, `last_child_selector_cost` | Their sum is `last_child_cost`. Inner hooks contribute to selector work. |
+| `last_child_leaf_cost`, `last_child_leaf_calls` | Solver cost and calls for explicit Pilot leaf solves |
+| `last_child_scc_cost`, `last_child_equivs` | Explicit normalization SCC work and equivalences published by those steps |
 | `last_child_splits` | Change in the solver split counter after entering the edge |
 
-Leaf and SCC ticks are breakdowns. Adding them to the solver total would count that work twice.
+Leaf and SCC cost are breakdowns. Adding them to the solver total would count that work twice.
 
 ### Inspect a learning run
 
-`inspect-learning NAME [arm=path.arm] [register=search.NAME] [tail=N]` evaluates a fresh policy and emits a JSON report. The command leaves the previous evaluation and its registers intact. The diagnostic bookkeeping adds no policy ticks.
+`inspect-learning NAME [arm=path.arm] [register=search.NAME] [tail=N]` evaluates a fresh policy and emits a JSON report. The command leaves the previous evaluation and its registers intact. The diagnostic bookkeeping adds no policy cost.
 
-* `registers` reports writes, value changes, minimum and maximum written values, last write and hook ticks by destination. A path's last write can differ from its restored value. The trajectory retains the last 32 matching writes by default, with a range of 1–1024. The register filter applies only to this trajectory. Check `truncated` before interpreting it.
+* `registers` reports writes, value changes, minimum and maximum written values, last write and hook cost by destination. A path's last write can differ from its restored value. The trajectory retains the last 32 matching writes by default, with a range of 1–1024. The register filter applies only to this trajectory. Check `truncated` before interpreting it.
 * `arm` chooses the register sampled at each split. `transitions` counts changes between consecutive decisions in DFS order. For each strategy, `decisions` counts splits and `children` counts decided returns. `mean_reward` is mean input literals removed by the initial restriction, zero if there are no returns. A policy can use a different score internally.
-* Strategy `total_ticks` sums inclusive child costs. `direct_ticks` subtracts nested child costs to avoid overlap. These measure work inside completed edges. Root policy work and root return hooks lie outside the edges. Use the report's top-level `total_ticks` for the entire run.
-* `hook_ticks` at the top level equals the sum of the per-register instruction charges and `hook_overhead` for dispatch and skipped instructions. `trace-policy fly only=register` includes individual hook writes. Use `only=after` to see grouped returns.
+* Strategy `total_cost` sums inclusive child costs. `direct_cost` subtracts nested child costs to avoid overlap. These measure work inside completed edges. Root policy work and root return hooks lie outside the edges. Use the report's top-level `total_cost` for the entire run.
+* `hook_cost` at the top level equals the sum of the per-register instruction charges and `hook_overhead` for dispatch and skipped instructions. `trace-policy fly only=register` includes individual hook writes. Use `only=after` to see grouped returns.
 
 Accounting remains **work-v7**. Metric reads include the ordinary traversal and scratch charges plus checked conversion. Indexed access pays for index evaluation and bounds checks in addition to bank access. Comparisons, arithmetic, selected writes and bank copies use the same streaming carry as the surrounding policy. Disk checkpoints use `Pilot-v37-u-work-v7` to preserve the new subtree counters. Resume older checkpoints with the binary that wrote them.
 
@@ -299,14 +343,14 @@ The latest completed child is readable in subsequent nodes, including without a 
 
 | Metric | Meaning |
 |---|---|
-| `last_child_ticks` | Solver and selector cost from restriction through the subtree, including nested hooks and excluding this return's hook |
+| `last_child_cost` | Solver and selector cost from restriction through the subtree, including nested hooks and excluding this return's hook |
 | `last_child_nodes` | Change in solver-reported search nodes over the subtree. An immediate conflict can use zero nodes. |
 | `last_child_removed` | Input literals removed by the initial branch restriction, clamped at zero |
 | `last_child_conflict` | 1 for a refuted child, 0 for a successful child |
 | `last_child_depth` | Child depth relative to the evaluation root |
 | `last_split_imbalance` | Absolute gap in restricted input literal counts for the second child of each consecutive sibling pair, zero on the first |
 
-Do not add subtree ticks across all depths to reconstruct the total. Ancestors include descendants. For a nonoverlapping sum, filter by depth, for example `if last_child_depth == 1 then set search.cost = get(search.cost) + last_child_ticks`.
+Do not add subtree cost across all depths to reconstruct the total. Ancestors include descendants. For a nonoverlapping sum, filter by depth, for example `if last_child_depth == 1 then set search.cost = get(search.cost) + last_child_cost`.
 
 ### Match search contexts
 
@@ -319,12 +363,12 @@ diff-policy fly plain align=residual count=128
 `align=dfs` keeps the original traversal-order comparison. `align=path` matches ordered decision labels from the root, so reversing sibling order still matches the same signed decisions. `align=residual` matches the ordered **incoming** formula fingerprint before running the policy. Repeated keys pair in encounter order without reuse. Each side retains at most the requested prefix (1–1024 nodes). Check `paired_nodes` and `truncated`. Unmatched nodes can occur even when the prefix fits. Matching a path does not establish equal formulas. Matching a fingerprint does not establish identical history.
 
 * `left_node` and `right_node` identify the paired DFS indices. First differences follow left traversal order. `first_state` reports post-policy register, feedback and SCC history differences independently of the structural differences that define the work boundary.
-* `selector_delta` and `operation_deltas` are right minus left over the full runs. Each side includes `operations`, `selector_ticks`, `leaf_sizes`, final registers and the audit. Operations already include selector charges.
-* `common_nodes` counts pairs with equal incoming fingerprint, post-policy residual or terminal result, and branch or finish decision. `common_node_ticks` and `other_node_ticks` measure recorded nodes in and outside that set. A split owns its restrictions and hooks. A node owns its explicit leaf solve. `outside_node_ticks` accounts for the remaining work, including beyond the prefix. The three tick fields sum to the side's total.
+* `selector_delta` and `operation_deltas` are right minus left over the full runs. Each side includes `operations`, `selector_cost`, `leaf_sizes`, final registers and the audit. Operations already include selector charges.
+* `common_nodes` counts pairs with equal incoming fingerprint, post-policy residual or terminal result, and branch or finish decision. `common_node_cost` and `other_node_cost` measure recorded nodes in and outside that set. A split owns its restrictions and hooks. A node owns its explicit leaf solve. `outside_node_cost` accounts for the remaining work, including beyond the prefix. The three cost fields sum to the side's total.
 
 ### Accounting migration
 
-Use **work-v7** baselines and `Pilot-v37-u-work-v7` checkpoints. Resume old checkpoints with their original binary. The tick weights are unchanged. The active-variable audit found that identical `n` scans received different charges inside and outside recipes. Both now use the same bitmap traversal as `active-at-most` and cached active marking.
+Use **work-v7** baselines and `Pilot-v37-u-work-v7` checkpoints. Resume old checkpoints with their original binary. The cost weights are unchanged. The active-variable audit found that identical `n` scans received different charges inside and outside recipes. Both now use the same bitmap traversal as `active-at-most` and cached active marking.
 
 * Bitmap initialization costs one logical byte per slot. Each visited occurrence bills one literal read and two word operations. A first mark adds one byte and one increment. A bounded scan additionally bills its bound checks and stops on the first excess variable. Cached accumulation also initializes an eight-byte counter.
 * Empty banks have implicit zero values. Register access bills name handling and an eight-byte value. A write copies the occupied bank's logical names and values and charges the new write. Snapshot sharing across siblings costs no payload copy. This rule is independent of host reference counts.
@@ -336,7 +380,7 @@ In `--pilot-solo`, try a policy that allows another SCC traversal when the prece
 
 ```text
 macro full = pass t0 ; if n <= 16 then solve-leaf else split @top-var recurse full
-macro sweep = fixpoint compact ; if last_scc_equivs >= 8 or ( scc_calls == 0 and ( recent_scc_graphs(4) < 3 or recent_scc_equivs(4) > 0 or ticks_since_scc >= 40000 ) ) then scc
+macro sweep = fixpoint compact ; if last_scc_equivs >= 8 or ( scc_calls == 0 and ( recent_scc_graphs(4) < 3 or recent_scc_equivs(4) > 0 or cost_since_scc >= 40000 ) ) then scc
 macro glide = normalize track fixpoint sweep ; if active-at-most 16 then solve-leaf else split @top-var recurse glide
 compare-policy full glide
 diff-policy full glide count=128
@@ -352,14 +396,14 @@ The following numeric operands work inside normalization guards and in subsequen
 
 | Last primitive | Measurements |
 |---|---|
-| `compact` or `compact plain` | `last_compact_ticks`, `last_compact_removed` (input literals), `last_compact_units`, `last_compact_equivs` |
-| Any SCC mode | `last_scc_ticks`, `last_scc_vertices`, `last_scc_edges`, `last_scc_units`, `last_scc_equivs`, `last_scc_productive` |
+| `compact` or `compact plain` | `last_compact_cost`, `last_compact_removed` (input literals), `last_compact_units`, `last_compact_equivs` |
+| Any SCC mode | `last_scc_cost`, `last_scc_vertices`, `last_scc_edges`, `last_scc_units`, `last_scc_equivs`, `last_scc_productive` |
 
 Productive is 1 for a traversal that publishes new facts and continues. A skipped call replaces the prior SCC measurements. These values reuse the deltas from the operation profile. Metric reads, arithmetic and comparisons follow normal predicate billing. `pass t0` can be traced but does not populate recipe counters or history.
 
 ### Query a shorter history
 
-Add a literal width from 1 through 32 to any `recent_scc_*` metric. For example, `recent_scc_equivs(4)` counts equivalences on the newest four attempts and `recent_scc_graph_ticks(8)` sums graph work within the newest eight attempts. A skip occupies a slot. A partial window uses every available sample up to the width. No samples give zero. Unqualified metrics retain their previous meaning and cost.
+Add a literal width from 1 through 32 to any `recent_scc_*` metric. For example, `recent_scc_equivs(4)` counts equivalences on the newest four attempts and `recent_scc_graph_cost(8)` sums graph work within the newest eight attempts. A skip occupies a slot. A partial window uses every available sample up to the width. No samples give zero. Unqualified metrics retain their previous meaning and cost.
 
 Use `normalize track` to write history. A suffix query reads the existing circular buffer directly. It charges for the width and available length, then for indexing and aggregating visited entries. Attempt counts need no scan. No additional window is stored.
 
@@ -374,7 +418,7 @@ Use `trace-policy NAME [from=I] [count=N] [only=FILTER] [tail=K]`. The original 
 * `from` is a zero-based DFS policy node index. `count` selects 1–1024 nodes, default 1024. These options restrict output. The search continues under the session limits.
 * `only=scc` selects SCC primitives, outcomes and history updates. `only=productive` retains productive outcomes. `only=guard` includes policy and recipe comparisons, short circuits and recipe branches. Exact event kinds such as `primitive` and `history` are also accepted.
 * `tail=K` retains the last 1–4096 matching events. Without an explicit node count the tail ranges over the rest of the run. Filtering precedes tail selection. Check `truncated` for omitted ranges or capped output.
-* Native `pass t0` emits compact and SCC steps from its actual loop. Its primitive ticks are local work deltas. Initialization, other policy operations and rounding can affect totals. Use the returned audit for the entire run.
+* Native `pass t0` emits compact and SCC steps from its actual loop. Its primitive cost are local work deltas. Initialization, other policy operations and rounding can affect totals. Use the returned audit for the entire run.
 
 ### Compare two search prefixes
 
@@ -384,7 +428,7 @@ Use `trace-policy NAME [from=I] [count=N] [only=FILTER] [tail=K]`. The original 
 * `first_residual` compares ordered formula fingerprints after the policy at each node, or the terminal verdict. A different fingerprint need not mean a different solution set.
 * `first_branch` compares depth and ordered split or finish decisions. `same_decisions` describes those decisions only. A null comparison means insufficient coverage. Inspect `truncated`, `paired_nodes` and both verdicts before drawing conclusions.
 * By default nodes are paired by DFS index. After paths separate, subsequent pairs can represent different subproblems. A null first difference means none was observed among paired nodes.
-* `before_ticks` is work entering the earliest differing node. `from_divergence_ticks` includes that whole node and the rest of the run. Both are null if no difference was observed. Full-run totals include selector work. SCC and leaf figures describe their individual components. Check each side's audit for reconciliation.
+* `before_cost` is work entering the earliest differing node. `from_divergence_cost` includes that whole node and the rest of the run. Both are null if no difference was observed. Full-run totals include selector work. SCC and leaf figures describe their individual components. Check each side's audit for reconciliation.
 
 Tracing and fingerprinting are diagnostic overhead outside logical policy work. Accounting remains `work-v7`. Save new checkpoints as `Pilot-v37-u-work-v7` and use the original binary for older files.
 
@@ -398,7 +442,7 @@ Use `--pilot-solo` to compare independent strategies. The policy below skips emp
 
 ```text
 macro round = fixpoint compact ; if residual_all_binary == 1 then scc solve else mixed
-macro mixed = if residual_m2 > 0 and ( recent_scc_graphs == 0 or nodes_since_scc >= 16 or recent_scc_equivs * 10000 > recent_scc_graph_ticks ) then scc equiv
+macro mixed = if residual_m2 > 0 and ( recent_scc_graphs == 0 or nodes_since_scc >= 16 or recent_scc_equivs * 10000 > recent_scc_graph_cost ) then scc equiv
 macro adaptive = normalize track cached=lengths fixpoint round ; if n <= 16 then solve-leaf else split @top-var recurse adaptive
 macro full = pass t0 ; if n <= 16 then solve-leaf else split @top-var recurse full
 macro cheap = normalize fixpoint compact ; if n <= 16 then solve-leaf else split @top-var recurse cheap
@@ -429,25 +473,25 @@ Only `normalize track` updates the 32-attempt window and the two clocks. These m
 |---|---|
 | `recent_scc_attempts` | Alias for `recent_scc_calls`, including skips |
 | `recent_scc_graphs` | Attempts that actually traversed a graph, including idle traversals |
-| `recent_scc_graph_ticks` | SCC ticks for those traversals alone |
+| `recent_scc_graph_cost` | SCC cost for those traversals alone |
 | `nodes_since_scc` | Difference in DFS policy node indices since the last tracked graph |
-| `ticks_since_scc` | Solver plus selector ticks elapsed since that graph finished, including its history write |
+| `cost_since_scc` | Solver plus selector cost elapsed since that graph finished, including its history write |
 
 Before the first tracked graph both clocks measure from search start. Skips enter the window but leave the clocks running. The clocks span siblings and survive resume. Accounting stays at `work-v7`. History writes include the two 64-bit clock values on a graph traversal. Read costs include the clock arithmetic or the window scan. Use `Pilot-v37-u-work-v7` checkpoints with this build and resume older files with their original binary.
 
 ### Inspect a decision
 
-`trace-policy N NAME` runs one named policy from the current frame with fresh history and the session limits. N is 1 through 1024. It limits recorded DFS policy nodes, starting at node 0. The search itself continues under the usual cutoffs. To limit search work set `cutoff-total` separately.
+`trace-policy N NAME` runs one named policy from the current frame with fresh history and the session limits. N is 1 through 1024. It limits recorded DFS policy nodes, starting at node 0. The search itself continues under the usual cutoffs. To limit search work set `cutoff-cost` separately.
 
-In JSON mode, inspect the `trace_policy` event. Rows give node, depth, kind, charged ticks and detail. They show evaluated numeric comparisons, Boolean shortcuts, normalization branches, primitive costs, SCC outcomes and history writes. The trace covers policy comparisons and normalization decisions. Use the full audit for costs such as splits or leaf work. Output is capped at 4096 rows and 512 bytes of detail per row before a truncation marker. Check `truncated` for omitted information. Formatting may affect elapsed time. It adds no policy ticks, changes no decisions and preserves the previous evaluation and audit.
+In JSON mode, inspect the `trace_policy` event. Rows give node, depth, kind, charged cost and detail. They show evaluated numeric comparisons, Boolean shortcuts, normalization branches, primitive costs, SCC outcomes and history writes. The trace covers policy comparisons and normalization decisions. Use the full audit for costs such as splits or leaf work. Output is capped at 4096 rows and 512 bytes of detail per row before a truncation marker. Check `truncated` for omitted information. Formatting may affect elapsed time. It adds no policy cost, changes no decisions and preserves the previous evaluation and audit.
 
 ### Compare runs with cutoffs
 
-`compare-policy` reports `completed`, `agreement` among completed verdicts, and `complete_agreement` only when everyone decides and agrees. Each row gives `ratio` for ticks and `node_ratio` for nodes relative to the first policy. Missing decisions or a zero denominator produce null.
+`compare-policy` reports `completed`, `agreement` among completed verdicts, and `complete_agreement` only when everyone decides and agrees. Each row gives `ratio` for cost and `node_ratio` for nodes relative to the first policy. Missing decisions or a zero denominator produce null.
 
-For collections, add `--penalty 2 --cutoff-total 25000000` to score every undecided case as 50 million ticks. This optional arithmetic mean uses actual work for decisions, including any primitive overshoot. Choose a multiplier large enough for your workload.
+For collections, add `--penalty 2 --cutoff-cost 25000000` to score every undecided case as 50 million cost. This optional arithmetic mean uses actual work for decisions, including any primitive overshoot. Choose a multiplier large enough for your workload.
 
-* `sat`, `unsat`, `cutoff` and `incomplete` count outcomes. Wins, ties and losses compare ticks against the first policy on jointly decided cases.
+* `sat`, `unsat`, `cutoff` and `incomplete` count outcomes. Wins, ties and losses compare cost against the first policy on jointly decided cases.
 * `geomean_ratio` and `geomean_node_ratio` use positive paired values. The `common_` versions require agreement and positive values across all policies on the same cases. Empty samples yield null. Inspect the corresponding pair counts before comparing policies.
 
 ## v37-q · Comparing search policies
@@ -472,13 +516,13 @@ Normalization guards support `not`, `and`, `or` and numeric expressions with `+ 
 
 ### Compare on one frame or a collection
 
-`compare-policy` takes at least two named policies. Each starts on the current frame with independent history and the same limits. The command preserves the previous evaluation and audit. JSON rows include verdict, SAT witness verification, nodes, splits, solver and selector ticks, total, profile and audit. Agreement considers decided rows only, so one decision counts as consistent and zero yields null. Check verdicts for incomplete runs. Ratios divide total ticks by the first policy's total and require a decided pair and a positive baseline.
+`compare-policy` takes at least two named policies. Each starts on the current frame with independent history and the same limits. The command preserves the previous evaluation and audit. JSON rows include verdict, SAT witness verification, nodes, splits, solver and selector cost, total, profile and audit. Agreement considers decided rows only, so one decision counts as consistent and zero yields null. Check verdicts for incomplete runs. Ratios divide total cost by the first policy's total and require a decided pair and a positive baseline.
 
 ```sh
 python3 scripts/compare_policies.py --binary target/release/blackboard_sat \
   --macro 'full = pass t0 ; solve-leaf' \
   --macro 'cheap = normalize fixpoint compact ; solve-leaf' \
-  --policies 'full cheap' --cutoff-total 1000000 puzzles/
+  --policies 'full cheap' --cutoff-cost 1000000 puzzles/
 ```
 
 Use small inputs for this leaf-only example. Files and directories are accepted. Directories include nested *.cnf files. The script emits JSON with per-case rows and geometric mean ratios over positive decided pairs. Compare pair counts before interpreting means. Disagreement, a failed witness check or an inconsistent audit gives a nonzero exit.
@@ -506,10 +550,10 @@ These numeric predicates start at zero and accumulate across all sweeps of one `
 
 | Metrics | Interpretation |
 |---|---|
-| `compact_rounds`, `compact_ticks` | Number and aggregate solver cost of compact sweeps, including plain sweeps |
+| `compact_rounds`, `compact_cost` | Number and aggregate solver cost of compact sweeps, including plain sweeps |
 | `compact_units`, `compact_equivs` | New publications during compaction, excluding initial input units |
 | `compact_removed` | Sum of positive decreases in literal count over sweeps |
-| `scc_calls`, `scc_ticks` | SCC instructions and solver cost, including fast exits without binaries |
+| `scc_calls`, `scc_cost` | SCC instructions and solver cost, including fast exits without binaries |
 | `scc_units`, `scc_equivs` | New publications from SCC analysis |
 | `scc_vertices`, `scc_edges` | Tarjan traversal counts |
 
@@ -526,7 +570,7 @@ Use this leaf example only for small residuals. Even an acyclic graph can benefi
 
 ### Track recent productivity
 
-`normalize track` records the last 32 SCC instructions in DFS order across nodes and completed siblings. Plain `normalize` reads the same history without adding samples. History starts empty per evaluation and survives disk replay. `recent_scc_calls` is the window length. The sums are `recent_scc_ticks`, `recent_scc_equivs`, `recent_scc_units` and `recent_scc_conflicts`.
+`normalize track` records the last 32 SCC instructions in DFS order across nodes and completed siblings. Plain `normalize` reads the same history without adding samples. History starts empty per evaluation and survives disk replay. `recent_scc_calls` is the window length. The sums are `recent_scc_cost`, `recent_scc_equivs`, `recent_scc_units` and `recent_scc_conflicts`.
 
 ```text
 macro thorough = normalize track fixpoint round
@@ -537,7 +581,7 @@ eval-seq --model search
 audit-work
 ```
 
-Periodic resampling prevents an empty streak from disabling analysis permanently. History writes and copies appear under `scc-history`. In-scope comparisons, scans and scratch appear under `normalize:guard`. These operations use the selector clock. Ordinary unguarded, untracked T0 recipes retain native work parity. Reporting counters have no separate tick charge.
+Periodic resampling prevents an empty streak from disabling analysis permanently. History writes and copies appear under `scc-history`. In-scope comparisons, scans and scratch appear under `normalize:guard`. These operations use the selector clock. Ordinary unguarded, untracked T0 recipes retain native work parity. Reporting counters have no separate cost charge.
 
 ### Compare reductions on the current frame
 
@@ -545,9 +589,9 @@ Periodic resampling prevents an empty streak from disabling analysis permanently
 compare-normalize plain compact full
 ```
 
-Omit the arguments for all three or supply a subset. Each trial starts on the same frame with a fresh board, no search handoff and no session tick caps. The instruction limit still applies. The command preserves the last policy score, witness and checkpoints. It compares reduction costs only. `plain` and `compact` run to compaction stability. `full` adds the SCC fixpoint. Here `full` means full T0, distinct from the complete optional reduction ladder.
+Omit the arguments for all three or supply a subset. Each trial starts on the same frame with a fresh board, no search handoff and no session cost caps. The instruction limit still applies. The command preserves the last policy score, witness and checkpoints. It compares reduction costs only. `plain` and `compact` run to compaction stability. `full` adds the SCC fixpoint. Here `full` means full T0, distinct from the complete optional reduction ladder.
 
-JSON event `compare_normalize` includes one row per trial with built-in name, verdict, units, equivalences, ticks, raw work and scope metrics. Unexecuted metrics may be absent. Open residuals include active variables, literal count and fingerprint. A terminal result has a null residual. Identical fingerprints are useful for checking identical outputs. Distinct fingerprints alone say nothing about logical equivalence.
+JSON event `compare_normalize` includes one row per trial with built-in name, verdict, units, equivalences, cost, raw work and scope metrics. Unexecuted metrics may be absent. Open residuals include active variables, literal count and fingerprint. A terminal result has a null residual. Identical fingerprints are useful for checking identical outputs. Distinct fingerprints alone say nothing about logical equivalence.
 
 
 ## v37-o · Programming Tier 0
@@ -599,13 +643,13 @@ Recipes use the normal nesting limit of 24 and share the node's configured contr
 
 Accounting is now `work-v7`. Recompute baselines and tune cutoffs again. The checkpoint header is `Pilot-v37-u-work-v7`. Use the original binary for older checkpoints.
 
-For the complete recipe above, native T0 and Pilot use the same initialization, sweep and SCC implementations. They have separate control loops. With sufficient budget, the raw work vectors and CacheTicks match. The native profile has a `pass:t0` row. The recipe instead reports `normalize:init`, `compact` and `scc`, with charges attributed to the calling macros. Add the operation rows once. The macro rows are an alternative grouping. An early exit can omit later rows. A `compact plain` sweep has its own `compact:plain` row.
+For the complete recipe above, native T0 and Pilot use the same initialization, sweep and SCC implementations. They have separate control loops. With sufficient budget, the raw work vectors and MemCost match. The native profile has a `pass:t0` row. The recipe instead reports `normalize:init`, `compact` and `scc`, with charges attributed to the calling macros. Add the operation rows once. The macro rows are an alternative grouping. An early exit can omit later rows. A `compact plain` sweep has its own `compact:plain` row.
 
-Epoch reads and comparisons are included in the shared primitive costs. Pilot dispatch and profile reporting follow the existing macro convention. Explicit policy arithmetic, predicates, selectors and cache invalidations still carry their usual costs. The [accounting walkthrough](README.md#how-cacheticks-billing-works-work-v7) gives the complete four-variable example.
+Epoch reads and comparisons are included in the shared primitive costs. Pilot dispatch and profile reporting follow the existing macro convention. Explicit policy arithmetic, predicates, selectors and cache invalidations still carry their usual costs. The [accounting walkthrough](README.md#how-cachecost-billing-works-work-v7) gives the complete four-variable example.
 
 ## v37-n · Bounded programs and compact symmetry chains
 
-The current accounting version is `work-v7`. Disk checkpoints use `Pilot-v37-u-work-v7`. Resume earlier checkpoints with the build that created them. New policy work can change tick totals, so measure a fresh baseline.
+The current accounting version is `work-v7`. Disk checkpoints use `Pilot-v37-u-work-v7`. Resume earlier checkpoints with the build that created them. New policy work can change cost totals, so measure a fresh baseline.
 
 ### Integer bindings and bounded iteration
 
@@ -656,7 +700,7 @@ audit-work
 
 `if active g then choicesplit g recurse fly` can reuse the liveness result for the same bound group. Positive and negative checks are cached by name within a formula revision. Rebinding evicts that name. Changing the formula clears the cache. Look at `active.cache_hits` in `policy_profile.costs`. A hit still pays for lookup.
 
-The selector clock includes integer arithmetic, loop control, substitution, chain construction, validation and invalidation, counter access, history copies and their scratch traffic. Profile rows include `integer`, `int`, `for`, `interpolate`, `sym-chain`, `active`, `invalidate` and `history`. Recovery counter updates are billed together in `try:fallback`. The reason and owner rows count events without duplicating those ticks. Actual verification and reduction stay on the solver clock. Use `audit-work` to reconcile both clocks.
+The selector clock includes integer arithmetic, loop control, substitution, chain construction, validation and invalidation, counter access, history copies and their scratch traffic. Profile rows include `integer`, `int`, `for`, `interpolate`, `sym-chain`, `active`, `invalidate` and `history`. Recovery counter updates are billed together in `try:fallback`. The reason and owner rows count events without duplicating those cost. Actual verification and reduction stay on the solver clock. Use `audit-work` to reconcile both clocks.
 
 ## v37-m · Compact and block-strided `sym-break`
 
@@ -721,7 +765,7 @@ eval-seq --model start
 audit-work
 ```
 
-* `try` recovers only from pre-commit failures (missing/inactive targets, non-EO bindings, unverified `sym-break` permutations). It does **not** refund work already spent: failed `sym-break` verification ticks stay billed on the solver clock, and selector ticks stay billed on the selector clock.
+* `try` recovers only from pre-commit failures (missing/inactive targets, non-EO bindings, unverified `sym-break` permutations). It does **not** refund work already spent: failed `sym-break` verification cost stay billed on the solver clock, and selector cost stay billed on the selector clock.
 * A macro that has already completed a move or written a binding cannot fall back. Place `try` around the individual step that can fail. Syntax errors, unknown commands and Solo restrictions always propagate.
 * Failed reads, scratch storage and comparisons during liveness checks count toward selector work. Bound exactly-one splits also pay for rechecking liveness. Pilot checks the solver budget after failed verification before charging the caller for entering the fallback.
 * Budget exhaustion (`CUTOFF`) and depth/instruction stops (`STOPPED`) never enter the `else` arm.
@@ -748,11 +792,11 @@ audit-work
 sample-total off
 ```
 
-The second attempt uses rank 2 with 150 combined ticks. A later success leaves its saved cutoff intact. Use the same options with explicit attempts, for example `portfolio --keep=1:short --stats go(1):150 go(2):10000`.
+The second attempt uses rank 2 with 150 combined cost. A later success leaves its saved cutoff intact. Use the same options with explicit attempts, for example `portfolio --keep=1:short --stats go(1):150 go(2):10000`.
 
 * `--stats` adds a `frontier` object to each Solo cutoff attempt. It uses the same fields and weighting as `checkpoint-info`. For per-attempt sampling enable `sample-total` as well.
 * `--keep=INDEX:NAME` selects one **1-based** Solo attempt in schedule order. Supply one flag before the policy and a fresh single-token name. Retention is available with fewer than eight named snapshots already in the session. Use `drop-checkpoint NAME` to release one. A name collision, duplicate flag or out-of-range index is an error.
-* Only an executed tick cutoff creates a snapshot. Look for `checkpoint` on that attempt. A solved, stopped, skipped or incomplete attempt creates none. A policy error aborts publication. Named retention is independent of `resume-latest`. Use `resume NAME TICKS`.
+* Only an executed cost cutoff creates a snapshot. Look for `checkpoint` on that attempt. A solved, stopped, skipped or incomplete attempt creates none. A policy error aborts publication. Named retention is independent of `resume-latest`. Use `resume NAME COST`.
 * The checkpoint carries that attempt's effective budgets, policy and accumulated work. Portfolio planning and other attempts remain in the portfolio total. Adding a cumulative resume score to that total would count the selected prefix twice.
 
 The original `min_residual_vars` still includes closed reductions. The following `attempts[].stats` fields describe policy outputs separately. Each nonempty unresolved output contributes once, including the input to a leaf solve before it runs. A terminal reduction or immediate contradiction contributes no open observation.
@@ -769,22 +813,22 @@ Both minima and the mean are JSON `null` when there are no open observations. Th
 
 ### Sample a search
 
-`sample-total N` enables sampling for a positive integer interval in combined ticks. Enter `sample-total` to query the setting or `sample-total off` to disable it. Individual evaluations, resumes and detailed portfolio attempts include `sample_interval`, `progress_samples` and `samples_dropped` in their results.
+`sample-total N` enables sampling for a positive integer interval in combined cost. Enter `sample-total` to query the setting or `sample-total off` to disable it. Individual evaluations, resumes and detailed portfolio attempts include `sample_interval`, `progress_samples` and `samples_dropped` in their results.
 
-Pilot records the first DFS boundary observed after crossing an interval and always includes a final point. The actual `total_ticks` can cross several thresholds in one operation. Each point gives cumulative solver and selector ticks, completed subtrees, weighted tree coverage, pending branches including the next child, next decision depth and maximum visited depth. A final SAT can leave coverage below one because the first witness can end the search. Use `final` and the verdict to interpret the last point.
+Pilot records the first DFS boundary observed after crossing an interval and always includes a final point. The actual `total_cost` can cross several thresholds in one operation. Each point gives cumulative solver and selector cost, completed subtrees, weighted tree coverage, pending branches including the next child, next decision depth and maximum visited depth. A final SAT can leave coverage below one because the first witness can end the search. Use `final` and the verdict to interpret the last point.
 
-Samples are buffered and returned with the command. At most 1,024 rows are stored per evaluation or attempt, including the final point. `samples_dropped` counts omitted observations after the buffer fills. A resume reports its own samples on the cumulative clock. Checkpoints retain the interval and search state. Sampling, frontier inspection and stats remain diagnostic and can cost wall time without changing modeled ticks.
+Samples are buffered and returned with the command. At most 1,024 rows are stored per evaluation or attempt, including the final point. `samples_dropped` counts omitted observations after the buffer fills. A resume reports its own samples on the cumulative clock. Checkpoints retain the interval and search state. Sampling, frontier inspection and stats remain diagnostic and can cost wall time without changing modeled cost.
 
 ### Branch on remaining work
 
 ```text
-cutoff-total 10000000
+cutoff-cost 10000000
 macro budgeted = pass t0 ; if n <= 16 then solve-leaf else choose
-macro choose = if remaining_total_ticks > 5000000 and remaining_selector_ticks > 1000000 and has @top-wave then split @top-wave recurse budgeted else split @top-var recurse budgeted
+macro choose = if remaining_total_cost > 5000000 and remaining_selector_cost > 1000000 and has @top-wave then split @top-wave recurse budgeted else split @top-var recurse budgeted
 eval-seq budgeted
 ```
 
-`remaining_solver_ticks`, `remaining_selector_ticks` and `remaining_total_ticks` read the corresponding active cap less cumulative expenditure, clamped at zero. Each clock uses its own cap. A disabled cap reads as `u64::MAX` converted to Pilot's floating-point numeric representation. Check the combined clock as well as any individual clock that matters. Portfolio policies see their local effective allowances.
+`remaining_solver_cost`, `remaining_selector_cost` and `remaining_total_cost` read the effective combined cap less expenditure, clamped at zero. Each clock uses its own cap. A disabled cap reads as `u64::MAX` converted to Pilot's floating-point numeric representation. Check the combined clock as well as any individual clock that matters. Portfolio policies see their local effective allowances.
 
 Each comparison reads the clock before charging that comparison. A remaining-budget operand costs one word operation for the operand and one for subtraction, plus the usual enclosing arithmetic and comparison charges. A short-circuited operand costs nothing. Guards cannot bound the cost of an indivisible operation.
 
@@ -834,7 +878,7 @@ Start `blackboard_sat --pilot-solo --json chain.cnf` on eight variables with the
 
 ```text
 macro leaf = solve-leaf
-cutoff-selector 80
+cutoff-cost 80
 eval-seq split @top-wave recurse leaf
 audit-work
 checkpoint trial
@@ -843,15 +887,15 @@ resume trial 100000
 audit-work
 ```
 
-The first trial reaches 284 selector ticks, stops before splitting and reports 204 ticks of overshoot. The resumed evaluation searches with the complete ranking. Run `cutoff-selector off` to remove the original session limit.
+Inspect the first trial’s `cutoff_info` for actual expenditure and overshoot. Resume with enough budget to finish discovery.
 
 * `@top-wave` and `@top-wave-var` check the remaining selector and combined budgets before each polarity probe. `@top-bva` checks before each candidate transformation. The projected price includes the inherited partial cache line. Pilot commits the scan and completed trials in one selector charge. It discards an interrupted ranking without recording a missing candidate or executing a fallback.
 * A scan, an individual trial, a restriction, a reduction or a leaf call can still overshoot. These limits bound work at safe boundaries. On resume, Pilot may repeat the interrupted node physically. Its final logical score includes the interrupted prefix once. Completed subtrees stay closed.
-* A tick cutoff on an individual evaluation or resume reports `cutoff_info`. Its `kind` selects the solver, selector or total clock. `budget`, `spent` and `overshoot` use that clock. `last_operation_ticks` is the charge for the final named operation at the reported decision `depth`, relative to the evaluation root. For discovery it includes the selector's scan and trials. A terminal result can exceed a cap without a cutoff. Check `policy_profile.overshoot_ticks` for the largest excess across active limits.
+* A cost cutoff on an individual evaluation or resume reports `cutoff_info`. Its `kind` selects the solver, selector or total clock. `budget`, `spent` and `overshoot` use that clock. `last_operation_cost` is the charge for the final named operation at the reported decision `depth`, relative to the evaluation root. For discovery it includes the selector's scan and trials. A terminal result can exceed a cap without a cutoff. Check `policy_profile.overshoot_cost` for the largest excess across active limits.
 
 ### Read the frontier
 
-Solo tick cutoffs and `checkpoint-info NAME` report the same `frontier`, including after saving and loading a checkpoint.
+Solo cost cutoffs and `checkpoint-info NAME` report the same `frontier`, including after saving and loading a checkpoint.
 
 | Field | Meaning |
 |---|---|
@@ -872,19 +916,19 @@ portfolio --stats fly R=1..3 budget=5000,50000
 portfolio --stats fly(1):5000 fly(2):50000
 ```
 
-Place `--stats` before the first call or grid name. Each attempt gains `stats` with the minimum active variable count observed at frame, restricted child and policy output boundaries (`min_residual_vars`), `max_depth`, `leaf_calls`, aggregate `probe_results` and a `selector_costs` map in ticks by ranked selector. Terminal reductions and immediate contradictions count as zero. The existing profile gives full operation rows. Cutoff attempts also include `cutoff_info`. The flag leaves attempt ordering, planning charges and budgets unchanged.
+Place `--stats` before the first call or grid name. Each attempt gains `stats` with the minimum active variable count observed at frame, restricted child and policy output boundaries (`min_residual_vars`), `max_depth`, `leaf_calls`, aggregate `probe_results` and a `selector_costs` map in cost by ranked selector. Terminal reductions and immediate contradictions count as zero. The existing profile gives full operation rows. Cutoff attempts also include `cutoff_info`. The flag leaves attempt ordering, planning charges and budgets unchanged.
 
 ### Check the work ledger
 
-`audit-work` returns an `audit_work` record for the most recent successful individual evaluation or resume, including cutoffs. It reports the accounting version, total ticks, `consistent` and five signed differences. Repeated audits, sweeps and portfolios leave the retained individual result intact.
+`audit-work` returns an `audit_work` record for the most recent successful individual evaluation or resume, including cutoffs. It reports the accounting version, total cost, `consistent` and five signed differences. Repeated audits, sweeps and portfolios leave the retained individual result intact.
 
 | Difference | Calculation |
 |---|---|
-| `total_delta` | Reported total minus solver and selector ticks |
-| `policy_delta` | Repriced combined raw policy work minus selector ticks |
-| `depth_delta` | Sum of billed depth charges minus selector ticks |
-| `operation_delta` | Sum of non-macro cost rows minus total ticks |
-| `macro_delta` | Sum of macro cost rows minus total ticks |
+| `total_delta` | Reported total minus solver and selector cost |
+| `policy_delta` | Repriced combined raw policy work minus selector cost |
+| `depth_delta` | Sum of billed depth charges minus selector cost |
+| `operation_delta` | Sum of non-macro cost rows minus total cost |
+| `macro_delta` | Sum of macro cost rows minus total cost |
 
 All five differences must be zero for consistency. This checks reconciliation. A missing charge that all ledgers omit requires a separate pricing test. Reporting scans, diagnostic counters and output formatting remain outside the modeled policy score. Policy instructions, probe history and scratch operations retain work-v7 billing.
 
@@ -899,20 +943,20 @@ Try this on the four binary clauses `1 2`, `2 3`, `3 4` and `4 5` in a five-vari
 ```text
 macro inspect_wave = if has @top-wave then solve-leaf else solve-leaf
 eval-seq inspect_wave
-cutoff-selector 2305
+cutoff-cost 2565
 eval-seq inspect_wave
-cutoff-selector off
+cutoff-cost off
 ```
 
-The two arms deliberately perform the same operation to isolate discovery. With `work-v7`, the ten trials contribute 6,676 copied bytes, including T0 scratch and graph storage. Streaming those bytes adds 104 ticks to 2,202 other ticks. The 2,306-tick selector crosses the 2,305-tick limit, so Pilot stops before entering either arm.
+The two arms isolate discovery. With work-v11 the ten trials, degree setup and survivor metrics together cost 2566. The 2565 limit interrupts before either arm.
 
 For a completed `eval_seq` JSON record, check these identities.
 
-* `total_ticks = cache_ticks + selector_ticks`
-* `selector_ticks = policy_profile.billed_policy_ticks = policy_profile.policy_work.ticks`
-* The sum of operation and selector rows in `policy_profile.costs` equals `total_ticks`. The sum of the `macro:` rows gives the same total independently. Counting both would duplicate the expenditure.
+* `total_cost = mem_cost + selector_cost`
+* `selector_cost = policy_profile.billed_policy_cost`
+* The sum of operation and selector rows in `policy_profile.costs` equals `total_cost`. The sum of the `macro:` rows gives the same total independently. Counting both would duplicate the expenditure.
 
-A depth can inherit a partial cache line from a different depth. Sum each depth's `billed_policy_ticks` to obtain the run total for policy work. Repricing each depth's raw bytes in isolation can give a different answer. Profile aggregation sums charges already made during execution. Only the execution stream advances the carry.
+A depth can inherit a partial cache line from a different depth. Sum each depth's `billed_policy_cost` to obtain the run total for policy work. Repricing each depth's raw bytes in isolation can give a different answer. Profile aggregation sums charges already made during execution. Only the execution stream advances the carry.
 
 ### What gets charged
 
@@ -940,13 +984,13 @@ macro place(R) = pass t0 ; if n <= 22 then solve-leaf else if has @top-bve-var#R
 portfolio place R=1..5 budget=1000000,100000000
 ```
 
-Pilot tries ranks 1 through 5 with one million combined ticks each. If every attempt is inconclusive and the session has budget left, it repeats those ranks with 100 million ticks each. A definitive answer ends the entire schedule. Use `model` or `verify-model` after SAT.
+Pilot tries ranks 1 through 5 with one million combined cost each. If every attempt is inconclusive and the session has budget left, it repeats those ranks with 100 million cost each. A definitive answer ends the entire schedule. Use `model` or `verify-model` after SAT.
 
 * Use a single positive integer, a comma list or an ascending inclusive integer range with optional step for `budget`. For instance, `budget=1000..5000:2000` gives 1000, 3000 and 5000.
 * Supply each numeric macro parameter once. Parameters use the same lists and ranges as `sweep-param`. The first declared parameter varies slowest. Budgets form the outermost loop. The full schedule may contain at most 1,024 attempts. The name `budget` is reserved in this shorthand.
 * The explicit `portfolio place(1):1000 place(3):2000` form still supports different policies and budgets in any order. Each attempt starts with fresh scratch and history. Use `--keep=INDEX:NAME` to save one Solo cutoff.
 
-The JSON field `planning_work` records range expansion, construction of the Cartesian product, and storage for the generated call and budget list. Pilot charges that work once against the session selector and combined limits before the first attempt. Each attempt has its own combined limit, capped by remaining session budgets. Add `planning_work.ticks` to the sum of attempt totals to reproduce the portfolio total. Explicit call lists have no range expansion charge.
+The JSON field `planning_work` records range expansion, construction of the Cartesian product, and storage for the generated call and budget list. Pilot charges that work once against the session selector and combined limits before the first attempt. Each attempt has its own combined limit, capped by remaining session budgets. Add `planning_work.cost` to the sum of attempt totals to reproduce the portfolio total. Explicit call lists have no range expansion charge.
 
 ### Compare metrics and use recent probe results
 
@@ -956,7 +1000,7 @@ macro fly = pass t0 ; if has @top-big-var then inspect ; if n <= 16 then solve-l
 eval-seq fly
 ```
 
-Both operands of a comparison in `if` or `while` may be numeric expressions. Put spaces around operators. In a `while` guard, wrap an expression starting with an integer in parentheses to distinguish it from a loop bound. Multiplication, division and remainder (`* / %`) bind more tightly than addition and subtraction (`+ -`). Equal-precedence operators associate left to right. Parentheses and unary minus are supported. Examples include `cut_largest_component * 2 < n`, `probe_ticks < solver_ticks / 10` and `(m2 + m4) * 2 >= m`.
+Both operands of a comparison in `if` or `while` may be numeric expressions. Put spaces around operators. In a `while` guard, wrap an expression starting with an integer in parentheses to distinguish it from a loop bound. Multiplication, division and remainder (`* / %`) bind more tightly than addition and subtraction (`+ -`). Equal-precedence operators associate left to right. Parentheses and unary minus are supported. Examples include `cut_largest_component * 2 < n`, `probe_cost < solver_cost / 10` and `(m2 + m4) * 2 >= m`.
 
 Values use finite double precision. Division keeps fractions. Division or remainder by zero and non-finite results raise an error when evaluated. Use `probe_candidates > 0 and probe_forced / probe_candidates > 0.2` to guard a denominator. Pilot checks syntax and metric names before evaluation, then short-circuits Boolean arms. A condition accepts at most 512 tokens.
 
@@ -965,7 +1009,7 @@ Values use finite double precision. Division keeps fractions. Division or remain
 | `recent_probe_calls` | Number of completed local probes in the window, up to 32 |
 | `recent_probe_conflicts` | Failed literals found in those calls |
 | `recent_probe_forced` | Unit deductions from those calls |
-| `recent_probe_ticks` | Solver ticks of those probes, excluding selector and history work |
+| `recent_probe_cost` | Solver cost of those probes, excluding selector and history work |
 | `recent_probe_lits_removed` | Sum of nonnegative drops in literal count |
 
 The window follows execution order across nested macros, children and siblings. It includes the most recent `fl-local` as soon as that operation finishes, including calls with no candidates. A full window drops the oldest call. All five values start at zero for a fresh evaluation. A policy that stops probing completely will retain its previous window. Allow periodic retries, for example with `depth % 4 == 0`. The separate `probe_*` metrics describe the last call in the current node.
@@ -1004,9 +1048,9 @@ The two scored modes include units in their counts. `expand-seq` shows the resul
 Use the work-v7 accounting rules above for all policies.
 
 * All numeric comparisons charge one word operation per evaluated operand, arithmetic operation and final comparison. This includes integer-valued expressions. Reading recent sums also charges the visited entries. Formula-derived expressions pay modeled scan and scratch costs. Skipped arms incur no execution charge.
-* Scratch initialization, copies, group ranking, child ordering and history maintenance use the existing Work counters. Byte counts describe logical payload, independent of allocator capacity. The model charges a tick per 64 copied bytes and carries the remainder across operations and recursive nodes in each work stream. Probes charge neighborhood work on the solver side when built there. An explicit measurement charges it on the selector side. Reusing the measurement avoids the second construction.
-* `policy_profile.policy_work` reports the metered policy counters. They are already included in `selector_ticks`. Use `billed_policy_ticks` for a depth's actual contribution because a cache line may span two depths. At run level the metered counters reconcile with that contribution. Macro rows and operation rows are two views of the same costs.
-* `cutoff-selector` and `cutoff-total` apply to this work. Wave and BVA discovery also check between trials. `expand-seq` reports the local profile without launching children. Use `eval-seq` for the full search.
+* Scratch initialization, copies, group ranking, child ordering and history maintenance use the existing Work counters. Byte counts describe logical payload, independent of allocator capacity. The model charges a cost per 64 copied bytes and carries the remainder across operations and recursive nodes in each work stream. Probes charge neighborhood work on the solver side when built there. An explicit measurement charges it on the selector side. Reusing the measurement avoids the second construction.
+* `policy_profile.policy_work` reports the metered policy counters. They are already included in `selector_cost`. Use `billed_policy_cost` for a depth's actual contribution because a cache line may span two depths. At run level the metered counters reconcile with that contribution. Macro rows and operation rows are two views of the same costs.
+* `cutoff-cost` applies to this work. Wave and BVA discovery also check between trials. `expand-seq` reports the local profile without launching children. Use `eval-seq` for the full search.
 
 Disk checkpoints use `Pilot-v37-u-work-v7`. They preserve the history window, accounting carry, ordered pending branches and profile. Scratch is rebuilt during path reconstruction. Finish older checkpoints with the version that wrote them.
 
@@ -1021,9 +1065,9 @@ macro place(R) = pass t0 ; if n <= 22 then solve-leaf else if has @top-bve-var#R
 portfolio place(1):100000000 place(2):200000000 place(3):100000000
 ```
 
-`portfolio CALL:TICKS [CALL:TICKS ...]` tries named policies in order. Each positive integer is a combined solver and selector budget for that attempt. The session's solver, selector and combined limits also apply across the entire command. Each attempt starts with the same formula, fresh history and fresh selector cache. Pilot charges actual work, including any excess from the final atomic operation. A stopped or incomplete attempt allows the next attempt while budget remains.
+`portfolio CALL:COST [CALL:COST ...]` tries named policies in order. Each positive integer is a combined solver and selector budget for that attempt. The session's solver, selector and combined limits also apply across the entire command. Each attempt starts with the same formula, fresh history and fresh selector cache. Pilot charges actual work, including any excess from the final atomic operation. A stopped or incomplete attempt allows the next attempt while budget remains.
 
-The first definitive SAT or UNSAT ends the portfolio. Use `verify-model` after SAT. Otherwise the command reports the last attempt's status, or CUTOFF when a session limit blocks another attempt. JSON includes cumulative `cache_ticks`, `selector_ticks`, `total_ticks`, `native_calls` and ordered `attempts` with effective budgets, costs, verdicts and profiles. Policy errors abort the command. Use problem-preserving steps. Each attempted policy obeys the current Solo setting. Use `--keep=INDEX:NAME` for one named Solo cutoff or `eval-seq` for individual resumable search.
+The first definitive SAT or UNSAT ends the portfolio. Use `verify-model` after SAT. Otherwise the command reports the last attempt's status, or CUTOFF when a session limit blocks another attempt. JSON includes cumulative `mem_cost`, `selector_cost`, `total_cost`, `native_calls` and ordered `attempts` with effective budgets, costs, verdicts and profiles. Policy errors abort the command. Use problem-preserving steps. Each attempted policy obeys the current Solo setting. Use `--keep=INDEX:NAME` for one named Solo cutoff or `eval-seq` for individual resumable search.
 
 ### Inspect a neighborhood before probing
 
@@ -1033,7 +1077,7 @@ macro fly = pass t0 ; if has @top-cut-var then local ; if n <= 16 then solve-lea
 eval-seq fly
 ```
 
-Both measurements preserve the formula and charge selector ticks. A matching cone probe reuses the measured neighborhood. Repeated selector lookups can reuse cached candidates.
+Both measurements preserve the formula and charge selector cost. A matching cone probe reuses the measured neighborhood. Repeated selector lookups can reuse cached candidates.
 
 | Step | Values available in conditions |
 |---|---|
@@ -1057,7 +1101,7 @@ The following values describe the last completed `fl-local` in the current polic
 | `probe_selected`, `probe_candidates`, `probe_polarities` | Candidates selected, actually probed, and polarities attempted |
 | `probe_forced`, `probe_conflicts`, `probe_equivs` | Unit deductions, failed literals, and equivalences |
 | `probe_transient_bins`, `probe_published_bins`, `probe_bins` | Temporary, published and materialized binaries |
-| `probe_ticks` | Solver ticks charged by the operation, excluding seed selection |
+| `probe_cost` | Solver cost charged by the operation, excluding seed selection |
 | `probe_lits_removed` | Nonnegative drop in input literals, counting all remaining literals on terminal results |
 
 ### Split on an explicit exactly-one group
@@ -1084,10 +1128,10 @@ Use `#k` for one-based ranks. Remaining ties use ascending variable ID or lexico
 
 JSON for `eval-seq`, `resume` and `sweep-param` includes `policy_profile`. Each `by_depth` row and portfolio attempt has its own `profile` object. The existing top-level solver profile name stays intact.
 
-* `costs` reports calls and ticks by operation and ranked selector. Selector rows include `cache_hits` and `no_candidate`. An exact cached negative lookup increments both and costs one word operation. A catalog hit can still require ranking work. Child restriction costs appear at the child depth under the split name.
-* `macro:NAME` rows group the same charges by the innermost macro, with `macro:root` for direct steps. Count either operations or macro rows when summing ticks. `macro_calls` counts actual macro entries separately.
+* `costs` reports calls and cost by operation and ranked selector. Selector rows include `cache_hits` and `no_candidate`. An exact cached negative lookup increments both and costs one word operation. A catalog hit can still require ranking work. Child restriction costs appear at the child depth under the split name.
+* `macro:NAME` rows group the same charges by the innermost macro, with `macro:root` for direct steps. Count either operations or macro rows when summing cost. `macro_calls` counts actual macro entries separately.
 * `probing` sums probe metrics over all probes in scope. Read the depth rows to see where larger candidate limits pay off.
-* `last_operation` identifies the final profiled operation. Run-level `overshoot_ticks` gives the largest excess over an active tick limit. Limits are checked between atomic operations, so a terminal result may also report an excess.
+* `last_operation` identifies the final profiled operation. Run-level `overshoot_cost` gives the largest excess over an active cost limit. Limits are checked between atomic operations, so a terminal result may also report an excess.
 
 The checkpoint format is now `Pilot-v37-u-work-v7`. It preserves pending multiway decisions and profile counters. Finish older checkpoints using their original Pilot version. The accounting version is `work-v7`.
 
@@ -1110,10 +1154,10 @@ solo off
 
 The first evaluation satisfies the clause on the positive branch and stops. The second keeps that SAT evidence and visits the negative branch, which leaves a two-variable clause open. The final evaluation permits explicit bit solving. An ordinary policy ending without a finish instruction leaves its residual open.
 
-- Standalone `eval-var` and terminal `eval-seq eval-var` both restrict the first literal and then its complement as needed. Each visited restriction costs ticks, including immediate contradictions and satisfied children. An empty satisfied child is SAT. A contradicted child is UNSAT. A nonterminal child is INCOMPLETE. Each branch row describes only that child.
+- Standalone `eval-var` and terminal `eval-seq eval-var` both restrict the first literal and then its complement as needed. Each visited restriction costs cost, including immediate contradictions and satisfied children. An empty satisfied child is SAT. A contradicted child is UNSAT. A nonterminal child is INCOMPLETE. Each branch row describes only that child.
 - `auto`, `autopilot`, explicit `solve`, `sweep`, `sweep-ops`, `explain` and other standalone native scoring commands are disabled. For example, use `eval-seq pass t0` in place of `eval-pass t0`. Inspection, manual transformations, named policies, `eval-all` and `solve-leaf` remain available.
-- Read `complete` and `logical_verdict` together. A model can establish SAT even when exhaustive evaluation is unfinished. An open child prevents an UNSAT conclusion. `open_branches` counts unfinished branches and `residual` describes one representative formula, with its depth and cumulative ticks at the boundary. Use the separate `checkpoint` command after a Solo tick cutoff.
-- Normal boundaries use `no_finish` or `eval_var_boundary`. A tick limit gives CUTOFF. Solo instruction or decision-depth exhaustion gives STOPPED. Use an absolute tick limit for a fresh Solo session because a relative cutoff needs a matching Autopilot baseline.
+- Read `complete` and `logical_verdict` together. A model can establish SAT even when exhaustive evaluation is unfinished. An open child prevents an UNSAT conclusion. `open_branches` counts unfinished branches and `residual` describes one representative formula, with its depth and cumulative cost at the boundary. Use the separate `checkpoint` command after a Solo cost cutoff.
+- Normal boundaries use `no_finish` or `eval_var_boundary`. A cost limit gives CUTOFF. Solo instruction or decision-depth exhaustion gives STOPPED. Use an absolute cost limit for a fresh Solo session because a relative cutoff needs a matching Autopilot baseline.
 
 ## v37-f · Locally-scoped failed-literal probing (`fl-local`) and multi-level FL
 
@@ -1128,7 +1172,7 @@ fl-local [cands|cone] [hops=0..4] [limit=1..64] <var|lit|@selector> [...]
 - **Candidate-scoped (`cands`, default):** Expands `hops` BFS hops from the seeds (default `hops=1`, `0..=4`), ranks active non-unit neighborhood variables with binary degree `> 0` by `(hop_dist asc, bin_deg desc, var asc)` up to `limit` (default `16`, `1..=64`), and runs full-formula 2WL UP. Because propagation uses the full formula, `cands` catches distant global cascades triggered by the local seeds while avoiding probing unrelated hubs.
 - **Cone-scoped (`cone`):** Extracts the compact induced `hops`-hop sub-formula `C_local ⊆ F` (for `hops >= 1`, all clauses whose variables lie within distance `<= hops`; for `hops=0`, all clauses touching any seed), remaps its variables to `1..=k`, builds 2WL watchlists strictly over `O(|C_local|)` clauses, and passes published units, equivalences and binary clauses to T0 in the original variable numbering. Temporary binary edges stay in the probe graph.
   - **Soundness:** Because `C_local ⊆ F`, any UNSAT refutation, unit, equivalence, or binary clause entailed by `C_local` is globally valid for `F`. Conversely, a satisfying trail on `C_local` never claims `SAT` for `F`.
-- **Billing (`work-v7`):** Bills exact BFS scan clauses/literals, cone `bytes_copied` (in `cone` mode), watchlist setup on `F` (`cands`) or `C_local` (`cone`), all 2WL probe/SCC work, and T0 materialization work only when new facts are derived. Selector resolution in `eval-seq`/Solo bills into `selector_ticks` with `total_ticks = cache_ticks + selector_ticks = move_ticks + downstream_ticks + selector_ticks`.
+- **Billing (`work-v7`):** Bills exact BFS scan clauses/literals, cone `bytes_copied` (in `cone` mode), watchlist setup on `F` (`cands`) or `C_local` (`cone`), all 2WL probe/SCC work, and T0 materialization work only when new facts are derived. Selector resolution in `eval-seq`/Solo bills into `selector_cost` with `total_cost = mem_cost + selector_cost = move_cost + downstream_cost + selector_cost`.
 
 ### Reading a local probe result
 
@@ -1172,9 +1216,9 @@ verify-model
 
 - **Compound boolean expressions:** `if EXPR then STEP [else if EXPR then STEP ...] [else STEP]` supports `and`, `or`, `not` / `!`, and parentheses `( ... )` with standard precedence (`not`/`!` > `and` > `or`), mixing numeric comparisons (`EXPR OP EXPR`) and selector probes (`has @SELECTOR` / `!has @SELECTOR`). Nested `if` inside a `then` arm still requires a named macro to prevent dangling-`else` ambiguity.
 - **Up-front validation & strict short-circuiting:** The entire condition AST before `then` is parsed and validated before evaluation (so malformed metrics, operators, or selectors on a short-circuited right-hand side always error cleanly). Evaluation short-circuits left-to-right: in `if selector_fraction < 0.15 and has @top-cut-var then ...`, a false left-hand side still pays for the comparison and skips the cut lookup.
-- **No double counting, no zero counting:** Every executed `has @SELECTOR` atom bills its `work-v7` discovery cost into `selector_ticks` (even when empty) and immediately checks `cutoff-selector` / `cutoff-total` before evaluating subsequent atoms or arms. Results are cached per `(selector, rank)` for the current unchanged formula, so `if has @top-jw then split -@top-jw recurse go` pays only the cache-hit cost for the second lookup. Any formula-mutating step clears the cache.
+- **No double counting, no zero counting:** Every executed `has @SELECTOR` atom bills its `work-v7` discovery cost into `selector_cost` (even when empty) and immediately checks `cutoff-cost` / `cutoff-cost` before evaluating subsequent atoms or arms. Results are cached per `(selector, rank)` for the current unchanged formula, so `if has @top-jw then split -@top-jw recurse go` pays only the cache-hit cost for the second lookup. Any formula-mutating step clears the cache.
 - Leading `-` is rejected on `has` itself (write `if has @top-jw then split -@top-jw`, not `if has -@top-jw`) and on multi-token selectors (`@top-er`, `@top-bva`, `@top-bridge`, `@top-eq`, `@top-sim-eq`, `@top-xor3`, `@top-xor3-miss`).
-- **Conditional loops (`while`) and `noop`:** `while [N] EXPR do STEP` repeats `STEP` while `EXPR` is true, up to `N` iterations (`1..=256`, default `256`), stopping early on a terminal verdict, cutoff, or unchanged formula fingerprint. Put search instructions (`split`, `solve-leaf`, etc.) after `while`. Each guard evaluation consumes one instruction, including a false first check. Each body step also uses the same 4,096-instruction allowance. In Solo, exhausting it returns STOPPED with reason `fuel`. A `noop` consumes one instruction and zero solver ticks.
+- **Conditional loops (`while`) and `noop`:** `while [N] EXPR do STEP` repeats `STEP` while `EXPR` is true, up to `N` iterations (`1..=256`, default `256`), stopping early on a terminal verdict, cutoff, or unchanged formula fingerprint. Put search instructions (`split`, `solve-leaf`, etc.) after `while`. Each guard evaluation consumes one instruction, including a false first check. Each body step also uses the same 4,096-instruction allowance. In Solo, exhausting it returns STOPPED with reason `fuel`. A `noop` consumes one instruction and zero solver cost.
 - **Additional size/blowup metrics:** `lits` (total active literals), `max_len` (longest active clause, 1 for unit-only formulas and 0 when there are no clauses), `m4` (clauses of length ≥ 4), and `avg_len` (`lits / m`) are available in all `if` and `while` conditions.
 
 ### Recursive structural splits (`eqsplit`, `xorsplit`, `clausesplit` `recurse`)
@@ -1190,13 +1234,13 @@ Recursive policies are no longer limited to single-literal `split LIT recurse NA
 
 Recursive `clausesplit` checks variable identity after selector expansion. Both `1 1` and `1 -1` fail this check. A single literal is valid.
 
-These four binary split kinds require active, distinct variables, support symbolic selectors (`eqsplit @top-eq recurse ...`, `xorsplit @top-xor3 recurse ...`, `clausesplit @top-xor3-miss recurse ...`), share `set-max-depth`, `cutoff`, `cutoff-selector`, and `cutoff-total`, and serialize cleanly to disk in `.pilotcp` checkpoints (`Pilot-v37-u-work-v7`).
+These four binary split kinds require active, distinct variables, support symbolic selectors (`eqsplit @top-eq recurse ...`, `xorsplit @top-xor3 recurse ...`, `clausesplit @top-xor3-miss recurse ...`), share `set-max-depth`, `cutoff`, `cutoff-cost`, and `cutoff-cost`, and serialize cleanly to disk in `.pilotcp` checkpoints (`Pilot-v37-u-work-v7`).
 
 ### Complete `@selector` reference
 
 All selectors accept an optional 1-based `#k` rank suffix (e.g. `@top-cut-var#2`, `@split:sp-tau4#2`, or parameterized `@top-jw#K`). Single-literal selectors accept a leading `-` to negate the chosen literal after ranking and cache lookup.
 
-| Selector | Emits | `-`? | Ranking & semantics | `selector_ticks` billing |
+| Selector | Emits | `-`? | Ranking & semantics | `selector_cost` billing |
 | --- | --- | --- | --- | --- |
 | `@top-var` | `v` | yes | Highest active total degree `(deg desc, var asc)` | Base formula scan |
 | `@top-jw` | `lit` | yes | Fixed-point Jeroslow–Wang signed literal `sum 2^(16 - min(len, 16))` `(score desc, var asc, + before -)` | Base formula scan |
@@ -1226,25 +1270,23 @@ Start `blackboard_sat --pilot-solo problem.cnf --json`. Each definition occupies
 macro mix(D,L) = pass t0 ; if n <= L then solve-leaf else choose(D,L)
 macro choose(D,L) = if depth < D then split -@top-var recurse mix(D,L) else split @top-var recurse mix(D,L)
 set-max-depth 1024
-cutoff-total 200000000
+cutoff-cost 200000000
 sweep-param mix D=25..125:25 L=14,18,22
 eval-seq --model mix(100,22)
 ```
 
 A call binds up to 16 distinct, case-sensitive names to finite numbers. Omit spaces inside a call. Parameters substitute whole identifiers, including rank arguments such as `@top-var#K`. Use parameter names distinct from commands, policy names and metric names. Arguments can pass through helpers and recursive calls. Integer-only instructions still require integers. Definitions replace earlier macros of the same name. Bare macros still work.
 
-`sweep-param` takes one assignment for each parameter in any order. Use a constant, a comma-separated list, or an inclusive ascending integer range with optional positive step. The example runs 15 independent trials in declaration order, varying L fastest. A grid is limited to 1,024 calls. All trials start on the same frame with fresh work, history and budgets. A JSON `sweep_param` row includes the concrete `call`, verdict, completion status, solver and selector costs, total ticks, policy nodes, native calls and timings. Invalid grids fail before evaluation. An invalid individual trial emits an error identifying the call and the sweep continues. Compare complete results, then run a selected call with `eval-seq` to retain a model or checkpoint. Sweeps leave the previous individual result intact.
+`sweep-param` takes one assignment for each parameter in any order. Use a constant, a comma-separated list, or an inclusive ascending integer range with optional positive step. The example runs 15 independent trials in declaration order, varying L fastest. A grid is limited to 1,024 calls. All trials start on the same frame with fresh work, history and budgets. A JSON `sweep_param` row includes the concrete `call`, verdict, completion status, solver and selector costs, total cost, policy nodes, native calls and timings. Invalid grids fail before evaluation. An invalid individual trial emits an error identifying the call and the sweep continues. Compare complete results, then run a selected call with `eval-seq` to retain a model or checkpoint. Sweeps leave the previous individual result intact.
 
 ### Limit the search
 
 | Command | Scope |
 | --- | --- |
-| `cutoff N` | Existing solver budget in work-v7 CacheTicks |
-| `cutoff-selector N` | Selector discovery budget for policy evaluation |
-| `cutoff-total N` | Combined budget for solver plus selector ticks |
-| `set-max-depth N` | Maximum decisions below the current frame, 1 through 4,096, default 256 |
+| `cutoff-cost N` | Combined policy and solver budget |
+| `set-max-depth N` | Maximum decisions below the current frame, 1 through 4096, default 256 |
 
-Enter a command alone to inspect its setting. Use `off` to remove a tick cap. The new caps apply to `eval-seq`, Solo `eval-var` and parameter sweeps. Manual transformations and expansion previews ignore them. Limits share the whole evaluation, including both siblings. At a boundary Pilot checks solver, selector and total limits in that order. The corresponding policy stop reasons are `cutoff`, `selector_cutoff` and `total_cutoff`. A single restriction, selector trial, reduction or leaf call can overshoot its limit. JSON `total_ticks` adds `cache_ticks` and `selector_ticks` without changing work-v7. Raising the decision guard does not change macro nesting or fuel limits.
+See [budgeted experiments](#run-a-budgeted-experiment) for compatibility settings. Expansion previews and manual transformations ignore scoring caps.
 
 ### Branch on observed work
 
@@ -1258,9 +1300,9 @@ eval-seq adapt
 
 | Metric | Value immediately before the condition |
 | --- | --- |
-| `remaining_solver_ticks`, `remaining_selector_ticks`, `remaining_total_ticks` | Remaining work on each clock. Disabled clocks return the numeric maximum described above |
-| `solver_ticks`, `selector_ticks`, `total_ticks` | Cumulative costs including the current prefix |
-| `selector_fraction` | Selector ticks divided by total ticks, initially zero |
+| `remaining_solver_cost`, `remaining_selector_cost`, `remaining_total_cost` | Remaining work under the tightest cap. Disabled clocks return the numeric maximum described above |
+| `solver_cost`, `selector_cost`, `total_cost` | Cumulative costs including the current prefix |
+| `selector_fraction` | Selector cost divided by total cost, initially zero |
 | `policy_nodes` | Prior policy invocations, excluding the current invocation |
 | `recent_samples` | Number of observations in the current window, up to 32 |
 | `recent_conflict_rate` | Fraction of those child visits ending in conflict, initially zero |
@@ -1269,7 +1311,7 @@ The window follows DFS visit order across siblings. An immediate contradiction, 
 
 ### Manage and persist a flight
 
-After a Solo tick cutoff, use any of the following. A named snapshot is immutable until replaced. `resume-latest` uses the pending cutoff from the most recent individual evaluation or resume.
+After a Solo cost cutoff, use any of the following. A named snapshot is immutable until replaced. `resume-latest` uses the pending cutoff from the most recent individual evaluation or resume.
 
 ```text
 checkpoint morning
@@ -1287,13 +1329,13 @@ load-checkpoint restored morning.pilotcp
 resume restored 100000000
 ```
 
-Saving replaces the target file. Loading creates or replaces a named snapshot. Dropping a name leaves its file and any pending cutoff intact. Each resume increases every enabled saved tick cap by the supplied amount, measured from the greater of the cap and actual spend. With a single exhausted cap this grants the requested additional work even after an overshoot. Live session settings stay unchanged.
+Saving replaces the target file. Loading creates or replaces a named snapshot. Dropping a name leaves its file and any pending cutoff intact. Each resume increases every enabled saved cost cap by the supplied amount, measured from the greater of the cap and actual spend. With a single exhausted cap this grants the requested additional work even after an overshoot. Live session settings stay unchanged.
 
 The `.pilotcp` format (`Pilot-v39-work-v9`, ASCII header line followed by binary-framed payload/checksum) stores the macros, Solo settings, counters, timing, history, tables, trail, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
 
 ### Interpret resumed timing
 
-On `eval_seq` and `resume`, `wall_ms`, `wall_ns` and `selector_ns` cover the cumulative flight. For the latest command alone use `command_wall_ms`, `command_wall_ns` and `command_selector_ns`. Divide selector nanoseconds by wall nanoseconds of the same scope. Timings include any interrupted prefix executed again on resume. They exclude idle time and separate save/load commands. Logical ticks count the prefix once.
+On `eval_seq` and `resume`, `wall_ms`, `wall_ns` and `selector_ns` cover the cumulative flight. For the latest command alone use `command_wall_ms`, `command_wall_ns` and `command_selector_ns`. Divide selector nanoseconds by wall nanoseconds of the same scope. Timings include any interrupted prefix executed again on resume. They exclude idle time and separate save/load commands. Logical cost count the prefix once.
 
 ## v37-c · Finishing and resuming a Solo flight
 
@@ -1320,15 +1362,15 @@ checkpoint morning
 resume morning 100000000
 ```
 
-With only a solver cutoff, the positive integer adds solver ticks to the **actual ticks spent** at the checkpoint. The session cutoff stays unchanged. A JSON `resume` event reports cumulative work and branch results. Use `command_wall_ms` for the resume command alone. Return to the same formula, depth and subtree flags before resuming. A checkpoint keeps the original macros, profile, Solo setting, branch coverage mode, witness, completed work and pending siblings. Editing a macro later leaves the saved search unchanged.
+With only a solver cutoff, the positive integer adds solver cost to the **actual cost spent** at the checkpoint. The session cutoff stays unchanged. A JSON `resume` event reports cumulative work and branch results. Use `command_wall_ms` for the resume command alone. Return to the same formula, depth and subtree flags before resuming. A checkpoint keeps the original macros, profile, Solo setting, branch coverage mode, witness, completed work and pending siblings. Editing a macro later leaves the saved search unchanged.
 
-Each name refers to an in-memory snapshot. Resuming leaves it available for another trial. After another cutoff, use `checkpoint morning` again to advance that name. Each distinct snapshot can retain substantial memory until Pilot exits. If interrupted inside a macro, Pilot reruns that node from its restricted input, counting the interrupted prefix once in the final logical work. A cutoff during the opening can rerun the opening. Completed subtrees are never searched again. Only Solo tick cutoffs are resumable. An unfinished policy, fuel exhaustion or the decision-depth guard needs a policy change.
+Each name refers to an in-memory snapshot. Resuming leaves it available for another trial. After another cutoff, use `checkpoint morning` again to advance that name. Each distinct snapshot can retain substantial memory until Pilot exits. If interrupted inside a macro, Pilot reruns that node from its restricted input, counting the interrupted prefix once in the final logical work. A cutoff during the opening can rerun the opening. Completed subtrees are never searched again. Only Solo cost cutoffs are resumable. An unfinished policy, fuel exhaustion or the decision-depth guard needs a policy change.
 
 ### Control polarity and measure discovery
 
 A leading minus flips the selected literal **after** ranking. For example, `split -@top-var#2 recurse fly` tries the negative of the second-ranked variable first. `-@top-wave-var` selects a negative variable and `-@top-wave` reverses the signed recommendation. This also works with `eval-var`. Pair and multi-literal selectors reject a leading minus.
 
-`selector_ticks` includes selector discovery, charged policy operations, scratch and arithmetic. Legacy selector estimates use a clause and literal scan plus applicable trial transformations. The group selectors additionally meter ranking work. The model excludes allocator capacity and interpreter parsing. Compare the estimate with elapsed `selector_ns` for selector discovery. Use `cutoff-selector` for this tick stream or `cutoff-total` to include both selector and solver ticks. The collection summary totals selector work over comparable runs in `compared_selector_ticks`.
+Policy cost covers discovery, computation, scratch and arithmetic. Compare `total_cost` across runs. Use `selector_ns` for timing diagnostics.
 
 ### Read the depth profile
 
@@ -1348,7 +1390,7 @@ Divide the gap sum by the pair count for average sibling imbalance. A zero pair 
 
 ## v37-e · Leaf instrumentation and threshold experiments
 
-Pilot now reports actual block visits, sieve eliminations, early termination and packed operations. The previous estimate remains available as `leaf.legacy_ticks`. For the optional `--root-leaf` shortcut, [adaptive policy](scripts/adaptive-leaf.pilot) and [benchmark](scripts/bench_leaf.py), see [section 10](#10-measuring-leaf-work-in-v37-e). Native defaults are unchanged.
+Pilot now reports actual block visits, sieve eliminations, early termination and packed operations. The previous estimate remains available as `leaf.legacy_cost`. For the optional `--root-leaf` shortcut, [adaptive policy](scripts/adaptive-leaf.pilot) and [benchmark](scripts/bench_leaf.py), see [section 10](#10-measuring-leaf-work-in-v37-e). Native defaults are unchanged.
 
 ## v37-d · Recursive Pilot search
 
@@ -1366,7 +1408,7 @@ Define named macros, preview concrete instructions with `expand-seq`, repeat ste
 
 ### Reading a v37-b score
 
-- `cache_ticks` measures modeled work. Pilot sums the raw counters before rounding. `move_ticks` includes the opening decision or rewrite, and `downstream_ticks` is the remainder. Compare scores within the same accounting version.
+- `mem_cost` measures modeled work. Pilot sums the raw counters before rounding. `move_cost` includes the opening decision or rewrite, and `downstream_cost` is the remainder. Compare scores within the same accounting version.
 - Every score (`autopilot`, `eval-*`, `sweep`, `sweep-ops`) reports its effective reduction `profile` (and `child_profile` for branching moves), so root (`full`) vs. in-tree (`tree`/`low`) differences are always explicit.
 - A preview can show only a prefix. Evaluation uses the full plan and normally stops on the first model. Use `eval-all on` to measure every branch. A missing plan is an error. An unsuccessful search of a manual partition with unproven coverage reports `PARTIAL`.
 - `complete` describes whether the requested evaluation finished. If an all-branch evaluation finds a model and then hits the budget, it reports `verdict=CUTOFF`, `complete=false`, and `logical_verdict=SAT`. Use `cutoff 0` for a zero budget and `cutoff off` to remove it.
@@ -1396,7 +1438,7 @@ Add `--json` for strict line-delimited JSON (NDJSON) output across **every** com
 
 Every step prints a 1-line status bar:
 ```text
-[step 0 | replay:0.b0 | hash=2c3a8e54d48a] n=146 m=604 (m2=15, m3=589) | a_tot=4.137 a2=0.103 p=0.975 | fss_deficit=109.1 (fl=CLOSED) | cum_ticks=0 | siblings=0
+[step 0 | replay:0.b0 | hash=2c3a8e54d48a] n=146 m=604 (m2=15, m3=589) | a_tot=4.137 a2=0.103 p=0.975 | fss_deficit=109.1 (fl=CLOSED) | cum_cost=0 | siblings=0
 ```
 
 - `n`, `m`, `m2`, `m3`: active variables, total clauses, binary clauses, and length $\ge 3$ clauses.
@@ -1433,17 +1475,17 @@ Every step prints a 1-line status bar:
 | `undo` (`u`) | Pop back to the previous formula state. |
 | `save <path.cnf>` | Export the current formula to a DIMACS file. |
 
-### Counterfactual Scoring (read-only, modeled `CacheTicks`)
+### Counterfactual Scoring (read-only, modeled `MemCost`)
 | Command | What it does |
 | :--- | :--- |
-| `autopilot` (`auto`) | Solve the current formula to completion with the configured solver and report `Nodes`, `Splits`, `CacheTicks`, and wall time. |
+| `autopilot` (`auto`) | Solve the current formula to completion with the configured solver and report `Nodes`, `Splits`, `MemCost`, and wall time. |
 | `eval-split <rule>` | Evaluate `<rule>` until SAT, exhaustion or cutoff. Use `eval-all on` to keep going after SAT. |
 | `eval-var <v>` | Counterfactual 2-way split `[+v] \| [-v]`. |
 | `eval-eq <v1> <v2>` | Counterfactual 2-variable equivalence/parity cut `(v1 == v2) \| (v1 != v2)`. |
 | `eval-xor3 <v1> <v2> <v3>` | Counterfactual 3-variable XOR parity cut `(v1 ^ v2 ^ v3 == 0) \| (v1 ^ v2 ^ v3 == 1)`. |
 | `eval-clause <l1> [l2 ...]` | Counterfactual semantic clause cut `(F /\ C) \| F[~C]`. |
 | `eval-branch <c1> \| <c2> ...` | Counterfactual arbitrary manual cube partition (see Section 4). |
-| `sweep [K]` | Batch counterfactual: evaluate `autopilot`, `sp-tau4`, `up-big`, `big-ms`, and the top-$K$ degree variables (default 6), ranked by `CacheTicks` and ratio vs. `autopilot`. |
+| `sweep [K]` | Batch counterfactual: evaluate `autopilot`, `sp-tau4`, `up-big`, `big-ms`, and the top-$K$ degree variables (default 6), ranked by `MemCost` and ratio vs. `autopilot`. |
 
 ---
 
@@ -1532,7 +1574,7 @@ quit
 EOF
 ```
 
-Compare `CacheTicks` across `sweep`, `eval-split`, `eval-var`, `eval-branch`, `eval-eq`, `eval-xor3`, and `eval-clause`:
+Compare `MemCost` across `sweep`, `eval-split`, `eval-var`, `eval-branch`, `eval-eq`, `eval-xor3`, and `eval-clause`:
 - If `eval-var` (or `sweep`'s top variable) beats `autopilot` / `eval-split`, you have a **ranking/scoring blind spot** ("solver did X instead of Y because of Z").
 - If `eval-branch`, `eval-eq`, `eval-xor3`, or `eval-clause` beats every built-in rule and single-variable split, you have quantitative evidence for a **missing solver operator**.
 
@@ -1580,9 +1622,9 @@ Compare `CacheTicks` across `sweep`, `eval-split`, `eval-var`, `eval-branch`, `e
 ### Extended Counterfactuals, Live Knobs & Broad Sweeps
 | Command | What it does |
 | :--- | :--- |
-| `eval-pass <name>` | Read-only counterfactual: apply `pass <name>` (bypassing FSS gate) + `autopilot`, reporting `pass_ticks + downstream_ticks`. |
-| `eval-add-clause`, `eval-del-clause`, `eval-res-pair`, `eval-hbr`, `eval-bridge`, `eval-assume`, `eval-subst` | Read-only `CacheTicks` counterfactuals for each proof/structural/restriction operator above. |
-| `eval-def-or`, `eval-def-or1`, `eval-def-and`, `eval-def-xor`, `eval-def-ite`, `eval-bva`, `eval-resolve` | Read-only `CacheTicks` counterfactuals for each ER/BVA/rewriting operator above. |
+| `eval-pass <name>` | Read-only counterfactual: apply `pass <name>` (bypassing FSS gate) + `autopilot`, reporting `pass_cost + downstream_cost`. |
+| `eval-add-clause`, `eval-del-clause`, `eval-res-pair`, `eval-hbr`, `eval-bridge`, `eval-assume`, `eval-subst` | Read-only `MemCost` counterfactuals for each proof/structural/restriction operator above. |
+| `eval-def-or`, `eval-def-or1`, `eval-def-and`, `eval-def-xor`, `eval-def-ite`, `eval-bva`, `eval-resolve` | Read-only `MemCost` counterfactuals for each ER/BVA/rewriting operator above. |
 | `eval-xor <v1> <v2> [v3 ...]` | Read-only generalized $k$-XOR parity split counterfactual (alongside `eval-xor3`). |
 | `eval-card <l1..lk> <= <b>` | Read-only cardinality split counterfactual ($\sum l_i \le b \mid \sum l_i \ge b+1$). |
 | `eval-seq <c1> ; <c2> [; ...]` | Read-only multi-step macro counterfactual chaining any sequence of `sym-break`, `def-or`, `def-or1`, `def-and`, `def-xor`, `def-ite`, `bva`, `add-clause`, `res-pair`, `hbr`, `bridge`, `del-clause`, `assume`, `subst`, `resolve`, and `pass <name>` followed by `autopilot` (supports `@top-*` symbolic selectors and cooperative cutoffs). |
@@ -1593,16 +1635,16 @@ Compare `CacheTicks` across `sweep`, `eval-split`, `eval-var`, `eval-branch`, `e
 | `set-leaf-limit [N]` | Show or live-override the active `bit_leaf_solve` limit (`0..=22`) inside the current pilot session (clears cached per-hash cutoff baselines on change). |
 | `eval-all [on\|off]` | Toggle evaluating **all** branches on SAT formulas (disables short-circuit branch-order bias; also `--eval-all` CLI flag). |
 | `profile [auto\|full\|in-tree\|low]` | Show or override the reduction profile (`auto` uses `full` at root `depth=0` and exact `in-tree` `SubtreeFlags` at replayed mid-search nodes and child branches; also `--profile` CLI flag). |
-| `cutoff [off\|<ticks>\|<R>x]` | Set a cooperative `CacheTicks` cutoff (absolute ticks or multiplier of the current formula hash's `autopilot` baseline, with the same active reduction flags, e.g. `cutoff 1.5x`) to abort losing `eval-*`/`sweep` counterfactuals early with `verdict=CUTOFF` (also `--cutoff <ticks>` CLI flag). |
-| `sweep-ops [K]` | Broad operator discovery sweep ranking `autopilot`, built-in splitters, top-$K$ vars, co-occurring & binary-bridge `eqsplit`/`clausesplit`, partial-XOR3 `xorsplit`/`clausesplit`, and `def-or`/`def-xor` by `CacheTicks`. |
+| `cutoff [off\|<cost>\|<R>x]` | Set a cooperative `MemCost` cutoff (absolute cost or multiplier of the current formula hash's `autopilot` baseline, with the same active reduction flags, e.g. `cutoff 1.5x`) to abort losing `eval-*`/`sweep` counterfactuals early with `verdict=CUTOFF` (also `--cutoff <cost>` CLI flag). |
+| `sweep-ops [K]` | Broad operator discovery sweep ranking `autopilot`, built-in splitters, top-$K$ vars, co-occurring & binary-bridge `eqsplit`/`clausesplit`, partial-XOR3 `xorsplit`/`clausesplit`, and `def-or`/`def-xor` by `MemCost`. |
 | `explain [auto\|<rank>\|<op> ...]` | Pass-level attribution and decisive-pass breakdown (`fl:unsat`, `t0:unsat`, `leaf:unsat`, etc.) using an in-memory Observatory trace. Supports `auto`, sweep `<rank>`, and direct operator forms including all new primitives. |
 | `apply <rank> [branch_idx]` | Commit ranked move `#<rank>` (1-based) from the last `sweep`/`sweep-ops` directly on the current formula state (entering `branch_idx`, default `0`, for branching moves). |
 
 ### Comparison and proof semantics
 
-- The JSON explanation for a move reports `comparable=false`, `saved_percent=null` and `delta_ticks=null` for a cutoff, a verdict mismatch, a zero baseline, or incompatible work such as exhaustive SAT against first-model search. Individual pass counts remain available. Missing BVA matches and malformed definitions produce command errors.
+- The JSON explanation for a move reports `comparable=false`, `saved_percent=null` and `delta_cost=null` for a cutoff, a verdict mismatch, a zero baseline, or incompatible work such as exhaustive SAT against first-model search. Individual pass counts remain available. Missing BVA matches and malformed definitions produce command errors.
 - Pilot stores relative cutoff baselines by full formula fingerprint and active search flags. A new profile or changed solver setting clears stale comparisons. If `cutoff` reports a null effective budget, run `auto` on that frame before evaluating with a multiplier. Absolute budgets work immediately.
-- `RUP` means assigning the negation of the clause led to a conflict by restriction or unit propagation alone. `TAUTOLOGY` is also accepted. `T0_VERIFIED` means the stronger T0 reduction found a contradiction after propagation stalled. `UNVERIFIED` means neither test proved redundancy. Strict mode refuses the last two. Without `--rup`, an unverified edit can change the problem. `rup_ticks` reports the modeled check cost already included in the opening cost.
+- `RUP` means assigning the negation of the clause led to a conflict by restriction or unit propagation alone. `TAUTOLOGY` is also accepted. `T0_VERIFIED` means the stronger T0 reduction found a contradiction after propagation stalled. `UNVERIFIED` means neither test proved redundancy. Strict mode refuses the last two. Without `--rup`, an unverified edit can change the problem. `rup_cost` reports the modeled check cost already included in the opening cost.
 - The effective metric recognizes the signed pattern `(~z OR x OR y), (z OR ~x), (z OR ~y)` when the output has a single binary polarity. It excludes the two defining edges at **both** endpoints, and excludes unused outputs from the estimate's normalization. AND uses the dual signed pattern. Genuine rewritten clauses and bipolar bridges still contribute. The gate continues to use the full active-variable count for its threshold. This structural heuristic cannot identify every possible encoding.
 
 ### Python / Agent Scripting Ergonomics (`--json`)
@@ -1622,8 +1664,8 @@ python3 scripts/eval_collection.py --policy 'pass t0' --cutoff 1.5x --depth 1 \
 
 Each case gets a fresh JSON session with the chosen `--profile` and `--fl-metric`. The runner measures unbounded autopilot before applying the policy cutoff. The trace locates the starting formula. Both solves use the current Pilot configuration. Selectors resolve again on each intermediate formula. A sample contributes once per input occurrence.
 
-- Each row reports baseline and policy details. `ratio` is policy CacheTicks divided by baseline CacheTicks. Below 1 is a win. The summary calculates the geometric mean, win fraction, ties, losses and five worst regressions over comparable rows.
-- Selector discovery is measured separately as elapsed `selector_ns`, included in policy wall time. CacheTicks measure modeled transforms, checks and solves. Timing depends on the host. Do not add nanoseconds to ticks.
+- Each row reports baseline and policy details. `ratio` is policy MemCost divided by baseline MemCost. Below 1 is a win. The summary calculates the geometric mean, win fraction, ties, losses and five worst regressions over comparable rows.
+- Selector discovery is measured separately as elapsed `selector_ns`, included in policy wall time. MemCost measure modeled transforms, checks and solves. Timing depends on the host. Do not add nanoseconds to cost.
 - Cutoffs, zero costs, mismatched profiles or verdicts and errors are excluded from ratios. A policy containing `assume`, `subst` or a non-strict clause edit is exploratory even if the verdict happens to agree.
 - An unavailable selector, failed replay or timeout produces an error row. The rest of the collection continues. Errors and verdict/profile mismatches give exit status 1 after printing the report. Invalid input lists give status 2. Always check `summary.compared` and `summary.counts`. If no rows qualify, win rate and geometric mean are null.
 
@@ -1748,7 +1790,7 @@ A signed choice such as `@top-wave` tries the selected polarity first. Numeric I
 - Use problem-preserving operations in recursive search. Pilot rejects executed assumptions, substitutions and non-strict clause edits in recursive children and in a prefix that reaches a recursive split. This prevents a failed restricted slice from closing a whole subtree. A command error discards the evaluation. The current formula, siblings and undo stack stay unchanged.
 - `expand-seq` previews the current node through its next split or solver instruction. It never descends the tree. `eval-seq` runs the search and reports a verdict and costs. It does not export a model or proof. Use the ordinary solver's model and verification options for a witness.
 - Pilot stops on the first model by default. `eval-all on` visits both polarities at every policy decision. This measures exhaustive policy work, not a model count. One cooperative cutoff covers the whole search. A cutoff after a model preserves `logical_verdict=SAT` alongside `verdict=CUTOFF` and `complete=false`.
-- The root prefix and construction of visited root children contribute to `move_ticks`. Deeper work and solver calls contribute to `downstream_ticks`. Pilot sums raw work before rounding. Root branch rows use incremental ticks and omit the shared prefix. Selector time accumulates separately across the tree in `selector_ns`.
+- The root prefix and construction of visited root children contribute to `move_cost`. Deeper work and solver calls contribute to `downstream_cost`. Pilot sums raw work before rounding. Root branch rows use incremental cost and omit the shared prefix. Selector time accumulates separately across the tree in `selector_ns`.
 
 ### Reading a recursive score
 
@@ -1808,11 +1850,11 @@ The human output of `auto` and `eval-seq` includes a leaf summary. Their JSON re
 | `mask_unions`, `intersections` | Mask construction and intersection operations instrumented in the kernel |
 | `early_breaks` | Empty masks that end a scan or terminate preprocessing |
 | `word_ops`, `work` | Counted word events and the raw leaf work vector |
-| `cache_ticks`, `legacy_ticks` | Charged leaf work and the old full-enumeration estimate for reference |
+| `mem_cost`, `legacy_cost` | Charged leaf work and the old full-enumeration estimate for reference |
 
 Check that `possible_blocks = tested_blocks + sieved_blocks + unvisited_blocks`. A SAT exit may leave valid blocks untouched. An UNSAT exit has no unvisited blocks.
 
-The current accounting version is `work-v7`. Partition checks stream eight-byte tuples and contribute to `bytes_copied` at one tick per 64 bytes. Each leaf call bills one word operation per four packed clause checks, rounded up. The counters still report the raw number of checks. T0 and instrumented reduction engines contribute their measured work directly. The fallback scan applies only when no instrumented writer contributed. These are modeled costs, not CPU cycles. The legacy leaf estimate is never charged. The analyzer validates work journals from v2 through v5 and suppresses ratios across accounting versions. Recompute older baselines before comparing them with v37-i.
+The current accounting version is `work-v7`. Partition checks stream eight-byte tuples and contribute to `bytes_copied` at one cost per 64 bytes. Each leaf call bills one word operation per four packed clause checks, rounded up. The counters still report the raw number of checks. T0 and instrumented reduction engines contribute their measured work directly. The fallback scan applies only when no instrumented writer contributed. These are modeled costs, not CPU cycles. The legacy leaf estimate is never charged. The analyzer validates work journals from v2 through v5 and suppresses ratios across accounting versions. Recompute older baselines before comparing them with v37-i.
 
 ### Experiment with adaptive limits
 
@@ -1835,4 +1877,4 @@ python3 scripts/bench_leaf.py --random-suite --repeats 10 > random-leaves.jsonl
 python3 scripts/bench_leaf.py --repeats 10 cases/*.cnf > my-leaves.jsonl
 ```
 
-The runner compares native search with the root shortcut off and on at the same limit of 22, plus three recursive T0 policies with fixed limits of 14 and 22 or adaptive selection. It rotates command order, drops one warm-up per mode and reports median milliseconds and ticks with the first measured leaf counters. The random suite checks 12 seeded formulas at each even size from 12 to 22 against an independent Python truth table. User-supplied formulas are checked for verdict agreement between modes. The runner stops on an inconsistent verdict, error, timeout or unexpected native handoff in a policy. Keep wall time and modeled work separate when interpreting results.
+The runner compares native search with the root shortcut off and on at the same limit of 22, plus three recursive T0 policies with fixed limits of 14 and 22 or adaptive selection. It rotates command order, drops one warm-up per mode and reports median milliseconds and cost with the first measured leaf counters. The random suite checks 12 seeded formulas at each even size from 12 to 22 against an independent Python truth table. User-supplied formulas are checked for verdict agreement between modes. The runner stops on an inconsistent verdict, error, timeout or unexpected native handoff in a policy. Keep wall time and modeled work separate when interpreting results.

@@ -277,7 +277,7 @@ impl ReduceCtx<'_> {
                 node,
                 depth,
                 action,
-                now.cache_ticks() - before.cache_ticks(),
+                now.mem_cost() - before.mem_cost(),
                 nu - u,
                 ne - e,
                 self.cur.num_clauses(),

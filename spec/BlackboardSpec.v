@@ -4832,7 +4832,7 @@ Proof.
 Qed.
 
 (* ========================================================================= *)
-(* 30. Machine-Independent Work Accounting (`work-v10`, `src/work.rs`,       *)
+(* 30. Machine-Independent Work Accounting (`work-v11`, `src/work.rs`,       *)
 (*     `src/pilot/flight.rs::Profile::bill`): Streaming-Carry Conservation   *)
 (* ========================================================================= *)
 
@@ -4865,16 +4865,16 @@ Definition work_add (a b : WorkVec) : WorkVec :=
          (w_wops a + w_wops b)
          (w_bytes a + w_bytes b).
 
-Definition non_byte_cache_ticks (w : WorkVec) : nat :=
+Definition non_byte_mem_cost (w : WorkVec) : nat :=
   8 * w_cl_v w + 4 * w_watch_v w + w_lit_r w + 2 * w_lit_w w + w_bin_e w
   + 2 * w_scc_v w + 2 * w_scc_e w + w_t_push w + w_t_pop w + w_wops w.
 
-Definition cache_ticks (w : WorkVec) : nat :=
-  non_byte_cache_ticks w + w_bytes w / 64.
+Definition mem_cost (w : WorkVec) : nat :=
+  non_byte_mem_cost w + w_bytes w / 64.
 
 Definition bill_step (carry : nat) (w : WorkVec) : nat * nat :=
   let total_bytes := carry + w_bytes w in
-  (non_byte_cache_ticks w + total_bytes / 64, total_bytes mod 64).
+  (non_byte_mem_cost w + total_bytes / 64, total_bytes mod 64).
 
 Fixpoint bill_trace (carry : nat) (ws : list WorkVec) : nat * nat :=
   match ws with
@@ -4906,13 +4906,13 @@ Qed.
 Lemma bill_trace_exact : forall ws carry,
   carry < 64 ->
   fst (bill_trace carry ws) =
-    non_byte_cache_ticks (work_sum ws) + (carry + w_bytes (work_sum ws)) / 64 /\
+    non_byte_mem_cost (work_sum ws) + (carry + w_bytes (work_sum ws)) / 64 /\
   snd (bill_trace carry ws) =
     (carry + w_bytes (work_sum ws)) mod 64.
 Proof.
   induction ws as [| w rest IH]; intros carry Hc.
   - cbn [bill_trace work_sum fst snd].
-    change (non_byte_cache_ticks work_zero) with 0.
+    change (non_byte_mem_cost work_zero) with 0.
     change (w_bytes work_zero) with 0.
     rewrite Nat.add_0_r. split.
     + rewrite Nat.div_small by lia. lia.
@@ -4923,7 +4923,7 @@ Proof.
     destruct (IH ((carry + w_bytes w) mod 64) Hmod) as [IH1 IH2].
     rewrite Etr in IH1, IH2. cbn [fst snd] in *.
     destruct (div_mod_64_chain (carry + w_bytes w) (w_bytes (work_sum rest))) as [Hd Hm].
-    unfold non_byte_cache_ticks, work_add in *. cbn [w_lit_r w_lit_w w_bin_e w_watch_v w_cl_v w_scc_v w_scc_e w_t_push w_t_pop w_wops w_bytes] in *.
+    unfold non_byte_mem_cost, work_add in *. cbn [w_lit_r w_lit_w w_bin_e w_watch_v w_cl_v w_scc_v w_scc_e w_t_push w_t_pop w_wops w_bytes] in *.
     split.
     + rewrite IH1. rewrite <- Nat.add_assoc in Hd. lia.
     + rewrite IH2, Hm, Nat.add_assoc. reflexivity.
@@ -4931,13 +4931,13 @@ Qed.
 
 (* Theorem 30a (`audit-work` `policy_delta == 0` conservation law):
    Streaming `bytes_copied % 64` across any sequence of operations produces the
-   exact same `CacheTicks` total as aggregating the raw `Work` vector once. *)
+   exact same `MemCost` total as aggregating the raw `Work` vector once. *)
 Theorem streaming_carry_conservation : forall ws,
-  fst (bill_trace 0 ws) = cache_ticks (work_sum ws).
+  fst (bill_trace 0 ws) = mem_cost (work_sum ws).
 Proof.
   intro ws.
   destruct (bill_trace_exact ws 0 ltac:(lia)) as [H1 _].
-  unfold cache_ticks. simpl in H1. exact H1.
+  unfold mem_cost. simpl in H1. exact H1.
 Qed.
 
 (* Theorem 30b (Checkpoint/Resume billing invariance):
@@ -4956,6 +4956,55 @@ Proof.
     destruct (bill_trace c1 ws2) as [t2 c2].
     rewrite IH. f_equal. lia.
 Qed.
+
+(* 30c. work-v11. A logical transition emits one WorkVec. Attribution
+   (solver, selector, hook) does not change the shared byte stream.
+   These results concern the semantics. Rust event coverage is tested separately. *)
+Definition commit_cost {A : Type} (budget : nat) (ws : list WorkVec)
+  (outcome : A) : option A :=
+  if Nat.leb (fst (bill_trace 0 ws)) budget then Some outcome else None.
+
+Theorem committed_within_budget : forall (A : Type) b ws (a : A),
+  commit_cost b ws a = Some a <-> mem_cost (work_sum ws) <= b.
+Proof.
+  intros A b ws a. unfold commit_cost. rewrite streaming_carry_conservation.
+  destruct (Nat.leb_spec0 (mem_cost (work_sum ws)) b).
+  - split; auto.
+  - split; [discriminate | contradiction].
+Qed.
+
+Theorem resume_commit : forall (A : Type) b xs ys (a : A),
+  let '(prefix, carry) := bill_trace 0 xs in
+  let '(suffix, _) := bill_trace carry ys in
+  commit_cost b (xs ++ ys) a =
+    if Nat.leb (prefix + suffix) b then Some a else None.
+Proof.
+  intros A b xs ys a. unfold commit_cost.
+  pose proof (streaming_carry_checkpoint_invariant xs ys 0) as H.
+  destruct (bill_trace 0 xs) as [x c].
+  destruct (bill_trace c ys) as [y d]. rewrite H. reflexivity.
+Qed.
+
+(* Cost-independent semantics only. Budget-sensitive policies can choose
+   different actions under different models. *)
+Section MeterTransparency.
+  Context {S Op : Type} (step : S -> Op -> S) (charge : S -> Op -> WorkVec).
+  Fixpoint metered_run (state : S) (ops : list Op) : S * list WorkVec :=
+    match ops with
+    | [] => (state, [])
+    | op :: rest =>
+      let '(last, trace) := metered_run (step state op) rest in
+      (last, charge state op :: trace)
+    end.
+  Theorem erase_meter : forall ops state,
+    fst (metered_run state ops) = fold_left step ops state.
+  Proof.
+    induction ops as [|op rest IH]; intro state; simpl.
+    - reflexivity.
+    - rewrite <- IH. destruct (metered_run (step state op) rest). reflexivity.
+  Qed.
+End MeterTransparency.
+
 
 (* ========================================================================= *)
 (* 31. Conflict-Driven Learning & Trail-Clause Soundness Over Stateless RFS  *)

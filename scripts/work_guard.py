@@ -1,0 +1,77 @@
+"""Deterministic budget gates and optional calibration. Wall time never gates CI."""
+import argparse, itertools, json, random, subprocess, tempfile, statistics
+from analyze_observatory import eval_cost
+
+def run(binary,clauses,commands):
+    with tempfile.NamedTemporaryFile('w') as f:
+        n=max(abs(v) for c in clauses for v in c)
+        f.write(f'p cnf {n} {len(clauses)}\n'+''.join(' '.join(map(str,c))+' 0\n' for c in clauses))
+        f.flush()
+        lines=subprocess.check_output([binary,'--pilot-solo','--json',f.name],input=commands+'\naudit-work\nquit\n',text=True,timeout=60)
+    events=list(map(json.loads,lines.splitlines()))
+    assert not any(e['event']=='error' for e in events),str(events)[-600:]
+    assert next(e['consistent'] for e in events if e['event']=='audit_work')
+    return next(e for e in events if e['event']=='eval_seq')
+
+def cases():
+    chain=[[1]]+[[-v,v+1] for v in range(1,20)]
+    pairs=[[1,2],[3,4]]
+    cube=list(itertools.product(*[(v,-v) for v in range(1,7)]))
+    yield 'pass',chain,'eval-seq pass t0'
+    yield 'leaf',cube,'eval-seq solve-leaf'
+    yield 'sat',pairs,'eval-seq solve-leaf'
+    yield 'factor',pairs,'macro leaf = solve-leaf\neval-seq factor recurse leaf'
+    yield 'hook',cube,'macro leaf = solve-leaf\nmacro h = set search.x = last_child_nodes\neval-seq split 1 recurse leaf after h'
+    yield 'sum',pairs,'eval-seq int a = sum(t,0,1023) ; solve-leaf'
+    yield 'decay',pairs,'eval-seq set table.t[1023] = 10 ; decay table.t 1/2 ; solve-leaf'
+
+def main():
+    ap=argparse.ArgumentParser()
+    ap.add_argument('binary')
+    ap.add_argument('--legacy',action='store_true')
+    ap.add_argument('--calibrate',action='store_true')
+    args=ap.parse_args()
+    key='total_ticks' if args.legacy else 'total_cost'
+    fixtures = list(cases())
+    if not args.legacy:
+        fixtures.append(("normalize", [[1],[-1,2]], "macro step = fixpoint compact ; if m2 > 0 then compact plain\neval-seq normalize step ; solve-leaf"))
+    for name,cs,cmd in fixtures:
+        full=run(args.binary,cs,cmd)
+        c=full[key]
+        assert full['complete']
+        if not args.legacy:
+            assert full['total_cost'] == eval_cost(full['total_work'], 'MemCost')
+        print(json.dumps(dict(case=name,verdict=full['verdict'],**{key:c})))
+        for limit in (1,5,10,50,c-1,c,c+1):
+            row=run(args.binary,cs,('cutoff-total ' if args.legacy else 'cutoff-cost ')+str(limit)+'\n'+cmd)
+            if args.legacy:
+                print(json.dumps(dict(case=name,limit=limit,complete=row['complete'],**{key:row[key]})))
+            else:
+                assert row['complete']==(c<=limit),(name,c,limit,row['verdict'],row[key])
+                assert not row['complete'] or row[key]<=limit
+    if args.calibrate:
+        rng=random.Random(41)
+        cs=[[x*rng.choice([-1,1]) for x in rng.sample(range(1,471),3)] for _ in range(2000)]
+        ratios={}
+        selectors = ("@top-amo-var @top-eo-var @smallest-eo @tightest-eo @top-var @top-jw "
+                     "@top-bal-var @top-big-var @top-bve-var @top-bve-shrink @top-cut-var "
+                     "@top-wave @top-wave-var @top-er @top-eq @top-sim-eq @top-xor3 "
+                     "@top-xor3-miss @top-bva @top-bridge @top-sym").split()
+        selectors += ["@split:"+x for x in ('up-big big-ms sym-ms asymm-ms vanilla-ms polar-heavy sp-tau4 beam2-tau4 sp-cube4').split()]
+        for op in selectors:
+            cmd=f'eval-seq if has {op} then noop'
+            samples=[run(args.binary,cs,cmd) for _ in range(3)]
+            ratios[op]=statistics.median(e[key]*1e6/max(e['selector_ns'],1) for e in samples)
+        mid=statistics.median(ratios.values())
+        # Both policies compute the number of clauses falsified by all-false.
+        # Interpreter and indexing overhead are deliberately visible.
+        native=run(args.binary,cs,'eval-seq try try-model scratch 1..num_vars else set search.bad = model_unsat')
+        pure=run(args.binary,cs,'eval-seq int bad = 0 ; for i = 0..clause_count - 1 do { int sat = 0 ; for j = 0..clause_len(i) - 1 do { if clause_lit(i,j) < 0 then int sat = 1 } ; int bad = bad + 1 - sat } ; set search.bad = bad')
+        for r in (native,pure):
+            assert r['policy_profile']['registers']['search']['bad']==sum(all(l>0 for l in c) for c in cs)
+        ratio = pure[key] / native[key]
+        print("All-false model check, Pilot/native cost ratio", round(ratio,2), "inspect" if ratio > 5 or ratio < 0.2 else "")
+        for op,r in sorted(ratios.items(),key=lambda kv:kv[1]):
+            print(op,round(r,2),'cost/ms','inspect' if r>10*mid or r<mid/10 else '')
+if __name__=='__main__':
+    main()

@@ -11,7 +11,7 @@ impl ReplSession {
         cmd_start: Instant,
         hash: &str,
         state_key: &str,
-        active_baseline_ticks: Option<u64>,
+        active_baseline_cost: Option<u64>,
     ) -> bool {
         let ReplSession {
             cfg,
@@ -80,7 +80,7 @@ impl ReplSession {
                         break 'cmd;
                     }
                     ExplainMove::Split(rule) => {
-                        let plan = split_cubes(f, rule);
+                        let mut split_bill=Work::default();let plan=metered_split(f, rule).settle(&mut split_bill);
                         if plan.len() == 0 {
                             emit_error(&mut out, cfg.json_mode, "apply", &format!("No split plan for '{}'", rule.name()));
                             break 'cmd;
@@ -92,7 +92,7 @@ impl ReplSession {
                         let mut cubes = plan.enumerate();
                         let cube = cubes.clone().nth(branch_idx).map(|(_, c)| c).unwrap();
                         let mut work = prev.work;
-                        work += estimate_split_work(f, rule);
+                        work += split_bill;
                         let base = work;
                         let Some(cf) = restrict_formula_lits(f, &cube) else {
                             emit_info(&mut out, cfg.json_mode, "apply", &format!("apply #{rank} ({mname}) branch {branch_idx} -> immediately UNSAT!"));
@@ -389,8 +389,8 @@ impl ReplSession {
                 }
                 let cur_frame = stack.last().unwrap();
                 let f = &cur_frame.formula;
-                let mut selector_ticks = 0u64;
-                let expanded = match resolve_seq_selectors(f, &cfg, "fl-local", rest, &mut selector_ticks) {
+                let mut selector_cost = 0u64;
+                let expanded = match resolve_seq_selectors(f, &cfg, "fl-local", rest, &mut selector_cost) {
                     Ok(s) => s,
                     Err(e) => {
                         emit_error(&mut out, cfg.json_mode, "fl-local", &e);
@@ -419,8 +419,8 @@ impl ReplSession {
                     SeqStepOutcome::Next(nf, w, lbl) => (w, lbl, None, Some(nf)),
                 };
                 work += step_work;
-                let ticks = step_work.cache_ticks();
-                let cum = work.cache_ticks();
+                let cost = step_work.mem_cost();
+                let cum = work.mem_cost();
                 if let Some(st) = terminal_status {
                     stack.push(PilotFrame {
                         formula: f.clone(),
@@ -434,14 +434,14 @@ impl ReplSession {
                     if cfg.json_mode {
                         let _ = writeln!(
                             out,
-                            "{{\"event\":\"fl_local\",\"mode\":\"{}\",\"hops\":{},\"seeds\":{},\"cone_vars\":{},\"cone_clauses\":{},\"cands_selected\":{},\"cands_probed\":{},\"polarities_probed\":{},\"units\":{},\"equivs\":{},\"transient_bins\":{},\"published_bins\":{},\"materialized_bins\":{},\"bins\":{},\"outcome\":\"{}\",\"ticks\":{},\"selector_ticks\":{},\"cum_ticks\":{}}}",
-                            fls.mode, fls.hops, fls.seeds, fls.cone_vars, fls.cone_clauses, fls.cands_selected, fls.cands_probed, fls.polarities_probed, fls.units, fls.equivs, fls.transient_bins, fls.published_bins, fls.materialized_bins, fls.materialized_bins, st, ticks, selector_ticks, cum
+                            "{{\"event\":\"fl_local\",\"mode\":\"{}\",\"hops\":{},\"seeds\":{},\"cone_vars\":{},\"cone_clauses\":{},\"cands_selected\":{},\"cands_probed\":{},\"polarities_probed\":{},\"units\":{},\"equivs\":{},\"transient_bins\":{},\"published_bins\":{},\"materialized_bins\":{},\"bins\":{},\"outcome\":\"{}\",\"cost\":{},\"selector_cost\":{},\"cum_cost\":{}}}",
+                            fls.mode, fls.hops, fls.seeds, fls.cone_vars, fls.cone_clauses, fls.cands_selected, fls.cands_probed, fls.polarities_probed, fls.units, fls.equivs, fls.transient_bins, fls.published_bins, fls.materialized_bins, fls.materialized_bins, st, cost, selector_cost, cum
                         );
                     } else {
                         let _ = writeln!(
                             out,
-                            "fl-local {} (hops={}, cone={}v/{}c, selected={}, probed={}, polarities={}) -> {}! (u={}, eq={}, transient={}, published={}, retained={}, ticks={}, sel_ticks={}, cum_ticks={})",
-                            fls.mode, fls.hops, fls.cone_vars, fls.cone_clauses, fls.cands_selected, fls.cands_probed, fls.polarities_probed, st, fls.units, fls.equivs, fls.transient_bins, fls.published_bins, fls.materialized_bins, ticks, selector_ticks, cum
+                            "fl-local {} (hops={}, cone={}v/{}c, selected={}, probed={}, polarities={}) -> {}! (u={}, eq={}, transient={}, published={}, retained={}, cost={}, sel_cost={}, cum_cost={})",
+                            fls.mode, fls.hops, fls.cone_vars, fls.cone_clauses, fls.cands_selected, fls.cands_probed, fls.polarities_probed, st, fls.units, fls.equivs, fls.transient_bins, fls.published_bins, fls.materialized_bins, cost, selector_cost, cum
                         );
                     }
                 } else if let Some(nf) = next_formula {
@@ -459,18 +459,18 @@ impl ReplSession {
                     if cfg.json_mode {
                         let _ = writeln!(
                             out,
-                            "{{\"event\":\"fl_local\",\"mode\":\"{}\",\"hops\":{},\"seeds\":{},\"cone_vars\":{},\"cone_clauses\":{},\"cands_selected\":{},\"cands_probed\":{},\"polarities_probed\":{},\"units\":{},\"equivs\":{},\"transient_bins\":{},\"published_bins\":{},\"materialized_bins\":{},\"bins\":{},\"outcome\":\"REDUCED\",\"n\":{},\"dn\":{},\"m\":{},\"dm\":{},\"ticks\":{},\"selector_ticks\":{},\"cum_ticks\":{}}}",
+                            "{{\"event\":\"fl_local\",\"mode\":\"{}\",\"hops\":{},\"seeds\":{},\"cone_vars\":{},\"cone_clauses\":{},\"cands_selected\":{},\"cands_probed\":{},\"polarities_probed\":{},\"units\":{},\"equivs\":{},\"transient_bins\":{},\"published_bins\":{},\"materialized_bins\":{},\"bins\":{},\"outcome\":\"REDUCED\",\"n\":{},\"dn\":{},\"m\":{},\"dm\":{},\"cost\":{},\"selector_cost\":{},\"cum_cost\":{}}}",
                             fls.mode, fls.hops, fls.seeds, fls.cone_vars, fls.cone_clauses, fls.cands_selected, fls.cands_probed, fls.polarities_probed, fls.units, fls.equivs, fls.transient_bins, fls.published_bins, fls.materialized_bins, fls.materialized_bins,
                             sn1.vars, sn1.vars as i64 - sn0.vars as i64, sn1.clauses, sn1.clauses as i64 - sn0.clauses as i64,
-                            ticks, selector_ticks, cum
+                            cost, selector_cost, cum
                         );
                     } else {
                         let _ = writeln!(
                             out,
-                            "fl-local {} (hops={}, cone={}v/{}c, selected={}, probed={}, polarities={}) -> REDUCED: n={} ({:+}) m={} ({:+}) | u={} eq={} transient={} published={} retained={} | ticks={} sel_ticks={} cum_ticks={}",
+                            "fl-local {} (hops={}, cone={}v/{}c, selected={}, probed={}, polarities={}) -> REDUCED: n={} ({:+}) m={} ({:+}) | u={} eq={} transient={} published={} retained={} | cost={} sel_cost={} cum_cost={}",
                             fls.mode, fls.hops, fls.cone_vars, fls.cone_clauses, fls.cands_selected, fls.cands_probed, fls.polarities_probed,
                             sn1.vars, sn1.vars as i64 - sn0.vars as i64, sn1.clauses, sn1.clauses as i64 - sn0.clauses as i64,
-                            fls.units, fls.equivs, fls.transient_bins, fls.published_bins, fls.materialized_bins, ticks, selector_ticks, cum
+                            fls.units, fls.equivs, fls.transient_bins, fls.published_bins, fls.materialized_bins, cost, selector_cost, cum
                         );
                     }
                 }
@@ -500,8 +500,8 @@ impl ReplSession {
                 let (outcome, rstats) = reduce_with_config(f, &bb, rcfg);
                 let mut work = cur_frame.work;
                 work += rstats.work;
-                let cum = work.cache_ticks();
-                let ticks = cum.saturating_sub(cur_frame.work.cache_ticks());
+                let cum = work.mem_cost();
+                let cost = cum.saturating_sub(cur_frame.work.mem_cost());
                 // Retain the input as an inspectable, undoable terminal checkpoint.
                 if !matches!(outcome, ReduceOutcome::Reduced(..)) {
                     let result = if matches!(outcome, ReduceOutcome::Unsat) { "UNSAT" } else { "SAT" };
@@ -517,26 +517,26 @@ impl ReplSession {
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"pass\",\"pass\":\"{}\",\"outcome\":\"UNSAT\",\"ticks\":{},\"cum_ticks\":{}}}",
+                                "{{\"event\":\"pass\",\"pass\":\"{}\",\"outcome\":\"UNSAT\",\"cost\":{},\"cum_cost\":{}}}",
                                 json_escape(rest),
-                                ticks,
+                                cost,
                                 cum
                             );
                         } else {
-                            let _ = writeln!(out, "pass {rest} -> UNSAT! (ticks={ticks}, cum_ticks={cum})");
+                            let _ = writeln!(out, "pass {rest} -> UNSAT! (cost={cost}, cum_cost={cum})");
                         }
                     }
                     ReduceOutcome::Sat(_) => {
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"pass\",\"pass\":\"{}\",\"outcome\":\"SAT\",\"ticks\":{},\"cum_ticks\":{}}}",
+                                "{{\"event\":\"pass\",\"pass\":\"{}\",\"outcome\":\"SAT\",\"cost\":{},\"cum_cost\":{}}}",
                                 json_escape(rest),
-                                ticks,
+                                cost,
                                 cum
                             );
                         } else {
-                            let _ = writeln!(out, "pass {rest} -> SAT! (ticks={ticks}, cum_ticks={cum})");
+                            let _ = writeln!(out, "pass {rest} -> SAT! (cost={cost}, cum_cost={cum})");
                         }
                     }
                     ReduceOutcome::Reduced(rf, _) => {
@@ -545,7 +545,7 @@ impl ReplSession {
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"pass\",\"pass\":\"{}\",\"outcome\":\"REDUCED\",\"n_before\":{},\"n_after\":{},\"m2_before\":{},\"m2_after\":{},\"a2_before\":{:.4},\"a2_after\":{:.4},\"ticks\":{},\"cum_ticks\":{}}}",
+                                "{{\"event\":\"pass\",\"pass\":\"{}\",\"outcome\":\"REDUCED\",\"n_before\":{},\"n_after\":{},\"m2_before\":{},\"m2_after\":{},\"a2_before\":{:.4},\"a2_after\":{:.4},\"cost\":{},\"cum_cost\":{}}}",
                                 json_escape(rest),
                                 sn0.vars,
                                 sn1.vars,
@@ -553,13 +553,13 @@ impl ReplSession {
                                 sn1.bins,
                                 a2_0,
                                 a2_1,
-                                ticks,
+                                cost,
                                 cum
                             );
                         } else {
                             let _ = writeln!(
                                 out,
-                                "pass {rest} -> n: {}->{} ({:+}) m2: {}->{} ({:+}) a2: {:.3}->{:.3} | ticks={}",
+                                "pass {rest} -> n: {}->{} ({:+}) m2: {}->{} ({:+}) a2: {:.3}->{:.3} | cost={}",
                                 sn0.vars,
                                 sn1.vars,
                                 sn1.vars as isize - sn0.vars as isize,
@@ -568,7 +568,7 @@ impl ReplSession {
                                 sn1.bins as isize - sn0.bins as isize,
                                 a2_0,
                                 a2_1,
-                                ticks
+                                cost
                             );
                         }
                         let prev = stack.last().unwrap();
@@ -639,7 +639,7 @@ impl ReplSession {
                     }
                 };
                 let f = &stack.last().unwrap().formula;
-                let cubes = split_cubes(f, rule);
+                let mut split_bill=Work::default();let cubes=metered_split(f, rule).settle(&mut split_bill);
                 if idx >= cubes.len() {
                     emit_error(&mut out, cfg.json_mode, "split",
                         &format!("Branch index {idx} out of range (rule produced {} cubes)", cubes.len()));
@@ -652,7 +652,7 @@ impl ReplSession {
                 };
                 let prev = stack.last().unwrap();
                 let mut base = prev.work;
-                base += estimate_split_work(f, rule);
+                base += split_bill;
                 let mut work = base;
                 work += transform_work(f, Some(&cf));
                 let siblings = Siblings::Planned {
@@ -1106,8 +1106,8 @@ impl ReplSession {
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"add_clause\",\"clause\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_ticks\":{},\"outcome\":\"UNSAT\"}}",
-                                json_lits(&lits), rup.status.as_str(), json_escape(&rup.probe_status), rup.ticks
+                                "{{\"event\":\"add_clause\",\"clause\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_cost\":{},\"outcome\":\"UNSAT\"}}",
+                                json_lits(&lits), rup.status.as_str(), json_escape(&rup.probe_status), rup.cost
                             );
                         } else {
                             let _ = writeln!(out, "add-clause {} [proof={}] -> immediately UNSAT!", format_cube(&lits), rup.status.as_str());
@@ -1117,11 +1117,11 @@ impl ReplSession {
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"add_clause\",\"clause\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_ticks\":{}}}",
-                                json_lits(&lits), rup.status.as_str(), json_escape(&rup.probe_status), rup.ticks
+                                "{{\"event\":\"add_clause\",\"clause\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_cost\":{}}}",
+                                json_lits(&lits), rup.status.as_str(), json_escape(&rup.probe_status), rup.cost
                             );
                         } else {
-                            let _ = writeln!(out, "add-clause {} | proof={} ({}, rup_ticks={})", format_cube(&lits), rup.status.as_str(), rup.probe_status, rup.ticks);
+                            let _ = writeln!(out, "add-clause {} | proof={} ({}, rup_cost={})", format_cube(&lits), rup.status.as_str(), rup.probe_status, rup.cost);
                         }
                         let mut work = stack.last().unwrap().work;
                         work += rup.move_work(f, Some(&nf));
@@ -1291,8 +1291,8 @@ impl ReplSession {
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"del_clause\",\"cid\":{cid},\"removed\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_ticks\":{}}}",
-                                json_lits(&removed), rup.status.as_str(), json_escape(&rup.probe_status), rup.ticks
+                                "{{\"event\":\"del_clause\",\"cid\":{cid},\"removed\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_cost\":{}}}",
+                                json_lits(&removed), rup.status.as_str(), json_escape(&rup.probe_status), rup.cost
                             );
                         } else {
                             let _ = writeln!(out, "del-clause [{cid}] {} | proof={} ({})", format_cube(&removed), rup.status.as_str(), rup.probe_status);

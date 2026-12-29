@@ -11,7 +11,7 @@ impl ReplSession {
         cmd_start: Instant,
         hash: &str,
         state_key: &str,
-        active_baseline_ticks: Option<u64>,
+        active_baseline_cost: Option<u64>,
     ) -> bool {
         let ReplSession {
             cfg,
@@ -44,7 +44,7 @@ impl ReplSession {
                     }
                 };
                 let f = &stack.last().unwrap().formula;
-                let plan = split_cubes(f, rule);
+                let mut split_bill=Work::default();let plan=metered_split(f, rule).settle(&mut split_bill);
                 let count = plan.len();
                 if count == 0 {
                     emit_error(&mut out, cfg.json_mode, "eval-split", "No split plan for this formula");
@@ -55,24 +55,24 @@ impl ReplSession {
                 let branches = plan.enumerate().map(|(i, c)| {
                     (format!("b{i}"), restrict_formula_lits(f, &c))
                 });
-                let score = eval_branches(f, branches, estimate_split_work(f, rule),
-                    make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_ticks)),
+                let score = eval_branches(f, branches, split_bill,
+                    make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_cost)),
                     cfg.eval_all_branches);
                 let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
                 let cprof = effective_profile_label(stack.last().unwrap(), &cfg, true);
-                let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                 let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                 let details = score.details();
                 let per = score.branches;
                 if cfg.json_mode {
                     let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_split\",\"rule\":\"{}\",\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{},{details},\"wall_ms\":{:.3},\"num_branches\":{count},\"cubes\":{},\"branches\":{}}}",
+                        "{{\"event\":\"eval_split\",\"rule\":\"{}\",\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},{details},\"wall_ms\":{:.3},\"num_branches\":{count},\"cubes\":{},\"branches\":{}}}",
                         json_escape(rule.name()),
                         verdict,
                         nodes,
                         splits,
-                        ticks,
+                        cost,
                         wall,
                         json_cubes(&cubes),
                         json_branches(&per)
@@ -80,17 +80,17 @@ impl ReplSession {
                 } else {
                     let _ = writeln!(
                         out,
-                        "eval-split {:10} -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} CacheTicks={:11} Wall={:.1}ms | {count} branches, preview={}",
-                        rule.name(), verdict, nodes, splits, ticks, wall, format_cubes(&cubes)
+                        "eval-split {:10} -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms | {count} branches, preview={}",
+                        rule.name(), verdict, nodes, splits, cost, wall, format_cubes(&cubes)
                     );
                     for (bl, bv, bn, bs, bt) in per {
-                        let _ = writeln!(out, "    {:20} -> {:6} Nodes={:4} Splits={:4} CacheTicks={:11}", bl, bv, bn, bs, bt);
+                        let _ = writeln!(out, "    {:20} -> {:6} Nodes={:4} Splits={:4} MemCost={:11}", bl, bv, bn, bs, bt);
                     }
                 }
             }
             "eval-var" => {
-                let mut selector_ticks = 0;
-                let expanded = match resolve_seq_selectors(&frame.formula, &cfg, "eval-var", rest, &mut selector_ticks) {
+                let mut selector_cost = 0;
+                let expanded = match resolve_seq_selectors(&frame.formula, &cfg, "eval-var", rest, &mut selector_cost) {
                     Ok(s) => s,
                     Err(e) => { emit_error(&mut out, cfg.json_mode, "eval-var", &e); break 'cmd; }
                 };
@@ -112,34 +112,34 @@ impl ReplSession {
                     (format!("[{:+}]", lit_to_dimacs(lit)), restrict_formula_lits(f, &[lit]))
                 });
                 let score = eval_branches(f, branches, Work::default(),
-                    make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_ticks)),
+                    make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_cost)),
                     cfg.eval_all_branches);
                 let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
                 let cprof = effective_profile_label(stack.last().unwrap(), &cfg, true);
-                let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                 let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                 let details = score.details();
                 let per = score.branches;
                 if cfg.json_mode {
                     let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_var\",\"var\":{},\"selector_ticks\":{selector_ticks},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{},{details},\"wall_ms\":{:.3},\"branches\":{}}}",
+                        "{{\"event\":\"eval_var\",\"var\":{},\"selector_cost\":{selector_cost},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},{details},\"wall_ms\":{:.3},\"branches\":{}}}",
                         v,
                         verdict,
                         nodes,
                         splits,
-                        ticks,
+                        cost,
                         wall,
                         json_branches(&per)
                     );
                 } else {
                     let _ = writeln!(
                         out,
-                        "eval-var   v={:<8} -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} CacheTicks={:11} Wall={:.1}ms",
-                        v, verdict, nodes, splits, ticks, wall
+                        "eval-var   v={:<8} -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms",
+                        v, verdict, nodes, splits, cost, wall
                     );
                     for (bl, bv, bn, bs, bt) in per {
-                        let _ = writeln!(out, "    {:20} -> {:6} Nodes={:4} Splits={:4} CacheTicks={:11}", bl, bv, bn, bs, bt);
+                        let _ = writeln!(out, "    {:20} -> {:6} Nodes={:4} Splits={:4} MemCost={:11}", bl, bv, bn, bs, bt);
                     }
                 }
             }
@@ -178,35 +178,35 @@ impl ReplSession {
                     (format!("({v1}!={v2})"), substitute_equiv(f, v1, v2, true))
                 });
                 let score = eval_branches(f, branches, Work::default(),
-                    make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_ticks)),
+                    make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_cost)),
                     cfg.eval_all_branches);
                 let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
                 let cprof = effective_profile_label(stack.last().unwrap(), &cfg, true);
-                let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                 let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                 let details = score.details();
                 let per = score.branches;
                 if cfg.json_mode {
                     let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_eq\",\"v1\":{},\"v2\":{},\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{},{details},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"wall_ms\":{:.3},\"branches\":{}}}",
+                        "{{\"event\":\"eval_eq\",\"v1\":{},\"v2\":{},\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},{details},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"wall_ms\":{:.3},\"branches\":{}}}",
                         v1,
                         v2,
                         verdict,
                         nodes,
                         splits,
-                        ticks,
+                        cost,
                         wall,
                         json_branches(&per)
                     );
                 } else {
                     let _ = writeln!(
                         out,
-                        "eval-eq    ({},{:<4}) -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} CacheTicks={:11} Wall={:.1}ms",
-                        v1, v2, verdict, nodes, splits, ticks, wall
+                        "eval-eq    ({},{:<4}) -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms",
+                        v1, v2, verdict, nodes, splits, cost, wall
                     );
                     for (bl, bv, bn, bs, bt) in per {
-                        let _ = writeln!(out, "    {:20} -> {:6} Nodes={:4} Splits={:4} CacheTicks={:11}", bl, bv, bn, bs, bt);
+                        let _ = writeln!(out, "    {:20} -> {:6} Nodes={:4} Splits={:4} MemCost={:11}", bl, bv, bn, bs, bt);
                     }
                 }
             }
@@ -249,36 +249,36 @@ impl ReplSession {
                     (format!("({v1}^{v2}^{v3}==1)"), add_xor3_parity(f, v1, v2, v3, true))
                 });
                 let score = eval_branches(f, branches, Work::default(),
-                    make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_ticks)),
+                    make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_cost)),
                     cfg.eval_all_branches);
                 let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
                 let cprof = effective_profile_label(stack.last().unwrap(), &cfg, true);
-                let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                 let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                 let details = score.details();
                 let per = score.branches;
                 if cfg.json_mode {
                     let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_xor3\",\"v1\":{},\"v2\":{},\"v3\":{},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{},{details},\"wall_ms\":{:.3},\"branches\":{}}}",
+                        "{{\"event\":\"eval_xor3\",\"v1\":{},\"v2\":{},\"v3\":{},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},{details},\"wall_ms\":{:.3},\"branches\":{}}}",
                         v1,
                         v2,
                         v3,
                         verdict,
                         nodes,
                         splits,
-                        ticks,
+                        cost,
                         wall,
                         json_branches(&per)
                     );
                 } else {
                     let _ = writeln!(
                         out,
-                        "eval-xor3  ({},{},{}) -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} CacheTicks={:11} Wall={:.1}ms",
-                        v1, v2, v3, verdict, nodes, splits, ticks, wall
+                        "eval-xor3  ({},{},{}) -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms",
+                        v1, v2, v3, verdict, nodes, splits, cost, wall
                     );
                     for (bl, bv, bn, bs, bt) in per {
-                        let _ = writeln!(out, "    {:20} -> {:6} Nodes={:4} Splits={:4} CacheTicks={:11}", bl, bv, bn, bs, bt);
+                        let _ = writeln!(out, "    {:20} -> {:6} Nodes={:4} Splits={:4} MemCost={:11}", bl, bv, bn, bs, bt);
                     }
                 }
             }
@@ -298,34 +298,34 @@ impl ReplSession {
                     (format!("~clause{}", format_cube(&neg_cube)), restrict_formula_lits(f, &neg_cube))
                 });
                 let score = eval_branches(f, branches, Work::default(),
-                    make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_ticks)),
+                    make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_cost)),
                     cfg.eval_all_branches);
                 let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
                 let cprof = effective_profile_label(stack.last().unwrap(), &cfg, true);
-                let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                 let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                 let details = score.details();
                 let per = score.branches;
                 if cfg.json_mode {
                     let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_clause\",\"clause\":{},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{},{details},\"wall_ms\":{:.3},\"branches\":{}}}",
+                        "{{\"event\":\"eval_clause\",\"clause\":{},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},{details},\"wall_ms\":{:.3},\"branches\":{}}}",
                         json_lits(&lits),
                         verdict,
                         nodes,
                         splits,
-                        ticks,
+                        cost,
                         wall,
                         json_branches(&per)
                     );
                 } else {
                     let _ = writeln!(
                         out,
-                        "eval-clause {} -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} CacheTicks={:11} Wall={:.1}ms",
-                        format_cube(&lits), verdict, nodes, splits, ticks, wall
+                        "eval-clause {} -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms",
+                        format_cube(&lits), verdict, nodes, splits, cost, wall
                     );
                     for (bl, bv, bn, bs, bt) in per {
-                        let _ = writeln!(out, "    {:20} -> {:6} Nodes={:4} Splits={:4} CacheTicks={:11}", bl, bv, bn, bs, bt);
+                        let _ = writeln!(out, "    {:20} -> {:6} Nodes={:4} Splits={:4} MemCost={:11}", bl, bv, bn, bs, bt);
                     }
                 }
             }
@@ -357,24 +357,24 @@ impl ReplSession {
                     .enumerate()
                     .map(|(i, c)| (format!("b{i}{}", format_cube(c)), restrict_formula_lits(f, c)));
                 let mut score = eval_branches(f, branches, Work::default(),
-                    make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_ticks)),
+                    make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_cost)),
                     cfg.eval_all_branches);
                 score.partial_cover |= !matches!(cov, CubeCover::Exact | CubeCover::Imperfect { missing: 0, .. });
                 let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
                 let cprof = effective_profile_label(stack.last().unwrap(), &cfg, true);
-                let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                 let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                 let details = score.details();
                 let per = score.branches;
                 if cfg.json_mode {
                     let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_branch\",\"cover\":\"{}\",\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{},{details},\"wall_ms\":{:.3},\"cubes\":{},\"branches\":{}}}",
+                        "{{\"event\":\"eval_branch\",\"cover\":\"{}\",\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},{details},\"wall_ms\":{:.3},\"cubes\":{},\"branches\":{}}}",
                         json_escape(&format_cover(cov)),
                         verdict,
                         nodes,
                         splits,
-                        ticks,
+                        cost,
                         wall,
                         json_cubes(&cubes),
                         json_branches(&per)
@@ -382,11 +382,11 @@ impl ReplSession {
                 } else {
                     let _ = writeln!(
                         out,
-                        "eval-branch [cover={}] -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} CacheTicks={:11} Wall={:.1}ms | cubes={}",
-                        format_cover(cov), verdict, nodes, splits, ticks, wall, format_cubes(&cubes)
+                        "eval-branch [cover={}] -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms | cubes={}",
+                        format_cover(cov), verdict, nodes, splits, cost, wall, format_cubes(&cubes)
                     );
                     for (bl, bv, bn, bs, bt) in per {
-                        let _ = writeln!(out, "    {:20} -> {:6} Nodes={:4} Splits={:4} CacheTicks={:11}", bl, bv, bn, bs, bt);
+                        let _ = writeln!(out, "    {:20} -> {:6} Nodes={:4} Splits={:4} MemCost={:11}", bl, bv, bn, bs, bt);
                     }
                 }
             }
@@ -394,14 +394,14 @@ impl ReplSession {
                 let k: usize = rest.parse().unwrap_or(6).clamp(1, 20);
                 let cur_frame = stack.last().unwrap();
                 let f = &cur_frame.formula;
-                let lim = match *cutoff { PilotCutoff::Ticks(t) => Some(t), _ => None };
+                let lim = match *cutoff { PilotCutoff::Cost(t) => Some(t), _ => None };
                 let auto = eval_single_formula(f, make_rfs_cfg(cur_frame, &cfg, false, lim), Work::default());
                 let cur_base = if !auto.stopped {
-                    let t = auto.ticks();
+                    let t = auto.cost();
                     baselines.insert(state_key.clone(), t);
                     Some(t)
                 } else {
-                    active_baseline_ticks
+                    active_baseline_cost
                 };
                 let child_cfg = make_rfs_cfg(cur_frame, &cfg, true, cutoff.resolve(cur_base));
                 let bprof = effective_profile_label(cur_frame, &cfg, false);
@@ -409,10 +409,10 @@ impl ReplSession {
                 let mut rows = vec![(format!("autopilot({})", cfg.split_rule.name()), auto, ExplainMove::Autopilot)];
                 for rule in [SplitRule::SpCube4, SplitRule::SpTau4, SplitRule::UpBig, SplitRule::BigMs] {
                     if rule == cfg.split_rule { continue; }
-                    let plan = split_cubes(f, rule);
+                    let mut split_bill=Work::default();let plan=metered_split(f, rule).settle(&mut split_bill);
                     if plan.len() == 0 { continue; }
                     let branches = plan.enumerate().map(|(i, c)| (format!("b{i}"), restrict_formula_lits(f, &c)));
-                    let score = eval_branches(f, branches, estimate_split_work(f, rule), child_cfg.clone(), cfg.eval_all_branches);
+                    let score = eval_branches(f, branches, split_bill, child_cfg.clone(), cfg.eval_all_branches);
                     rows.push((format!("split:{}", rule.name()), score, ExplainMove::Split(rule)));
                 }
 
@@ -451,23 +451,23 @@ impl ReplSession {
                     Some((nf, z, rew)) => {
                         let score = eval_single_formula(
                             &nf,
-                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_cost)),
                             transform_work(f, Some(&nf)),
                         );
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
-                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                         let details = score.details();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_def_or1\",\"lits\":{},\"new_var\":{},\"rewritten\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_def_or1\",\"lits\":{},\"new_var\":{},\"rewritten\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
                                 json_lits(&lits), z, rew
                             );
                         } else {
                             let _ = writeln!(
                                 out,
-                                "eval-def-or1 ({},{}) z={z} (rew={rew}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                                "eval-def-or1 ({},{}) z={z} (rew={rew}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
                                 lit_to_dimacs(lits[0]), lit_to_dimacs(lits[1])
                             );
                         }
@@ -492,23 +492,23 @@ impl ReplSession {
                     Some((nf, z, matched, q)) => {
                         let score = eval_single_formula(
                             &nf,
-                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_cost)),
                             transform_work(f, Some(&nf)),
                         );
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
-                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                         let details = score.details();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_bva\",\"lits\":{},\"new_var\":{},\"matched_clauses\":{},\"rem_count\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_bva\",\"lits\":{},\"new_var\":{},\"matched_clauses\":{},\"rem_count\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
                                 json_lits(&lits), z, matched, q
                             );
                         } else {
                             let _ = writeln!(
                                 out,
-                                "eval-bva [{}] z={z} ({matched}->{}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                                "eval-bva [{}] z={z} ({matched}->{}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
                                 format_cube(&lits), lits.len() + q
                             );
                         }
@@ -534,38 +534,38 @@ impl ReplSession {
                 match define_ite(f, lits[0], lits[1], lits[2]) {
                     None => {
                         let ow = transform_work(f, None);
-                        let tk = ow.cache_ticks();
+                        let tk = ow.mem_cost();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_def_ite\",\"lits\":{},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_def_ite\",\"lits\":{},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
                                 json_lits(&lits)
                             );
                         } else {
-                            let _ = writeln!(out, "eval-def-ite ({},{},{}) -> UNSAT (immediate) | CacheTicks={tk:11} Wall={wall:.1}ms", lit_to_dimacs(lits[0]), lit_to_dimacs(lits[1]), lit_to_dimacs(lits[2]));
+                            let _ = writeln!(out, "eval-def-ite ({},{},{}) -> UNSAT (immediate) | MemCost={tk:11} Wall={wall:.1}ms", lit_to_dimacs(lits[0]), lit_to_dimacs(lits[1]), lit_to_dimacs(lits[2]));
                         }
                     }
                     Some((nf, z, pairs)) => {
                         let score = eval_single_formula(
                             &nf,
-                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_cost)),
                             transform_work(f, Some(&nf)),
                         );
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
-                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                         let details = score.details();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_def_ite\",\"lits\":{},\"new_var\":{},\"compressed_pairs\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_def_ite\",\"lits\":{},\"new_var\":{},\"compressed_pairs\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
                                 json_lits(&lits), z, pairs
                             );
                         } else {
                             let _ = writeln!(
                                 out,
-                                "eval-def-ite ({},{},{}) z={z} (pairs={pairs}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                                "eval-def-ite ({},{},{}) z={z} (pairs={pairs}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
                                 lit_to_dimacs(lits[0]), lit_to_dimacs(lits[1]), lit_to_dimacs(lits[2])
                             );
                         }
@@ -586,38 +586,38 @@ impl ReplSession {
                     Err(e) => emit_error(&mut out, cfg.json_mode, "eval-add-clause", &e),
                     Ok((None, rup)) => {
                         let ow = rup.move_work(f, None);
-                        let tk = ow.cache_ticks();
+                        let tk = ow.mem_cost();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_add_clause\",\"clause\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_ticks\":{},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
-                                json_lits(&lits), rup.status.as_str(), json_escape(&rup.probe_status), rup.ticks
+                                "{{\"event\":\"eval_add_clause\",\"clause\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_cost\":{},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
+                                json_lits(&lits), rup.status.as_str(), json_escape(&rup.probe_status), rup.cost
                             );
                         } else {
-                            let _ = writeln!(out, "eval-add-clause {} [proof={}] -> UNSAT(imm) | CacheTicks={tk}", format_cube(&lits), rup.status.as_str());
+                            let _ = writeln!(out, "eval-add-clause {} [proof={}] -> UNSAT(imm) | MemCost={tk}", format_cube(&lits), rup.status.as_str());
                         }
                     }
                     Ok((Some(nf), rup)) => {
                         let score = eval_single_formula(
                             &nf,
-                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_cost)),
                             rup.move_work(f, Some(&nf)),
                         );
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
-                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                         let details = score.details();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_add_clause\",\"clause\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_ticks\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
-                                json_lits(&lits), rup.status.as_str(), json_escape(&rup.probe_status), rup.ticks
+                                "{{\"event\":\"eval_add_clause\",\"clause\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_cost\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
+                                json_lits(&lits), rup.status.as_str(), json_escape(&rup.probe_status), rup.cost
                             );
                         } else {
                             let _ = writeln!(
                                 out,
-                                "eval-add-clause {} [proof={}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                                "eval-add-clause {} [proof={}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
                                 format_cube(&lits), rup.status.as_str()
                             );
                         }
@@ -638,37 +638,37 @@ impl ReplSession {
                 match resolve_clause_pair(f, c1, c2) {
                     Err(e) => emit_error(&mut out, cfg.json_mode, "eval-res-pair", &e),
                     Ok(None) => {
-                        let tk = transform_work(f, None).cache_ticks();
+                        let tk = transform_work(f, None).mem_cost();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_res_pair\",\"cid1\":{c1},\"cid2\":{c2},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}"
+                                "{{\"event\":\"eval_res_pair\",\"cid1\":{c1},\"cid2\":{c2},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}"
                             );
                         } else {
-                            let _ = writeln!(out, "eval-res-pair ({c1},{c2}) -> UNSAT(imm) | CacheTicks={tk}");
+                            let _ = writeln!(out, "eval-res-pair ({c1},{c2}) -> UNSAT(imm) | MemCost={tk}");
                         }
                     }
                     Ok(Some((nf, pv, res_cl, already))) => {
                         let score = eval_single_formula(
                             &nf,
-                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_cost)),
                             transform_work(f, Some(&nf)),
                         );
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
-                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                         let details = score.details();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_res_pair\",\"cid1\":{c1},\"cid2\":{c2},\"pivot_var\":{pv},\"resolvent\":{},\"already_present\":{already},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_res_pair\",\"cid1\":{c1},\"cid2\":{c2},\"pivot_var\":{pv},\"resolvent\":{},\"already_present\":{already},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
                                 json_lits(&res_cl)
                             );
                         } else {
                             let _ = writeln!(
                                 out,
-                                "eval-res-pair ({c1},{c2}) pivot={pv} -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms"
+                                "eval-res-pair ({c1},{c2}) pivot={pv} -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms"
                             );
                         }
                     }
@@ -690,33 +690,33 @@ impl ReplSession {
                 match res {
                     Err(e) => emit_error(&mut out, cfg.json_mode, "eval-hbr", &e),
                     Ok(None) => {
-                        let tk = transform_work(f, None).cache_ticks();
+                        let tk = transform_work(f, None).mem_cost();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
-                            let _ = writeln!(out, "{{\"event\":\"eval_hbr\",\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}");
+                            let _ = writeln!(out, "{{\"event\":\"eval_hbr\",\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}");
                         } else {
-                            let _ = writeln!(out, "eval-hbr -> UNSAT(imm) | CacheTicks={tk}");
+                            let _ = writeln!(out, "eval-hbr -> UNSAT(imm) | MemCost={tk}");
                         }
                     }
                     Ok(Some((nf, ab, au))) => {
                         let score = eval_single_formula(
                             &nf,
-                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_cost)),
                             transform_work(f, Some(&nf)),
                         );
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
-                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                         let details = score.details();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_hbr\",\"added_bins\":{ab},\"added_units\":{au},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}"
+                                "{{\"event\":\"eval_hbr\",\"added_bins\":{ab},\"added_units\":{au},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}"
                             );
                         } else {
                             let _ = writeln!(
                                 out,
-                                "eval-hbr (+{ab}b,+{au}u) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms"
+                                "eval-hbr (+{ab}b,+{au}u) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms"
                             );
                         }
                     }
@@ -738,12 +738,12 @@ impl ReplSession {
                 match apply_bridge(f, lits[0], lits[1]) {
                     Err(e) => emit_error(&mut out, cfg.json_mode, "eval-bridge", &e),
                     Ok(None) => {
-                        let tk = transform_work(f, None).cache_ticks();
+                        let tk = transform_work(f, None).mem_cost();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
-                            let _ = writeln!(out, "{{\"event\":\"eval_bridge\",\"lits\":{},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}", json_lits(&lits));
+                            let _ = writeln!(out, "{{\"event\":\"eval_bridge\",\"lits\":{},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}", json_lits(&lits));
                         } else {
-                            let _ = writeln!(out, "eval-bridge {} -> UNSAT(imm) | CacheTicks={tk}", format_cube(&lits));
+                            let _ = writeln!(out, "eval-bridge {} -> UNSAT(imm) | MemCost={tk}", format_cube(&lits));
                         }
                     }
                     Ok(Some(br)) => {
@@ -761,23 +761,23 @@ impl ReplSession {
                         };
                         let score = eval_single_formula(
                             &nf,
-                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_cost)),
                             transform_work(f, Some(&nf)),
                         );
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
-                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                         let details = score.details();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_bridge\",\"lits\":{},{extra_json},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_bridge\",\"lits\":{},{extra_json},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
                                 json_lits(&lits)
                             );
                         } else {
                             let _ = writeln!(
                                 out,
-                                "eval-bridge {} [{mode_lbl}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                                "eval-bridge {} [{mode_lbl}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
                                 format_cube(&lits)
                             );
                         }
@@ -796,23 +796,23 @@ impl ReplSession {
                     Ok((nf, removed, rup)) => {
                         let score = eval_single_formula(
                             &nf,
-                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_cost)),
                             rup.move_work(f, Some(&nf)),
                         );
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
-                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                         let details = score.details();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_del_clause\",\"cid\":{cid},\"removed\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_ticks\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
-                                json_lits(&removed), rup.status.as_str(), json_escape(&rup.probe_status), rup.ticks
+                                "{{\"event\":\"eval_del_clause\",\"cid\":{cid},\"removed\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_cost\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
+                                json_lits(&removed), rup.status.as_str(), json_escape(&rup.probe_status), rup.cost
                             );
                         } else {
                             let _ = writeln!(
                                 out,
-                                "eval-del-clause [{cid}] [proof={}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                                "eval-del-clause [{cid}] [proof={}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
                                 rup.status.as_str()
                             );
                         }
@@ -831,38 +831,38 @@ impl ReplSession {
                 let autarky = is_autarky(f, &lits);
                 match restrict_formula_lits(f, &lits) {
                     None => {
-                        let tk = transform_work(f, None).cache_ticks();
+                        let tk = transform_work(f, None).mem_cost();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_assume\",\"lits\":{},\"autarky\":{autarky},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_assume\",\"lits\":{},\"autarky\":{autarky},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
                                 json_lits(&lits)
                             );
                         } else {
-                            let _ = writeln!(out, "eval-assume {} -> UNSAT(imm) | CacheTicks={tk}", format_cube(&lits));
+                            let _ = writeln!(out, "eval-assume {} -> UNSAT(imm) | MemCost={tk}", format_cube(&lits));
                         }
                     }
                     Some(nf) => {
                         let score = eval_single_formula(
                             &nf,
-                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_cost)),
                             transform_work(f, Some(&nf)),
                         );
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
-                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                         let details = score.details();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_assume\",\"lits\":{},\"autarky\":{autarky},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_assume\",\"lits\":{},\"autarky\":{autarky},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
                                 json_lits(&lits)
                             );
                         } else {
                             let _ = writeln!(
                                 out,
-                                "eval-assume {} (autarky={autarky}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                                "eval-assume {} (autarky={autarky}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
                                 format_cube(&lits)
                             );
                         }
@@ -891,33 +891,33 @@ impl ReplSession {
                 }
                 match substitute_equiv(f, lit_var(lit), v, lit_is_neg(lit)) {
                     None => {
-                        let tk = transform_work(f, None).cache_ticks();
+                        let tk = transform_work(f, None).mem_cost();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
-                            let _ = writeln!(out, "{{\"event\":\"eval_subst\",\"var\":{v},\"lit\":{dlit},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{tk},\"move_ticks\":{tk},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}");
+                            let _ = writeln!(out, "{{\"event\":\"eval_subst\",\"var\":{v},\"lit\":{dlit},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}");
                         } else {
-                            let _ = writeln!(out, "eval-subst {v}:={dlit} -> UNSAT(imm) | CacheTicks={tk}");
+                            let _ = writeln!(out, "eval-subst {v}:={dlit} -> UNSAT(imm) | MemCost={tk}");
                         }
                     }
                     Some(nf) => {
                         let score = eval_single_formula(
                             &nf,
-                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_cost)),
                             transform_work(f, Some(&nf)),
                         );
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
-                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                         let details = score.details();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_subst\",\"var\":{v},\"lit\":{dlit},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3}}}"
+                                "{{\"event\":\"eval_subst\",\"var\":{v},\"lit\":{dlit},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}"
                             );
                         } else {
                             let _ = writeln!(
                                 out,
-                                "eval-subst x_{v}:={dlit} -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms"
+                                "eval-subst x_{v}:={dlit} -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms"
                             );
                         }
                     }
@@ -964,29 +964,29 @@ impl ReplSession {
                     f,
                     branches,
                     Work::default(),
-                    make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_ticks)),
+                    make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_cost)),
                     cfg.eval_all_branches,
                 );
                 let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
                 let cprof = effective_profile_label(stack.last().unwrap(), &cfg, true);
-                let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                 let details = score.details();
                 let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                 let per = score.branches;
                 if cfg.json_mode {
                     let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_xor\",\"vars\":{},\"aux_vars\":{aux_count},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3},\"branches\":{}}}",
+                        "{{\"event\":\"eval_xor\",\"vars\":{},\"aux_vars\":{aux_count},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3},\"branches\":{}}}",
                         json_usize_slice(&vars),
                         json_branches(&per)
                     );
                 } else {
                     let _ = writeln!(
                         out,
-                        "eval-xor ({vstr}) aux={aux_count} -> {verdict} | prof={bprof} child={cprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms"
+                        "eval-xor ({vstr}) aux={aux_count} -> {verdict} | prof={bprof} child={cprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms"
                     );
                     for (bl, bv, bn, bs, bt) in per {
-                        let _ = writeln!(out, "    {:20} -> {:6} Nodes={:4} Splits={:4} CacheTicks={:11}", bl, bv, bn, bs, bt);
+                        let _ = writeln!(out, "    {:20} -> {:6} Nodes={:4} Splits={:4} MemCost={:11}", bl, bv, bn, bs, bt);
                     }
                 }
             }
@@ -1023,30 +1023,30 @@ impl ReplSession {
                     f,
                     branches,
                     Work::default(),
-                    make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_ticks)),
+                    make_rfs_cfg(stack.last().unwrap(), &cfg, true, cutoff.resolve(active_baseline_cost)),
                     cfg.eval_all_branches,
                 );
                 let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
                 let cprof = effective_profile_label(stack.last().unwrap(), &cfg, true);
-                let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                 let details = score.details();
                 let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                 let per = score.branches;
                 if cfg.json_mode {
                     let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_card\",\"lits\":{},\"bound\":{bound},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"cache_ticks\":{ticks},{details},\"wall_ms\":{wall:.3},\"branches\":{}}}",
+                        "{{\"event\":\"eval_card\",\"lits\":{},\"bound\":{bound},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3},\"branches\":{}}}",
                         json_lits(&lits),
                         json_branches(&per)
                     );
                 } else {
                     let _ = writeln!(
                         out,
-                        "eval-card {} <= {bound} -> {verdict} | prof={bprof} child={cprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                        "eval-card {} <= {bound} -> {verdict} | prof={bprof} child={cprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
                         format_cube(&lits)
                     );
                     for (bl, bv, bn, bs, bt) in per {
-                        let _ = writeln!(out, "    {:20} -> {:6} Nodes={:4} Splits={:4} CacheTicks={:11}", bl, bv, bn, bs, bt);
+                        let _ = writeln!(out, "    {:20} -> {:6} Nodes={:4} Splits={:4} MemCost={:11}", bl, bv, bn, bs, bt);
                     }
                 }
             }
@@ -1072,29 +1072,29 @@ impl ReplSession {
                     }
                 };
                 let (outcome, rstats) = reduce_with_config(f, &bb, rcfg);
-                let pass_ticks = rstats.work.cache_ticks();
-                let down_cfg = make_rfs_cfg(cur_frame, &cfg, false, cutoff.resolve(active_baseline_ticks));
+                let pass_cost = rstats.work.mem_cost();
+                let down_cfg = make_rfs_cfg(cur_frame, &cfg, false, cutoff.resolve(active_baseline_cost));
                 let score = match outcome {
                     ReduceOutcome::Unsat => Score { opening: rstats.work, ..Score::default() },
                     ReduceOutcome::Sat(_) => Score { opening: rstats.work, sat: true, ..Score::default() },
                     ReduceOutcome::Reduced(rf, _) => eval_single_formula(&rf, down_cfg, rstats.work),
                 };
                 let bprof = effective_profile_label(cur_frame, &cfg, false);
-                let (verdict, nodes, splits, tot_ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
-                let down_ticks = tot_ticks.saturating_sub(pass_ticks);
+                let (verdict, nodes, splits, tot_cost) = (score.verdict(), score.nodes, score.splits, score.cost());
+                let down_cost = tot_cost.saturating_sub(pass_cost);
                 let details = score.details();
                 let wall = t0.elapsed().as_secs_f64() * 1000.0;
                 if cfg.json_mode {
                     let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_pass\",\"pass\":\"{}\",\"profile\":\"{bprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"pass_ticks\":{},{details},\"cache_ticks\":{},\"wall_ms\":{:.3}}}",
-                        json_escape(rest), verdict, nodes, splits, pass_ticks, tot_ticks, wall
+                        "{{\"event\":\"eval_pass\",\"pass\":\"{}\",\"profile\":\"{bprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"pass_cost\":{},{details},\"mem_cost\":{},\"wall_ms\":{:.3}}}",
+                        json_escape(rest), verdict, nodes, splits, pass_cost, tot_cost, wall
                     );
                 } else {
                     let _ = writeln!(
                         out,
-                        "eval-pass  {:10} -> {} | prof={bprof} | Nodes={:4} Splits={:4} CacheTicks={:11} (pass={} + down={}) Wall={:.1}ms",
-                        rest, verdict, nodes, splits, tot_ticks, pass_ticks, down_ticks, wall
+                        "eval-pass  {:10} -> {} | prof={bprof} | Nodes={:4} Splits={:4} MemCost={:11} (pass={} + down={}) Wall={:.1}ms",
+                        rest, verdict, nodes, splits, tot_cost, pass_cost, down_cost, wall
                     );
                 }
             }
@@ -1121,24 +1121,24 @@ impl ReplSession {
                     None => emit_error(&mut out, cfg.json_mode, &cmd, "Formula already UNSAT or invalid literals"),
                     Some((nf, z, rew)) => {
                         let score = eval_single_formula(&nf,
-                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_cost)),
                             transform_work(f, Some(&nf)));
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
-                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                         let details = score.details();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"{}\",\"lits\":{},\"new_var\":{},\"rewritten\":{},\"profile\":\"{bprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{},{details},\"wall_ms\":{:.3}}}",
+                                "{{\"event\":\"{}\",\"lits\":{},\"new_var\":{},\"rewritten\":{},\"profile\":\"{bprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},{details},\"wall_ms\":{:.3}}}",
                                 if is_and { "eval_def_and" } else { "eval_def_or" },
-                                json_lits(&lits), z, rew, verdict, nodes, splits, ticks, wall
+                                json_lits(&lits), z, rew, verdict, nodes, splits, cost, wall
                             );
                         } else {
                             let _ = writeln!(
                                 out,
-                                "{cmd:12} ({},{}) z={z} (rew={rew}) -> {} | prof={bprof} | Nodes={:4} Splits={:4} CacheTicks={:11} Wall={:.1}ms",
-                                lit_to_dimacs(lits[0]), lit_to_dimacs(lits[1]), verdict, nodes, splits, ticks, wall
+                                "{cmd:12} ({},{}) z={z} (rew={rew}) -> {} | prof={bprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms",
+                                lit_to_dimacs(lits[0]), lit_to_dimacs(lits[1]), verdict, nodes, splits, cost, wall
                             );
                         }
                     }
@@ -1162,37 +1162,37 @@ impl ReplSession {
                 match define_xor2(f, v1, v2) {
                     None => {
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
-                        let ticks = transform_work(f, None).cache_ticks();
+                        let cost = transform_work(f, None).mem_cost();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_def_xor\",\"v1\":{},\"v2\":{},\"profile\":\"{bprof}\",\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{ticks},\"move_ticks\":{ticks},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_def_xor\",\"v1\":{},\"v2\":{},\"profile\":\"{bprof}\",\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{cost},\"move_cost\":{cost},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
                                 v1, v2
                             );
                         } else {
-                            let _ = writeln!(out, "eval-def-xor ({v1},{v2}) -> UNSAT(imm) | prof={bprof} | CacheTicks={ticks}");
+                            let _ = writeln!(out, "eval-def-xor ({v1},{v2}) -> UNSAT(imm) | prof={bprof} | MemCost={cost}");
                         }
                     }
                     Some((nf, z, comp)) => {
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
                         let score = eval_single_formula(&nf,
-                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_cost)),
                             transform_work(f, Some(&nf)));
-                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                         let details = score.details();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_def_xor\",\"v1\":{},\"v2\":{},\"new_var\":{},\"compressed_pairs\":{},\"profile\":\"{bprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{},{details},\"wall_ms\":{:.3}}}",
-                                v1, v2, z, comp, verdict, nodes, splits, ticks, wall
+                                "{{\"event\":\"eval_def_xor\",\"v1\":{},\"v2\":{},\"new_var\":{},\"compressed_pairs\":{},\"profile\":\"{bprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},{details},\"wall_ms\":{:.3}}}",
+                                v1, v2, z, comp, verdict, nodes, splits, cost, wall
                             );
                         } else {
                             let _ = writeln!(
                                 out,
-                                "eval-def-xor ({v1},{v2}) z={z} (comp={comp}) -> {} | prof={bprof} | Nodes={:4} Splits={:4} CacheTicks={:11} Wall={:.1}ms",
-                                verdict, nodes, splits, ticks, wall
+                                "eval-def-xor ({v1},{v2}) z={z} (comp={comp}) -> {} | prof={bprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms",
+                                verdict, nodes, splits, cost, wall
                             );
                         }
                     }
@@ -1210,37 +1210,37 @@ impl ReplSession {
                     Err(e) => emit_error(&mut out, cfg.json_mode, "eval-resolve", &e),
                     Ok(None) => {
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
-                        let ticks = transform_work(f, None).cache_ticks();
+                        let cost = transform_work(f, None).mem_cost();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_resolve\",\"var\":{},\"profile\":\"{bprof}\",\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"cache_ticks\":{ticks},\"move_ticks\":{ticks},\"downstream_ticks\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_resolve\",\"var\":{},\"profile\":\"{bprof}\",\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{cost},\"move_cost\":{cost},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
                                 v
                             );
                         } else {
-                            let _ = writeln!(out, "eval-resolve v={v} -> UNSAT(imm) | prof={bprof} | CacheTicks={ticks}");
+                            let _ = writeln!(out, "eval-resolve v={v} -> UNSAT(imm) | prof={bprof} | MemCost={cost}");
                         }
                     }
                     Ok(Some((nf, rem, add))) => {
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
                         let score = eval_single_formula(&nf,
-                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_ticks)),
+                            make_rfs_cfg(stack.last().unwrap(), &cfg, false, cutoff.resolve(active_baseline_cost)),
                             transform_work(f, Some(&nf)));
-                        let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                        let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                         let details = score.details();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_resolve\",\"var\":{},\"removed\":{},\"added\":{},\"profile\":\"{bprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{},{details},\"wall_ms\":{:.3}}}",
-                                v, rem, add, verdict, nodes, splits, ticks, wall
+                                "{{\"event\":\"eval_resolve\",\"var\":{},\"removed\":{},\"added\":{},\"profile\":\"{bprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},{details},\"wall_ms\":{:.3}}}",
+                                v, rem, add, verdict, nodes, splits, cost, wall
                             );
                         } else {
                             let _ = writeln!(
                                 out,
-                                "eval-resolve v={:<4} (-{rem}/+{add}) -> {} | prof={bprof} | Nodes={:4} Splits={:4} CacheTicks={:11} Wall={:.1}ms",
-                                v, verdict, nodes, splits, ticks, wall
+                                "eval-resolve v={:<4} (-{rem}/+{add}) -> {} | prof={bprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms",
+                                v, verdict, nodes, splits, cost, wall
                             );
                         }
                     }
@@ -1250,14 +1250,14 @@ impl ReplSession {
                 let k: usize = rest.parse().unwrap_or(4).clamp(1, 12);
                 let cur_frame = stack.last().unwrap();
                 let f = &cur_frame.formula;
-                let lim = match *cutoff { PilotCutoff::Ticks(t) => Some(t), _ => None };
+                let lim = match *cutoff { PilotCutoff::Cost(t) => Some(t), _ => None };
                 let auto = eval_single_formula(f, make_rfs_cfg(cur_frame, &cfg, false, lim), Work::default());
                 let cur_base = if !auto.stopped {
-                    let t = auto.ticks();
+                    let t = auto.cost();
                     baselines.insert(state_key.clone(), t);
                     Some(t)
                 } else {
-                    active_baseline_ticks
+                    active_baseline_cost
                 };
                 let child_cfg = make_rfs_cfg(cur_frame, &cfg, true, cutoff.resolve(cur_base));
                 let rewrite_cfg = make_rfs_cfg(cur_frame, &cfg, false, cutoff.resolve(cur_base));
@@ -1266,10 +1266,10 @@ impl ReplSession {
                 let mut rows = vec![(format!("autopilot({})", cfg.split_rule.name()), auto, ExplainMove::Autopilot)];
                 for rule in [SplitRule::SpCube4, SplitRule::SpTau4, SplitRule::UpBig, SplitRule::BigMs] {
                     if rule == cfg.split_rule { continue; }
-                    let plan = split_cubes(f, rule);
+                    let mut split_bill=Work::default();let plan=metered_split(f, rule).settle(&mut split_bill);
                     if plan.len() == 0 { continue; }
                     let branches = plan.enumerate().map(|(i, c)| (format!("b{i}"), restrict_formula_lits(f, &c)));
-                    let score = eval_branches(f, branches, estimate_split_work(f, rule), child_cfg.clone(), cfg.eval_all_branches);
+                    let score = eval_branches(f, branches, split_bill, child_cfg.clone(), cfg.eval_all_branches);
                     rows.push((format!("split:{}", rule.name()), score, ExplainMove::Split(rule)));
                 }
 

@@ -56,11 +56,11 @@ pub(super) fn extract_json_u64(slice: &str, key: &str) -> Option<u64> {
     rest[..end].parse::<u64>().ok()
 }
 
-pub(super) fn extract_work_delta_ticks(line: &str) -> u64 {
+pub(super) fn extract_work_delta_cost(line: &str) -> u64 {
     let Some(pos) = line.find("\"work_delta\":") else { return 0; };
     let rest = &line[pos..];
     let end = rest.find('}').unwrap_or(rest.len());
-    extract_json_u64(&rest[..end], "ticks").unwrap_or(0)
+    extract_json_u64(&rest[..end], "cost").unwrap_or(0)
 }
 
 #[derive(Default)]
@@ -69,7 +69,7 @@ pub(super) struct ExplainBranch {
     pub(super) verdict: &'static str,
     pub(super) nodes: u64,
     pub(super) splits: u64,
-    pub(super) ticks: u64,
+    pub(super) cost: u64,
     pub(super) decisive: BTreeMap<String, u64>,
 }
 
@@ -78,16 +78,16 @@ pub(super) struct ExplainSummary {
     pub(super) profile: &'static str,
     pub(super) nodes: u64,
     pub(super) splits: u64,
-    pub(super) opening_ticks: u64,
-    pub(super) total_ticks: u64,
-    pub(super) pass_ticks: BTreeMap<String, (u64, u64, u64)>,
+    pub(super) opening_cost: u64,
+    pub(super) total_cost: u64,
+    pub(super) pass_cost: BTreeMap<String, (u64, u64, u64)>,
     pub(super) decisive: BTreeMap<String, u64>,
     pub(super) branches: Vec<ExplainBranch>,
 }
 
 pub(super) fn parse_obs_lines(
     raw: &[u8],
-    pass_ticks: &mut BTreeMap<String, (u64, u64, u64)>,
+    pass_cost: &mut BTreeMap<String, (u64, u64, u64)>,
     decisive: &mut BTreeMap<String, u64>,
     branch_decisive: Option<&mut BTreeMap<String, u64>>,
 ) {
@@ -98,9 +98,9 @@ pub(super) fn parse_obs_lines(
         match ev_type {
             "pass_end" => {
                 let name = extract_json_str(line, "pass").unwrap_or("pass");
-                let tk = extract_work_delta_ticks(line);
+                let tk = extract_work_delta_cost(line);
                 let ded = extract_json_u64(line, "perm_deductions").unwrap_or(0);
-                let e = pass_ticks.entry(name.to_string()).or_default();
+                let e = pass_cost.entry(name.to_string()).or_default();
                 e.0 += 1;
                 e.1 += tk;
                 e.2 += ded;
@@ -115,20 +115,20 @@ pub(super) fn parse_obs_lines(
             }
             "work" => {
                 let op = extract_json_str(line, "op").unwrap_or("work");
-                let tk = extract_work_delta_ticks(line);
-                let e = pass_ticks.entry(op.to_string()).or_default();
+                let tk = extract_work_delta_cost(line);
+                let e = pass_cost.entry(op.to_string()).or_default();
                 e.0 += 1;
                 e.1 += tk;
             }
             "branch_split" => {
-                let tk = extract_work_delta_ticks(line);
-                let e = pass_ticks.entry("split".to_string()).or_default();
+                let tk = extract_work_delta_cost(line);
+                let e = pass_cost.entry("split".to_string()).or_default();
                 e.0 += 1;
                 e.1 += tk;
             }
             "leaf_solve" => {
-                let tk = extract_work_delta_ticks(line);
-                let e = pass_ticks.entry("leaf".to_string()).or_default();
+                let tk = extract_work_delta_cost(line);
+                let e = pass_cost.entry("leaf".to_string()).or_default();
                 e.0 += 1;
                 e.1 += tk;
                 let out = extract_json_str(line, "outcome").unwrap_or("");
@@ -159,7 +159,7 @@ pub(super) fn parse_obs_lines(
 pub(super) fn solve_with_explain_obs(
     f: &Formula,
     cfg: RfsConfig,
-    pass_ticks: &mut BTreeMap<String, (u64, u64, u64)>,
+    pass_cost: &mut BTreeMap<String, (u64, u64, u64)>,
     decisive: &mut BTreeMap<String, u64>,
     branch_decisive: Option<&mut BTreeMap<String, u64>>,
 ) -> (SolveOutcome, crate::rfs::RfsStats) {
@@ -168,7 +168,7 @@ pub(super) fn solve_with_explain_obs(
     let (out, stats, _) = solve_rfs_parallel_obs(f, cfg, 1, Some(&obs));
     obs.flush();
     let raw = buf.lock().unwrap();
-    parse_obs_lines(&raw, pass_ticks, decisive, branch_decisive);
+    parse_obs_lines(&raw, pass_cost, decisive, branch_decisive);
     (out, stats)
 }
 
@@ -202,7 +202,7 @@ pub(super) fn explain_move_run(
     );
     let eff_prof = effective_profile_label(frame, cfg, is_branching);
     let rfs_cfg = make_rfs_cfg(frame, cfg, is_branching, lim);
-    let mut pass_ticks: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
+    let mut pass_cost: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
     let mut decisive: BTreeMap<String, u64> = BTreeMap::new();
 
     if !is_branching {
@@ -289,12 +289,12 @@ pub(super) fn explain_move_run(
             }
             _ => unreachable!(),
         };
-        let opening_ticks = opening.cache_ticks();
+        let opening_cost = opening.mem_cost();
         if let Some(op_name) = label_op {
-            if opening_ticks > 0 {
-                let e = pass_ticks.entry(op_name.to_string()).or_default();
+            if opening_cost > 0 {
+                let e = pass_cost.entry(op_name.to_string()).or_default();
                 e.0 += 1;
-                e.1 += opening_ticks;
+                e.1 += opening_cost;
             }
         }
         let Some(tf) = target else {
@@ -304,18 +304,18 @@ pub(super) fn explain_move_run(
                 profile: eff_prof,
                 nodes: 0,
                 splits: 0,
-                opening_ticks,
-                total_ticks: opening_ticks,
-                pass_ticks,
+                opening_cost,
+                total_cost: opening_cost,
+                pass_cost,
                 decisive,
                 branches: Vec::new(),
             });
         };
         let mut scfg = rfs_cfg;
-        if let Some(l) = scfg.max_cache_ticks {
-            scfg.max_cache_ticks = Some(l.saturating_sub(opening_ticks));
+        if let Some(l) = scfg.max_mem_cost {
+            scfg.max_mem_cost = Some(l.saturating_sub(opening_cost));
         }
-        let (out, stats) = solve_with_explain_obs(&tf, scfg, &mut pass_ticks, &mut decisive, None);
+        let (out, stats) = solve_with_explain_obs(&tf, scfg, &mut pass_cost, &mut decisive, None);
         let mut tot = opening;
         tot += stats.work;
         let verdict = match out {
@@ -328,9 +328,9 @@ pub(super) fn explain_move_run(
             profile: eff_prof,
             nodes: stats.nodes,
             splits: stats.splits,
-            opening_ticks,
-            total_ticks: tot.cache_ticks(),
-            pass_ticks,
+            opening_cost,
+            total_cost: tot.mem_cost(),
+            pass_cost,
             decisive,
             branches: Vec::new(),
         });
@@ -338,11 +338,11 @@ pub(super) fn explain_move_run(
 
     let (opening_init, branch_items): (Work, Vec<(String, Option<Formula>)>) = match mv {
         ExplainMove::Split(rule) => {
-            let plan = split_cubes(f, *rule);
+            let mut split_bill=Work::default();let plan=metered_split(f, *rule).settle(&mut split_bill);
             if plan.len() == 0 {
                 return Err(format!("No split plan for rule '{}'", rule.name()));
             }
-            let ow = estimate_split_work(f, *rule);
+            let ow = split_bill;
             let items = plan.enumerate().map(|(i, c)| (format!("b{i}"), restrict_formula_lits(f, &c))).collect();
             (ow, items)
         }
@@ -397,9 +397,9 @@ pub(super) fn explain_move_run(
     let mut stopped = false;
     let mut branches = Vec::with_capacity(branch_items.len());
 
-    let init_tk = opening.cache_ticks();
+    let init_tk = opening.mem_cost();
     if init_tk > 0 {
-        let e = pass_ticks.entry("move:split".to_string()).or_default();
+        let e = pass_cost.entry("move:split".to_string()).or_default();
         e.0 += 1;
         e.1 += init_tk;
     }
@@ -407,15 +407,15 @@ pub(super) fn explain_move_run(
     for (blabel, child_opt) in branch_items {
         let mut cur_tot = opening;
         cur_tot += downstream;
-        let before = cur_tot.cache_ticks();
+        let before = cur_tot.mem_cost();
         if lim.is_some_and(|l| before >= l) {
             stopped = true;
             break;
         }
         let rw = transform_work(f, child_opt.as_ref());
-        let rw_tk = rw.cache_ticks();
+        let rw_tk = rw.mem_cost();
         if rw_tk > 0 {
-            let e = pass_ticks.entry("move:restrict".to_string()).or_default();
+            let e = pass_cost.entry("move:restrict".to_string()).or_default();
             e.0 += 1;
             e.1 += rw_tk;
         }
@@ -432,9 +432,9 @@ pub(super) fn explain_move_run(
                 if let Some(l) = lim {
                     let mut now_tot = opening;
                     now_tot += downstream;
-                    bcfg.max_cache_ticks = Some(l.saturating_sub(now_tot.cache_ticks()));
+                    bcfg.max_mem_cost = Some(l.saturating_sub(now_tot.mem_cost()));
                 }
-                let (out, stats) = solve_with_explain_obs(&bf, bcfg, &mut pass_ticks, &mut decisive, Some(&mut b_dec));
+                let (out, stats) = solve_with_explain_obs(&bf, bcfg, &mut pass_cost, &mut decisive, Some(&mut b_dec));
                 nodes += stats.nodes;
                 splits += stats.splits;
                 downstream += stats.work;
@@ -448,13 +448,13 @@ pub(super) fn explain_move_run(
         };
         let mut after_tot = opening;
         after_tot += downstream;
-        let b_cost = after_tot.cache_ticks().saturating_sub(before);
+        let b_cost = after_tot.mem_cost().saturating_sub(before);
         branches.push(ExplainBranch {
             label: blabel,
             verdict: b_verdict,
             nodes: b_nodes,
             splits: b_splits,
-            ticks: b_cost,
+            cost: b_cost,
             decisive: b_dec,
         });
         if stopped || (sat && !cfg.eval_all_branches) {
@@ -470,9 +470,9 @@ pub(super) fn explain_move_run(
         profile: eff_prof,
         nodes,
         splits,
-        opening_ticks: opening.cache_ticks(),
-        total_ticks: total.cache_ticks(),
-        pass_ticks,
+        opening_cost: opening.mem_cost(),
+        total_cost: total.mem_cost(),
+        pass_cost,
         decisive,
         branches,
     })
@@ -505,14 +505,14 @@ pub(super) fn write_sweep<W: Write>(
     wall: f64,
 ) -> Vec<(String, ExplainMove)> {
     let base = &rows[0].1;
-    let baseline = (!base.stopped && base.ticks() > 0).then_some(base.ticks());
+    let baseline = (!base.stopped && base.cost() > 0).then_some(base.cost());
     let mut ranked = Vec::new();
     let mut ranked_moves = Vec::new();
     let mut incomplete = Vec::new();
     let mut exhaustive = Vec::new();
-    rows.sort_by_key(|(_, s, _)| s.ticks());
+    rows.sort_by_key(|(_, s, _)| s.cost());
     for (name, score, mv) in rows {
-        let tk = score.ticks();
+        let tk = score.cost();
         let separate = score.all_branches && score.sat;
         let ratio = baseline.filter(|_| !score.stopped && !separate)
             .map(|b| format!("{:.4}", tk as f64 / b as f64));
@@ -524,18 +524,18 @@ pub(super) fn write_sweep<W: Write>(
             else if separate { &mut exhaustive } else { &mut ranked };
         let (v, n, sp) = (score.verdict(), score.nodes, score.splits);
         let line = if json {
-            format!("{{\"move\":\"{}\",\"verdict\":\"{v}\",\"nodes\":{n},\"splits\":{sp},\"cache_ticks\":{tk},{},\"ratio\":{}}}",
+            format!("{{\"move\":\"{}\",\"verdict\":\"{v}\",\"nodes\":{n},\"splits\":{sp},\"mem_cost\":{tk},{},\"ratio\":{}}}",
                 json_escape(&name), score.details(), ratio.as_deref().unwrap_or("null"))
         } else {
             let suffix = ratio.map(|r| format!(" ({r}x)")).unwrap_or_default();
-            format!("  {name:26} -> {v:6} | Nodes={n:4} Splits={sp:4} CacheTicks={tk:11}{suffix}")
+            format!("  {name:26} -> {v:6} | Nodes={n:4} Splits={sp:4} MemCost={tk:11}{suffix}")
         };
         bucket.push(line);
     }
     if json {
         let base = baseline.map(|b| b.to_string()).unwrap_or_else(|| "null".into());
         let _ = writeln!(out,
-            "{{\"event\":\"{event}\",\"k\":{k},\"profile\":\"{base_prof}\",\"child_profile\":\"{child_prof}\",\"baseline_ticks\":{base},\"wall_ms\":{wall:.3},\"ranked\":[{}],\"all_branch_scores\":[{}],\"incomplete\":[{}]}}",
+            "{{\"event\":\"{event}\",\"k\":{k},\"profile\":\"{base_prof}\",\"child_profile\":\"{child_prof}\",\"baseline_cost\":{base},\"wall_ms\":{wall:.3},\"ranked\":[{}],\"all_branch_scores\":[{}],\"incomplete\":[{}]}}",
             ranked.join(","), exhaustive.join(","), incomplete.join(","));
     } else {
         let _ = writeln!(out, "{event} (k={k}, prof={base_prof}, child_prof={child_prof}, wall={wall:.1}ms)");

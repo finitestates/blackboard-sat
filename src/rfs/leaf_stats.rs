@@ -47,18 +47,18 @@ impl LeafStats {
         format!(concat!(
             r#"{{"calls":{},"sat":{},"unsat":{},"tiers":[{},{},{}],"possible_blocks":{},"tested_blocks":{},"sieved_blocks":{},"unvisited_blocks":{},"#,
             r#""top_visited":{},"mid_survivors":{},"partition_checks":{},"clause_checks":{},"mask_unions":{},"intersections":{},"early_breaks":{},"#,
-            r#""word_ops":{},"cache_ticks":{},"legacy_ticks":{},"work":{}}}"#),
+            r#""word_ops":{},"mem_cost":{},"legacy_cost":{},"work":{}}}"#),
             self.calls, self.sat, self.calls-self.sat, self.tiers[0], self.tiers[1], self.tiers[2],
             self.possible_blocks, self.tested_blocks, self.sieved_blocks, self.unvisited(),
             self.top_visited, self.mid_survivors, self.partition_checks, self.clause_checks,
-            self.mask_unions, self.intersections, self.early_breaks, self.work.word_ops, self.work.cache_ticks(),
-            self.legacy.cache_ticks(), self.work.to_json_object())
+            self.mask_unions, self.intersections, self.early_breaks, self.work.word_ops, self.work.mem_cost(),
+            self.legacy.mem_cost(), self.work.to_json_object())
     }
 
     pub fn summary(&self) -> String {
-        format!("leaf calls={} tiers={:?} tested={}/{} sieved={} unvisited={} checks={} breaks={} ticks={} legacy={}",
+        format!("leaf calls={} tiers={:?} tested={}/{} sieved={} unvisited={} checks={} breaks={} cost={} legacy={}",
             self.calls, self.tiers, self.tested_blocks, self.possible_blocks, self.sieved_blocks,
-            self.unvisited(), self.clause_checks, self.early_breaks, self.work.cache_ticks(), self.legacy.cache_ticks())
+            self.unvisited(), self.clause_checks, self.early_breaks, self.work.mem_cost(), self.legacy.mem_cost())
     }
 }
 

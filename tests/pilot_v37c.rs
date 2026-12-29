@@ -63,9 +63,9 @@ fn named_composition_is_session_local_and_bounded() {
 #[test]
 fn relative_split_matches_direct_scoring_and_respects_budget() {
     let log = run("eval-all on\neval-var @top-var\neval-seq eval-var @top-var\neval-seq eval-var -1 ; pass t0\ncutoff 1\neval-seq pass t0 ; eval-var @top-wave-var\n");
-    let rows: Vec<_> = log.lines().filter(|s| s.contains("\"cache_ticks\"")).collect();
+    let rows: Vec<_> = log.lines().filter(|s| s.contains("\"mem_cost\"")).collect();
     assert_eq!(rows.len(), 3, "{log}");
-    for key in ["verdict","cache_ticks","move_ticks","downstream_ticks","child_profile"] {
+    for key in ["verdict","mem_cost","move_cost","downstream_cost","child_profile"] {
         assert_eq!(field(rows[0], key), field(rows[1], key));
     }
     assert_eq!(rows[1].matches("\"label\"").count(), 2);
