@@ -1083,18 +1083,23 @@ pub fn fl_probe_depth1_with_cands(
     let n = f.num_vars;
     let m = f.num_clauses();
     let mut res = FlProbeResult::default();
+    scratch.work.word_ops += 1;
     if n == 0 || m < 2 {
         return res;
     }
 
     scratch.ensure_vars(n);
     scratch.bin_deg[..=n].fill(0);
+    scratch.work.bytes_copied += 4 * (n + 1) as u64;
 
     // Fast O(m) scan: only build watchlists if binary clauses exist.
     let mut bin_count = 0usize;
     for cid in 0..m {
+        scratch.work.clause_visits += 1;
         let cl = f.clause(cid);
+        scratch.work.word_ops += 1;
         if cl.len() == 2 {
+            scratch.work.literal_reads += 2;
             bin_count += 1;
             let v0 = lit_var(cl[0]);
             let v1 = lit_var(cl[1]);
@@ -1114,6 +1119,7 @@ pub fn fl_probe_depth1_with_cands(
     scratch.cands.clear();
     if let Some(cands) = explicit_cands {
         for &v in cands {
+            scratch.work.word_ops += 2;
             if v >= 1 && v <= n && scratch.bin_deg[v] > 0 && !scratch.cands.contains(&v) {
                 scratch.cands.push(v);
             }
@@ -1123,6 +1129,7 @@ pub fn fl_probe_depth1_with_cands(
         }
     } else {
         for v in 1..=n {
+            scratch.work.word_ops += 1;
             if scratch.bin_deg[v] > 0 {
                 scratch.cands.push(v);
             }
@@ -1130,6 +1137,7 @@ pub fn fl_probe_depth1_with_cands(
         if scratch.cands.is_empty() {
             return res;
         }
+        scratch.work.sort_work(scratch.cands.len(), 8);
         scratch.cands.sort_unstable_by(|&a, &b| {
             scratch.bin_deg[b]
                 .cmp(&scratch.bin_deg[a])
@@ -1155,15 +1163,21 @@ pub fn fl_probe_depth1_with_cands(
     scratch.imp_off[..num_lits].fill(u32::MAX);
     scratch.imp_len[..num_lits].fill(0);
     scratch.imp_new_bins[..num_lits].fill(0);
+    scratch.work.bytes_copied += (8 * m + 12 * num_lits + n + 1) as u64;
 
     for cid in 0..m {
+        scratch.work.clause_visits += 1;
         let cl = f.clause(cid);
         if cl.len() == 2 {
+            scratch.work.literal_reads += 2;
+            scratch.work.bytes_copied += 8;
             let a = cl[0];
             let b = cl[1];
             scratch.bin_adj[lit_neg(a) as usize].push(b);
             scratch.bin_adj[lit_neg(b) as usize].push(a);
         } else if cl.len() >= 3 {
+            scratch.work.literal_reads += 2;
+            scratch.work.bytes_copied += 32;
             let a = cl[0];
             let b = cl[1];
             scratch.w0[cid] = a;
@@ -1675,7 +1689,10 @@ pub fn fl_probe_double_lookahead(
             }
             d1
         }
-        FlCacheState::ReadyForDl => FlProbeResult::default(),
+        FlCacheState::ReadyForDl => {
+            scratch.work.word_ops += 1;
+            FlProbeResult::default()
+        }
     };
     scratch.cache_state = FlCacheState::NoBinsOrDerived;
     scratch.captured_sat_model = None;
@@ -1688,6 +1705,7 @@ pub fn fl_probe_double_lookahead(
 
     {
         scratch.dl_outer.clear();
+        scratch.work.word_ops += num_lits.saturating_sub(2) as u64;
         for x_idx in 2..num_lits {
             let x = x_idx as Lit;
             if scratch.imp_off[x_idx] != u32::MAX
@@ -1700,6 +1718,7 @@ pub fn fl_probe_double_lookahead(
                 scratch.dl_outer.push((x, score));
             }
         }
+        scratch.work.sort_work(scratch.dl_outer.len(), 8);
         scratch
             .dl_outer
             .sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -2338,6 +2357,7 @@ pub fn cpr_emit_one_pr_binary(
 ) -> Result<usize, ()> {
     let n = f.num_vars;
     let m = f.num_clauses();
+    scratch.work.word_ops += 1;
     if n == 0 || m < 2 || scratch.imp_slab.is_empty() || bb.stats_summary().1 >= m.max(64) {
         return Ok(0);
     }
@@ -2351,18 +2371,24 @@ pub fn cpr_emit_one_pr_binary(
         scratch.lit_occ[l].clear();
     }
     for cid in 0..m {
-        for &l in f.clause(cid) {
+        scratch.work.clause_visits += 1;
+        let cl = f.clause(cid);
+        scratch.work.literal_reads += cl.len() as u64;
+        for &l in cl {
             if (l as usize) < num_lits {
                 scratch.lit_occ[l as usize].push(cid);
+                scratch.work.bytes_copied += 8;
             }
         }
     }
 
     scratch.cpr_cands.clear();
     for q_idx in 2..num_lits {
+        scratch.work.word_ops += 1;
         let deg = scratch.lit_occ[q_idx].len();
         if (1..=4).contains(&deg) {
             scratch.cpr_cands.push(q_idx as Lit);
+            scratch.work.bytes_copied += 4;
         }
     }
     if scratch.cpr_cands.is_empty() {
@@ -2370,6 +2396,7 @@ pub fn cpr_emit_one_pr_binary(
     }
 
     for x_idx in 2..num_lits {
+        scratch.work.word_ops += 1;
         let x = x_idx as Lit;
         if scratch.imp_off[x_idx] == u32::MAX || scratch.imp_len[x_idx] < 2 {
             continue;
@@ -2381,19 +2408,23 @@ pub fn cpr_emit_one_pr_binary(
         }
         let ep = scratch.next_epoch(num_lits);
         for idx in off_x..(off_x + len_x) {
+            scratch.work.word_ops += 1;
             let l = scratch.imp_slab[idx];
             if (l as usize) < num_lits {
                 scratch.pos_mark[l as usize] = ep;
+                scratch.work.bytes_copied += 4;
             }
         }
         let vx = lit_var(x);
         let nc = scratch.cpr_cands.len();
         for ci in 0..nc {
+            scratch.work.word_ops += 3;
             let q = scratch.cpr_cands[ci];
             let vq = lit_var(q);
             if vq == vx || scratch.pos_mark[lit_neg(q) as usize] == ep {
                 continue;
             }
+            scratch.work.binary_edges += scratch.bin_adj[x_idx].len() as u64;
             if scratch.bin_adj[x_idx].contains(&lit_neg(q)) {
                 continue;
             }
@@ -2401,9 +2432,12 @@ pub fn cpr_emit_one_pr_binary(
             let mut all_covered = true;
             for oi in 0..occ_len {
                 let cid = scratch.lit_occ[q as usize][oi];
+                scratch.work.clause_visits += 1;
                 let cl = f.clause(cid);
                 let mut covered = false;
                 for &l in cl {
+                    scratch.work.literal_reads += 1;
+                    scratch.work.word_ops += 2;
                     if lit_var(l) != vq && (l as usize) < num_lits && scratch.pos_mark[l as usize] == ep {
                         covered = true;
                         break;

@@ -356,7 +356,10 @@ fn selected_candidates_are_distinct_from_probes_and_polarities() {
         assert_eq!(count(rows[1], "cands_selected"), 1);
         assert_eq!(count(rows[0], "cands_probed"), 1);
         assert_eq!(count(rows[0], "polarities_probed"), 1);
-        assert_eq!(count(rows[0], "cost"), count(rows[1], "cost"));
+        assert_eq!(count(rows[1], "cands_probed"), 1);
+        assert_eq!(count(rows[1], "polarities_probed"), 1);
+        // Only the 2 extra candidate-filter checks (2 word_ops each) differ; probing stops identically.
+        assert_eq!(count(rows[0], "cost"), count(rows[1], "cost") + 4);
     }
     let log = run_pilot(
         "p cnf 3 2\n1 2 0\n-1 3 0\n",

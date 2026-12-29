@@ -42,10 +42,6 @@ pub(super) struct WaveEntry {
 pub(super) fn discover_pairs(f: &Formula, k: usize) -> (Vec<CoPair>, Vec<BridgePair>) {
     pairs(f, k, true, true, &mut Work::default(), DiscoveryLimit::default())
 }
-// Logical balanced-tree path, independent of host BTree node layout.
-fn tree_access(w: &mut Work, len: usize) {
-    w.word_ops += 1 + (usize::BITS - len.leading_zeros()) as u64;
-}
 
 fn pairs(
     f: &Formula,
@@ -63,7 +59,9 @@ fn pairs(
             }
         };
     }
-    let mut counts = BTreeMap::new();
+    // Map (v1, v2) -> (count, weight, sign_counts[4]) where slot = (a > 0)*2 + (b > 0),
+    // preserving ascending (a, b) tie-break order: (-,-), (-,+), (+,-), (+,+).
+    let mut counts: BTreeMap<(usize, usize), (usize, usize, [usize; 4])> = BTreeMap::new();
     let mut adj = Vec::new();
     if bridge {
         for _ in 0..=f.num_vars {
@@ -82,7 +80,7 @@ fn pairs(
             let (u, v) = (lit_var(cl[0]), lit_var(cl[1]));
             if u != v && u <= f.num_vars && v <= f.num_vars {
                 for (a, b) in [(u, v), (v, u)] {
-                    tree_access(cost, adj[a].len());
+                    cost.tree_access(adj[a].len());
                     if adj[a].insert(b) {
                         cost.bytes_copied += 8;
                     }
@@ -107,18 +105,15 @@ fn pairs(
                     if key.0 == key.1 {
                         continue;
                     }
-                    tree_access(cost, counts.len());
+                    cost.tree_access(counts.len());
                     let (count, weight, signs) = counts.entry(key).or_insert_with(|| {
-                        cost.bytes_copied += 40;
-                        (0usize, 0usize, BTreeMap::new())
+                        cost.bytes_copied += 64;
+                        (0usize, 0usize, [0usize; 4])
                     });
                     *count += 1;
                     *weight += w;
-                    tree_access(cost, signs.len());
-                    *signs.entry((a, b)).or_insert_with(|| {
-                        cost.bytes_copied += 16;
-                        0usize
-                    }) += 1;
+                    let slot = (usize::from(a > 0) << 1) | usize::from(b > 0);
+                    signs[slot] += 1;
                     cost.bytes_copied += 24;
                     check!();
                 }
@@ -130,14 +125,20 @@ fn pairs(
     for ((v1, v2), (count, weight, signs)) in counts {
         let mut best = (0, 0);
         let mut dom_count = 0;
-        for (lp, c) in signs {
+        let candidates = [
+            (-(v1 as i32), -(v2 as i32)),
+            (-(v1 as i32), v2 as i32),
+            (v1 as i32, -(v2 as i32)),
+            (v1 as i32, v2 as i32),
+        ];
+        for slot in 0..4 {
             cost.word_ops += 2;
-            if c > dom_count {
-                best = lp;
-                dom_count = c;
+            if signs[slot] > dom_count {
+                dom_count = signs[slot];
+                best = candidates[slot];
             }
         }
-        tree_access(cost, ranked.len());
+        cost.tree_access(ranked.len());
         cost.bytes_copied += 88;
         ranked.insert(
             (Reverse((weight, count, dom_count)), v1, v2),
@@ -161,12 +162,12 @@ fn pairs(
             continue;
         }
         for &u in ns {
-            tree_access(cost, ns.len());
+            cost.tree_access(ns.len());
             cost.word_ops += 1;
             for &v in ns.range((std::ops::Bound::Excluded(u), std::ops::Bound::Unbounded)) {
-                tree_access(cost, adj[u].len());
+                cost.tree_access(adj[u].len());
                 if !adj[u].contains(&v) {
-                    tree_access(cost, shared.len());
+                    cost.tree_access(shared.len());
                     *shared.entry((u, v)).or_insert_with(|| {
                         cost.bytes_copied += 24;
                         0usize
@@ -179,7 +180,7 @@ fn pairs(
     }
     let mut bridges = BTreeMap::new();
     for ((v1, v2), shared_bins) in shared {
-        tree_access(cost, bridges.len());
+        cost.tree_access(bridges.len());
         cost.bytes_copied += 48;
         bridges.insert(
             (Reverse(shared_bins), v1, v2),
@@ -209,25 +210,49 @@ fn pairs(
 }
 
 pub(super) fn discover_motifs(f: &Formula, k: usize) -> (Vec<PartialXor3>, usize, usize) {
-    motifs(f, k, true, &mut Work::default())
+    motifs(f, k, true, &mut Work::default(), DiscoveryLimit::default())
 }
-fn motifs(f: &Formula, k: usize, graph: bool, cost: &mut Work) -> (Vec<PartialXor3>, usize, usize) {
+fn motifs(
+    f: &Formula,
+    k: usize,
+    graph: bool,
+    cost: &mut Work,
+    cap: DiscoveryLimit,
+) -> (Vec<PartialXor3>, usize, usize) {
     let mut groups3: BTreeMap<[usize; 3], u8> = BTreeMap::new();
-    let mut bin_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); f.num_vars + 1];
+    let mut bin_adj: Vec<BTreeSet<usize>> = if graph {
+        cost.bytes_copied += 8 * (f.num_vars + 1) as u64;
+        vec![BTreeSet::new(); f.num_vars + 1]
+    } else {
+        Vec::new()
+    };
 
     for cid in 0..f.num_clauses() {
+        cost.clause_visits += 1;
+        if cap.reached(*cost) {
+            return (vec![], 0, 0);
+        }
         let cl = f.clause(cid);
         cost.word_ops += 1;
         if graph && cl.len() == 2 {
+            cost.literal_reads += 2;
             let v1 = lit_var(cl[0]);
             let v2 = lit_var(cl[1]);
             if v1 != v2 && v1 <= f.num_vars && v2 <= f.num_vars {
-                bin_adj[v1].insert(v2);
-                bin_adj[v2].insert(v1);
+                cost.tree_access(bin_adj[v1].len());
+                if bin_adj[v1].insert(v2) {
+                    cost.bytes_copied += 8;
+                }
+                cost.tree_access(bin_adj[v2].len());
+                if bin_adj[v2].insert(v1) {
+                    cost.bytes_copied += 8;
+                }
             }
         } else if cl.len() == 3 {
+            cost.literal_reads += 3;
             let mut vs = [lit_var(cl[0]), lit_var(cl[1]), lit_var(cl[2])];
             vs.sort_unstable();
+            cost.word_ops += 9;
             if vs[0] < vs[1] && vs[1] < vs[2] {
                 let mut mask = 0u8;
                 for &l in cl {
@@ -243,7 +268,12 @@ fn motifs(f: &Formula, k: usize, graph: bool, cost: &mut Work) -> (Vec<PartialXo
                         mask |= 1 << pos;
                     }
                 }
-                *groups3.entry(vs).or_insert(0) |= 1u8 << mask;
+                cost.tree_access(groups3.len());
+                *groups3.entry(vs).or_insert_with(|| {
+                    cost.bytes_copied += 32;
+                    0
+                }) |= 1u8 << mask;
+                cost.bytes_copied += 8;
             }
         }
     }
@@ -252,6 +282,10 @@ fn motifs(f: &Formula, k: usize, graph: bool, cost: &mut Work) -> (Vec<PartialXo
     const ODD_MASK: u8 = !EVEN_MASK;
     let mut partials: Vec<PartialXor3> = Vec::new();
     for (vs, bits) in groups3 {
+        if cap.reached(*cost) {
+            return (vec![], 0, 0);
+        }
+        cost.word_ops += 4;
         // Skip triples whose XOR3 parity is already completely enforced in either polarity,
         // so `if has @top-xor3 then xorsplit @top-xor3 recurse ...` always makes strict progress.
         if (bits & EVEN_MASK) == EVEN_MASK || (bits & ODD_MASK) == ODD_MASK {
@@ -260,6 +294,7 @@ fn motifs(f: &Formula, k: usize, graph: bool, cost: &mut Work) -> (Vec<PartialXo
         for (rhs, parity_bit) in [(1u8, 0u32), (0u8, 1u32)] {
             let mut present = 0usize;
             let mut missing = Vec::new();
+            cost.word_ops += 8;
             for m in 0u8..8u8 {
                 if (m.count_ones() & 1) == parity_bit {
                     if (bits & (1u8 << m)) != 0 {
@@ -285,6 +320,7 @@ fn motifs(f: &Formula, k: usize, graph: bool, cost: &mut Work) -> (Vec<PartialXo
                 }
             }
             if present == 2 || present == 3 {
+                cost.bytes_copied += 48 + 12 * missing.len() as u64;
                 partials.push(PartialXor3 {
                     v1: vs[0],
                     v2: vs[1],
@@ -299,7 +335,7 @@ fn motifs(f: &Formula, k: usize, graph: bool, cost: &mut Work) -> (Vec<PartialXo
     partials.sort_by(|a, b| {
         (b.present, a.v1, a.v2, a.v3, a.rhs).cmp(&(a.present, b.v1, b.v2, b.v3, b.rhs))
     });
-    adaptive::rank_work(cost, partials.len(), 32);
+    cost.sort_work(partials.len(), 48);
     partials.truncate(k);
     if !graph {
         return (partials, 0, 0);
@@ -311,6 +347,7 @@ fn motifs(f: &Formula, k: usize, graph: bool, cost: &mut Work) -> (Vec<PartialXo
         let nbrs: Vec<usize> = bin_adj[u].iter().copied().filter(|&v| v > u).collect();
         for i in 0..nbrs.len() {
             for j in (i + 1)..nbrs.len() {
+                cost.tree_access(bin_adj[nbrs[i]].len());
                 let v = nbrs[i];
                 let w = nbrs[j];
                 if bin_adj[v].contains(&w) {
@@ -429,6 +466,7 @@ pub(super) fn discover_wave(
         }
     }
 
+    cost.sort_work(entries.len(), 64);
     entries.sort_by(|a, b| {
         a.d_deficit
             .partial_cmp(&b.d_deficit)
@@ -515,6 +553,7 @@ pub(super) fn discover_wave_vars(
         });
     }
 
+    cost.sort_work(entries.len(), 72);
     entries.sort_by(|a, b| {
         b.both_open
             .cmp(&a.both_open)
@@ -616,6 +655,7 @@ pub(super) fn discover_bva_previews(
     let (base_snap, _, _, base_def, _, _) = preview_metrics(f, reach, metric, cost);
     let mut by_rem: BTreeMap<Vec<Lit>, Vec<Lit>> = BTreeMap::new();
     for cid in 0..f.num_clauses() {
+        cost.clause_visits += 1;
         if cap.reached(*cost) {
             return vec![];
         }
@@ -634,23 +674,33 @@ pub(super) fn discover_bva_previews(
                     rem.push(x);
                 }
             }
+            cost.sort_work(rem.len(), 4);
             rem.sort_unstable();
             rem.dedup();
-            let entry = by_rem.entry(rem).or_default();
+            let rem_bytes = 4 * rem.len() as u64;
+            cost.tree_access(by_rem.len());
+            cost.word_ops += rem.len() as u64;
+            let entry = by_rem.entry(rem).or_insert_with(|| {
+                cost.bytes_copied += 48 + rem_bytes;
+                Vec::new()
+            });
             if !entry.iter().any(|&x| {
                 cost.word_ops += 1;
                 x == l
             }) {
+                cost.bytes_copied += 4;
                 entry.push(l);
             }
         }
     }
     let mut pair_counts: BTreeMap<(Lit, Lit), usize> = BTreeMap::new();
     for lits in by_rem.values() {
+        cost.word_ops += 1;
         if lits.len() < 2 {
             continue;
         }
         let mut sorted = lits.clone();
+        cost.sort_work(sorted.len(), 4);
         sorted.sort_unstable();
         for i in 0..sorted.len() {
             for j in (i + 1)..sorted.len() {
@@ -660,13 +710,19 @@ pub(super) fn discover_bva_previews(
                 }
                 let (a, b) = (sorted[i], sorted[j]);
                 if lit_var(a) != lit_var(b) {
-                    *pair_counts.entry((a, b)).or_insert(0) += 1;
+                    cost.tree_access(pair_counts.len());
+                    *pair_counts.entry((a, b)).or_insert_with(|| {
+                        cost.bytes_copied += 16;
+                        0
+                    }) += 1;
+                    cost.bytes_copied += 8;
                 }
             }
         }
     }
     let mut top_pairs: Vec<((Lit, Lit), usize)> =
         pair_counts.into_iter().filter(|&(_, q)| q >= 2).collect();
+    cost.sort_work(top_pairs.len(), 16);
     top_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     top_pairs.truncate(128); // Fixed shortlist for all preview sizes and selector ranks.
 
@@ -674,7 +730,9 @@ pub(super) fn discover_bva_previews(
     let mut seen: BTreeSet<Vec<Lit>> = BTreeSet::new();
     for ((a, b), _) in &top_pairs {
         let v = vec![*a, *b];
+        cost.tree_access(seen.len());
         if seen.insert(v.clone()) {
+            cost.bytes_copied += 32;
             candidate_sets.push(v);
         }
         let mut ext_counts: BTreeMap<Lit, usize> = BTreeMap::new();
@@ -691,7 +749,11 @@ pub(super) fn discover_bva_previews(
             }) {
                 for &c in lits {
                     if lit_var(c) != lit_var(*a) && lit_var(c) != lit_var(*b) {
-                        *ext_counts.entry(c).or_insert(0) += 1;
+                        cost.tree_access(ext_counts.len());
+                        *ext_counts.entry(c).or_insert_with(|| {
+                            cost.bytes_copied += 16;
+                            0
+                        }) += 1;
                     }
                 }
             }
@@ -700,7 +762,9 @@ pub(super) fn discover_bva_previews(
             if cnt >= 2 {
                 let mut v3 = vec![*a, *b, best_c];
                 v3.sort_unstable();
+                cost.tree_access(seen.len());
                 if seen.insert(v3.clone()) {
+                    cost.bytes_copied += 36;
                     candidate_sets.push(v3);
                 }
             }
@@ -718,6 +782,7 @@ pub(super) fn discover_bva_previews(
             let (ns, _, _, ndef, fl_open, _) = preview_metrics(&nf, reach, metric, cost);
             let p = lset.len();
             let net_clause_delta = (p + q) as isize - matched as isize;
+            cost.bytes_copied += 64;
             out.push(BvaPreviewEntry {
                 lits: lset,
                 matched_clauses: matched,
@@ -731,6 +796,7 @@ pub(super) fn discover_bva_previews(
             });
         }
     }
+    cost.sort_work(out.len(), 64);
     out.sort_by(|a, b| {
         a.net_clause_delta
             .cmp(&b.net_clause_delta)
@@ -1133,14 +1199,22 @@ pub(super) enum SimGate {
     },
 }
 
-pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize)> {
+pub(super) fn discover_sim_eq(
+    f: &Formula,
+    cost: &mut Work,
+    cap: DiscoveryLimit,
+) -> Vec<(usize, usize)> {
     let n = f.num_vars;
+    cost.word_ops += 2;
     if n < 2 || f.num_clauses() == 0 {
         return Vec::new();
     }
     let mut is_unit = vec![false; n + 1];
     let mut unit_val = vec![false; n + 1];
+    cost.bytes_copied += 10 * (n + 1) as u64;
     for &u in &f.unit_lits {
+        cost.literal_reads += 1;
+        cost.word_ops += 2;
         let v = lit_var(u);
         if v > 0 && v <= n {
             is_unit[v] = true;
@@ -1153,7 +1227,13 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
     let mut xor3_masks: BTreeMap<[usize; 3], u8> = BTreeMap::new();
 
     for cid in 0..f.num_clauses() {
+        cost.clause_visits += 1;
+        if cap.reached(*cost) {
+            return Vec::new();
+        }
         let cl = f.clause(cid);
+        cost.literal_reads += cl.len() as u64;
+        cost.word_ops += cl.len() as u64 + 1;
         for &l in cl {
             let v = lit_var(l);
             if v > 0 && v <= n {
@@ -1162,11 +1242,16 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
         }
         if cl.len() == 2 {
             let (a, b) = (cl[0], cl[1]);
-            bins.insert(if a <= b { (a, b) } else { (b, a) });
+            cost.tree_access(bins.len());
+            if bins.insert(if a <= b { (a, b) } else { (b, a) }) {
+                cost.bytes_copied += 8;
+            }
         } else if cl.len() == 3 {
             cl3s.push([cl[0], cl[1], cl[2]]);
+            cost.bytes_copied += 12;
             let mut vs = [lit_var(cl[0]), lit_var(cl[1]), lit_var(cl[2])];
             vs.sort_unstable();
+            cost.word_ops += 9;
             if vs[0] < vs[1] && vs[1] < vs[2] && vs[2] <= n {
                 let mut mask = 0u8;
                 for &l in cl {
@@ -1182,31 +1267,52 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
                         mask |= 1 << pos;
                     }
                 }
-                *xor3_masks.entry(vs).or_insert(0) |= 1u8 << mask;
+                cost.tree_access(xor3_masks.len());
+                *xor3_masks.entry(vs).or_insert_with(|| {
+                    cost.bytes_copied += 32;
+                    0
+                }) |= 1u8 << mask;
+                cost.bytes_copied += 8;
             }
         }
     }
 
-    let has_bin = |a: Lit, b: Lit| -> bool { bins.contains(&if a <= b { (a, b) } else { (b, a) }) };
+    let has_bin = |cost: &mut Work, a: Lit, b: Lit| -> bool {
+        cost.tree_access(bins.len());
+        bins.contains(&if a <= b { (a, b) } else { (b, a) })
+    };
 
     let mut gates: Vec<Option<SimGate>> = vec![None; n + 1];
+    cost.bytes_copied += 16 * (n + 1) as u64;
     let mut num_gates = 0u64;
-    for &[c0, c1, c2] in &cl3s {
-        let perms = [(c2, c0, c1), (c1, c0, c2), (c0, c1, c2)];
-        for (l_out, l_a, l_b) in perms {
-            let v_out = lit_var(l_out);
-            let va = lit_var(l_a);
-            let vb = lit_var(l_b);
-            if v_out == 0 || v_out > n || is_unit[v_out] || v_out == va || v_out == vb || va == vb {
-                continue;
+    if !bins.is_empty() {
+        for &[c0, c1, c2] in &cl3s {
+            if cap.reached(*cost) {
+                return Vec::new();
             }
-            if gates[v_out].is_none()
-                && has_bin(lit_neg(l_out), lit_neg(l_a))
-                && has_bin(lit_neg(l_out), lit_neg(l_b))
-            {
-                gates[v_out] = Some(SimGate::And { l_out, l_a, l_b });
-                num_gates += 1;
-                break;
+            let perms = [(c2, c0, c1), (c1, c0, c2), (c0, c1, c2)];
+            for (l_out, l_a, l_b) in perms {
+                cost.word_ops += 4;
+                let v_out = lit_var(l_out);
+                let va = lit_var(l_a);
+                let vb = lit_var(l_b);
+                if v_out == 0
+                    || v_out > n
+                    || is_unit[v_out]
+                    || v_out == va
+                    || v_out == vb
+                    || va == vb
+                {
+                    continue;
+                }
+                if gates[v_out].is_none()
+                    && has_bin(cost, lit_neg(l_out), lit_neg(l_a))
+                    && has_bin(cost, lit_neg(l_out), lit_neg(l_b))
+                {
+                    gates[v_out] = Some(SimGate::And { l_out, l_a, l_b });
+                    num_gates += 1;
+                    break;
+                }
             }
         }
     }
@@ -1214,6 +1320,7 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
     const EVEN_MASK: u8 = (1 << 0) | (1 << 3) | (1 << 5) | (1 << 6);
     const ODD_MASK: u8 = !EVEN_MASK;
     for (vs, bits) in xor3_masks {
+        cost.word_ops += 4;
         let odd_rhs = if (bits & EVEN_MASK) == EVEN_MASK {
             true
         } else if (bits & ODD_MASK) == ODD_MASK {
@@ -1241,13 +1348,7 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
         }
     }
 
-    let sim_work = Work {
-        clause_visits: f.num_clauses() as u64,
-        literal_reads: f.input_lits() as u64,
-        word_ops: num_gates.saturating_mul(4),
-        ..Work::default()
-    };
-    *cost += sim_work;
+    cost.word_ops += num_gates.saturating_mul(4);
 
     if num_gates == 0 {
         return Vec::new();
@@ -1255,6 +1356,7 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
 
     let mut indeg = vec![0usize; n + 1];
     let mut fanout: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    cost.bytes_copied += 16 * (n + 1) as u64;
     for v in 1..=n {
         cost.word_ops += 1;
         if let Some(g) = gates[v] {
@@ -1265,6 +1367,7 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
             indeg[v] = 2;
             fanout[a].push(v);
             fanout[b].push(v);
+            cost.bytes_copied += 16;
         }
     }
 
@@ -1272,6 +1375,7 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
     let mut depth = vec![0usize; n + 1];
     let mut evaluated = vec![false; n + 1];
     let mut queue = std::collections::VecDeque::new();
+    cost.bytes_copied += 25 * (n + 1) as u64;
 
     for v in 1..=n {
         cost.word_ops += 1;
@@ -1291,6 +1395,7 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
             sig[v] = [s0, s1];
             evaluated[v] = true;
             queue.push_back(v);
+            cost.word_ops += 12;
         }
     }
 
@@ -1325,6 +1430,9 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
 
     while let Some(u) = queue.pop_front() {
         cost.word_ops += 1;
+        if cap.reached(*cost) {
+            return Vec::new();
+        }
         for &w in &fanout[u] {
             cost.word_ops += 3;
             if indeg[w] > 0 {
@@ -1339,6 +1447,7 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
                         depth[w] = 1 + depth[a].max(depth[b]);
                         evaluated[w] = true;
                         queue.push_back(w);
+                        cost.word_ops += 6;
                     }
                 }
             }
@@ -1347,7 +1456,7 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
 
     let mut buckets: BTreeMap<[u64; 2], Vec<usize>> = BTreeMap::new();
     for v in 1..=n {
-        cost.word_ops += 1;
+        cost.word_ops += 3;
         if deg[v] == 0 || is_unit[v] || !evaluated[v] {
             continue;
         }
@@ -1357,7 +1466,15 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
         if canon == [0, 0] {
             continue;
         }
-        buckets.entry(canon).or_default().push(v);
+        cost.tree_access(buckets.len());
+        buckets
+            .entry(canon)
+            .or_insert_with(|| {
+                cost.bytes_copied += 24;
+                Vec::new()
+            })
+            .push(v);
+        cost.bytes_copied += 8;
     }
 
     let mut pairs: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
@@ -1367,21 +1484,26 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
         }
         for i in 0..vs.len() {
             for j in (i + 1)..vs.len() {
+                if cap.reached(*cost) {
+                    return Vec::new();
+                }
                 cost.word_ops += 3;
                 let (v1, v2) = (vs[i], vs[j]);
                 let p1 = lit_from_dimacs(v1 as i32);
                 let p2 = lit_from_dimacs(v2 as i32);
-                let already_eq = (has_bin(p1, lit_neg(p2)) && has_bin(lit_neg(p1), p2))
-                    || (has_bin(p1, p2) && has_bin(lit_neg(p1), lit_neg(p2)));
+                let already_eq = (has_bin(cost, p1, lit_neg(p2)) && has_bin(cost, lit_neg(p1), p2))
+                    || (has_bin(cost, p1, p2) && has_bin(cost, lit_neg(p1), lit_neg(p2)));
                 if already_eq {
                     continue;
                 }
                 let max_d = depth[v1].max(depth[v2]);
                 let min_d = depth[v1].min(depth[v2]);
+                cost.bytes_copied += 40;
                 pairs.push((max_d, min_d, deg[v1] + deg[v2], v1, v2));
             }
         }
     }
+    cost.sort_work(pairs.len(), 40);
     pairs.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then(a.1.cmp(&b.1))
@@ -1392,49 +1514,63 @@ pub(super) fn discover_sim_eq(f: &Formula, cost: &mut Work) -> Vec<(usize, usize
     pairs.into_iter().map(|p| (p.3, p.4)).collect()
 }
 
-pub(super) fn discover_cut_vars(f: &Formula, cost: &mut Work) -> Vec<usize> {
+pub(super) fn discover_cut_vars(
+    f: &Formula,
+    cost: &mut Work,
+    cap: DiscoveryLimit,
+) -> Vec<usize> {
     let n = f.num_vars;
     let m = f.num_clauses();
     let total = n + m;
+    cost.word_ops += 2;
     if n < 3 || m == 0 {
         return Vec::new();
     }
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); total];
+    cost.bytes_copied += 8 * total as u64;
     let mut seen_cl = Vec::new();
     for cid in 0..m {
+        cost.clause_visits += 1;
+        if cap.reached(*cost) {
+            return Vec::new();
+        }
         seen_cl.clear();
-        for &l in f.clause(cid) {
+        let cl = f.clause(cid);
+        cost.literal_reads += cl.len() as u64;
+        for &l in cl {
+            cost.word_ops += 2;
             let v = lit_var(l);
             if v > 0 && v <= n {
                 seen_cl.push(v - 1);
             }
         }
+        cost.sort_work(seen_cl.len(), 8);
         seen_cl.sort_unstable();
         seen_cl.dedup();
         let cnode = n + cid;
         for &u in &seen_cl {
             adj[u].push(cnode);
             adj[cnode].push(u);
+            cost.bytes_copied += 16;
         }
     }
-    let w = Work {
-        scc_vertices: total as u64,
-        scc_edges: (f.input_lits() as u64).saturating_mul(2),
-        ..Work::default()
-    };
-    *cost += w;
 
     let mut disc = vec![0usize; total];
     let mut low = vec![0usize; total];
     let mut parent = vec![usize::MAX; total];
     let mut var_sub = vec![0usize; total];
     let mut child_pieces: Vec<Vec<usize>> = vec![Vec::new(); n];
+    cost.bytes_copied += 32 * total as u64 + 8 * n as u64;
     let mut timer = 0usize;
     let mut results: Vec<(usize, usize, usize, usize)> = Vec::new();
 
     for root in 0..n {
+        cost.word_ops += 1;
         if disc[root] != 0 || adj[root].is_empty() {
             continue;
+        }
+        if cap.reached(*cost) {
+            return Vec::new();
         }
         let mut comp_var_nodes = Vec::new();
         let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
@@ -1443,12 +1579,15 @@ pub(super) fn discover_cut_vars(f: &Formula, cost: &mut Work) -> Vec<usize> {
         low[root] = timer;
         var_sub[root] = 1;
         comp_var_nodes.push(root);
+        cost.scc_vertices += 1;
+        cost.bytes_copied += 24;
 
         while let Some((u, idx)) = stack.last_mut() {
             let u = *u;
             if *idx < adj[u].len() {
                 let nb = adj[u][*idx];
                 *idx += 1;
+                cost.scc_edges += 1;
                 if disc[nb] == 0 {
                     parent[nb] = u;
                     timer += 1;
@@ -1459,6 +1598,11 @@ pub(super) fn discover_cut_vars(f: &Formula, cost: &mut Work) -> Vec<usize> {
                         comp_var_nodes.push(nb);
                     }
                     stack.push((nb, 0));
+                    cost.scc_vertices += 1;
+                    cost.bytes_copied += 24;
+                    if cap.reached(*cost) {
+                        return Vec::new();
+                    }
                 } else if nb != parent[u] && disc[nb] < low[u] {
                     low[u] = disc[nb];
                 }
@@ -1472,6 +1616,7 @@ pub(super) fn discover_cut_vars(f: &Formula, cost: &mut Work) -> Vec<usize> {
                     }
                     if p < n && var_sub[u] > 0 && (p == root || low[u] >= disc[p]) {
                         child_pieces[p].push(var_sub[u]);
+                        cost.bytes_copied += 8;
                     }
                 }
             }
@@ -1479,9 +1624,11 @@ pub(super) fn discover_cut_vars(f: &Formula, cost: &mut Work) -> Vec<usize> {
 
         let comp_vars = var_sub[root];
         for u in comp_var_nodes {
+            cost.word_ops += 2;
             let mut pieces = std::mem::take(&mut child_pieces[u]);
             if u != root && !pieces.is_empty() {
                 let sum: usize = pieces.iter().sum();
+                cost.word_ops += pieces.len() as u64;
                 let rem = comp_vars.saturating_sub(1 + sum);
                 if rem > 0 {
                     pieces.push(rem);
@@ -1489,10 +1636,12 @@ pub(super) fn discover_cut_vars(f: &Formula, cost: &mut Work) -> Vec<usize> {
             }
             if pieces.len() >= 2 {
                 let min_side = *pieces.iter().min().unwrap();
+                cost.bytes_copied += 32;
                 results.push((min_side, pieces.len(), adj[u].len(), u + 1));
             }
         }
     }
+    cost.sort_work(results.len(), 32);
     results.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then(b.1.cmp(&a.1))
@@ -1543,6 +1692,12 @@ pub(super) fn probe_selector(
         }
     }
     let idx = rank - 1;
+    let cap = DiscoveryLimit {
+        remaining: cache
+            .as_ref()
+            .and_then(|c| c.ceiling.map(|v| v.saturating_sub(*cost))),
+        carry: cache.as_ref().map_or(0, |c| c.profile.carry),
+    };
     if sel == "@top-sym" {
         let mut w = Work::default();
         let value = if idx == 0 {
@@ -1556,6 +1711,9 @@ pub(super) fn probe_selector(
                 w.bytes_copied += 16;
             }
             c.profile.bill(&key, &c.owner, w, cost, false);
+            if c.ceiling.is_some_and(|limit| *cost > limit) {
+                return Ok(None);
+            }
             c.profile.rows.get_mut(&key).unwrap().misses += u64::from(value.is_none());
             c.values.insert((sel.to_owned(), rank), value.clone());
             return Ok(value);
@@ -1570,16 +1728,22 @@ pub(super) fn probe_selector(
         let mut w = Work::default();
         if let Some(c) = cache {
             let hit = sel != "@top-amo-var" && c.scratch.groups.is_some();
-            let value = flight::group(cur, sel, idx, &mut w, &mut c.scratch);
+            let value = flight::group(cur, sel, idx, &mut w, &mut c.scratch, cap);
             if let Some(SelectorValue::Lits(xs)) = &value {
                 w.bytes_copied += 8 * xs.len() as u64;
             }
             c.profile.bill(&key, &c.owner, w, cost, hit);
+            if c.ceiling.is_some_and(|limit| *cost > limit) {
+                if !hit {
+                    c.scratch.groups = None;
+                }
+                return Ok(None);
+            }
             c.profile.rows.get_mut(&key).unwrap().misses += u64::from(value.is_none());
             c.values.insert((sel.to_owned(), rank), value.clone());
             return Ok(value);
         }
-        let value = flight::group(cur, sel, idx, &mut w, &mut Default::default());
+        let value = flight::group(cur, sel, idx, &mut w, &mut Default::default(), cap);
         *cost += w.mem_cost();
         return Ok(value);
     }
@@ -1624,7 +1788,7 @@ pub(super) fn probe_selector(
                 return Ok(hit);
             }
         }
-        let mut base_w = if sel == "@top-sim-eq" {
+        let mut base_w = if matches!(sel, "@top-sim-eq" | "@top-cut-var") {
             Work::default()
         } else {
             transform_work(cur, None)
@@ -1654,11 +1818,11 @@ pub(super) fn probe_selector(
                 .into_iter()
                 .map(SelectorValue::Var)
                 .collect(),
-            "@top-cut-var" => discover_cut_vars(cur, &mut base_w)
+            "@top-cut-var" => discover_cut_vars(cur, &mut base_w, cap)
                 .into_iter()
                 .map(SelectorValue::Var)
                 .collect(),
-            "@top-sim-eq" => discover_sim_eq(cur, &mut base_w)
+            "@top-sim-eq" => discover_sim_eq(cur, &mut base_w, cap)
                 .into_iter()
                 .map(|(v1, v2)| SelectorValue::Lits(vec![v1 as i64, v2 as i64]))
                 .collect(),
@@ -1686,16 +1850,8 @@ pub(super) fn probe_selector(
         }
         return Ok(val);
     }
-    let mut base_w = if matches!(sel, "@top-er" | "@top-eq") { Work::default() } else { transform_work(cur, None) };
-    let cap = DiscoveryLimit {
-        remaining: cache
-            .as_ref()
-            .and_then(|c| c.ceiling.map(|v| v.saturating_sub(*cost))),
-        carry: cache.as_ref().map_or(0, |c| c.profile.carry),
-    };
-    let val = if cap.reached(base_w) && matches!(sel, "@top-wave" | "@top-wave-var" | "@top-bva") {
-        None
-    } else if let Some(rule_name) = sel.strip_prefix("@split:") {
+    let mut base_w = Work::default();
+    let val = if let Some(rule_name) = sel.strip_prefix("@split:") {
         let rule =
             SplitRule::parse(rule_name).map_err(|e| format!("Unknown selector '{sel}': {e}"))?;
         let mut rule_w = Work::default();
@@ -1709,7 +1865,9 @@ pub(super) fn probe_selector(
             for cube in cubes.take(64) {
                 if let Some(&l) = cube.first() {
                     let d = lit_to_dimacs(l) as i64;
+                    base_w.tree_access(seen.len());
                     if seen.insert(d) {
+                        base_w.bytes_copied += 8;
                         lits.push(d);
                     }
                 }
@@ -1756,13 +1914,13 @@ pub(super) fn probe_selector(
                     .map(|bp| SelectorValue::Lits(vec![bp.v1 as i64, bp.v2 as i64]))
             }
             "@top-xor3" => {
-                let (partials, _, _) = motifs(cur, rank, false, &mut base_w);
+                let (partials, _, _) = motifs(cur, rank, false, &mut base_w, cap);
                 partials
                     .get(idx)
                     .map(|p| SelectorValue::Lits(vec![p.v1 as i64, p.v2 as i64, p.v3 as i64]))
             }
             "@top-xor3-miss" => {
-                let (partials, _, _) = motifs(cur, rank, false, &mut base_w);
+                let (partials, _, _) = motifs(cur, rank, false, &mut base_w, cap);
                 partials.get(idx).and_then(|p| {
                     p.missing
                         .first()

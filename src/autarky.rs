@@ -42,18 +42,21 @@ fn peel_maximal_autarky(
     pos_occ: &[Vec<usize>],
     neg_occ: &[Vec<usize>],
     scratch: &mut AutarkyScratch,
+    work: &mut crate::work::Work,
 ) -> usize {
     let n = f.num_vars;
     let m = f.num_clauses();
 
     let mut active_cnt = 0usize;
     for v in 1..=n {
+        work.word_ops += 1;
         let active = !pos_occ[v].is_empty() || !neg_occ[v].is_empty();
         scratch.in_dom[v] = active;
         if active {
             active_cnt += 1;
         }
     }
+    work.bytes_copied += (n + 1) as u64;
     if active_cnt == 0 {
         return 0;
     }
@@ -64,11 +67,16 @@ fn peel_maximal_autarky(
         scratch.in_bad.resize(m, false);
     }
     scratch.bad_queue.clear();
+    work.bytes_copied += 9 * m as u64;
 
     for cid in 0..m {
+        work.clause_visits += 1;
         let mut sc = 0u32;
         let mut fc = 0u32;
-        for &l in f.clause(cid) {
+        let cl = f.clause(cid);
+        work.literal_reads += cl.len() as u64;
+        for &l in cl {
+            work.word_ops += 2;
             let v = lit_var(l);
             if !scratch.in_dom[v] {
                 continue;
@@ -84,6 +92,7 @@ fn peel_maximal_autarky(
         if sc == 0 && fc > 0 {
             scratch.in_bad[cid] = true;
             scratch.bad_queue.push(cid);
+            work.bytes_copied += 8;
         } else {
             scratch.in_bad[cid] = false;
         }
@@ -91,10 +100,15 @@ fn peel_maximal_autarky(
 
     let mut rem_dom = active_cnt;
     while let Some(cid) = scratch.bad_queue.pop() {
+        work.word_ops += 2;
         if scratch.sat_cnt[cid] > 0 || scratch.fal_cnt[cid] == 0 {
             continue;
         }
-        for &l in f.clause(cid) {
+        work.clause_visits += 1;
+        let cl = f.clause(cid);
+        work.literal_reads += cl.len() as u64;
+        for &l in cl {
+            work.word_ops += 2;
             let v = lit_var(l);
             if !scratch.in_dom[v] {
                 continue;
@@ -108,6 +122,7 @@ fn peel_maximal_autarky(
                 (&neg_occ[v], &pos_occ[v])
             };
 
+            work.word_ops += (fal_list.len() + sat_list.len()) as u64 * 2;
             for &c_fal in fal_list {
                 scratch.fal_cnt[c_fal] = scratch.fal_cnt[c_fal].saturating_sub(1);
             }
@@ -119,6 +134,7 @@ fn peel_maximal_autarky(
                 {
                     scratch.in_bad[c_sat] = true;
                     scratch.bad_queue.push(c_sat);
+                    work.bytes_copied += 8;
                 }
             }
         }
@@ -147,9 +163,11 @@ pub fn polarity_autarky_elim(
     pos_occ: &mut [Vec<usize>],
     neg_occ: &mut [Vec<usize>],
     scratch: &mut AutarkyScratch,
+    work: &mut crate::work::Work,
 ) -> Option<(Formula, usize)> {
     let n = f.num_vars;
     let m = f.num_clauses();
+    work.word_ops += 1;
     if n == 0 || m == 0 {
         return None;
     }
@@ -160,23 +178,30 @@ pub fn polarity_autarky_elim(
         neg_occ[v].clear();
     }
     for cid in 0..m {
-        for &l in f.clause(cid) {
+        work.clause_visits += 1;
+        let cl = f.clause(cid);
+        work.literal_reads += cl.len() as u64;
+        for &l in cl {
+            work.word_ops += 1;
             let v = lit_var(l);
             if lit_is_neg(l) {
                 neg_occ[v].push(cid);
             } else {
                 pos_occ[v].push(cid);
             }
+            work.bytes_copied += 8;
         }
     }
 
     // Try 3 deterministic O(L) polarity seeds: All-Negative, All-Positive, Majority-Polarity.
     let mut found = 0usize;
     for mode in 0..3u8 {
+        work.bytes_copied += n as u64;
         match mode {
             0 => scratch.pol[1..=n].fill(0),
             1 => scratch.pol[1..=n].fill(1),
             _ => {
+                work.word_ops += n as u64;
                 for v in 1..=n {
                     scratch.pol[v] = if pos_occ[v].len() >= neg_occ[v].len() {
                         1
@@ -186,7 +211,7 @@ pub fn polarity_autarky_elim(
                 }
             }
         }
-        found = peel_maximal_autarky(f, pos_occ, neg_occ, scratch);
+        found = peel_maximal_autarky(f, pos_occ, neg_occ, scratch, work);
         if found > 0 {
             break;
         }
@@ -197,6 +222,7 @@ pub fn polarity_autarky_elim(
     }
 
     for v in 1..=n {
+        work.word_ops += 1;
         if scratch.in_dom[v] {
             eliminated_var[v] = true;
             let lit = if scratch.pol[v] != 0 {
@@ -212,11 +238,21 @@ pub fn polarity_autarky_elim(
     let mut clause_offs = Vec::with_capacity(m + 1);
     clause_offs.push(0);
     for cid in 0..m {
+        work.clause_visits += 1;
         let cl = f.clause(cid);
-        let touched = cl.iter().any(|&l| scratch.in_dom[lit_var(l)]);
+        let mut touched = false;
+        for &l in cl {
+            work.literal_reads += 1;
+            if scratch.in_dom[lit_var(l)] {
+                touched = true;
+                break;
+            }
+        }
         if !touched {
             lit_slab.extend_from_slice(cl);
             clause_offs.push(lit_slab.len() as u32);
+            work.literal_writes += cl.len() as u64;
+            work.bytes_copied += 4 * cl.len() as u64 + 4;
         }
     }
 

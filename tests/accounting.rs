@@ -64,7 +64,7 @@ fn xor_exit_and_copy_cost_are_independent_of_allocation() {
     // Isolate GF(2) work from the mandatory v6 normalization.
     let t0 = reduce_with_config(&f, &Arc::new(GlobalBlackboard::new(4)),
         ReduceConfig::full().with_ladder(LadderSpec::parse("none").unwrap())).1;
-    assert_eq!(before.work.word_ops, t0.work.word_ops + x.rref_word_ops);
+    assert_eq!(before.work.word_ops, t0.work.word_ops + x.work.word_ops);
     let hash = formula_fingerprint(&f);
     f.raw_reserve_for_test(4096);
     assert_eq!(formula_fingerprint(&f), hash);
@@ -549,12 +549,12 @@ fn fl_local_bills_two_watchlist_build_scans() {
 
 #[test]
 fn work_v10_version_and_checkpoint_header() {
-    assert_eq!(blackboard_sat::work::ACCOUNTING_VERSION, "work-v11-a");
+    assert_eq!(blackboard_sat::work::ACCOUNTING_VERSION, "work-v11-b");
     let f = parse("p cnf 3 1\n1 2 3 0\n");
     let log = pilot(f, "solo on\neval-seq noop\n");
     assert!(
-        log.contains("\"accounting_version\":\"work-v11-a\""),
-        "expected work-v11-a in eval_seq JSON: {log}"
+        log.contains("\"accounting_version\":\"work-v11-b\""),
+        "expected work-v11-b in eval_seq JSON: {log}"
     );
     let path = std::env::temp_dir().join(format!("v40-{}.pilotcp", std::process::id()));
     let log = pilot(parse("p cnf 3 2\n1 2 0\n2 3 0\n"), &format!(
@@ -562,7 +562,7 @@ fn work_v10_version_and_checkpoint_header() {
     assert!(!log.contains(r#""event":"error""#), "{log}");
     let bytes = std::fs::read(&path).unwrap();
     std::fs::remove_file(path).unwrap();
-    assert!(bytes.starts_with(b"Pilot-v41-a-work-v11-a\n"));
+    assert!(bytes.starts_with(b"Pilot-v41-b-work-v11-b\n"));
 }
 
 #[test]

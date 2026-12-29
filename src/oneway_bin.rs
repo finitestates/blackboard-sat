@@ -131,6 +131,7 @@ pub fn oneway_big_failed_literals(
 ) -> Result<usize, ()> {
     let m = f.num_clauses();
     let mut bin_count = 0usize;
+    scratch.work.word_ops += 1;
     scratch.work.clause_visits += m as u64;
     for cid in 0..m {
         if f.clause(cid).len() == 2 {
@@ -270,6 +271,7 @@ pub fn oneway_binary_implication_reduce(
     let m = f.num_clauses();
     let mut bin_count = 0usize;
     let mut long_count = 0usize;
+    scratch.work.word_ops += 1;
     scratch.work.clause_visits += m as u64;
     scratch.work.literal_reads += f.input_lits() as u64;
     for cid in 0..m {

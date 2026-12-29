@@ -46,8 +46,8 @@ class CollectionTests(unittest.TestCase):
         root = report["modes"]["root"]
         self.assertEqual(root["leaf"]["calls"], 1)
         self.assertEqual(root["leaf"]["tiers"], [1, 0, 0])
-        self.assertEqual(root["cost"], root["leaf"]["mem_cost"])
-        self.assertEqual(root["cost"], root["leaf"]["work"]["cost"])
+        self.assertEqual(root["leaf"]["mem_cost"], root["leaf"]["work"]["cost"])
+        self.assertGreater(root["cost"], root["leaf"]["mem_cost"])
         self.assertEqual(report["modes"]["native"]["leaf"]["calls"], 0)
 
     def test_adaptive_thresholds_and_shared_leaf_work(self):
@@ -69,18 +69,24 @@ class CollectionTests(unittest.TestCase):
                                "--observe", path], capture_output=True, text=True)
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
-        self.assertEqual(trace["header"]["accounting_version"], "work-v11-a")
-        self.assertEqual(trace["header"]["solver_version"], "v41-a")
+        self.assertEqual(trace["header"]["accounting_version"], "work-v11-b")
+        self.assertEqual(trace["header"]["solver_version"], "v41-b")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
+        gate_work = [e for e in trace["events"] if e["type"] == "work" and e["op"] == "active_vars"]
         self.assertEqual(len(leaves), 1)
-        self.assertEqual(leaves[0]["work_delta"], trace["footer"]["total_work"])
+        self.assertEqual(len(gate_work), 1)
+        combined = analyze_observatory.zero_work()
+        analyze_observatory.add_work(combined, gate_work[0]["work_delta"])
+        analyze_observatory.add_work(combined, leaves[0]["work_delta"])
+        combined["cost"] = analyze_observatory.eval_cost(combined, "MemCost")
+        self.assertEqual(combined, trace["footer"]["total_work"])
 
     def test_work_v5_journal_rejects_bad_totals_and_steps(self):
         import analyze_observatory as analyzer
         _, path = self.trace()
         trace = analyzer.load_trace(path)
-        self.assertEqual(trace["header"]["accounting_version"], "work-v11-a")
+        self.assertEqual(trace["header"]["accounting_version"], "work-v11-b")
         self.assertEqual(analyzer.extract_clock_series(trace)[-1][0],
                          trace["footer"]["total_work"]["cost"])
         records = [json.loads(line) for line in path.read_text().splitlines()]
@@ -511,7 +517,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
                 c = full["total_cost"]
                 self.assertTrue(full["complete"])
                 self.assertEqual(c, eval_cost(full["total_work"], "MemCost"))
-                self.assertEqual(full["accounting_version"], "work-v11-a")
+                self.assertEqual(full["accounting_version"], "work-v11-b")
                 self.assertEqual(full["cost_model"], "MemCost")
                 if name == "factor":
                     self.assertEqual([r["verdict"] for r in full["branches"]], ["SAT", "SAT"])
@@ -1310,7 +1316,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         rows = self.fly("eval-seq if n + 1 > 2 then solve-leaf\ncutoff 1\naudit-work\naudit-work")
         first, second = rows["audit_work"]
         self.assertEqual(first, second)
-        self.assertEqual(first["accounting_version"], "work-v11-a")
+        self.assertEqual(first["accounting_version"], "work-v11-b")
         self.assertEqual(first["total_cost"], rows["eval_seq"][0]["total_cost"])
         for key in ("total", "operation", "macro", "policy", "depth"):
             self.assertEqual(first[key + "_delta"], 0)

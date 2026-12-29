@@ -12,38 +12,54 @@ use crate::scheduler::{SolveOutcome, Solver, SolverStats};
 /// Exact O(n + L) Connected-Component Factoring (AND-split: `F = F_1 /\ ... /\ F_k`).
 /// Returns `None` if `formula` is already a single connected component (or empty),
 /// otherwise returns a list of `(sub_formula, local_to_global_vars)` sorted smallest-first.
-pub(crate) fn split_connected_components(formula: &Formula) -> Option<Vec<(Formula, Vec<usize>)>> {
+pub(crate) fn split_connected_components(
+    formula: &Formula,
+    w: &mut crate::work::Work,
+) -> Option<Vec<(Formula, Vec<usize>)>> {
     let n = formula.num_vars;
     let m = formula.num_clauses();
     if n == 0 || m <= 1 {
+        w.word_ops += 1;
         return None;
     }
 
     let mut parent: Vec<usize> = (0..=n).collect();
     let mut active = vec![false; n + 1];
+    w.bytes_copied += (n + 1) as u64 * 9;
+    w.word_ops += (n + 1) as u64;
 
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
+    fn find(parent: &mut [usize], mut x: usize, w: &mut crate::work::Work) -> usize {
         while parent[x] != x {
             parent[x] = parent[parent[x]];
+            w.bytes_copied += 8;
             x = parent[x];
+            w.word_ops += 2;
         }
+        w.word_ops += 1;
         x
     }
 
     for cid in 0..m {
+        w.clause_visits += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             continue;
         }
         let v0 = lit_var(cl[0]);
+        w.literal_reads += 1;
         active[v0] = true;
-        let r0 = find(&mut parent, v0);
+        w.bytes_copied += 1;
+        let r0 = find(&mut parent, v0, w);
         for &l in &cl[1..] {
             let v = lit_var(l);
+            w.literal_reads += 1;
             active[v] = true;
-            let rv = find(&mut parent, v);
+            w.bytes_copied += 1;
+            let rv = find(&mut parent, v, w);
             if r0 != rv {
                 parent[rv] = r0;
+                w.bytes_copied += 8;
+                w.word_ops += 1;
             }
         }
     }
@@ -52,13 +68,16 @@ pub(crate) fn split_connected_components(formula: &Formula) -> Option<Vec<(Formu
     let mut root_to_cid: HashMap<usize, usize> = HashMap::new();
     let mut comp_vars: Vec<Vec<usize>> = Vec::new();
     let mut var_to_local: Vec<(usize, usize)> = vec![(usize::MAX, 0); n + 1];
+    w.bytes_copied += (n + 1) as u64 * 16;
 
     for v in 1..=n {
+        w.word_ops += 1;
         if !active[v] {
             continue;
         }
-        let r = find(&mut parent, v);
+        let r = find(&mut parent, v, w);
         let comp_idx = *root_to_cid.entry(r).or_insert_with(|| {
+            w.bytes_copied += 16;
             let idx = comp_vars.len();
             comp_vars.push(vec![0]); // 1-indexed local variables (slot 0 unused)
             idx
@@ -66,6 +85,8 @@ pub(crate) fn split_connected_components(formula: &Formula) -> Option<Vec<(Formu
         let local_v = comp_vars[comp_idx].len();
         comp_vars[comp_idx].push(v);
         var_to_local[v] = (comp_idx, local_v);
+        w.word_ops += 2;
+        w.bytes_copied += 24;
     }
 
     if comp_vars.len() <= 1 {
@@ -73,16 +94,20 @@ pub(crate) fn split_connected_components(formula: &Formula) -> Option<Vec<(Formu
     }
 
     let k = comp_vars.len();
+    w.bytes_copied += 4 * k as u64;
     let mut comp_slabs: Vec<Vec<Lit>> = vec![Vec::new(); k];
     let mut comp_offs: Vec<Vec<u32>> = vec![vec![0]; k];
 
     for cid in 0..m {
+        w.clause_visits += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             continue;
         }
         let (comp_idx, _) = var_to_local[lit_var(cl[0])];
         let slab = &mut comp_slabs[comp_idx];
+        w.literal_reads += cl.len() as u64;
+        w.word_ops += 2 * cl.len() as u64 + 1;
         for &l in cl {
             let (_, lv) = var_to_local[lit_var(l)];
             let mapped = if lit_is_neg(l) {
@@ -93,6 +118,8 @@ pub(crate) fn split_connected_components(formula: &Formula) -> Option<Vec<(Formu
             slab.push(mapped);
         }
         comp_offs[comp_idx].push(slab.len() as u32);
+        w.literal_writes += cl.len() as u64;
+        w.bytes_copied += 4 * cl.len() as u64 + 4;
     }
 
     let mut out: Vec<(Formula, Vec<usize>)> = Vec::with_capacity(k);
@@ -109,6 +136,7 @@ pub(crate) fn split_connected_components(formula: &Formula) -> Option<Vec<(Formu
     }
 
     // Solve smallest components first so small UNSAT cores refute immediately without touching decoys!
+    w.sort_work(k, 16);
     out.sort_unstable_by_key(|(f, _)| f.lit_slab.len());
     Some(out)
 }
@@ -292,7 +320,7 @@ pub fn solve_parallel_detailed(
     let bb = Arc::new(GlobalBlackboard::new(formula.num_vars));
 
     // Step 0 (Regime I): Restart-to-Top Fixpoint Reduction Ladder (Tiers 0–4).
-    let (reduced, undo, rstats) = match reduce_root_to_fixpoint(formula, &bb) {
+    let (reduced, undo, mut rstats) = match reduce_root_to_fixpoint(formula, &bb) {
         (ReduceOutcome::Unsat, rs) => {
             return (SolveOutcome::Unsat, SolverStats::default(), rs, bb)
         }
@@ -303,7 +331,7 @@ pub fn solve_parallel_detailed(
     };
 
     // Step 1 (Regime I AND-split): Exact Connected-Component Factoring!
-    if let Some(components) = split_connected_components(&reduced) {
+    if let Some(components) = split_connected_components(&reduced, &mut rstats.work) {
         let mut combined_model = vec![0u8; formula.num_vars + 1];
         let mut total_stats = SolverStats::default();
         for (sub_f, local_to_global) in components {

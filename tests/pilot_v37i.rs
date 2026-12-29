@@ -98,19 +98,24 @@ fn discovery_belongs_to_both_operation_and_macro() {
 
 #[test]
 fn all_wave_trials_stream_bytes_before_cutoff() {
-    for sel in ["@top-wave", "@top-wave-var"] {
+    // Ten probes plus metered degree setup, ranking sort (10 literal entries vs 5 var entries),
+    // and survivor metrics share the stream.
+    for (sel, cut, base, bytes) in [
+        ("@top-wave", 2575, 2457, 7631),
+        ("@top-wave-var", 2545, 2432, 7351),
+    ] {
         let r = run(
             &chain(5),
-            &format!("cutoff-cost 2565\neval-seq if has {sel} then solve-leaf\n"),
+            &format!("cutoff-cost {cut}\neval-seq if has {sel} then solve-leaf\n"),
         );
-        // Ten probes plus metered degree setup and survivor metrics share the stream.
         assert_eq!(
             val(after(after(&r, "policy_profile"), "policy_work"), "bytes"),
-            6991
+            bytes,
+            "{sel}"
         );
-        assert_eq!(val(&r, "selector_cost"), 2457 + 6991 / 64);
-        assert_eq!(val(&r, "leaf_calls"), 0);
-        assert!(r.contains("\"verdict\":\"CUTOFF\""));
+        assert_eq!(val(&r, "selector_cost"), base + bytes / 64, "{sel}");
+        assert_eq!(val(&r, "leaf_calls"), 0, "{sel}");
+        assert!(r.contains("\"verdict\":\"CUTOFF\""), "{sel}");
         reconcile(&r);
     }
 }

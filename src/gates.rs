@@ -51,10 +51,19 @@ fn other_lits_2(cl: &[Lit], v: usize) -> Option<(Lit, Lit)> {
 }
 
 #[inline]
-fn find_binary_with(f: &Formula, live: &[usize], v: usize, target: Lit) -> Option<usize> {
+fn find_binary_with(
+    f: &Formula,
+    live: &[usize],
+    v: usize,
+    target: Lit,
+    work: &mut crate::work::Work,
+) -> Option<usize> {
     for &cid in live {
+        work.clause_visits += 1;
         let cl = f.clause(cid);
+        work.word_ops += 1;
         if cl.len() == 2 {
+            work.literal_reads += 2;
             let other = if lit_var(cl[0]) == v { cl[1] } else { cl[0] };
             if other == target {
                 return Some(cid);
@@ -65,11 +74,24 @@ fn find_binary_with(f: &Formula, live: &[usize], v: usize, target: Lit) -> Optio
 }
 
 #[inline]
-fn find_ternary_with(f: &Formula, live: &[usize], v: usize, x: Lit, y: Lit) -> Option<usize> {
+fn find_ternary_with(
+    f: &Formula,
+    live: &[usize],
+    v: usize,
+    x: Lit,
+    y: Lit,
+    work: &mut crate::work::Work,
+) -> Option<usize> {
     for &cid in live {
-        if let Some((a, b)) = other_lits_2(f.clause(cid), v) {
-            if (a == x && b == y) || (a == y && b == x) {
-                return Some(cid);
+        work.clause_visits += 1;
+        let cl = f.clause(cid);
+        work.word_ops += 1;
+        if cl.len() == 3 {
+            work.literal_reads += 3;
+            if let Some((a, b)) = other_lits_2(cl, v) {
+                if (a == x && b == y) || (a == y && b == x) {
+                    return Some(cid);
+                }
             }
         }
     }
@@ -87,7 +109,9 @@ pub fn detect_gate(
     f: &Formula,
     pos_live: &[usize],
     neg_live: &[usize],
+    work: &mut crate::work::Work,
 ) -> Option<DetectedGate> {
+    work.word_ops += 1;
     if pos_live.is_empty() || neg_live.is_empty() {
         return None;
     }
@@ -95,6 +119,8 @@ pub fn detect_gate(
     let mut pos_bins = 0usize;
     let mut pos_terns = 0usize;
     for &cid in pos_live {
+        work.clause_visits += 1;
+        work.word_ops += 1;
         match f.clause(cid).len() {
             2 => pos_bins += 1,
             3 => pos_terns += 1,
@@ -104,6 +130,8 @@ pub fn detect_gate(
     let mut neg_bins = 0usize;
     let mut neg_terns = 0usize;
     for &cid in neg_live {
+        work.clause_visits += 1;
+        work.word_ops += 1;
         match f.clause(cid).len() {
             2 => neg_bins += 1,
             3 => neg_terns += 1,
@@ -123,6 +151,7 @@ pub fn detect_gate(
             continue;
         }
         for &long_cid in long_side {
+            work.clause_visits += 1;
             let cl = f.clause(long_cid);
             if cl.len() < 3 || cl.len() > 9 || cl.len() - 1 > bin_cnt {
                 continue;
@@ -132,11 +161,12 @@ pub fn detect_gate(
             let mut n_inp = 0usize;
             let mut ok = true;
             for &l in cl {
+                work.literal_reads += 1;
                 if lit_var(l) == v {
                     continue;
                 }
                 let inp = lit_neg(l);
-                if let Some(bcid) = find_binary_with(f, bin_side, v, inp) {
+                if let Some(bcid) = find_binary_with(f, bin_side, v, inp, work) {
                     inputs[n_inp] = inp;
                     bin_cids[n_inp] = bcid;
                     n_inp += 1;
@@ -147,6 +177,7 @@ pub fn detect_gate(
             }
             if ok && n_inp == cl.len() - 1 {
                 let inp_slice = &mut inputs[..n_inp];
+                work.sort_work(n_inp, 4);
                 inp_slice.sort_unstable();
                 let unique = inp_slice.windows(2).all(|w| w[0] != w[1]);
                 if unique {
@@ -177,13 +208,19 @@ pub fn detect_gate(
     //    defines `v <-> (a == b)`.
     if pos_terns >= 2 && neg_terns >= 2 {
         for &c1 in pos_live {
-            let Some((a, b)) = other_lits_2(f.clause(c1), v) else {
+            work.clause_visits += 1;
+            let cl = f.clause(c1);
+            if cl.len() != 3 {
+                continue;
+            }
+            work.literal_reads += 3;
+            let Some((a, b)) = other_lits_2(cl, v) else {
                 continue;
             };
             if let (Some(c2), Some(c3), Some(c4)) = (
-                find_ternary_with(f, pos_live, v, lit_neg(a), lit_neg(b)),
-                find_ternary_with(f, neg_live, v, lit_neg(a), b),
-                find_ternary_with(f, neg_live, v, a, lit_neg(b)),
+                find_ternary_with(f, pos_live, v, lit_neg(a), lit_neg(b), work),
+                find_ternary_with(f, neg_live, v, lit_neg(a), b, work),
+                find_ternary_with(f, neg_live, v, a, lit_neg(b), work),
             ) {
                 let va = lit_var(a);
                 let vb = lit_var(b);
@@ -210,7 +247,13 @@ pub fn detect_gate(
     if pos_terns >= 2 && neg_terns >= 2 {
         for i in 0..pos_live.len() {
             let c1 = pos_live[i];
-            let Some((p1, p2)) = other_lits_2(f.clause(c1), v) else {
+            work.clause_visits += 1;
+            let cl1 = f.clause(c1);
+            if cl1.len() != 3 {
+                continue;
+            }
+            work.literal_reads += 3;
+            let Some((p1, p2)) = other_lits_2(cl1, v) else {
                 continue;
             };
             for &(neg_s, neg_t) in &[(p1, p2), (p2, p1)] {
@@ -218,7 +261,13 @@ pub fn detect_gate(
                 let t = lit_neg(neg_t);
                 for j in (i + 1)..pos_live.len() {
                     let c2 = pos_live[j];
-                    let Some((q1, q2)) = other_lits_2(f.clause(c2), v) else {
+                    work.clause_visits += 1;
+                    let cl2 = f.clause(c2);
+                    if cl2.len() != 3 {
+                        continue;
+                    }
+                    work.literal_reads += 3;
+                    let Some((q1, q2)) = other_lits_2(cl2, v) else {
                         continue;
                     };
                     let neg_e = if q1 == s {
@@ -233,8 +282,8 @@ pub fn detect_gate(
                         continue;
                     }
                     if let (Some(c3), Some(c4)) = (
-                        find_ternary_with(f, neg_live, v, neg_s, t),
-                        find_ternary_with(f, neg_live, v, s, e),
+                        find_ternary_with(f, neg_live, v, neg_s, t, work),
+                        find_ternary_with(f, neg_live, v, s, e, work),
                     ) {
                         // Canonicalize: s positive, t positive.
                         let (cs, mut ct, mut ce) = if lit_is_neg(s) {
@@ -271,9 +320,11 @@ pub fn gate_structural_hash(
     f: &Formula,
     bb: &GlobalBlackboard,
     scratch: &mut ReduceScratch,
+    work: &mut crate::work::Work,
 ) -> Result<usize, ()> {
     let n = f.num_vars;
     let m = f.num_clauses();
+    work.word_ops += 1;
     if m < 4 || m > 65_536 {
         return Ok(0);
     }
@@ -284,13 +335,18 @@ pub fn gate_structural_hash(
         scratch.neg_occ[v].clear();
     }
     for cid in 0..m {
-        for &l in f.clause(cid) {
+        work.clause_visits += 1;
+        let cl = f.clause(cid);
+        work.literal_reads += cl.len() as u64;
+        for &l in cl {
+            work.word_ops += 1;
             let v = lit_var(l);
             if lit_is_neg(l) {
                 scratch.neg_occ[v].push(cid);
             } else {
                 scratch.pos_occ[v].push(cid);
             }
+            work.bytes_copied += 8;
         }
     }
 
@@ -298,12 +354,14 @@ pub fn gate_structural_hash(
     let mut merged = 0usize;
 
     for v in 1..=n {
+        work.word_ops += 1;
         let pos = &scratch.pos_occ[v];
         let neg = &scratch.neg_occ[v];
         if pos.is_empty() || neg.is_empty() || pos.len() > 24 || neg.len() > 24 {
             continue;
         }
-        if let Some(gate) = detect_gate(v, f, pos, neg) {
+        if let Some(gate) = detect_gate(v, f, pos, neg, work) {
+            work.word_ops += 4;
             if let Some(&prev_out) = table.get(&gate.key) {
                 if lit_var(prev_out) != lit_var(gate.out_lit) {
                     match bb.publish_equiv(prev_out, gate.out_lit) {
@@ -313,6 +371,7 @@ pub fn gate_structural_hash(
                     }
                 }
             } else {
+                work.bytes_copied += 32;
                 table.insert(gate.key, gate.out_lit);
             }
         }

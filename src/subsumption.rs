@@ -119,6 +119,7 @@ pub fn forward_subsumption_and_ssr(
 ) -> SubsumptionResult {
     let n = f.num_vars;
     let m = f.num_clauses();
+    scratch.work.word_ops += 1;
     if m < 2 {
         return SubsumptionResult {
             subsumed: 0,

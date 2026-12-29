@@ -1928,7 +1928,9 @@ fn test_articulation_scratch_cut_balance() {
     ];
     let f_root = Formula::parse_dimacs(&make_dimacs(9, &cls_root)).unwrap();
     let mut art = ArticulationScratch::new(16);
-    let ms = art.compute_cut_balance(&f_root);
+    let mut art_work = blackboard_sat::work::Work::default();
+    let ms = art.compute_cut_balance(&f_root, &mut art_work);
+    assert!(art_work.clause_visits > 0 && art_work.scc_vertices > 0 && art_work.scc_edges > 0);
     assert_eq!(ms[1], 4, "DFS root cut-vertex 1 must have min_side=4, got {:?}", ms);
     for v in 2..=9 {
         assert_eq!(ms[v], 0, "Non-cut var {v} must have min_side=0, got {:?}", ms);
@@ -1946,7 +1948,7 @@ fn test_articulation_scratch_cut_balance() {
         vec![8, 9, 5],
     ];
     let f_int = Formula::parse_dimacs(&make_dimacs(9, &cls_int)).unwrap();
-    let ms_int = art.compute_cut_balance(&f_int);
+    let ms_int = art.compute_cut_balance(&f_int, &mut art_work);
     assert_eq!(ms_int[5], 4, "Internal cut-vertex 5 must have min_side=4, got {:?}", ms_int);
     for v in 1..=9 {
         if v != 5 {
@@ -1958,7 +1960,7 @@ fn test_articulation_scratch_cut_balance() {
     let mut cls_2conn = cls_int.clone();
     cls_2conn.push(vec![2, 7]);
     let f_2conn = Formula::parse_dimacs(&make_dimacs(9, &cls_2conn)).unwrap();
-    let ms_2conn = art.compute_cut_balance(&f_2conn);
+    let ms_2conn = art.compute_cut_balance(&f_2conn, &mut art_work);
     for v in 1..=9 {
         assert_eq!(ms_2conn[v], 0, "2-connected graph must have no cut-vertices, got {:?}", ms_2conn);
     }
@@ -1977,7 +1979,7 @@ fn test_articulation_scratch_cut_balance() {
         vec![9, 10, 5],
     ];
     let f_3petal = Formula::parse_dimacs(&make_dimacs(10, &cls_3petal)).unwrap();
-    let ms_3petal = art.compute_cut_balance(&f_3petal);
+    let ms_3petal = art.compute_cut_balance(&f_3petal, &mut art_work);
     assert_eq!(ms_3petal[5], 6, "3-petal cut-vertex 5 must have min_side=6, got {:?}", ms_3petal);
 }
 

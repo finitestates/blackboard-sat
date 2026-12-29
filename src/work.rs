@@ -1,4 +1,4 @@
-//! Machine-independent computational accounting (`work-v11-a`).
+//! Machine-independent computational accounting (`work-v11-b`).
 //!
 //! Collects modeled work counters locally per worker (zero atomics on the hot path)
 //! so offline analyzers can evaluate multiple abstract-machine cost models (`Uniform`, `MemCost`,
@@ -18,7 +18,7 @@ impl<T> Metered<T> {
         self.0
     }
 }
-pub const ACCOUNTING_VERSION: &str = "work-v11-a";
+pub const ACCOUNTING_VERSION: &str = "work-v11-b";
 
 /// Built-in abstract-machine cost models over the raw `Work` vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +74,23 @@ impl Work {
             && self.trail_pops == 0
             && self.word_ops == 0
             && self.bytes_copied == 0
+    }
+
+    /// Logical balanced-tree / map lookup depth, independent of host BTree node layout.
+    #[inline]
+    pub(crate) fn tree_access(&mut self, len: usize) {
+        self.word_ops += 1 + (usize::BITS - len.leading_zeros()) as u64;
+    }
+
+    /// Logical comparison-sort charge (`n * ceil(log2(n + 1))` comparisons plus element moves).
+    #[inline]
+    pub(crate) fn sort_work(&mut self, len: usize, elem_bytes: u64) {
+        if len > 1 {
+            let n = len as u64;
+            let lg = (usize::BITS - len.leading_zeros()) as u64;
+            self.word_ops += n.saturating_mul(lg);
+            self.bytes_copied += n.saturating_mul(elem_bytes);
+        }
     }
 
     #[inline]

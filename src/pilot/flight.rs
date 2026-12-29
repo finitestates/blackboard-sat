@@ -118,6 +118,7 @@ pub(super) fn group(
     index: usize,
     work: &mut Work,
     scratch: &mut adaptive::Scratch,
+    cap: selectors::DiscoveryLimit,
 ) -> Option<SelectorValue> {
     work.word_ops += 1;
     if sel != "@top-amo-var" {
@@ -125,25 +126,46 @@ pub(super) fn group(
             return g.pick(sel, index, work);
         }
     }
-    *work += transform_work(f, None);
     work.bytes_copied += 8 * (f.num_vars + 1) as u64;
-    work.word_ops += f.input_lits() as u64;
     let mut edges = BTreeSet::new();
     let mut degree = vec![0usize; f.num_vars + 1];
 
     let pair = |a: Lit, b: Lit| (a.min(b), a.max(b));
     for id in 0..f.num_clauses() {
-        let cl = f.clause(id);
-        for &l in cl {
-            degree[lit_var(l)] += 1;
+        if cap.reached(*work) {
+            return None;
         }
-        if let &[a, b] = cl {
-            if lit_var(a) != lit_var(b) {
-                edges.insert(pair(lit_neg(a), lit_neg(b)));
+        let mut view = crate::lit::MeteredFormula::new(f, work);
+        let mut cl = view.clause(id);
+        let mut len = 0usize;
+        let mut first = 0;
+        let mut second = 0;
+        for l in cl.iter() {
+            degree[lit_var(l)] += 1;
+            if len == 0 {
+                first = l;
+            } else if len == 1 {
+                second = l;
+            }
+            len += 1;
+        }
+        work.word_ops += len as u64;
+        if len == 2 && lit_var(first) != lit_var(second) {
+            work.tree_access(edges.len());
+            if edges.insert(pair(lit_neg(first), lit_neg(second))) {
+                work.bytes_copied += 8;
             }
         }
     }
-    work.bytes_copied += 8 * edges.len() as u64;
+    if edges.is_empty() {
+        if sel != "@top-amo-var" {
+            scratch.groups = Some(Arc::new(adaptive::Groups {
+                degree,
+                sets: Vec::new(),
+            }));
+        }
+        return None;
+    }
     let ranked = |scores: Vec<usize>| {
         let mut vars: Vec<_> = (1..scores.len()).filter(|&v| scores[v] > 0).collect();
         vars.sort_unstable_by_key(|&v| (std::cmp::Reverse(scores[v]), v));
@@ -154,13 +176,22 @@ pub(super) fn group(
         let mut forward = BTreeMap::<Lit, Vec<Lit>>::new();
         let mut amo = vec![0usize; f.num_vars + 1];
         for &(a, b) in &edges {
+            if cap.reached(*work) {
+                return None;
+            }
+            work.tree_access(forward.len());
             forward.entry(a).or_default().push(b);
+            work.bytes_copied += 4;
         }
-        work.bytes_copied += 4 * edges.len() as u64 + 16 * (f.num_vars + 1) as u64;
+        work.bytes_copied += 16 * (f.num_vars + 1) as u64;
         for (&a, next) in &forward {
             for (i, &b) in next.iter().enumerate() {
                 for &c in &next[i + 1..] {
+                    if cap.reached(*work) {
+                        return None;
+                    }
                     work.binary_edges += 1;
+                    work.tree_access(edges.len());
                     if lit_var(b) != lit_var(c) && edges.contains(&(b, c)) {
                         for l in [a, b, c] {
                             amo[lit_var(l)] += 1;
@@ -174,22 +205,43 @@ pub(super) fn group(
         return ranked(amo);
     }
     let mut groups = BTreeSet::new();
-    *work += transform_work(f, None);
+    let mut buf = Vec::new();
     for id in 0..f.num_clauses() {
-        let cl = f.clause(id);
-        if cl.len() < 2 {
-            continue;
+        if cap.reached(*work) {
+            return None;
         }
-        if cl.iter().enumerate().all(|(i, &a)| {
-            cl[..i].iter().all(|&b| {
-                work.binary_edges += 1;
-                lit_var(a) != lit_var(b) && edges.contains(&pair(a, b))
-            })
-        }) {
-            work.bytes_copied += 4 * cl.len() as u64 + 24;
-            work.word_ops += cl.len() as u64 * (1 + cl.len().ilog2() as u64);
-            let mut g = cl.to_vec();
+        buf.clear();
+        let mut is_eo = true;
+        {
+            let mut view = crate::lit::MeteredFormula::new(f, work);
+            let mut cl = view.clause(id);
+            for a in cl.iter() {
+                let mut ok = true;
+                for &b in &buf {
+                    if lit_var(a) == lit_var(b) || !edges.contains(&pair(a, b)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    is_eo = false;
+                    break;
+                }
+                buf.push(a);
+            }
+        }
+        let pairs_checked = buf.len().saturating_mul(buf.len().saturating_sub(1)) / 2
+            + usize::from(!is_eo && !buf.is_empty());
+        work.binary_edges += pairs_checked as u64;
+        for _ in 0..pairs_checked {
+            work.tree_access(edges.len());
+        }
+        if is_eo && buf.len() >= 2 {
+            work.bytes_copied += 4 * buf.len() as u64 + 24;
+            work.sort_work(buf.len(), 4);
+            let mut g = buf.clone();
             g.sort_unstable();
+            work.tree_access(groups.len());
             groups.insert(g);
         }
     }
