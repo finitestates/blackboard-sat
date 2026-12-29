@@ -764,7 +764,10 @@ impl ReplSession {
                 *pending = None;
                 *witness = None;
                 match flight::portfolio(&mut out,frame,&cfg,&macros,cutoff.resolve(active_baseline_ticks),rest,checkpoints) {
-                    Ok(model)=>*witness =model.map(|m|(hash.clone(),m)),
+                    Ok((model, audit)) => {
+                        *witness = model.map(|m|(hash.clone(),m));
+                        *last_audit = Some(audit);
+                    }
                     Err(e)=>emit_error(&mut out,cfg.json_mode,&cmd,&e),
                 }
             }
@@ -1003,7 +1006,7 @@ impl ReplSession {
                     let wall = wall_ns as f64 / 1_000_000.;
                     let command_wall_ms = command_wall_ns as f64 / 1_000_000.;
                     if cfg.json_mode {
-                        let _ = writeln!(out, r#"{{"event":"{event}","selector_ns":{selector_ns},"command_selector_ns":{command_selector_ns},"wall_ns":{wall_ns},"command_wall_ns":{command_wall_ns},"command_wall_ms":{command_wall_ms:.3},"total_ticks":{total_ticks},"expanded":{expanded},"exploratory":{exploratory},"steps":{},"profile":"{bprof}","verdict":"{verdict}","nodes":{nodes},"splits":{splits},"cache_ticks":{ticks},{details},"wall_ms":{wall:.3}{extra}{stats}}}"#,
+                        let _ = writeln!(out, r#"{{"event":"{event}","selector_ns":{selector_ns},"command_selector_ns":{command_selector_ns},"wall_ns":{wall_ns},"command_wall_ns":{command_wall_ns},"command_wall_ms":{command_wall_ms:.3},"total_ticks":{total_ticks},"expanded":{expanded},"exploratory":{exploratory},"steps":{},"profile":"{bprof}","verdict":"{verdict}","nodes":{nodes},"splits":{splits},"cache_ticks":{ticks},"solver_ticks":{ticks},{details},"wall_ms":{wall:.3}{extra}{stats}}}"#,
                             json_str_slice(&step_labels));
                     } else {
                         let _ = writeln!(out, "eval-seq [{}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
@@ -1198,8 +1201,8 @@ impl ReplSession {
                 if cfg.json_mode {
                     let _ = writeln!(
                         out,
-                        "{{\"event\":\"autopilot\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{},\"split\":\"{}\",\"profile\":\"{bprof}\",\"wall_ms\":{:.3},\"root_leaf\":{},\"leaf\":{},\"accounting_version\":\"{}\"}}",
-                        verdict, stats.nodes, stats.splits, tk, json_escape(cfg.split_rule.name()), wall, cfg.root_leaf, stats.leaf_stats.json(), crate::work::ACCOUNTING_VERSION
+                        "{{\"event\":\"autopilot\",\"verdict\":\"{}\",\"logical_verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{},\"solver_ticks\":{},\"selector_ticks\":0,\"total_ticks\":{},\"split\":\"{}\",\"profile\":\"{bprof}\",\"wall_ms\":{:.3},\"root_leaf\":{},\"leaf\":{},\"accounting_version\":\"{}\"}}",
+                        verdict, verdict, stats.nodes, stats.splits, tk, tk, tk, json_escape(cfg.split_rule.name()), wall, cfg.root_leaf, stats.leaf_stats.json(), crate::work::ACCOUNTING_VERSION
                     );
                 } else {
                     let _ = writeln!(

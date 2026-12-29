@@ -1,13 +1,36 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v38)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v38.1)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
+
+## v38.1 · Uncapped Metered Registers, Rich Hooks, `else try`, Symbolic Params & `sym-break auto`
+
+- **Uncapped metered register banks (`path` and `search`):** Removed the 16-register ceiling and 0..15 index limit. Policies can initialize any number of named registers and any non-negative indexed slot (`search[EXPR]`, `path[EXPR]`, `get(search, EXPR)`). Every write copies on write and charges work linearly in bank size (`3 + key_len + bank.len()` word ops + full bank bytes copied); reads on banks larger than 16 entries additionally charge B-tree lookup depth (`ceil(log2(len))` word ops and 8 bytes/level). Negative indices are rejected cleanly.
+- **Richer `after` return hooks:** Hook guards now support `or`, `and`, and parentheses `(...)` with left-to-right short-circuiting. `then` and `else` arms accept either a single `set` or a brace-grouped sequence `{ set search.a = ... ; set search.b = ... }` (up to 64 total `set` assignments across a hook, still strictly non-recursive and restricted to `search` registers).
+- **Right-recursive `else if` / `else try` chains & `{ ... }` statement blocks:** Inline chains like `if active-at-most 14 then solve-leaf else try choicesplit @smallest-eo recurse go else split @top-bal-var recurse go` parse cleanly without boilerplate helper macros. Brace-grouped blocks `{ step1 ; step2 }` work inside `if`/`try`/`while`/`repeat`/`for` arms — enabling multi-statement arms and unambiguous nested conditionals like `if active x then { try sym-break auto else split x recurse leaf } else solve-leaf` and `try { if n > 0 then ... } else ...` (while unbraced dangling-`else` forms like `if C then try A else B` are still rejected eagerly).
+- **Symbolic macro parameters & `sweep-param --budget=TICKS`:** Parameterized macros (`macro arm(ID, SEL) = ...`), `sweep-param`, and `portfolio` now accept `@selector`, `-@selector`, and identifier arguments in addition to finite numbers (while still rejecting `NaN`/`inf` and syntax-smuggling characters). `sweep-param --budget=TICKS NAME ...` caps each trial independently so slow selectors hit `CUTOFF` cleanly without stalling the sweep.
+- **Metered automatic symmetry discovery (`sym-break auto` and `@top-sym`):**
+  - `sym-break [mode=compact|auto] [prefix=K] [limit=L] auto` (default `limit=32`, range `1..=256`) deterministically discovers verified direct transpositions (locally pre-filtered in $O(\deg)$), uniform-stride and contiguous $k$-cycles ($3 \le k \le 8$, e.g., 3-color cycles on Schur/VdW/Grötzsch and cyclic pigeon shifts on PHP), uniform-stride block involutions, intra-block mirrors (N-Queens), and block-reversal mirrors (palindromic VdW reversal), verifying every candidate against the exact sorted clause multiset before emitting lex clauses. If no verified symmetry is found within `limit`, it returns recoverable target error `no_symmetry` (use with `try sym-break auto else noop`).
+  - The `@top-sym` selector returns the leading variable pair of a discovered verified symmetry (usable with `has @top-sym` to guard probes or `sym-break auto`).
+  - **Composing multiple `sym-break` steps:** Because lex-leader clauses added by a first `sym-break` break any subsequent permutation that does not preserve those new clauses, compose multiple breaks using (1) **disjoint cycles/pairs** (e.g., `(0↔1)`, `(2↔3)`), (2) a **single multi-element cycle** (`1:2:3` or `blocks=Hx1 1:7:13:...`), or (3) **orthogonal axes via `skip=` + `prefix=`** (e.g., breaking color symmetry on a graph-automorphism fixed point first with `skip=10 prefix=2`, leaving the dihedral vertex symmetry intact for the next `sym-break`).
+- **JSON schema consistency & `.pilotcp` framing (`Pilot-v38.1-work-v8`):**
+  - `autopilot`, `eval-seq`/`resume`, and `portfolio` (including per-attempt entries) now consistently include `verdict`, `logical_verdict`, `cache_ticks`, `solver_ticks`, `selector_ticks`, and `total_ticks`.
+  - `portfolio` populates `audit-work` (verifying `planning_ticks + attempts_total_ticks == total_ticks` and per-attempt consistency).
+  - `inspect-learning` emits `hook_overhead_ticks` alongside `hook_overhead` (integer ticks spent in hook dispatch/guards outside per-register writes).
+  - Note: `.pilotcp` files begin with an ASCII header line (`Pilot-v38.1-work-v8\n`) followed by binary-framed checksum/payload data; read them as binary bytes rather than raw UTF-8 text.
+
+| Command (`--json`) | Verdict fields | Work fields | `audit-work` |
+|---|---|---|---|
+| `autopilot` | `verdict`, `logical_verdict` | `cache_ticks`, `solver_ticks`, `selector_ticks` (`0`), `total_ticks` | — |
+| `eval-seq` / `resume` | `verdict`, `logical_verdict` | `cache_ticks`, `solver_ticks`, `selector_ticks`, `total_ticks` | Yes |
+| `portfolio` (+ attempts) | `verdict`, `logical_verdict` | `cache_ticks`, `solver_ticks`, `selector_ticks`, `total_ticks`, `planning_work` | Yes |
+| `inspect-learning` | `verdict` | `total_ticks`, `hook_ticks`, `hook_overhead`, `hook_overhead_ticks` | Embedded (`audit`) |
 
 ## v38 · Compiled AST, `work-v8`, and Coq certification
 
 - **Compiled top-level AST (`src/pilot/program/ast.rs`):** Sequences and called policy macros are parsed once into a typed `Stmt` tree before execution (with per-macro AST caching across calls). Syntax errors in untaken `if`/`else`/`try` arms, invalid loop bounds, malformed conditions, and ambiguous nested `if ... then try ... else ...` / `try if ...` blocks fail eagerly instead of silently stealing `else` or failing late.
 - **Eager hook & indexed-`get` validation:** `split ... after HOOK` statically validates every condition, comparison, indexed LHS `search[EXPR]`, and RHS integer expression at split time while still permitting runtime-guarded expressions (such as short-circuited division by zero). Indexed `get(scope, expr)` inside guards is likewise validated at parse time.
 - **Bound-EO `choicesplit` ALO re-verification:** Binding `let g = @smallest-eo` records the formula generation. If an intervening formula-mutating step (such as `pass bce`) runs before `choicesplit g recurse ...`, Pilot runs a metered `choicesplit:verify` check to ensure the At-Least-One clause $\bigvee g$ is still present in the current formula, recovering cleanly via `try` (`non_eo`) if it was removed.
-- **`work-v8` reconciliations & `Pilot-v38-work-v8` checkpoints:**
+- **`work-v8` reconciliations & `Pilot-v38.1-work-v8` checkpoints:**
   - Outer `m2`, `m3` (length ≥ 3; distinct from strictly ternary `residual_m3`), `m4` (length ≥ 4), and `max_len` now use direct clause-header scans (matching normalization recipe `m2` tick-for-tick), and `avg_len` runs in $O(1)$.
   - `adaptive::Window::push` now always copies on write and charges `32 + 32 * len` logical bytes independently of host `Arc` reference counts, matching `Memory::assign` and preserving exact ticks across checkpoint save/resume.
   - Budget stops in `and`/`or`/`not` guards now return immediately without emitting spurious `short_circuit` trace events.
@@ -1096,7 +1119,7 @@ resume restored 100000000
 
 Saving replaces the target file. Loading creates or replaces a named snapshot. Dropping a name leaves its file and any pending cutoff intact. Each resume increases every enabled saved tick cap by the supplied amount, measured from the greater of the cap and actual spend. With a single exhausted cap this grants the requested additional work even after an overshoot. Live session settings stay unchanged.
 
-The `.pilotcp` format (`Pilot-v38-work-v8`) stores the macros, Solo settings, counters, timing, history, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
+The `.pilotcp` format (`Pilot-v38.1-work-v8`, ASCII header line followed by binary-framed payload/checksum) stores the macros, Solo settings, counters, timing, history, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
 
 ### Interpret resumed timing
 

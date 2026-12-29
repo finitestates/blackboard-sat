@@ -1042,6 +1042,7 @@ impl Program {
         self.owner.clone_from(&self.selector_cache.owner);
         match stmt {
             ast::Stmt::Interpolated(_) | ast::Stmt::ParamCall(_) => unreachable!(),
+            ast::Stmt::Block(stmts) => self.execute_stmts(ctx, stmts, depth)?,
             ast::Stmt::Set { args } => {
                 let mut w = Work::default();
                 let mut memory = self.memory.clone();

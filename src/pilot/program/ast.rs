@@ -52,6 +52,7 @@ pub(super) enum Stmt {
         yes: Vec<Stmt>,
         no: Option<Vec<Stmt>>,
     },
+    Block(Vec<Stmt>),
     CallOrPrimitive {
         raw: String,
         op: String,
@@ -85,6 +86,114 @@ fn is_valid_let_name(name: &str) -> bool {
         )
 }
 
+fn split_seq_top_level(text: &str) -> Result<Vec<&str>, String> {
+    let mut out = Vec::new();
+    let mut brace = 0usize;
+    let mut start = 0;
+    for (i, ch) in text.char_indices() {
+        match ch {
+            '{' => brace += 1,
+            '}' => {
+                if brace == 0 {
+                    return Err("Unmatched '}'".into());
+                }
+                brace -= 1;
+            }
+            ';' if brace == 0 => {
+                let piece = text[start..i].trim();
+                if !piece.is_empty() {
+                    out.push(piece);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if brace != 0 {
+        return Err("Unclosed '{'".into());
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    Ok(out)
+}
+
+fn strip_outer_braces(s: &str) -> Result<Option<&str>, String> {
+    let s = s.trim();
+    if !(s.starts_with('{') && s.ends_with('}')) {
+        return Ok(None);
+    }
+    let mut brace = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '{' => brace += 1,
+            '}' => {
+                if brace == 0 {
+                    return Err("Unmatched '}'".into());
+                }
+                brace -= 1;
+                if brace == 0 && i + 1 < s.len() {
+                    return Ok(None);
+                }
+            }
+            _ => {}
+        }
+    }
+    if brace != 0 {
+        return Err("Unclosed '{'".into());
+    }
+    Ok(Some(s[1..s.len() - 1].trim()))
+}
+
+fn find_top_level_word(s: &str, kw: &str) -> Result<Option<(usize, usize)>, String> {
+    let bytes = s.as_bytes();
+    let mut brace = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                brace += 1;
+                i += 1;
+            }
+            b'}' => {
+                if brace == 0 {
+                    return Err("Unmatched '}'".into());
+                }
+                brace -= 1;
+                i += 1;
+            }
+            b if b.is_ascii_whitespace() => i += 1,
+            _ => {
+                let start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && bytes[i] != b'{'
+                    && bytes[i] != b'}'
+                {
+                    i += 1;
+                }
+                if brace == 0 && &s[start..i] == kw {
+                    return Ok(Some((start, i)));
+                }
+            }
+        }
+    }
+    if brace != 0 {
+        return Err("Unclosed '{'".into());
+    }
+    Ok(None)
+}
+
+fn has_top_level_word(s: &str, kws: &[&str]) -> Result<bool, String> {
+    for &kw in kws {
+        if find_top_level_word(s, kw)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn parse_seq(text: &str) -> Result<Vec<Stmt>, String> {
     parse_seq_depth(text, 0)
 }
@@ -94,7 +203,7 @@ fn parse_seq_depth(text: &str, depth: usize) -> Result<Vec<Stmt>, String> {
         return Err("Macro recursion or nesting exceeds 24 levels".into());
     }
     let mut out = Vec::new();
-    for step in text.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+    for step in split_seq_top_level(text)? {
         out.push(parse_step(step, depth)?);
     }
     if out.is_empty() {
@@ -111,13 +220,30 @@ pub(super) fn parse_step(step: &str, depth: usize) -> Result<Stmt, String> {
     if step.is_empty() {
         return Err("Expected at least one sequence step".into());
     }
+    if let Some(inner) = strip_outer_braces(step)? {
+        if inner.is_empty() {
+            return Err("Expected at least one step inside '{ ... }'".into());
+        }
+        return Ok(Stmt::Block(parse_seq_depth(inner, depth + 1)?));
+    }
     let head = step.split_whitespace().next().unwrap();
     // Defer parsing of steps that require runtime `{expr}` interpolation before dispatch.
     if step.contains('{') && !matches!(head, "for" | "if" | "try" | "while" | "repeat") {
         return Ok(Stmt::Interpolated(step.to_owned()));
     }
-    if step.contains('(') && !step.contains(char::is_whitespace) {
-        return Ok(Stmt::ParamCall(step.to_owned()));
+    if let Some((head_name, rest)) = step.split_once('(') {
+        if let Some(inner) = rest.strip_suffix(')') {
+            if !head_name.is_empty()
+                && !head_name.contains(char::is_whitespace)
+                && head_name.starts_with(|c: char| c.is_ascii_alphabetic())
+                && head_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                && !inner.contains(['(', ')'])
+            {
+                return Ok(Stmt::ParamCall(step.to_owned()));
+            }
+        }
     }
     let (raw_op, args) = step.split_once(char::is_whitespace).unwrap_or((step, ""));
     let args = args.trim();
@@ -146,11 +272,12 @@ pub(super) fn parse_step(step: &str, depth: usize) -> Result<Stmt, String> {
             if !control::identifier(name) {
                 return Err("Invalid integer name".into());
             }
-            let (range, body_src) = expr
-                .split_once(" do ")
+            let (do_start, do_end) = find_top_level_word(expr, "do")?
                 .ok_or("Expected for NAME = LOW..HIGH do STEP")?;
+            let range = expr[..do_start].trim();
+            let body_src = expr[do_end..].trim();
             let (lo, hi) = range.split_once("..").ok_or("Expected LOW..HIGH")?;
-            let body = parse_seq_depth(body_src.trim(), depth + 1)?;
+            let body = parse_seq_depth(body_src, depth + 1)?;
             Ok(Stmt::For {
                 name: name.to_owned(),
                 lo: lo.to_owned(),
@@ -235,22 +362,26 @@ pub(super) fn parse_step(step: &str, depth: usize) -> Result<Stmt, String> {
             })
         }
         "try" => {
-            let words: Vec<&str> = args.split_whitespace().collect();
-            let else_pos = words
-                .iter()
-                .position(|&w| w == "else")
+            let (else_start, else_end) = find_top_level_word(args, "else")?
                 .ok_or_else(|| "Expected try STEP else FALLBACK".to_string())?;
-            if else_pos == 0 || else_pos + 1 >= words.len() {
+            let primary_src = args[..else_start].trim();
+            let fallback_src = args[else_end..].trim();
+            if primary_src.is_empty() || fallback_src.is_empty() {
                 return Err("Expected non-empty STEP and FALLBACK in try STEP else FALLBACK".into());
             }
-            if matches!(words[0], "if" | "try")
-                || words[..else_pos].contains(&"then")
-                || words[..else_pos].contains(&"try")
-            {
-                return Err("Use named macros for nested conditionals or try blocks".into());
+            if strip_outer_braces(primary_src)?.is_none() {
+                let first = primary_src.split_whitespace().next().unwrap_or("");
+                if matches!(first, "if" | "try")
+                    || has_top_level_word(primary_src, &["then", "try"])?
+                {
+                    return Err(
+                        "Wrap nested if/try in { ... } or use named macros for nested conditionals or try blocks"
+                            .into(),
+                    );
+                }
             }
-            let primary = parse_seq_depth(&words[..else_pos].join(" "), depth + 1)?;
-            let fallback = parse_seq_depth(&words[else_pos + 1..].join(" "), depth + 1)?;
+            let primary = parse_seq_depth(primary_src, depth + 1)?;
+            let fallback = parse_seq_depth(fallback_src, depth + 1)?;
             Ok(Stmt::Try { primary, fallback })
         }
         "noop" => {
@@ -260,67 +391,78 @@ pub(super) fn parse_step(step: &str, depth: usize) -> Result<Stmt, String> {
             Ok(Stmt::Noop)
         }
         "while" => {
-            let words: Vec<_> = args.split_whitespace().collect();
-            let do_pos = words
-                .iter()
-                .position(|&w| w == "do")
+            let (do_start, do_end) = find_top_level_word(args, "do")?
                 .ok_or_else(|| "Expected while [N] CONDITION do STEP".to_string())?;
-            if do_pos == 0 || do_pos + 1 >= words.len() {
+            let head_src = args[..do_start].trim();
+            let body_src = args[do_end..].trim();
+            if head_src.is_empty() || body_src.is_empty() {
                 return Err("Expected while [N] CONDITION do STEP".into());
             }
-            let (bound, cond_words) = if let Ok(n) = words[0].parse::<usize>() {
+            let head_words: Vec<_> = head_src.split_whitespace().collect();
+            let (bound, cond_words) = if let Ok(n) = head_words[0].parse::<usize>() {
                 if !(1..=256).contains(&n) {
                     return Err("while count must be between 1 and 256".into());
                 }
-                if do_pos < 2 {
+                if head_words.len() < 2 {
                     return Err("Expected condition after while bound".into());
                 }
-                (n, &words[1..do_pos])
+                (n, &head_words[1..])
             } else {
-                (256usize, &words[..do_pos])
+                (256usize, &head_words[..])
             };
             let cond = parse_cond_expr(cond_words)?;
-            let body = parse_seq_depth(&words[do_pos + 1..].join(" "), depth + 1)?;
+            let body = parse_seq_depth(body_src, depth + 1)?;
             Ok(Stmt::While { bound, cond, body })
         }
         "if" => {
-            let words: Vec<_> = args.split_whitespace().collect();
-            let then_pos = words
-                .iter()
-                .position(|&w| w == "then")
+            let (then_start, then_end) = find_top_level_word(args, "then")?
                 .ok_or_else(|| "Expected if CONDITION then STEP [else STEP]".to_string())?;
-            if then_pos == 0 {
+            let cond_src = args[..then_start].trim();
+            if cond_src.is_empty() {
                 return Err("Expected condition before 'then'".into());
             }
-            let cond_src = words[..then_pos].join(" ");
             let cond = if cond_src.contains('{') {
-                IfCond::Interpolated(cond_src)
+                IfCond::Interpolated(cond_src.to_owned())
             } else {
                 IfCond::Compiled(parse_cond_expr(
                     &cond_src.split_whitespace().collect::<Vec<_>>(),
                 )?)
             };
-            let rest = &words[then_pos + 1..];
-            let (yes_w, no_w) = match rest.iter().position(|&w| w == "else") {
-                Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
+            let rest = args[then_end..].trim();
+            let (yes_src, no_src) = match find_top_level_word(rest, "else")? {
+                Some((es, ee)) => (rest[..es].trim(), Some(rest[ee..].trim())),
                 None => (rest, None),
             };
-            if yes_w.is_empty() || no_w.is_some_and(|a| a.is_empty()) {
+            if yes_src.is_empty() || no_src.is_some_and(str::is_empty) {
                 return Err("Expected step after 'then' and 'else'".into());
             }
-            if matches!(yes_w[0], "if" | "try")
-                || yes_w.contains(&"then")
-                || yes_w.contains(&"try")
-                || no_w.is_some_and(|a| {
-                    a[0] != "if"
-                        && (a.contains(&"else") || a.contains(&"then") || a.contains(&"try"))
-                })
-            {
-                return Err("Use named macros for nested conditionals".into());
+            if strip_outer_braces(yes_src)?.is_none() {
+                let first = yes_src.split_whitespace().next().unwrap_or("");
+                if matches!(first, "if" | "try")
+                    || has_top_level_word(yes_src, &["then", "try"])?
+                {
+                    return Err(
+                        "Wrap nested if/try in { ... } or use named macros for nested conditionals"
+                            .into(),
+                    );
+                }
             }
-            let yes = parse_seq_depth(&yes_w.join(" "), depth + 1)?;
-            let no = no_w
-                .map(|a| parse_seq_depth(&a.join(" "), depth + 1))
+            if let Some(no_s) = no_src {
+                if strip_outer_braces(no_s)?.is_none() {
+                    let first = no_s.split_whitespace().next().unwrap_or("");
+                    if !matches!(first, "if" | "try")
+                        && has_top_level_word(no_s, &["else", "then", "try"])?
+                    {
+                        return Err(
+                            "Wrap nested if/try in { ... } or use named macros for nested conditionals"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            let yes = parse_seq_depth(yes_src, depth + 1)?;
+            let no = no_src
+                .map(|a| parse_seq_depth(a, depth + 1))
                 .transpose()?;
             Ok(Stmt::If { cond, yes, no })
         }

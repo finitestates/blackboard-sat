@@ -961,7 +961,7 @@ Proof.
   intros rho terms bound g Hg Hdiv Hle.
   pose proof (wcard_sum_div_exact rho terms g Hg Hdiv) as Hex.
   rewrite <- Hex in Hle.
-  pose proof (Nat.div_le_mono _ _ g Hg Hle) as Hd.
+  pose proof (Nat.Div0.div_le_mono _ _ g Hle) as Hd.
   rewrite Nat.mul_comm, Nat.div_mul in Hd by exact Hg.
   exact Hd.
 Qed.

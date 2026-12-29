@@ -658,7 +658,10 @@ pub(super) fn write(key: &str, old: i64, v: i64, hook: bool, mut work: Work) {
         let depth = if hook { log.returning } else { log.depth };
         let ticks = if hook {
             work.bytes_copied += log.hook_carry;
-            work.cache_ticks() - log.hook_previous
+            let now = work.cache_ticks();
+            let delta = now.saturating_sub(log.hook_previous);
+            log.hook_previous = now;
+            delta
         } else {
             0
         };
@@ -763,7 +766,7 @@ pub(super) fn inspect(
     let overhead = hooks.saturating_sub(l.registers.values().map(|r| r.hook_ticks).sum::<u64>());
     let rows = log.rows.into_iter().collect::<Vec<_>>().join(",");
     Ok(format!(
-        r#"{{"event":"inspect_learning","policy":{},"verdict":"{}","total_ticks":{total},"audit":{},"arm":{},"transitions":{},"hook_ticks":{hooks},"hook_overhead":{overhead},"registers":{{{registers}}},"strategies":{{{strategies}}},"truncated":{},"trajectory":[{rows}]}}"#,
+        r#"{{"event":"inspect_learning","policy":{},"verdict":"{}","total_ticks":{total},"audit":{},"arm":{},"transitions":{},"hook_ticks":{hooks},"hook_overhead":{overhead},"hook_overhead_ticks":{overhead},"registers":{{{registers}}},"strategies":{{{strategies}}},"truncated":{},"trajectory":[{rows}]}}"#,
         quote(name),
         run.score.verdict(),
         run.audit_json(total),

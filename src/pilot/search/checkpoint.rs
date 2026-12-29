@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v38-work-v8";
+const VERSION: &str = "Pilot-v38.1-work-v8";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -214,7 +214,7 @@ impl Disk for memory::Bank {
     }
     fn get(l: &mut Lines<'_>) -> Result<Self> {
         let n = usize::get(l)?;
-        if n > 16 {
+        if n > 65_536 {
             return Err("Invalid register count".into());
         }
         let mut b = BTreeMap::new();

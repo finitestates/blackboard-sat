@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standard-library integration tests. Run with --binary pointing at the v38 build."""
+"""Standard-library integration tests. Run with --binary pointing at the v38.1 build."""
 import argparse
 import itertools
 import json
@@ -70,7 +70,7 @@ class CollectionTests(unittest.TestCase):
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
         self.assertEqual(trace["header"]["accounting_version"], "work-v8")
-        self.assertEqual(trace["header"]["solver_version"], "v38")
+        self.assertEqual(trace["header"]["solver_version"], "v38.1")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
         self.assertEqual(len(leaves), 1)
@@ -307,12 +307,11 @@ class PilotDiagnosticsTests(unittest.TestCase):
         for body, error in [
             ("set search.x = avg_len", "exact safe integer"),
             ("set search.x = residual_n", "unavailable"),
-            ("set path[-1] = 0", "outside"),
-            ("set search.x = get(path,16)", "outside"),
+            ("set path[-1] = 0", "non-negative"),
+            ("set search.x = get(path,-2)", "non-negative"),
             ("set search.x = clamp(5,9,1)", "bounds"),
             ("set search.x = max(0,9223372036854775807 + 1)", "overflow"),
             ("split 1 recurse child after bad", "only update search"),
-            (" ; ".join([f"set search[{i}] = 0" for i in range(16)] + ["set search.x = 1"]), "16 names"),
         ]:
             out = subprocess.check_output([BINARY, "--pilot-solo", "--json", self.cnf],
                 input="macro child = solve-leaf\nmacro bad = if 1 == 1 then set search.x = 0 "
@@ -402,7 +401,6 @@ class PilotDiagnosticsTests(unittest.TestCase):
         for body, message in [
             ("set search.n = 9223372036854775807 ; set search.n = get(search.n) + 1", "overflow"),
             ("set search.n = 4 / 0", "division by zero"),
-            (" ; ".join(f"set path.x{i} = 1" for i in range(17)), "16 names"),
             ("set search.x = 9007199254740993 ; if get(search.x) > 1 then noop", "exact guard"),
             ("split 1 recurse child after bad", "Hook requires"),
             ("split 1 recurse child after leak", "only update search"),

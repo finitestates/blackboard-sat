@@ -33,16 +33,38 @@ fn definition<'a>(macros: &'a Macros, name: &str) -> Result<(Vec<&'a str>, &'a s
         .ok_or_else(|| format!("Unknown macro '{name}'"))?;
     Ok((signature(key)?.1, body))
 }
+fn is_valid_arg(a: &str) -> bool {
+    if a.is_empty() || a.len() > 64 {
+        return false;
+    }
+    if a.parse::<f64>().is_ok_and(f64::is_finite) {
+        return true;
+    }
+    let lower = a.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "nan" | "+nan" | "-nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
+    ) {
+        return false;
+    }
+    let sel = a.strip_prefix('-').unwrap_or(a);
+    if let Some(name) = sel.strip_prefix('@') {
+        return !name.is_empty()
+            && name.as_bytes()[0].is_ascii_alphanumeric()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    }
+    a.starts_with(|c: char| c.is_ascii_alphabetic())
+        && a.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 pub fn bind(macros: &Macros, call: &str) -> Result<String, String> {
     let (name, args) = signature(call)?;
     let (params, body) = definition(macros, name)?;
-    if args.len() != params.len()
-        || args
-            .iter()
-            .any(|a| !a.parse::<f64>().is_ok_and(f64::is_finite))
-    {
+    if args.len() != params.len() || args.iter().any(|a| !is_valid_arg(a)) {
         return Err(format!(
-            "{name} expects {} finite numeric arguments",
+            "{name} expects {} finite numeric, selector, or identifier arguments",
             params.len()
         ));
     }
@@ -85,11 +107,9 @@ pub(super) fn values(spec: &str) -> Result<Vec<String>, String> {
         }
         Ok(v)
     } else {
-        let v: Vec<_> = spec.split(',').map(str::to_owned).collect();
-        if v.iter()
-            .any(|s| !s.parse::<f64>().is_ok_and(f64::is_finite))
-        {
-            return Err("Expected numeric values".into());
+        let v: Vec<_> = spec.split(',').map(|s| s.trim().to_owned()).collect();
+        if v.is_empty() || v.iter().any(|s| !is_valid_arg(s)) {
+            return Err("Expected numeric, selector, or identifier values".into());
         }
         Ok(v)
     }
@@ -100,33 +120,54 @@ pub fn sweep<W: Write>(
     cfg: &PilotConfig,
     macros: &Macros,
     limit: Option<u64>,
-    rest: &str,
+    mut rest: &str,
 ) -> Result<(), String> {
+    let mut trial_budget: Option<u64> = None;
+    while let Some(flag) = rest.split_whitespace().next() {
+        if let Some(val) = flag.strip_prefix("--budget=") {
+            if trial_budget.is_some() {
+                return Err("Duplicate --budget= option in sweep-param".into());
+            }
+            let b = val
+                .parse::<u64>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or("Expected positive integer in --budget=TICKS")?;
+            trial_budget = Some(b);
+            rest = rest.trim_start()[flag.len()..].trim_start();
+        } else {
+            break;
+        }
+    }
+    let mut local = cfg.clone();
+    if let Some(b) = trial_budget {
+        local.flight.total = Some(b.min(cfg.flight.total.unwrap_or(u64::MAX)));
+    }
     for call in grid(macros, rest.split_whitespace(), &mut Work::default())? {
         let start = Instant::now();
-        let res = program::Program::run(frame, cfg, macros, &call, limit)
-            .and_then(|p| search::Search::evaluate(&p, frame, cfg, macros, limit, None, false));
+        let res = program::Program::run(frame, &local, macros, &call, limit)
+            .and_then(|p| search::Search::evaluate(&p, frame, &local, macros, limit, None, false));
         let run = match res {
             Ok(r) => r,
             Err(e) => {
-                emit_error(out, cfg.json_mode, "sweep-param", &format!("{call}: {e}"));
+                emit_error(out, local.json_mode, "sweep-param", &format!("{call}: {e}"));
                 continue;
             }
         };
         let s = &run.score;
         let ticks = s.ticks();
         let total = ticks.saturating_add(run.selector_ticks);
-        if cfg.json_mode {
+        if local.json_mode {
             let _ = writeln!(
                 out,
-                r#"{{"event":"sweep_param","call":"{call}","verdict":"{}","cache_ticks":{ticks},"selector_ticks":{},"total_ticks":{total},"native_calls":{},"policy_nodes":{},"selector_ns":{},"wall_ms":{:.3},"policy_profile":{},"by_depth":{},{}}}"#,
+                r#"{{"event":"sweep_param","call":"{call}","verdict":"{}","cache_ticks":{ticks},"solver_ticks":{ticks},"selector_ticks":{},"total_ticks":{total},"native_calls":{},"policy_nodes":{},"selector_ns":{},"wall_ms":{:.3},"policy_profile":{},"by_depth":{},{}}}"#,
                 s.verdict(),
                 run.selector_ticks,
                 run.native_calls,
                 run.policy_nodes,
                 run.selector_ns,
                 start.elapsed().as_secs_f64() * 1000.,
-                run.profile_json(cfg, limit),
+                run.profile_json(&local, limit),
                 run.telemetry(),
                 s.details()
             );
