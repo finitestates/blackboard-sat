@@ -1,4 +1,4 @@
-# `blackboard_sat` (v37-t)
+# `blackboard_sat` (v37-u)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `CacheTicks` (`work-v7`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
@@ -235,6 +235,10 @@ python3 scripts/test_eval_collection.py -v
 Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_primitives.rs`, `pilot_solo.rs`, `pilot_flight.rs`, `pilot_adaptive.rs`, `pilot_has_and_splits.rs`, `pilot_fl_local.rs`, `pilot_predicates.rs`, `pilot_selectors.rs`, `pilot_v37a.rs`, `pilot_v37b.rs`, `pilot_v37c.rs`, `pilot_v37d.rs`, `reduction_and_soundness.rs`.
 
 ## Changelog
+
+### v37-u · Learning during search
+
+The [Pilot manual](PILOT_MANUAL.md#v37-u--learning-during-search) shows how to store policy measurements, update indexed scores from child work and inspect strategy changes with `inspect-learning`. Accounting remains `work-v7`. Use the matching v37-u checkpoint format.
 
 ### v37-t · Registers and child feedback
 

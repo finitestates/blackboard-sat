@@ -42,6 +42,7 @@ struct Edge {
 
 #[derive(Clone, Default)]
 struct Visit {
+    before: memory::Child,
     path: memory::Bank,
     ticks: u64,
     nodes: u64,
@@ -83,6 +84,9 @@ struct Branch {
 
 #[derive(Default, Clone)]
 pub(super) struct Search {
+    scc_ticks: u64,
+    equivs: u64,
+    leaf_ticks: u64,
     pub memory: memory::Memory,
     visits: Vec<Visit>,
     models: u64,
@@ -244,6 +248,19 @@ impl Search {
         let r = self.depths.entry(d).or_default();
         self.max_depth = self.max_depth.max(d);
         self.memory = p.memory.clone();
+        self.scc_ticks += p
+            .selector_cache
+            .profile
+            .rows
+            .get("scc")
+            .map_or(0, |r| r.ticks);
+        self.equivs += p
+            .selector_cache
+            .profile
+            .probes
+            .get("scc_equivs")
+            .copied()
+            .unwrap_or(0);
         self.policy_nodes += 1;
         self.score.nodes += 1;
         r.nodes += 1;
@@ -305,6 +322,7 @@ impl Search {
         d: usize,
         trail: Arc<Trail>,
     ) {
+        trace::decision(&self.memory, d);
         self.policy_splits += 1;
         self.score.splits += 1;
         self.depths.entry(d).or_default().splits += 1;
@@ -360,6 +378,7 @@ impl Search {
             let (model, leaf) = measured_leaf(f);
             self.score.leaf.merge(&leaf);
             self.score.downstream += leaf.work;
+            self.leaf_ticks += self.score.ticks() - before;
             self.score.sat |= model.is_some();
             self.score.model = model;
         } else if solo {
@@ -601,6 +620,16 @@ impl Search {
                 let child = edge.step.apply(&edge.parent)?;
                 let size = child.as_ref().map_or(0, Formula::input_lits);
                 self.visits.push(Visit {
+                    before: memory::Child {
+                        solver_ticks: self.score.ticks(),
+                        selector_ticks: self.selector_ticks,
+                        leaf_ticks: self.leaf_ticks,
+                        scc_ticks: self.scc_ticks,
+                        equivs: self.equivs,
+                        splits: self.score.splits,
+                        leaf_calls: self.leaf_calls,
+                        ..Default::default()
+                    },
                     path: edge.path.clone(),
                     ticks: self.score.ticks() + self.selector_ticks,
                     nodes: self.score.nodes,
@@ -769,6 +798,14 @@ impl Search {
                         continue;
                     }
                     self.memory.child = memory::Child {
+                        solver_ticks: self.score.ticks().saturating_sub(v.before.solver_ticks),
+                        selector_ticks: self.selector_ticks.saturating_sub(v.before.selector_ticks),
+                        leaf_ticks: self.leaf_ticks.saturating_sub(v.before.leaf_ticks),
+                        scc_ticks: self.scc_ticks.saturating_sub(v.before.scc_ticks),
+                        equivs: self.equivs.saturating_sub(v.before.equivs),
+                        splits: self.score.splits.saturating_sub(v.before.splits),
+                        leaf_calls: self.leaf_calls.saturating_sub(v.before.leaf_calls),
+
                         depth,
                         ticks: (self.score.ticks() + self.selector_ticks).saturating_sub(v.ticks),
                         nodes: self.score.nodes.saturating_sub(v.nodes),
@@ -776,6 +813,7 @@ impl Search {
                         removed: v.removed,
                         imbalance: v.imbalance,
                     };
+                    trace::returned(depth, &self.memory.child, self.carry);
                     if let Some(name) = v.after {
                         let start = Instant::now();
                         let mut w = Work {

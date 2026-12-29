@@ -10,9 +10,18 @@ struct Expr<'a> {
     tail: &'a str,
     vars: &'a BTreeMap<String, i64>,
     memory: &'a memory::Memory,
+    metric: &'a mut dyn FnMut(&str, &mut Work) -> Result<i64, String>,
     work: Work,
 }
 impl Expr<'_> {
+    fn consume(&mut self, c: char) -> Result<(), String> {
+        self.tail = self
+            .tail
+            .trim_start()
+            .strip_prefix(c)
+            .ok_or_else(|| format!("Expected '{c}'"))?;
+        Ok(())
+    }
     fn parse(&mut self, min: u8, depth: u8) -> Result<i64, String> {
         if depth > 32 {
             return Err("Integer nesting exceeds 32".into());
@@ -43,19 +52,60 @@ impl Expr<'_> {
             self.tail = rest;
             self.work.word_ops += len as u64;
             if word == "get" && self.tail.starts_with('(') {
-                let (key, rest) = self.tail[1..]
-                    .split_once(')')
-                    .ok_or("Expected get(scope.name)")?;
+                self.tail = &self.tail[1..];
+                let i = self.tail.find([',', ')']).ok_or("Expected register")?;
+                let scope = self.tail[..i].trim();
+                self.tail = &self.tail[i..];
+                let key = if self.tail.starts_with(',') {
+                    self.tail = &self.tail[1..];
+                    let index = self.parse(0, depth + 1)?;
+                    memory::indexed(scope, index, &mut self.work)?
+                } else {
+                    scope.to_string()
+                };
+                self.consume(')')?;
+                self.memory.get(&key, &mut self.work)?
+            } else if matches!(word, "min" | "max" | "clamp") && self.tail.starts_with('(') {
+                self.consume('(')?;
+                let a = self.parse(0, depth + 1)?;
+                self.consume(',')?;
+                let b = self.parse(0, depth + 1)?;
+                self.work.word_ops += 1;
+                let result = match word {
+                    "min" => a.min(b),
+                    "max" => a.max(b),
+                    _ => {
+                        self.consume(',')?;
+                        let c = self.parse(0, depth + 1)?;
+                        self.work.word_ops += 2;
+                        if b > c {
+                            return Err("Invalid clamp bounds".into());
+                        }
+                        a.clamp(b, c)
+                    }
+                };
+                self.consume(')')?;
+                result
+            } else if word.starts_with("recent_scc_") && self.tail.starts_with('(') {
+                let (window, rest) = self.tail[1..].split_once(')').ok_or("Missing SCC window")?;
                 self.tail = rest;
-                self.memory.get(key, &mut self.work)?
+                self.work.word_ops += window.len() as u64 + 2;
+                self.work.bytes_copied += (word.len() + window.len() + 2) as u64;
+                let k = window
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|k| (1..=32).contains(k))
+                    .ok_or("Expected SCC window of 1..32 attempts")?;
+                (self.metric)(&format!("{word}({k})"), &mut self.work)?
             } else if let Some(v) = self.memory.read(word, &mut self.work)? {
                 v
             } else if identifier(word) {
                 self.work.bytes_copied += 8;
-                *self
-                    .vars
-                    .get(word)
-                    .ok_or_else(|| format!("Unknown integer '{word}'"))?
+                match self.vars.get(word) {
+                    Some(v) => *v,
+                    None => (self.metric)(word, &mut self.work)?,
+                }
             } else {
                 word.parse::<i64>()
                     .map_err(|_| "Expected signed integer expression")?
@@ -96,7 +146,20 @@ pub(in crate::pilot) fn value(
     memory: &memory::Memory,
     w: &mut Work,
 ) -> Result<i64, String> {
+    value_with(s, vars, memory, w, &mut unknown)
+}
+pub(in crate::pilot) fn unknown(word: &str, _: &mut Work) -> Result<i64, String> {
+    Err(format!("Unknown integer '{word}'"))
+}
+pub(in crate::pilot) fn value_with(
+    s: &str,
+    vars: &BTreeMap<String, i64>,
+    memory: &memory::Memory,
+    w: &mut Work,
+    metric: &mut dyn FnMut(&str, &mut Work) -> Result<i64, String>,
+) -> Result<i64, String> {
     let mut e = Expr {
+        metric,
         tail: s,
         vars,
         memory,
@@ -172,6 +235,7 @@ impl Program {
     }
     fn integer(&mut self, ctx: &Context, s: &str) -> Result<i64, String> {
         let mut expr = Expr {
+            metric: &mut unknown,
             tail: s,
             vars: &self.integers,
             memory: &self.memory,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standard-library integration tests. Run with --binary pointing at the v37-t build."""
+"""Standard-library integration tests. Run with --binary pointing at the v37-u build."""
 import argparse
 import itertools
 import json
@@ -70,7 +70,7 @@ class CollectionTests(unittest.TestCase):
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
         self.assertEqual(trace["header"]["accounting_version"], "work-v7")
-        self.assertEqual(trace["header"]["solver_version"], "v37-t")
+        self.assertEqual(trace["header"]["solver_version"], "v37-u")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
         self.assertEqual(len(leaves), 1)
@@ -233,6 +233,117 @@ class PilotDiagnosticsTests(unittest.TestCase):
                 "set search.visits = get(search.visits) + 1 ; "
                 "if get(path.x) == 2 then solve-leaf else split @top-var recurse child after record\n"
                 "macro main = set path.x = 0 ; split 1 recurse child after record\n")
+
+    def learning_problem(self):
+        self.hook_problem()
+        return ("macro learn = if last_child_conflict == 1 and last_child_ticks > 0 then "
+                "set search[get(path.arm)] = clamp(get(search,get(path.arm)) + last_child_ticks,0,999999) "
+                "else set search.bad = 1\n"
+                "macro main = set path.arm = depth % 2 ; set search.size = n ; "
+                "if depth >= 2 then solve-leaf else split @top-var recurse main after learn\n")
+
+    def test_set_policy_metrics_and_scan_cost(self):
+        self.hook_problem()
+        log = self.fly("eval-seq set search.size = n ; set search.l = lits + m\n"
+                       "registers\naudit-work\neval-seq set search.size = 3 ; set search.l = 32")
+        self.assertEqual(log["registers"][0]["registers"]["search"], {"size": 3, "l": 32})
+        measured, constant = [r["policy_profile"]["policy_work"] for r in log["eval_seq"]]
+        self.assertEqual(measured["lit_r"] - constant["lit_r"], 24)
+        self.assertGreater(measured["ticks"], constant["ticks"])
+        self.assertTrue(log["audit_work"][0]["consistent"])
+
+    def test_scc_child_and_history(self):
+        self.cnf.write_text("p cnf 7 7\n1 4 5 0\n-1 -4 -5 0\n2 -7 0\n7 -3 0\n"
+                            "-2 3 0\n2 4 6 0\n-3 -4 -6 0\n")
+        log = self.fly("macro norm = fixpoint compact ; scc\n"
+                       "macro child = normalize track fixpoint norm ; set search.yield = last_scc_equivs ; "
+                       "set search.e = recent_scc_equivs(2) ; set search.cost = recent_scc_ticks ; solve-leaf\n"
+                       "macro note = set search.eq = last_child_equivs ; set search.cost2 = last_child_scc_ticks\n"
+                       "eval-seq split 1 recurse child after note\nregisters\naudit-work")
+        bank = log["registers"][0]["registers"]["search"]
+        self.assertEqual((bank["yield"], bank["e"], bank["eq"]), (0, 2, 2))
+        self.assertEqual(bank["cost"], bank["cost2"])
+        self.assertGreater(bank["cost2"], 0)
+        self.assertTrue(log["audit_work"][0]["consistent"])
+
+    def test_subtree_feedback_and_indexed_checkpoint(self):
+        policy = self.learning_problem().replace("else set search.bad = 1",
+            "else set search.bad = 1 ; set search.parts = last_child_solver_ticks + last_child_selector_ticks ; "
+            "set search.s = last_child_splits ; set search.calls = last_child_leaf_calls ; "
+            "set search.leaf = last_child_leaf_ticks")
+        full = self.fly(policy + "eval-seq main")["eval_seq"][0]
+        profile = full["policy_profile"]
+        bank = profile["registers"]["search"]
+        child = profile["last_child"]
+        self.assertEqual(bank["parts"], child["ticks"])
+        self.assertEqual((bank["s"], bank["calls"]), (1, 2))
+        self.assertGreater(bank["leaf"], 0)
+        self.assertLessEqual(bank["leaf"], child["solver_ticks"])
+        path = self.cnf.with_suffix(".pilotcp")
+        self.fly(policy + f"cutoff-total {full['total_ticks']//2}\neval-seq main\n"
+                 f"checkpoint c\nsave-checkpoint c {path}")
+        resumed = self.fly(f"load-checkpoint c {path}\nresume c 100000")["resume"][0]
+        self.assertEqual(resumed["policy_profile"], profile)
+        self.assertEqual(resumed["total_ticks"], full["total_ticks"])
+
+    def test_hook_short_circuit_else_bounds(self):
+        self.hook_problem()
+        log = self.fly("macro pick = if last_child_conflict == 0 and 1 / 0 > 0 then set search.x = 0 "
+                       "else set search.x = clamp(max(10,min(-1,2)),0,8)\n"
+                       "macro child = solve-leaf\neval-seq split 1 recurse child after pick\nregisters")
+        self.assertEqual(log["registers"][0]["registers"]["search"], {"x": 8})
+
+    def test_indexed_banks_guard_and_cost(self):
+        log = self.fly("eval-seq set path[15] = 3 ; set search[get(path,15)] = 42 ; "
+                       "if get(search,get(path,15)) == 42 then solve-leaf\nregisters\naudit-work\n"
+                       "eval-seq set search[0] = 1\neval-seq set search._0 = 1")
+        self.assertEqual(log["eval_seq"][0]["verdict"], "SAT")
+        self.assertEqual(log["registers"][0]["registers"], {"path":{"_15":3}, "search":{"_3":42}})
+        self.assertTrue(log["audit_work"][0]["consistent"])
+        self.assertGreater(log["eval_seq"][1]["selector_ticks"],log["eval_seq"][2]["selector_ticks"])
+
+    def test_learning_errors(self):
+        self.cnf.write_text("p cnf 3 2\n1 2 0\n-1 2 3 0\n")
+        for body, error in [
+            ("set search.x = avg_len", "exact safe integer"),
+            ("set search.x = residual_n", "unavailable"),
+            ("set path[-1] = 0", "outside"),
+            ("set search.x = get(path,16)", "outside"),
+            ("set search.x = clamp(5,9,1)", "bounds"),
+            ("set search.x = max(0,9223372036854775807 + 1)", "overflow"),
+            ("split 1 recurse child after bad", "only update search"),
+            (" ; ".join([f"set search[{i}] = 0" for i in range(16)] + ["set search.x = 1"]), "16 names"),
+        ]:
+            out = subprocess.check_output([BINARY, "--pilot-solo", "--json", self.cnf],
+                input="macro child = solve-leaf\nmacro bad = if 1 == 1 then set search.x = 0 "
+                      "else set path[1] = 1\neval-seq " + body + "\n", text=True)
+            errors = [e["message"] for e in map(json.loads,out.splitlines()) if e["event"] == "error"]
+            self.assertEqual(len(errors),1,body)
+            self.assertIn(error,errors[0])
+
+    def test_inspect_learning_cost_neutral_and_filtered(self):
+        log = self.fly(self.learning_problem() + "eval-seq main\n"
+                       "inspect-learning main register=search._1 tail=2\n"
+                       "trace-policy main only=register\nregisters")
+        report = log["inspect_learning"][0]
+        self.assertEqual(report["total_ticks"], log["eval_seq"][0]["total_ticks"])
+        self.assertTrue(report["audit"]["consistent"])
+        self.assertEqual(report["transitions"], 1)
+        self.assertTrue(report["truncated"])
+        self.assertEqual(len(report["trajectory"]), 2)
+        self.assertTrue(all(e["hook"] and e["register"] == "search._1" for e in report["trajectory"]))
+        self.assertEqual(report["registers"]["search._1"]["writes"], 4)
+        self.assertEqual(report["hook_ticks"], report["hook_overhead"] +
+                         sum(r["hook_ticks"] for r in report["registers"].values()))
+        arms = report["strategies"]
+        self.assertEqual((arms["0"]["decisions"], arms["1"]["children"]), (1,4))
+        self.assertEqual(arms["0"]["mean_reward"],16)
+        self.assertEqual(arms["0"]["total_ticks"],sum(s["direct_ticks"] for s in arms.values()))
+        bank = log["registers"][0]["registers"]["search"]
+        self.assertNotIn("bad",bank)
+        for arm in ("0","1"):
+            self.assertEqual(arms[arm]["total_ticks"],bank["_"+arm])
+        self.assertEqual(sum("after search." in e["detail"] for e in log["trace_policy"][0]["trace"]),6)
 
     def test_register_scopes_hooks_and_return_order(self):
         log = self.fly(self.hook_problem() + "eval-seq main\nregisters\naudit-work\n"

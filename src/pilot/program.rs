@@ -945,8 +945,35 @@ impl Program {
             match op.as_str() {
                 "set" => {
                     let mut w = Work::default();
-                    let update = self.memory.assign(args, &self.integers, &mut w, false)?;
-                    self.control_bill(ctx, "set", w.word_ops, w.bytes_copied);
+                    let mut memory = self.memory.clone();
+                    let update =
+                        memory.assign(args, &self.integers, &mut w, false, &mut |word, w| {
+                            let mut parser = CondParser {
+                                tokens: vec![word.to_string()],
+                                pos: 0,
+                            };
+                            let operand = parser.number(0, 0)?;
+                            let value = self.numeric(ctx, &operand, w, true)?;
+                            w.word_ops += 4;
+                            if !value.is_finite()
+                                || value.fract() != 0.
+                                || value.abs() >= 9007199254740992.
+                            {
+                                return Err(format!("Metric {word} is not an exact safe integer"));
+                            }
+                            Ok(value as i64)
+                        })?;
+                    self.memory = memory;
+                    self.selector_cache.profile.bill(
+                        "set",
+                        &self.selector_cache.owner,
+                        w,
+                        &mut self.selector_ticks,
+                        false,
+                    );
+                    let mut spent = ctx.prior.work;
+                    spent += self.work;
+                    self.check_budget(ctx, &spent);
                     self.binding_writes += 1;
                     trace::record(
                         ctx.prior.nodes,
@@ -1965,10 +1992,25 @@ impl CondParser {
                 if self.next() != Some("(") {
                     return Err("Expected get(scope.name)".into());
                 }
-                let key = self.next().ok_or("Missing register")?.to_owned();
-                memory::key(&key)?;
-                if self.next() != Some(")") {
-                    return Err("Expected closing register parenthesis".into());
+                let mut key = String::new();
+                let mut level = 0;
+                loop {
+                    let part = self.next().ok_or("Missing register parenthesis")?;
+                    match part {
+                        "(" => level += 1,
+                        ")" if level == 0 => break,
+                        ")" => level -= 1,
+                        _ => (),
+                    }
+                    if key.ends_with(|c: char| c.is_ascii_alphanumeric())
+                        && part.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    {
+                        key.push(' ')
+                    }
+                    key.push_str(part);
+                }
+                if !key.contains(',') {
+                    memory::key(&key)?;
                 }
                 Number::Metric(format!("get({key})"))
             }

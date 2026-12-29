@@ -18,6 +18,10 @@ struct Node {
 }
 #[derive(Default)]
 struct Log {
+    learning: Option<Learning>,
+    hook_carry: u64,
+    hook_previous: u64,
+    returning: usize,
     path: Vec<String>,
     owners: Vec<u64>,
     from: u64,
@@ -565,5 +569,206 @@ pub(super) fn diff(
         common.len(),
         side(a, &ra, &la, false),
         side(b, &rb, &lb, true)
+    ))
+}
+
+#[derive(Default)]
+struct Learning {
+    filter: Option<String>,
+    arm: String,
+    registers: BTreeMap<String, RegisterStats>,
+    strategies: BTreeMap<i64, Strategy>,
+    owners: Vec<i64>,
+    nested: Vec<u64>,
+    last: Option<i64>,
+    transitions: u64,
+}
+#[derive(Default)]
+struct RegisterStats {
+    writes: u64,
+    changes: u64,
+    min: i64,
+    max: i64,
+    last: i64,
+    hook_ticks: u64,
+}
+#[derive(Default)]
+struct Strategy {
+    decisions: u64,
+    children: u64,
+    work: u128,
+    direct: u128,
+    reward: u128,
+}
+
+pub(super) fn decision(mem: &memory::Memory, d: usize) {
+    LOG.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(l) = slot.as_mut().and_then(|x| x.learning.as_mut()) else {
+            return;
+        };
+        let arm = mem
+            .get(&l.arm, &mut Work::default())
+            .expect("validated arm");
+        // A previous sibling can have left undecided descendants.
+        l.nested.truncate(d + 1);
+        l.owners.truncate(d);
+        l.owners.push(arm);
+        l.transitions += u64::from(l.last.replace(arm).is_some_and(|old| old != arm));
+        l.strategies.entry(arm).or_default().decisions += 1;
+    })
+}
+pub(super) fn returned(depth: usize, c: &memory::Child, carry: u64) {
+    LOG.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(log) = slot.as_mut() else { return };
+        log.hook_carry = carry;
+        log.hook_previous = 0;
+        log.returning = depth;
+        let Some(l) = log.learning.as_mut() else {
+            return;
+        };
+        let Some(&arm) = l.owners.get(depth - 1) else {
+            return;
+        };
+        let s = l.strategies.entry(arm).or_default();
+        s.children += 1;
+        s.work += c.ticks as u128;
+        s.reward += c.removed as u128;
+        l.nested.resize(depth + 1, 0);
+        s.direct += c.ticks.saturating_sub(l.nested[depth]) as u128;
+        l.nested[depth] = 0;
+        l.nested[depth - 1] += c.ticks;
+    })
+}
+// Measure a single instruction with the incoming streaming carry. Skipped
+// instructions and fixed dispatch stay in the unassigned hook overhead.
+pub(super) fn hook_start(mut work: Work) {
+    LOG.with(|cell| {
+        if let Some(log) = cell.borrow_mut().as_mut() {
+            work.bytes_copied += log.hook_carry;
+            log.hook_previous = work.cache_ticks();
+        }
+    })
+}
+pub(super) fn write(key: &str, old: i64, v: i64, hook: bool, mut work: Work) {
+    LOG.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(log) = slot.as_mut() else { return };
+        let depth = if hook { log.returning } else { log.depth };
+        let ticks = if hook {
+            work.bytes_copied += log.hook_carry;
+            work.cache_ticks() - log.hook_previous
+        } else {
+            0
+        };
+        if let Some(l) = log.learning.as_mut() {
+            let r = l.registers.entry(key.into()).or_default();
+            if r.writes == 0 {
+                r.min = v;
+                r.max = v;
+            }
+            r.writes += 1;
+            r.changes += u64::from(old != v);
+            r.min = r.min.min(v);
+            r.max = r.max.max(v);
+            r.last = v;
+            r.hook_ticks += ticks;
+            if l.filter.as_ref().is_none_or(|filter| filter == key) {
+                if log.rows.len() == log.tail {
+                    log.rows.pop_front();
+                    log.truncated = true;
+                }
+                let row = format!(
+                    r#"{{"node":{},"depth":{depth},"register":{},"old":{old},"value":{v},"hook":{hook},"hook_ticks":{ticks}}}"#,
+                    log.node,
+                    quote(key)
+                );
+                log.rows.push_back(row);
+            }
+        } else if hook && log.filter == "register" {
+            let node = log.node;
+            drop(slot);
+            record(node, depth, "register", ticks, || format!("after {key} {old} -> {v}"));
+        }
+    })
+}
+pub(super) fn inspect(
+    frame: &PilotFrame,
+    cfg: &PilotConfig,
+    macros: &program::Macros,
+    args: &str,
+    limit: Option<u64>,
+) -> Result<String, String> {
+    let mut parts = args.split_whitespace();
+    let name = parts.next().ok_or("Missing policy")?;
+    let mut l = Learning {
+        arm: "path.arm".into(),
+        ..Default::default()
+    };
+    let mut tail = 32;
+    for arg in parts {
+        let (k, v) = arg.split_once('=').ok_or("Expected learning option")?;
+        match k {
+            "register" => {
+                memory::key(v)?;
+                l.filter = Some(v.into())
+            }
+            "arm" => {
+                memory::key(v)?;
+                l.arm = v.into()
+            }
+            "tail" => tail = count(v)? as usize,
+            _ => return Err("Expected register, arm or tail".into()),
+        }
+    }
+    let (run, log) = evaluate(
+        frame,
+        cfg,
+        macros,
+        name,
+        limit,
+        Log {
+            learning: Some(l),
+            tail,
+            ..Default::default()
+        },
+    )?;
+    let l = log.learning.unwrap();
+    let registers = l
+        .registers
+        .iter()
+        .map(|(k, r)| {
+            format!(
+                r#"{}:{{"writes":{},"changes":{},"min":{},"max":{},"last":{},"hook_ticks":{}}}"#,
+                quote(k),
+                r.writes,
+                r.changes,
+                r.min,
+                r.max,
+                r.last,
+                r.hook_ticks
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let strategies = l.strategies.iter().map(|(k,s)| {
+        format!(
+            r#""{k}":{{"decisions":{},"children":{},"total_ticks":{},"direct_ticks":{},"mean_reward":{}}}"#,
+            s.decisions,s.children,s.work,s.direct,s.reward as f64/s.children.max(1) as f64
+        )
+    }).collect::<Vec<_>>().join(",");
+    let total = run.score.ticks() + run.selector_ticks;
+    let hooks = run.operations().get("after").copied().unwrap_or(0);
+    let overhead = hooks.saturating_sub(l.registers.values().map(|r| r.hook_ticks).sum::<u64>());
+    let rows = log.rows.into_iter().collect::<Vec<_>>().join(",");
+    Ok(format!(
+        r#"{{"event":"inspect_learning","policy":{},"verdict":"{}","total_ticks":{total},"audit":{},"arm":{},"transitions":{},"hook_ticks":{hooks},"hook_overhead":{overhead},"registers":{{{registers}}},"strategies":{{{strategies}}},"truncated":{},"trajectory":[{rows}]}}"#,
+        quote(name),
+        run.score.verdict(),
+        run.audit_json(total),
+        quote(&l.arm),
+        l.transitions,
+        log.truncated
     ))
 }

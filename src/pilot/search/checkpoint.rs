@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v37-t-work-v7";
+const VERSION: &str = "Pilot-v37-u-work-v7";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -193,6 +193,13 @@ fields!(
 );
 fields!(
     memory::Child,
+    solver_ticks,
+    selector_ticks,
+    leaf_ticks,
+    scc_ticks,
+    equivs,
+    splits,
+    leaf_calls,
     ticks,
     removed,
     conflict,
@@ -200,7 +207,7 @@ fields!(
     imbalance,
     depth
 );
-fields!(Visit, path, ticks, nodes, open, models, removed, imbalance, after);
+fields!(Visit, before, path, ticks, nodes, open, models, removed, imbalance, after);
 impl Disk for memory::Bank {
     fn put(&self, s: &mut String) {
         self.as_ref().put(s)
@@ -319,6 +326,9 @@ fields!(
 // The stack is rebuilt separately. A live frontier has no nested paused search.
 fields!(
     Search,
+    scc_ticks,
+    equivs,
+    leaf_ticks,
     memory,
     visits,
     models,
