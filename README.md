@@ -1,11 +1,11 @@
-# `blackboard_sat` (v37-u)
+# `blackboard_sat` (v37-v)
 
-Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `CacheTicks` (`work-v7`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
+Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `CacheTicks` (`work-v8`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
 ## Quick Start & CLI Usage
 
 ```bash
-# Verify Rocq/Coq specification (186 Qed., 0 Admitted., 0 Axiom)
+# Verify Rocq/Coq specification (233 Qed., 0 Admitted., 0 Axiom)
 coqc spec/BlackboardSpec.v
 
 # Build and run the full Rust test suite
@@ -125,13 +125,13 @@ Solve_{L, S}(F):
 - **Regime III — Standalone Logical Compiler (`--compile`, `--compile-fast`, `--witness`, `--reconstruct`)**
   - Compiles any DIMACS CNF to a fixpoint and emits a densely compacted `1..=k` CNF paired with a self-contained `.undo` witness file (`WitnessFile`). `--reconstruct` lifts external solver models (SAT-Competition, MiniSat, or raw) back to verified original variables.
 - **Regime IV — Accounting & Observatory (`src/work.rs`, `src/observatory.rs`, `scripts/analyze_observatory.py`)**
-  - Orthogonal 11-counter `Work` vector (`work-v7`) collected locally per worker with zero hot-path atomics, supporting `Uniform`, `CacheTicks`, and `MemTraffic` cost models.
+  - Orthogonal 11-counter `Work` vector (`work-v8`) collected locally per worker with zero hot-path atomics, supporting `Uniform`, `CacheTicks`, and `MemTraffic` cost models.
   - Zero-dependency JSONL Observatory (`obs-v1`) keyed by pure-Rust SHA-256 `formula_fingerprint` and deterministic structural `node_path` IDs (`"0"`, `"0.b1"`, `"0.b1.c0"`), plus `--replay` / `--strict-replay` / `--counterfactual`.
-- **Interactive Pilot (`src/pilot.rs`, `src/pilot/program.rs`, `src/pilot/search.rs`, `src/pilot_ops.rs`)**
-  - Human and AI-driven mid-search workbench with manual cube/equivalence/XOR/cardinality/clause cuts, ER/BVA/ITE/bridge/resolution/HBR/RUP operators, macros (`macro`, `repeat`, `if`, `@top-*`), recursive search (`split ... recurse ...`, `solve-leaf`, `solve`), batch sweeps (`sweep`, `sweep-ops`), and `ready`-framed NDJSON (`--json`).
+- **Interactive Pilot (`src/pilot.rs`, `src/pilot/program.rs`, `src/pilot/program/ast.rs`, `src/pilot/search.rs`, `src/pilot/selectors.rs`, `src/pilot/steps.rs`, `src/pilot/repl.rs`, `src/pilot_ops.rs`)**
+  - Human and AI-driven mid-search workbench with compiled top-level statement AST, manual cube/equivalence/XOR/cardinality/clause cuts, ER/BVA/ITE/bridge/resolution/HBR/RUP/symmetry operators, macros (`macro`, `repeat`, `if`, `while`, `for`, `let`, `try`, `set`/`get`, `after` hooks, `@top-*`), recursive search (`split ... recurse ...`, `solve-leaf`, `solve`), batch sweeps (`sweep`, `sweep-ops`), and `ready`-framed NDJSON (`--json`).
   - **Solo mode** (`--pilot-solo` or `solo on`) disables native scoring and fallback search. Use `eval-var` to inspect a decision or `eval-seq` to run a partial or complete policy. See [Solo flight](PILOT_MANUAL.md#solo-flight-in-v37-b) for branch accounting, explicit leaf solving and residuals.
 
-## How `CacheTicks` Billing Works (`work-v7`)
+## How `CacheTicks` Billing Works (`work-v8`)
 
 Every solver pass accumulates a raw `Work` vector locally (zero atomics on the hot path), which maps deterministically to `CacheTicks`:
 
@@ -140,7 +140,9 @@ ticks = 8*clause_visits + 4*watch_visits + 2*literal_writes + 2*scc_vertices + 2
       + literal_reads + binary_edges + trail_pushes + trail_pops + word_ops + bytes_copied/64
 ```
 
-The work-v7 audit reconciles Pilot active-variable scans. The same eight occurrences over four active variables and 100 declared slots previously cost 113 ticks for an outer `n <= 16` and 120 for the same normalization guard. Both now cost 32 ticks on a fresh clock, including the comparison. The bitmap has 101 bytes including slot zero, and four first marks write four more bytes. The scan bills eight literal reads and 20 word operations. The comparison adds three word operations. Cached counting and early termination use the same per-occurrence rules.
+`work-v8` builds on `work-v7`'s active-variable scan reconciliation by making two further parity fixes:
+- **Outer vs. recipe clause-length header scans:** Outer `m2`, `m3` (length ≥ 3), `m4` (length ≥ 4), and `max_len` now scan clause headers directly (matching normalization recipe `m2` tick-for-tick without allocating/charging an unused active-variable bitmap), and `avg_len` computes `lits / m` in $O(1)$.
+- **Host-refcount-independent rolling windows:** `adaptive::Window::push` now always copies on write and charges `32 + 32 * len` logical bytes regardless of Rust `Arc` reference counts, matching `Memory::assign` and guaranteeing identical totals across checkpoint save/resume.
 
 ### Tier 0 walkthrough
 
@@ -157,13 +159,13 @@ For `p cnf 4 3` with clauses `1 2 0`, `2 3 0`, `3 4 0`, both `pass t0` and the [
 
 The other counters are zero. The byte term is rounded once for the aggregate. Direct instrumentation suppresses the generic fallback scan.
 
-`work-v7` retains the existing weights. It counts inspected input units including conflicting publications, actual compaction reads through early exits, output offsets, scratch writes, published binary reads and writes, graph construction, SCC preparation and model lifting. Each representative lookup and assignment test is a modeled word operation. Sorting, deduplication and the tautology check use a deterministic estimate of `k * (2 + ceil(log2(max(k,1))))` for a buffer of length `k`. Scratch sizes use logical widths. This is a machine-independent cost model, not a hardware instruction or allocator trace. Recompute totals before comparing runs across accounting versions.
+`work-v8` retains the existing weights. It counts inspected input units including conflicting publications, actual compaction reads through early exits, output offsets, scratch writes, published binary reads and writes, graph construction, SCC preparation and model lifting. Each representative lookup and assignment test is a modeled word operation. Sorting, deduplication and the tautology check use a deterministic estimate of `k * (2 + ceil(log2(max(k,1))))` for a buffer of length `k`. Scratch sizes use logical widths. This is a machine-independent cost model, not a hardware instruction or allocator trace. Recompute totals before comparing runs across accounting versions.
 
 ## Formal Verification (`spec/BlackboardSpec.v`)
 
-- `spec/BlackboardSpec.v` verified cleanly with `coqc`: **`186 Qed.`, `0 Admitted.`, `0 Axiom`** (Sections 1–26, covering Tier-0/1/2/3 entailment, BVE/BCE/Autarky equisatisfiability, DL v2, Monien–Speckenmeyer partitions, Depth-3 Triple Lookahead, Supercritical Wavefront Dilemmas Depths 4–6, Surviving-Wave 2-SAT / Renamable-Horn SAT Captures, BIG collapse bounds, Directed Percolation Energy, Parameter-Bounded Recursion Complexity, the Supercritical Ratchet Collapse Theorem, 2-Ply 4-Way / Asymmetric-3 Cube-Jumping Partitions, and SAT-Seeking Lightning-Rod Sniper soundness).
+- `spec/BlackboardSpec.v` verified cleanly with `coqc`: **`233 Qed.`, `0 Admitted.`, `0 Axiom`** (Sections 1–30, covering Tier-0/1/2/3 entailment, BVE/BCE/Autarky equisatisfiability, DL v2, Monien–Speckenmeyer partitions, Depth-3 Triple Lookahead, Supercritical Wavefront Dilemmas Depths 4–6, Surviving-Wave 2-SAT / Renamable-Horn SAT Captures, BIG collapse bounds, Directed Percolation Energy, Parameter-Bounded Recursion Complexity, the Supercritical Ratchet Collapse Theorem, 2-Ply 4-Way / Asymmetric-3 Cube-Jumping Partitions, SAT-Seeking Lightning-Rod Sniper soundness, **Pilot policy-independent soundness ($\pi(F, H, B) \to A$) & extended partitions (`eqsplit`, `xorsplit`, `clausesplit`, `choicesplit` with ALO precondition)**, **programmable Tier-0 normalization & `big_acyclic` no-cycle/pure-literal-SAT theorems**, **verified `sym-break` orbit lex-leader prefix equisatisfiability & `mode=compact` equivalence**, and **`work-v8` streaming-carry conservation & checkpoint billing invariance**).
 - Compare extracted oracle traces against Rust (`requires ocamlopt`):
-  ```bash
+  ```
   (cd spec && ocamlopt -o /tmp/bb_oracle blackboard_oracle.mli blackboard_oracle.ml oracle_driver.ml)
   python3 spec/diff_fuzz.py
   ```
@@ -232,9 +234,13 @@ python3 scripts/audit_v36.py --trials 100
 python3 scripts/test_eval_collection.py -v
 ```
 
-Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_primitives.rs`, `pilot_solo.rs`, `pilot_flight.rs`, `pilot_adaptive.rs`, `pilot_has_and_splits.rs`, `pilot_fl_local.rs`, `pilot_predicates.rs`, `pilot_selectors.rs`, `pilot_v37a.rs`, `pilot_v37b.rs`, `pilot_v37c.rs`, `pilot_v37d.rs`, `reduction_and_soundness.rs`.
+Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_primitives.rs`, `pilot_solo.rs`, `pilot_flight.rs`, `pilot_adaptive.rs`, `pilot_has_and_splits.rs`, `pilot_fl_local.rs`, `pilot_let_try.rs`, `pilot_predicates.rs`, `pilot_selectors.rs`, `pilot_v37a.rs`, `pilot_v37b.rs`, `pilot_v37c.rs`, `pilot_v37d.rs`, `pilot_v37g.rs`, `pilot_v37h.rs`, `pilot_v37i.rs`, `pilot_v37v.rs`, `reduction_and_soundness.rs`.
 
 ## Changelog
+
+### v37-v · Compiled Pilot AST, `work-v8`, Coq Sections 27–30, and Modular Pilot
+
+The [Pilot manual](PILOT_MANUAL.md#v37-v--compiled-ast-work-v8-and-coq-certification) details the compiled top-level statement AST (`src/pilot/program/ast.rs`), bound-EO ALO re-verification for `choicesplit`, eager hook and indexed-`get` validation, `work-v8` scan/window reconciliations, Coq Sections 27–30 (`233 Qed.`), and the modular refactoring of `src/pilot.rs`. Use `Pilot-v37-v-work-v8` checkpoints.
 
 ### v37-u · Learning during search
 

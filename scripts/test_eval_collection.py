@@ -69,8 +69,8 @@ class CollectionTests(unittest.TestCase):
                                "--observe", path], capture_output=True, text=True)
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
-        self.assertEqual(trace["header"]["accounting_version"], "work-v7")
-        self.assertEqual(trace["header"]["solver_version"], "v37-u")
+        self.assertEqual(trace["header"]["accounting_version"], "work-v8")
+        self.assertEqual(trace["header"]["solver_version"], "v37-v")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
         self.assertEqual(len(leaves), 1)
@@ -80,7 +80,7 @@ class CollectionTests(unittest.TestCase):
         import analyze_observatory as analyzer
         _, path = self.trace()
         trace = analyzer.load_trace(path)
-        self.assertEqual(trace["header"]["accounting_version"], "work-v7")
+        self.assertEqual(trace["header"]["accounting_version"], "work-v8")
         self.assertEqual(analyzer.extract_clock_series(trace)[-1][0],
                          trace["footer"]["total_work"]["ticks"])
         records = [json.loads(line) for line in path.read_text().splitlines()]
@@ -960,7 +960,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         rows = self.fly("eval-seq if n + 1 > 2 then solve-leaf\ncutoff 1\naudit-work\naudit-work")
         first, second = rows["audit_work"]
         self.assertEqual(first, second)
-        self.assertEqual(first["accounting_version"], "work-v7")
+        self.assertEqual(first["accounting_version"], "work-v8")
         self.assertEqual(first["total_ticks"], rows["eval_seq"][0]["total_ticks"])
         for key in ("total", "operation", "macro", "policy", "depth"):
             self.assertEqual(first[key + "_delta"], 0)

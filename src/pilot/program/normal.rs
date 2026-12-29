@@ -787,7 +787,7 @@ pub(super) fn operand(
     }
     let count = f.num_clauses();
     if x == "m" {
-        return count as f64;
+        return (count + f.unit_lits.len()) as f64;
     }
     if x == "n" {
         return active_count(f, None, w) as f64;
@@ -990,9 +990,19 @@ impl Runner<'_> {
                 );
                 ok
             }
-            CondExpr::Not(a) => !self.condition(ctx, a, owner)?,
+            CondExpr::Not(a) => {
+                let v = self.condition(ctx, a, owner)?;
+                if self.stopped {
+                    return Ok(false);
+                }
+                !v
+            }
             CondExpr::And(a, b) => {
-                if self.condition(ctx, a, owner)? {
+                let v = self.condition(ctx, a, owner)?;
+                if self.stopped {
+                    return Ok(false);
+                }
+                if v {
                     self.condition(ctx, b, owner)?
                 } else {
                     trace::record(self.node, self.depth, "short_circuit", 0, || "and".into());
@@ -1000,7 +1010,11 @@ impl Runner<'_> {
                 }
             }
             CondExpr::Or(a, b) => {
-                if self.condition(ctx, a, owner)? {
+                let v = self.condition(ctx, a, owner)?;
+                if self.stopped {
+                    return Ok(false);
+                }
+                if v {
                     trace::record(self.node, self.depth, "short_circuit", 0, || "or".into());
                     true
                 } else {

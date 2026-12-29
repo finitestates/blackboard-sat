@@ -55,26 +55,22 @@ pub(super) struct Sample {
 pub(super) struct Window(pub Arc<Vec<Sample>>, pub usize);
 impl Window {
     pub fn push(&mut self, s: Sample) -> Work {
-        // Explicit copy on first write in each node. Keep sibling histories immutable.
+        // Always copy on write, independent of Arc reference counts or checkpoint replay.
         let mut w = Work {
             word_ops: 2,
-            bytes_copied: 32,
+            bytes_copied: 32 + 32 * self.0.len() as u64,
             ..Default::default()
         };
-        if Arc::get_mut(&mut self.0).is_none() {
-            w.bytes_copied += 32 * self.0.len() as u64;
-            let mut next = Vec::with_capacity(32);
-            next.extend_from_slice(&self.0);
-            self.0 = Arc::new(next);
-        }
-        let v = Arc::make_mut(&mut self.0);
-        if v.len() == 32 {
-            v[self.1] = s;
+        let mut next = Vec::with_capacity(32);
+        next.extend_from_slice(&self.0);
+        if next.len() == 32 {
+            next[self.1] = s;
             self.1 = (self.1 + 1) % 32;
             w.word_ops += 2;
         } else {
-            v.push(s);
+            next.push(s);
         }
+        self.0 = Arc::new(next);
         w
     }
     pub fn metric(&self, name: &str, w: &mut Work) -> f64 {

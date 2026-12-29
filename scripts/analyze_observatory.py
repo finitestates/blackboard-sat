@@ -17,7 +17,7 @@ import json
 from typing import Any, Dict, List, Optional, Tuple
 
 
-JOURNAL_VERSIONS = ("work-v2", "work-v3", "work-v4", "work-v5", "work-v6", "work-v7")
+JOURNAL_VERSIONS = ("work-v2", "work-v3", "work-v4", "work-v5", "work-v6", "work-v7", "work-v8")
 WORK_KEYS = (
     "lit_r",
     "lit_w",

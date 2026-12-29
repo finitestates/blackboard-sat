@@ -206,21 +206,35 @@ pub(super) fn validate_hook(body: &str) -> Result<(), String> {
             return Err("Unexpected hook else".into());
         }
         let step = if let Some(cond) = step.strip_prefix("if ") {
-            cond.split_once(" then ")
-                .ok_or("Expected hook condition then set")?
-                .1
+            let (test, rest) = cond
+                .split_once(" then ")
+                .ok_or("Expected hook condition then set")?;
+            for clause in test.split(" and ") {
+                let (_, a, b) = ["==", "!=", ">=", "<=", ">", "<"]
+                    .iter()
+                    .find_map(|op| clause.split_once(op).map(|(a, b)| (*op, a, b)))
+                    .ok_or("Expected integer comparison in hook")?;
+                program::control::validate_expr(a)?;
+                program::control::validate_expr(b)?;
+            }
+            rest
         } else {
             step
         };
-        for step in step.split(" else ") {
-            let lhs = step
+        for arm in step.split(" else ") {
+            let (lhs, rhs) = arm
+                .trim()
                 .strip_prefix("set ")
                 .and_then(|s| s.split_once('='))
-                .ok_or("Hook requires set search.NAME = expression")?
-                .0;
-            if target(lhs.trim())?.0 != "search" {
+                .ok_or("Hook requires set search.NAME = expression")?;
+            let (scope, idx) = target(lhs.trim())?;
+            if scope != "search" {
                 return Err("Hooks may only update search registers".into());
             }
+            if let Some(expr) = idx {
+                program::control::validate_expr(expr)?;
+            }
+            program::control::validate_expr(rhs)?;
         }
     }
     if !(1..=32).contains(&n) {

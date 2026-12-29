@@ -1,6 +1,17 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-u)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-v)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
+
+## v37-v · Compiled AST, `work-v8`, and Coq certification
+
+- **Compiled top-level AST (`src/pilot/program/ast.rs`):** Sequences and called policy macros are parsed once into a typed `Stmt` tree before execution (with per-macro AST caching across calls). Syntax errors in untaken `if`/`else`/`try` arms, invalid loop bounds, malformed conditions, and ambiguous nested `if ... then try ... else ...` / `try if ...` blocks fail eagerly instead of silently stealing `else` or failing late.
+- **Eager hook & indexed-`get` validation:** `split ... after HOOK` statically validates every condition, comparison, indexed LHS `search[EXPR]`, and RHS integer expression at split time while still permitting runtime-guarded expressions (such as short-circuited division by zero). Indexed `get(scope, expr)` inside guards is likewise validated at parse time.
+- **Bound-EO `choicesplit` ALO re-verification:** Binding `let g = @smallest-eo` records the formula generation. If an intervening formula-mutating step (such as `pass bce`) runs before `choicesplit g recurse ...`, Pilot runs a metered `choicesplit:verify` check to ensure the At-Least-One clause $\bigvee g$ is still present in the current formula, recovering cleanly via `try` (`non_eo`) if it was removed.
+- **`work-v8` reconciliations & `Pilot-v37-v-work-v8` checkpoints:**
+  - Outer `m2`, `m3` (length ≥ 3; distinct from strictly ternary `residual_m3`), `m4` (length ≥ 4), and `max_len` now use direct clause-header scans (matching normalization recipe `m2` tick-for-tick), and `avg_len` runs in $O(1)$.
+  - `adaptive::Window::push` now always copies on write and charges `32 + 32 * len` logical bytes independently of host `Arc` reference counts, matching `Memory::assign` and preserving exact ticks across checkpoint save/resume.
+  - Budget stops in `and`/`or`/`not` guards now return immediately without emitting spurious `short_circuit` trace events.
+- **Rocq/Coq certification (`spec/BlackboardSpec.v`, Sections 27–30, 233 `Qed.`, 0 `Admitted.`, 0 `Axiom`):** Formally certifies Pilot policy-independent soundness ($\pi(F, H, B) \to A$) and extended partitions (`eqsplit`, `xorsplit`, `clausesplit`, `choicesplit` under ALO entailment), programmable Tier-0 recipes and `big_acyclic` (no 2-hop chain, no directed cycle, no nontrivial SCC, pure-literal SAT), verified `sym-break` orbit lex-leader prefix equisatisfiability and `mode=compact` equivalence, and `work-v8` streaming-carry conservation / checkpoint billing invariance.
 
 ## v37-u · Learning during search
 

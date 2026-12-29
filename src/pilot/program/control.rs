@@ -12,6 +12,7 @@ struct Expr<'a> {
     memory: &'a memory::Memory,
     metric: &'a mut dyn FnMut(&str, &mut Work) -> Result<i64, String>,
     work: Work,
+    validate_only: bool,
 }
 impl Expr<'_> {
     fn consume(&mut self, c: char) -> Result<(), String> {
@@ -39,9 +40,12 @@ impl Expr<'_> {
             v
         } else if let Some(rest) = self.tail.strip_prefix('-') {
             self.tail = rest;
-            self.parse(3, depth + 1)?
-                .checked_neg()
-                .ok_or("Integer overflow")?
+            let v = self.parse(3, depth + 1)?;
+            if self.validate_only {
+                0
+            } else {
+                v.checked_neg().ok_or("Integer overflow")?
+            }
         } else {
             let len = self
                 .tail
@@ -58,8 +62,15 @@ impl Expr<'_> {
                 self.tail = &self.tail[i..];
                 let key = if self.tail.starts_with(',') {
                     self.tail = &self.tail[1..];
+                    if !matches!(scope, "path" | "search") {
+                        return Err("Invalid indexed bank".into());
+                    }
                     let index = self.parse(0, depth + 1)?;
-                    memory::indexed(scope, index, &mut self.work)?
+                    if self.validate_only {
+                        format!("{scope}._0")
+                    } else {
+                        memory::indexed(scope, index, &mut self.work)?
+                    }
                 } else {
                     scope.to_string()
                 };
@@ -78,10 +89,10 @@ impl Expr<'_> {
                         self.consume(',')?;
                         let c = self.parse(0, depth + 1)?;
                         self.work.word_ops += 2;
-                        if b > c {
+                        if !self.validate_only && b > c {
                             return Err("Invalid clamp bounds".into());
                         }
-                        a.clamp(b, c)
+                        if self.validate_only { 0 } else { a.clamp(b, c) }
                     }
                 };
                 self.consume(')')?;
@@ -127,17 +138,39 @@ impl Expr<'_> {
             self.tail = &self.tail[1..];
             let y = self.parse(p + 1, depth + 1)?;
             self.work.word_ops += 2;
-            x = match op {
-                b'+' => x.checked_add(y),
-                b'-' => x.checked_sub(y),
-                b'*' => x.checked_mul(y),
-                b'/' => x.checked_div(y),
-                _ => x.checked_rem(y),
+            if self.validate_only {
+                x = 0;
+            } else {
+                x = match op {
+                    b'+' => x.checked_add(y),
+                    b'-' => x.checked_sub(y),
+                    b'*' => x.checked_mul(y),
+                    b'/' => x.checked_div(y),
+                    _ => x.checked_rem(y),
+                }
+                .ok_or("Integer overflow or division by zero")?;
             }
-            .ok_or("Integer overflow or division by zero")?;
         }
         Ok(x)
     }
+}
+
+pub(in crate::pilot) fn validate_expr(s: &str) -> Result<(), String> {
+    let vars = BTreeMap::new();
+    let mem = memory::Memory::default();
+    let mut e = Expr {
+        metric: &mut unknown,
+        tail: s,
+        vars: &vars,
+        memory: &mem,
+        work: Work::default(),
+        validate_only: true,
+    };
+    e.parse(0, 0)?;
+    if !e.tail.is_empty() {
+        return Err("Unexpected register expression suffix".into());
+    }
+    Ok(())
 }
 
 pub(in crate::pilot) fn value(
@@ -164,6 +197,7 @@ pub(in crate::pilot) fn value_with(
         vars,
         memory,
         work: Work::default(),
+        validate_only: false,
     };
     let x = e.parse(0, 0)?;
     if !e.tail.is_empty() {
@@ -240,6 +274,7 @@ impl Program {
             vars: &self.integers,
             memory: &self.memory,
             work: Work::default(),
+            validate_only: false,
         };
         let x = expr.parse(0, 0)?;
         if !expr.tail.is_empty() {
@@ -264,37 +299,32 @@ impl Program {
         self.control_bill(ctx, "interpolate", 1, out.len() as u64);
         Ok(out)
     }
-    pub(super) fn control(
+    pub(super) fn exec_int(
         &mut self,
         ctx: &Context,
-        op: &str,
-        args: &str,
-        depth: usize,
+        name: &str,
+        expr: &str,
     ) -> Result<(), StepError> {
-        if op == "sym-chain" {
-            return self.chain(ctx, args, depth);
-        }
-        let (name, expr) = args.split_once('=').ok_or("Expected NAME = expression")?;
-        let name = name.trim();
-        if !identifier(name) {
-            return Err("Invalid integer name".into());
-        }
-        if op == "int" {
-            let x = self.integer(ctx, expr)?;
-            if self.stopped {
-                return Ok(());
-            }
-            self.control_bill(ctx, "int", 1, 8 + name.len() as u64);
-            if !self.stopped {
-                self.integers.insert(name.into(), x);
-                self.binding_writes += 1;
-            }
+        let x = self.integer(ctx, expr)?;
+        if self.stopped {
             return Ok(());
         }
-        let (range, body) = expr
-            .split_once(" do ")
-            .ok_or("Expected for NAME = LOW..HIGH do STEP")?;
-        let (lo, hi) = range.split_once("..").ok_or("Expected LOW..HIGH")?;
+        self.control_bill(ctx, "int", 1, 8 + name.len() as u64);
+        if !self.stopped {
+            self.integers.insert(name.into(), x);
+            self.binding_writes += 1;
+        }
+        Ok(())
+    }
+    pub(super) fn exec_for(
+        &mut self,
+        ctx: &Context,
+        name: &str,
+        lo: &str,
+        hi: &str,
+        body: &[ast::Stmt],
+        depth: usize,
+    ) -> Result<(), StepError> {
         let lo = self.integer(ctx, lo)?;
         if self.stopped {
             return Ok(());
@@ -319,7 +349,7 @@ impl Program {
                 break;
             }
             self.integers.insert(name.into(), i);
-            let result = self.execute(ctx, body.trim(), depth + 1);
+            let result = self.execute_stmts(ctx, body, depth + 1);
             self.integers.remove(name);
             result?;
             if self.stopped
@@ -331,6 +361,14 @@ impl Program {
             }
         }
         Ok(())
+    }
+    pub(super) fn exec_chain(
+        &mut self,
+        ctx: &Context,
+        args: &str,
+        depth: usize,
+    ) -> Result<(), StepError> {
+        self.chain(ctx, args, depth)
     }
     // At each stage discard the leading row and column. Remove excess
     // alternatives by individual swaps before the final <=8 comparisons.
