@@ -1,4 +1,4 @@
-//! Regression tests for v37-v Pilot syntax tightening, bound-EO choicesplit soundness,
+//! Regression tests for v38 Pilot syntax tightening, bound-EO choicesplit soundness,
 //! eager hook/get validation, and work-v8 accounting reconciliations.
 use blackboard_sat::{
     lit::Formula,

@@ -4101,7 +4101,7 @@ Proof.
 Qed.
 
 (* `choicesplit` soundness requires the At-Least-One (ALO) entailment `F |= \/ g`
-   (enforced in v37-v by `choicesplit:verify` whenever `F` mutated since `let`). *)
+   (enforced in v38 by `choicesplit:verify` whenever `F` mutated since `let`). *)
 Theorem choicesplit_partition_iff : forall rho F g,
   (forall r, sat_cnf r F -> sat_clause r g) ->
   sat_cnf rho F <->

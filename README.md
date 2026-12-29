@@ -1,4 +1,4 @@
-# `blackboard_sat` (v37-v)
+# `blackboard_sat` (v38)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `CacheTicks` (`work-v8`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
@@ -234,13 +234,13 @@ python3 scripts/audit_v36.py --trials 100
 python3 scripts/test_eval_collection.py -v
 ```
 
-Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_primitives.rs`, `pilot_solo.rs`, `pilot_flight.rs`, `pilot_adaptive.rs`, `pilot_has_and_splits.rs`, `pilot_fl_local.rs`, `pilot_let_try.rs`, `pilot_predicates.rs`, `pilot_selectors.rs`, `pilot_v37a.rs`, `pilot_v37b.rs`, `pilot_v37c.rs`, `pilot_v37d.rs`, `pilot_v37g.rs`, `pilot_v37h.rs`, `pilot_v37i.rs`, `pilot_v37v.rs`, `reduction_and_soundness.rs`.
+Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_primitives.rs`, `pilot_solo.rs`, `pilot_flight.rs`, `pilot_adaptive.rs`, `pilot_has_and_splits.rs`, `pilot_fl_local.rs`, `pilot_let_try.rs`, `pilot_predicates.rs`, `pilot_selectors.rs`, `pilot_v37a.rs`, `pilot_v37b.rs`, `pilot_v37c.rs`, `pilot_v37d.rs`, `pilot_v37g.rs`, `pilot_v37h.rs`, `pilot_v37i.rs`, `pilot_v38.rs`, `reduction_and_soundness.rs`.
 
 ## Changelog
 
-### v37-v · Compiled Pilot AST, `work-v8`, Coq Sections 27–30, and Modular Pilot
+### v38 · Certified Pilot Language, Compiled AST, `work-v8`, Coq Sections 27–30 & Modular Pilot
 
-The [Pilot manual](PILOT_MANUAL.md#v37-v--compiled-ast-work-v8-and-coq-certification) details the compiled top-level statement AST (`src/pilot/program/ast.rs`), bound-EO ALO re-verification for `choicesplit`, eager hook and indexed-`get` validation, `work-v8` scan/window reconciliations, Coq Sections 27–30 (`233 Qed.`), and the modular refactoring of `src/pilot.rs`. Use `Pilot-v37-v-work-v8` checkpoints.
+Consolidates the `v37-a` through `v37-u` Pilot macro language development into `main` with full formal certification. The [Pilot manual](PILOT_MANUAL.md#v38--compiled-ast-work-v8-and-coq-certification) details the compiled top-level statement AST (`src/pilot/program/ast.rs`), bound-EO ALO re-verification for `choicesplit`, eager hook and indexed-`get` validation, `work-v8` scan/window reconciliations, Coq Sections 27–30 (`233 Qed.`), and the modular refactoring of `src/pilot.rs`. Use `Pilot-v38-work-v8` checkpoints.
 
 ### v37-u · Learning during search
 

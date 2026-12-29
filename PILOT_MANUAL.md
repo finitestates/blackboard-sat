@@ -1,13 +1,13 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-v)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v38)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
 
-## v37-v · Compiled AST, `work-v8`, and Coq certification
+## v38 · Compiled AST, `work-v8`, and Coq certification
 
 - **Compiled top-level AST (`src/pilot/program/ast.rs`):** Sequences and called policy macros are parsed once into a typed `Stmt` tree before execution (with per-macro AST caching across calls). Syntax errors in untaken `if`/`else`/`try` arms, invalid loop bounds, malformed conditions, and ambiguous nested `if ... then try ... else ...` / `try if ...` blocks fail eagerly instead of silently stealing `else` or failing late.
 - **Eager hook & indexed-`get` validation:** `split ... after HOOK` statically validates every condition, comparison, indexed LHS `search[EXPR]`, and RHS integer expression at split time while still permitting runtime-guarded expressions (such as short-circuited division by zero). Indexed `get(scope, expr)` inside guards is likewise validated at parse time.
 - **Bound-EO `choicesplit` ALO re-verification:** Binding `let g = @smallest-eo` records the formula generation. If an intervening formula-mutating step (such as `pass bce`) runs before `choicesplit g recurse ...`, Pilot runs a metered `choicesplit:verify` check to ensure the At-Least-One clause $\bigvee g$ is still present in the current formula, recovering cleanly via `try` (`non_eo`) if it was removed.
-- **`work-v8` reconciliations & `Pilot-v37-v-work-v8` checkpoints:**
+- **`work-v8` reconciliations & `Pilot-v38-work-v8` checkpoints:**
   - Outer `m2`, `m3` (length ≥ 3; distinct from strictly ternary `residual_m3`), `m4` (length ≥ 4), and `max_len` now use direct clause-header scans (matching normalization recipe `m2` tick-for-tick), and `avg_len` runs in $O(1)$.
   - `adaptive::Window::push` now always copies on write and charges `32 + 32 * len` logical bytes independently of host `Arc` reference counts, matching `Memory::assign` and preserving exact ticks across checkpoint save/resume.
   - Budget stops in `and`/`or`/`not` guards now return immediately without emitting spurious `short_circuit` trace events.
@@ -1096,7 +1096,7 @@ resume restored 100000000
 
 Saving replaces the target file. Loading creates or replaces a named snapshot. Dropping a name leaves its file and any pending cutoff intact. Each resume increases every enabled saved tick cap by the supplied amount, measured from the greater of the cap and actual spend. With a single exhausted cap this grants the requested additional work even after an overshoot. Live session settings stay unchanged.
 
-The `.pilotcp` format (`Pilot-v37-u-work-v7`) stores the macros, Solo settings, counters, timing, history, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
+The `.pilotcp` format (`Pilot-v38-work-v8`) stores the macros, Solo settings, counters, timing, history, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
 
 ### Interpret resumed timing
 
