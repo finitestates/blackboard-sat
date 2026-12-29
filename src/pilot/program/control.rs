@@ -1014,7 +1014,7 @@ impl Program {
                 break;
             }
             self.integers.insert(name.into(), i);
-            let result = self.execute_stmts(ctx, body, depth + 1);
+            let result = self.execute_stmts(ctx, body, depth);
             self.integers.remove(name);
             if let Err(e) = result {
                 self.loop_vars.remove(name);

@@ -272,8 +272,10 @@ pub(super) fn solve_horn_formula(
                 negs += 1;
                 neg_occ[v].push(cid as u32);
                 w.bytes_copied += 4;
-            } else if p.is_some() {
-                return Err("not_horn");
+            } else if let Some(prev) = p {
+                if prev != v {
+                    return Err("not_horn");
+                }
             } else {
                 p = Some(v);
             }
@@ -484,7 +486,7 @@ pub(super) fn verify_cube_cover(
         if all_sat {
             // Every cube `K_i` is falsified by `assign`! Check if `F` entails the blocking clause.
             *rup_checks += 1;
-            if *rup_checks > 16 {
+            if *rup_checks > 64 {
                 return false;
             }
             let mut blocking = Vec::new();

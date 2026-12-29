@@ -1269,6 +1269,8 @@ impl Program {
                 let saved_formula_gen = self.formula_gen;
                 let saved_active = self.active_cache.clone();
                 let saved_occ = self.occ_cache.clone();
+                let saved_bindings = self.bindings.clone();
+                let saved_metrics = self.metrics.clone();
                 let saved_sel_values = self.selector_cache.values.clone();
                 let saved_sel_scratch = self.selector_cache.scratch.clone();
                 let saved_validated = self.validated.clone();
@@ -1285,7 +1287,7 @@ impl Program {
                 }
 
                 self.in_probe = true;
-                let res = self.execute_stmts(ctx, body, depth + 1);
+                let res = self.execute_stmts(ctx, body, depth);
                 self.in_probe = false;
 
                 let mut telemetry: Option<(i64, usize, usize, usize, usize)> = None;
@@ -1334,7 +1336,7 @@ impl Program {
                     }
                 }
 
-                // Always restore parent formula and caches untouched.
+                // Always restore parent formula, bindings, metrics, and caches untouched.
                 self.formula = saved_formula;
                 self.undo = saved_undo;
                 self.model = saved_model;
@@ -1343,6 +1345,8 @@ impl Program {
                 self.formula_gen = saved_formula_gen;
                 self.active_cache = saved_active;
                 self.occ_cache = saved_occ;
+                self.bindings = saved_bindings;
+                self.metrics = saved_metrics;
                 self.selector_cache.values = saved_sel_values;
                 self.selector_cache.scratch = saved_sel_scratch;
                 self.validated = saved_validated;
@@ -1782,7 +1786,7 @@ impl Program {
             ast::Stmt::Repeat { count, body } => {
                 for _ in 0..*count {
                     let before = formula_fingerprint(&self.formula);
-                    self.execute_stmts(ctx, body, depth + 1)?;
+                    self.execute_stmts(ctx, body, depth)?;
                     if self.branch.is_some() || self.finish.is_some() || self.restart {
                         return Err("Put search instructions after repeat".into());
                     }
@@ -1885,7 +1889,7 @@ impl Program {
                 let writes = self.binding_writes;
                 let owner = self.selector_cache.owner.clone();
                 let scope = owner.split('(').next().unwrap().to_owned();
-                let result = self.execute_stmts(ctx, primary, depth + 1);
+                let result = self.execute_stmts(ctx, primary, depth);
                 if self.stopped {
                     return Ok(());
                 }
@@ -1937,7 +1941,7 @@ impl Program {
                     if self.check_budget(ctx, &spent) {
                         return Ok(());
                     }
-                    self.execute_stmts(ctx, fallback, depth + 1)?;
+                    self.execute_stmts(ctx, fallback, depth)?;
                 } else {
                     self.control_bill(
                         ctx,
@@ -1964,7 +1968,7 @@ impl Program {
                         break;
                     }
                     let before = formula_fingerprint(&self.formula);
-                    self.execute_stmts(ctx, body, depth + 1)?;
+                    self.execute_stmts(ctx, body, depth)?;
                     if self.branch.is_some() || self.finish.is_some() || self.restart {
                         return Err("Put search instructions after while".into());
                     }
@@ -1997,9 +2001,9 @@ impl Program {
                     return Ok(());
                 }
                 if cond_true {
-                    self.execute_stmts(ctx, yes, depth + 1)?;
+                    self.execute_stmts(ctx, yes, depth)?;
                 } else if let Some(arm) = no {
-                    self.execute_stmts(ctx, arm, depth + 1)?;
+                    self.execute_stmts(ctx, arm, depth)?;
                 }
             }
             ast::Stmt::CallOrPrimitive { op, args, .. } => {

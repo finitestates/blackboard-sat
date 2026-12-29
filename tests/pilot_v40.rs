@@ -772,3 +772,65 @@ macro step = \
     assert!(!reset_log.contains(r#""event":"error""#), "{reset_log}");
     assert!(reset_log.contains(r#""verdict":"INCOMPLETE""#), "{reset_log}");
 }
+
+#[test]
+fn v40_adversarial_probe_isolation_and_nested_factor_restarts() {
+    // 1. B6b soundness regression: `let` binding created inside `probe` after exploratory
+    //    `add-clause` MUST NOT leak out to parent even if parent subsequently advances `formula_gen`.
+    let b6b_cnf = "p cnf 2 3\n-1 -2 0\n-1 2 0\n1 -2 0\n"; // unique model: 1=F, 2=F (SAT)
+    let exploit_log = run_log(
+        b6b_cnf,
+        "macro leaf = solve-leaf\n\
+         macro exploit = probe { add-clause 1 2 ; let fake_eo = @smallest-eo } ; add-clause --rup -1 -2 ; choicesplit fake_eo recurse leaf\n\
+         eval-seq exploit\n",
+    );
+    assert!(
+        !exploit_log.contains(r#""verdict":"UNSAT""#),
+        "probe leaked exploratory EO binding across formula_gen! {exploit_log}"
+    );
+    assert!(exploit_log.contains(r#""event":"error""#), "{exploit_log}");
+
+    // 2. `probe` running `normalize cached` must NOT overwrite parent's `residual_m2`.
+    let m2_cnf = "p cnf 6 5\n1 2 0\n1 3 0\n-1 4 5 0\n-4 5 6 0\n4 -5 6 0\n";
+    let m2_log = run_log(
+        m2_cnf,
+        "macro t = normalize cached=lengths fixpoint compact ; set search.before = residual_m2 ; probe { assume 1 ; normalize cached=lengths fixpoint compact } ; set search.after = residual_m2 ; solve-leaf\n\
+         eval-seq t\n\
+         registers\n\
+         audit-work\n",
+    );
+    assert!(!m2_log.contains(r#""event":"error""#), "{m2_log}");
+    assert!(m2_log.contains(r#""before":2"#), "{m2_log}");
+    assert!(m2_log.contains(r#""after":2"#), "{m2_log}");
+    assert_audit_ok(&m2_log);
+
+    // 3. OR(AND(SAT, UNSAT), SAT) backtracking + verified witness.
+    let b1_cnf = "p cnf 5 8\n-1 2 3 0\n-1 -2 3 0\n-1 4 5 0\n-1 4 -5 0\n-1 -4 5 0\n-1 -4 -5 0\n1 2 4 0\n1 -2 -4 0\n";
+    let b1_log = run_log(
+        b1_cnf,
+        "macro s = pass t0 ; if components > 1 then factor recurse s else if active-at-most 3 then solve-leaf else split @top-var recurse s\n\
+         eval-seq split 1 recurse s\n\
+         verify-model\n\
+         audit-work\n",
+    );
+    assert!(!b1_log.contains(r#""event":"error""#), "{b1_log}");
+    assert!(b1_log.contains(r#""verdict":"SAT""#), "{b1_log}");
+    assert!(b1_log.contains(r#""event":"verify_model","message":"verified""#), "{b1_log}");
+    assert_audit_ok(&b1_log);
+
+    // 4. `restart` triggered from inside an active `factor` AND-group after Comp 1 solved SAT.
+    let two_comp = "p cnf 8 8\n1 2 3 0\n-1 2 4 0\n-2 -3 4 0\n1 -4 3 0\n5 6 7 0\n-5 6 8 0\n-6 -7 8 0\n5 -8 7 0\n";
+    let r_log = run_log(
+        two_comp,
+        "macro comp = pass t0 ; if get(search.restarted) == 0 and var_active(5) == 1 then { set search.restarted = 1 ; restart } else solve-leaf\n\
+         eval-seq factor recurse comp\n\
+         registers\n\
+         verify-model\n\
+         audit-work\n",
+    );
+    assert!(!r_log.contains(r#""event":"error""#), "{r_log}");
+    assert!(r_log.contains(r#""verdict":"SAT""#), "{r_log}");
+    assert!(r_log.contains(r#""restarted":1"#), "{r_log}");
+    assert!(r_log.contains(r#""event":"verify_model","message":"verified""#), "{r_log}");
+    assert_audit_ok(&r_log);
+}

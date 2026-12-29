@@ -388,7 +388,7 @@ impl Program {
         ctx: &Context,
         spec: &str,
         spent: Work,
-        depth: usize,
+        _depth: usize,
     ) -> Result<Option<SeqStepOutcome>, String> {
         let label = format!("normalize {spec}");
         let (track, spec) = spec
@@ -396,7 +396,7 @@ impl Program {
             .map_or((false, spec), |s| (true, s));
         let (cached, spec) = Cache::parse(spec)?;
         self.metrics.retain(|k, _| !known(k));
-        let op = Op::parse(spec, ctx.macros, depth + 1, &mut 4096)?;
+        let op = Op::parse(spec, ctx.macros, 0, &mut 4096)?;
         let mut runner = Runner {
             track,
             cached,
