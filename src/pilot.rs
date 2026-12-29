@@ -789,6 +789,7 @@ enum SeqStepOutcome {
 
 #[derive(Clone)]
 struct Checkpoint {
+    initial: memory::Memory,
     summary: FrontierSummary,
     hash: String,
     depth: usize,

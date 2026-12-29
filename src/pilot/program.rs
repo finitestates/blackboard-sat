@@ -9,7 +9,7 @@ pub(super) use normal::compare;
 
 pub(super) type Macros = BTreeMap<String, String>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) enum SplitKind {
     Lit(Lit),
     Eq(usize, usize),
@@ -17,7 +17,7 @@ pub(super) enum SplitKind {
     Clause(Vec<Lit>),
     Choice(Vec<Lit>),
     Cubes(Vec<Vec<Lit>>),
-    Factor(Vec<Vec<usize>>),
+    Factor(Arc<Vec<(Arc<Formula>, Vec<usize>)>>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +37,12 @@ impl Default for BranchStep {
 }
 
 impl SplitKind {
+    pub(super) fn component(&self, step: &BranchStep) -> Option<Arc<Formula>> {
+        match (self, step) {
+            (Self::Factor(parts), BranchStep::Component { index, .. }) => Some(parts[*index].0.clone()),
+            _ => None,
+        }
+    }
     pub(super) fn children(&self) -> Vec<BranchStep> {
         match self {
             Self::Choice(g) => return g.iter().copied().map(BranchStep::Lit).collect(),
@@ -142,15 +148,7 @@ impl BranchStep {
                 }
             }
             Self::Cube(lits) => Ok(restrict_formula_lits(parent, lits)),
-            Self::Component { index, total } => {
-                let mut w = Work::default();
-                let comps = crate::parallel::split_connected_components_orig(parent, &mut w)
-                    .ok_or("Component split no longer has multiple components")?;
-                if comps.len() != *total || *index >= comps.len() {
-                    return Err("Component index mismatch".into());
-                }
-                Ok(Some(comps.into_iter().nth(*index).unwrap().0))
-            }
+            Self::Component { .. } => Err("Missing cached component".into()),
         }
     }
 
@@ -1261,25 +1259,42 @@ impl Program {
                 if self.in_probe {
                     return Err("Nested probe { ... } blocks are not supported".into());
                 }
+                let saved_history = (self.scc_history.clone(), self.probes.clone(),
+                    self.graph_node, self.graph_ticks);
                 let saved_formula = self.formula.clone();
                 let saved_undo = std::mem::take(&mut self.undo);
                 let saved_model = self.model.take();
                 let saved_exploratory = self.exploratory;
                 let saved_terminal = self.terminal.take();
                 let saved_formula_gen = self.formula_gen;
-                let saved_active = self.active_cache.clone();
-                let saved_occ = self.occ_cache.clone();
+                let saved_active = self.active_cache.take();
+                let saved_occ = self.occ_cache.take();
                 let saved_bindings = self.bindings.clone();
                 let saved_metrics = self.metrics.clone();
-                let saved_sel_values = self.selector_cache.values.clone();
-                let saved_sel_scratch = self.selector_cache.scratch.clone();
-                let saved_validated = self.validated.clone();
+                let saved_sel_values = std::mem::take(&mut self.selector_cache.values);
+                let saved_sel_scratch = std::mem::take(&mut self.selector_cache.scratch);
+                let saved_validated = std::mem::take(&mut self.validated);
                 let saved_steps = self.steps.len();
                 let saved_removed = self.removed;
 
-                let snap_w = transform_work(&self.formula, None);
+                let mut snap_w = transform_work(&self.formula, Some(&self.formula));
+                snap_w.word_ops += 4;
+                snap_w.bytes_copied += 32;
+                for (name, binding) in &self.bindings {
+                    snap_w.word_ops += 1;
+                    snap_w.bytes_copied += name.len() as u64 + binding.bytes() + 9;
+                }
+                for name in self.metrics.keys() {
+                    snap_w.word_ops += 1;
+                    snap_w.bytes_copied += name.len() as u64 + 8;
+                }
                 self.bill_work(ctx, "probe", snap_w);
                 if self.stopped {
+                    self.active_cache = saved_active;
+                    self.occ_cache = saved_occ;
+                    self.selector_cache.values = saved_sel_values;
+                    self.selector_cache.scratch = saved_sel_scratch;
+                    self.validated = saved_validated;
                     self.undo = saved_undo;
                     self.model = saved_model;
                     self.terminal = saved_terminal;
@@ -1328,7 +1343,9 @@ impl Program {
                         }
                         self.undo.reconstruct_self(&mut m);
                         m.truncate(saved_formula.num_vars + 1);
-                        let verify_w = transform_work(&saved_formula, None);
+                        let mut verify_w = transform_work(&saved_formula, None);
+                        verify_w.word_ops += 2 * saved_formula.input_lits() as u64;
+                        verify_w.bytes_copied += need_len as u64;
                         self.bill_work(ctx, "probe:verify", verify_w);
                         if !self.stopped && saved_formula.verify_model(&m) {
                             promoted_model = Some(m);
@@ -1337,6 +1354,7 @@ impl Program {
                 }
 
                 // Always restore parent formula, bindings, metrics, and caches untouched.
+                (self.scc_history, self.probes, self.graph_node, self.graph_ticks) = saved_history;
                 self.formula = saved_formula;
                 self.undo = saved_undo;
                 self.model = saved_model;
@@ -1384,11 +1402,19 @@ impl Program {
                 if hi < lo {
                     return Err("Invalid empty range in try-model".into());
                 }
-                let len = hi.abs_diff(lo) + 1;
-                if len as usize > memory::MAX_ARRAY_LEN {
+                let len = hi.abs_diff(lo).checked_add(1)
+                    .ok_or("try-model range exceeds maximum array length")?;
+                if len > memory::MAX_ARRAY_LEN as u64 {
                     return Err("try-model range exceeds maximum array length".into());
                 }
-                let mut read_w = Work::default();
+                if lo < 0 || hi >= memory::MAX_ARRAY_LEN as i64 {
+                    return Err("try-model index out of range".into());
+                }
+                let mut read_w = Work {
+                    word_ops: 5,
+                    bytes_copied: 8 * len,
+                    ..Default::default()
+                };
                 let mut vals = Vec::with_capacity(len as usize);
                 match source {
                     ast::ModelSource::Scratch => {
@@ -1474,6 +1500,12 @@ impl Program {
                     let mut w = Work::default();
                     let comps_opt =
                         crate::parallel::split_connected_components_orig(&self.formula, &mut w);
+                    if let Some(parts) = &comps_opt {
+                        // AND group model, copied variable IDs and pending component handles.
+                        w.bytes_copied += self.formula.num_vars as u64 + 1;
+                        w.bytes_copied += parts.iter().map(|(_, vs)| 8 * vs.len() as u64 + 8).sum::<u64>();
+                        w.word_ops += 2 * parts.len() as u64;
+                    }
                     self.selector_cache.profile.bill(
                         "factor",
                         &self.selector_cache.owner,
@@ -1491,9 +1523,8 @@ impl Program {
                             "Formula has only one connected component".into(),
                         ));
                     };
-                    let comp_vars: Vec<Vec<usize>> =
-                        comps.into_iter().map(|(_, vars)| vars).collect();
-                    self.branch = Some(SplitKind::Factor(comp_vars));
+                    let parts = comps.into_iter().map(|(f, vars)| (Arc::new(f), vars)).collect();
+                    self.branch = Some(SplitKind::Factor(Arc::new(parts)));
                     self.recurse = Some(name.to_string());
                     self.after = after;
                     let mut line = format!("factor recurse {name}");

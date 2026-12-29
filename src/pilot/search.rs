@@ -54,6 +54,7 @@ struct AndGroup {
 
 #[derive(Clone)]
 struct Edge {
+    component: Option<Arc<Formula>>,
     path: memory::Bank,
     trail_lits: memory::TrailLits,
     after: Option<String>,
@@ -74,7 +75,7 @@ struct Visit {
     ticks: u64,
     nodes: u64,
     open: u64,
-    models: u64,
+    satisfied: bool,
     removed: u64,
     imbalance: u64,
     after: Option<String>,
@@ -119,7 +120,6 @@ pub(super) struct Search {
     and_stack: Vec<AndGroup>,
     restarts: u64,
     root_prior: Option<History>,
-    models: u64,
     counts: BTreeMap<String, u64>,
     pub score: Score,
     last: String,
@@ -363,7 +363,7 @@ impl Search {
                 remaining: comp_vars.len(),
                 cur_comp: 0,
                 open_before: self.score.open_branches,
-                comp_vars: comp_vars.clone(),
+                comp_vars: comp_vars.iter().map(|(_, vars)| vars.clone()).collect(),
                 merged_model: vec![0u8; formula.num_vars + 1],
             });
         }
@@ -374,6 +374,7 @@ impl Search {
         self.depths.get_mut(&(d + 1)).unwrap().weight = weight / children.len() as f64;
         for step in children.into_iter().rev() {
             self.stack.push(Edge {
+                component: choice.component(&step),
                 path: self.memory.path.clone(),
                 trail_lits: self.memory.trail.clone(),
                 after: after.clone(),
@@ -449,7 +450,6 @@ impl Search {
 
     fn capture(&mut self, trail: &Trail) {
         if let Some(mut m) = self.score.model.take() {
-            self.models += 1;
             if self.witness.is_none() {
                 trail.lift(&mut m);
                 self.witness = Some(m);
@@ -465,6 +465,7 @@ impl Search {
         while let Some(group) = self.and_stack.last_mut() {
             let steps = cur_depth.saturating_sub(group.depth);
             cur_trail = cur_trail.lift_steps(steps, &mut m);
+            let completed = group.depth..cur_depth;
             cur_depth = group.depth;
             let comp_idx = group.cur_comp;
             for &v in &group.comp_vars[comp_idx] {
@@ -472,7 +473,27 @@ impl Search {
                     group.merged_model[v] = m[v];
                 }
             }
-            self.models += 1;
+            // A component witness proves only the visits below its AND boundary.
+            for visit in &mut self.visits[completed] {
+                visit.satisfied = true;
+            }
+            let depth = self.depths.get_mut(&group.depth).unwrap();
+            let row = &mut depth.profile;
+            row.carry = self.carry;
+            let n = group.comp_vars[comp_idx].len() as u64;
+            row.bill(
+                "factor:merge",
+                &depth.owner,
+                Work {
+                    word_ops: 2 * n + 1,
+                    bytes_copied: n,
+                    ..Default::default()
+                },
+                &mut self.selector_ticks,
+                false,
+            );
+            self.carry = row.carry;
+            trace::attribute(group.depth, row.last_ticks);
             let comp_floor = group.stack_base + group.remaining - 1;
             self.stack.truncate(comp_floor);
             group.remaining -= 1;
@@ -484,7 +505,9 @@ impl Search {
             let done = self.and_stack.pop().unwrap();
             m = done.merged_model;
         }
-        self.models += 1;
+        for visit in &mut self.visits[..cur_depth] {
+            visit.satisfied = true;
+        }
         self.score.sat = true;
         if self.witness.is_none() {
             cur_trail.lift(&mut m);
@@ -505,6 +528,7 @@ impl Search {
                 return Err("Search exceeded 1024 restarts".into());
             }
             self.restarts += 1;
+            let discarded = (self.stack.len() + self.visits.len() + self.and_stack.len()) as u64;
             self.stack.clear();
             self.visits.clear();
             self.and_stack.clear();
@@ -515,7 +539,7 @@ impl Search {
             self.memory.child = Default::default();
 
             let w = Work {
-                word_ops: 16,
+                word_ops: 16 + discarded,
                 bytes_copied: 64,
                 ..Default::default()
             };
@@ -527,7 +551,10 @@ impl Search {
             self.last_ticks = profile.last_ticks;
             self.last_depth = 0;
 
-            if let Some(reason) = cfg.flight.stop(limit, self.score.ticks(), self.selector_ticks) {
+            if let Some(reason) = cfg
+                .flight
+                .stop(limit, self.score.ticks(), self.selector_ticks)
+            {
                 self.score.stopped = true;
                 self.incomplete(&frame.formula, reason, frame.depth, 1);
                 return Ok(false);
@@ -536,7 +563,7 @@ impl Search {
             let prior = self.prior(cfg.flight, limit);
             self.root_prior = Some(prior.clone());
             let new_root = Program::run_with_prior(frame, cfg, macros, root_source, limit, prior)?;
-            if new_root.exploratory && new_root.recurse.is_some() {
+            if new_root.exploratory {
                 return Err("Recursive search requires a problem-preserving opening".into());
             }
             self.score.downstream += new_root.work;
@@ -583,7 +610,10 @@ impl Search {
                 );
                 return Ok(true);
             }
-            if let Some(reason) = cfg.flight.stop(limit, self.score.ticks(), self.selector_ticks) {
+            if let Some(reason) = cfg
+                .flight
+                .stop(limit, self.score.ticks(), self.selector_ticks)
+            {
                 self.score.stopped = true;
                 self.incomplete(&new_root.formula, reason, frame.depth, 1);
                 return Ok(false);
@@ -670,7 +700,7 @@ impl Search {
         resume: Option<Self>,
         details: bool,
     ) -> Result<Self, String> {
-        if root.exploratory && root.recurse.is_some() {
+        if root.exploratory && (root.recurse.is_some() || root.restart) {
             return Err("Recursive search requires a problem-preserving opening".into());
         }
         let mut run = if let Some(saved) = resume {
@@ -815,7 +845,10 @@ impl Search {
             let child = if edge.ready.is_some() {
                 edge.ready.take()
             } else {
-                let child = edge.step.apply(&edge.parent)?;
+                let child = match &edge.component {
+                    Some(f) => Some((**f).clone()),
+                    None => edge.step.apply(&edge.parent)?,
+                };
                 let size = child.as_ref().map_or(0, Formula::input_lits);
                 self.visits.push(Visit {
                     before: memory::Child {
@@ -834,7 +867,7 @@ impl Search {
                     ticks: self.score.ticks() + self.selector_ticks,
                     nodes: self.score.nodes,
                     open: self.score.open_branches,
-                    models: self.models,
+                    satisfied: false,
                     removed: edge.parent.input_lits().saturating_sub(size) as u64,
                     imbalance: self.depths[&d]
                         .first_size
@@ -843,7 +876,10 @@ impl Search {
                 });
 
                 let before = self.score.ticks();
-                let cost = transform_work(&edge.parent, child.as_ref());
+                let cost = match &edge.component {
+                    Some(f) => transform_work(f, Some(f)),
+                    None => transform_work(&edge.parent, child.as_ref()),
+                };
                 if d == 1 {
                     self.score.opening += cost;
                 } else {
@@ -1032,7 +1068,7 @@ impl Search {
                         lit: v.lit,
                         ticks: (self.score.ticks() + self.selector_ticks).saturating_sub(v.ticks),
                         nodes: self.score.nodes.saturating_sub(v.nodes),
-                        conflict: self.models == v.models,
+                        conflict: !v.satisfied,
                         removed: v.removed,
                         imbalance: v.imbalance,
                     };

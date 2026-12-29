@@ -166,7 +166,7 @@ impl Search {
             summary.siblings = saved.stack.len().saturating_sub(1);
             for e in &saved.stack {
                 summary.depth = summary.depth.max(e.depth);
-                let n = match &e.ready {
+                let n = match e.ready.as_ref().or(e.component.as_deref()) {
                     Some(f) => f.active_vars(),
                     None => match e.step.apply(&e.parent) {
                         Ok(f) => f.as_ref().map_or(0, Formula::active_vars),

@@ -908,7 +908,10 @@ impl ReplSession {
                 let body = saved.as_ref().map_or(body, |cp| cp.body.as_str());
                 let root = saved.and_then(|cp| cp.root.as_ref());
                 let result = match root.cloned().map_or_else(
-                    || program::Program::run(cur_frame, &cfg, macros, body, lim), Ok,
+                    || program::Program::run_with_prior(cur_frame, &cfg, macros, body, lim, History {
+                        memory: saved.map(|cp| cp.initial.clone()).unwrap_or_default(),
+                        ..Default::default()
+                    }), Ok,
                 ) {
                     Ok(p) => p,
                     Err(e) => {
@@ -966,6 +969,7 @@ impl ReplSession {
                         let summary = run.frontier_summary(&cur_frame.formula);
                         diagnostics.push_str(&format!(r#","frontier":{}"#,summary.json()));
                         *pending = Some(Arc::new(Checkpoint {
+                            initial: saved.map(|cp| cp.initial.clone()).unwrap_or_default(),
                             summary,
                             hash: hash.clone(), depth: frame.depth, flags: frame.subtree_flags,
                             config: cfg.clone(), macros: macros.clone(), body: body.into(),

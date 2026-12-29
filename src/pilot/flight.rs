@@ -323,10 +323,12 @@ pub(super) fn portfolio<W: Write>(
             ),
         );
         let start = Instant::now();
+        let mut initial = memory::Memory::default();
         let p = if keep_tables && (!carried_tables.is_empty() || !carried_search.is_empty()) {
             let mut prior = History::default();
             prior.memory.tables = carried_tables.clone();
             prior.memory.search = carried_search.clone();
+            initial = prior.memory.clone();
             program::Program::run_with_prior(frame, &local, macros, &name, lim, prior)?
         } else {
             program::Program::run(frame, &local, macros, &name, lim)?
@@ -370,6 +372,7 @@ pub(super) fn portfolio<W: Write>(
                 retained = Some((
                     key.clone(),
                     Arc::new(Checkpoint {
+                        initial,
                         summary,
                         hash: formula_fingerprint(&frame.formula),
                         depth: frame.depth,

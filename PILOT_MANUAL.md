@@ -4,7 +4,7 @@ Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternat
 
 ## v40 · Expressiveness Completeness: AND-Factoring, Cube Partitions, Read-Only `probe { ... }`, `try-model`, Restarts & Poly Exits (`work-v10`)
 
-`v40` closes the major expressiveness gaps identified across DPLL, lookahead, local search, component factoring, multi-literal cube-and-conquer, and conflict-driven restart algorithms — all honestly metered under `work-v10` (`Pilot-v40-work-v10` checkpoints) and machine-certified in Coq Section 32 (`spec/BlackboardSpec.v`, `253 Qed.`, `0 Admitted.`, `0 Axiom`):
+Pilot v40 adds the following operations under `work-v10`. The replay rules and accounting details follow the command list.
 
 - **AND-component factoring (`factor recurse NAME [after HOOK]`) & `components`:**
   - `components` returns the number of variable-connected components of the current formula (lazily cached per formula generation).
@@ -28,6 +28,43 @@ Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternat
   - Bitwise operators `|` (prec 1), `^` (prec 2), `&` (prec 3), `<<` / `>>` (prec 4, checked shift `0..=63`) in both integer expressions and `if`/`while` conditions, plus deterministic 52-bit SplitMix64 `hash(x)` (available in both nodes and `after` hooks).
   - Recoverable metered `del-clause --rup <cid>` (bills RUP verification work and returns recoverable `not_rup` on refusal, matching `add-clause --rup`).
   - Direct polynomial exits: `is_2sat`, `is_horn` (node-only cached predicates) and `solve-2sat` / `solve-horn` (exact metered Tarjan 2-SAT and linear Horn-SAT exits, returning recoverable `not_2sat` / `not_horn` outside their class).
+
+### Restarts, component feedback and replay
+
+A restarted attempt starts on the original formula with an empty decision trail. It retains search registers, tables and work already spent. The root must preserve the problem even when the next instruction would immediately solve a leaf. Pilot rejects a restarted root that uses an exploratory move such as an unproved `assume`. To try a literal speculatively, use `probe`. To commit to a case split, use a covering split.
+
+The following example changes the root policy once. It uses the same input on both attempts.
+
+```text
+macro descend = pass t0 ; if active-at-most 16 then solve-leaf else split @top-var recurse descend
+macro fly = if get(search.started) == 0 then { set search.started = 1 ; restart } else descend
+eval-seq fly
+registers
+audit-work
+```
+
+* **Component feedback.** A component's own hook can see a successful witness. A hook above the AND group sees success only after all required components succeed. If a later component refutes the group, the parent receives `last_child_conflict == 1`. An unfinished child still sends no completion hook.
+* **Probe isolation.** A probe starts with private formula caches. Returning restores the parent caches, SCC and local-probe windows, and SCC retry timestamps. Policy work and elapsed ticks still advance. The probe exports local integers, scratch values and its documented result metrics. A verified witness can finish the parent.
+* **Portfolio replay.** With `portfolio --keep-tables --keep=2:pick first:100 second:200`, a cutoff in attempt two saves the registers and tables it inherited. Both `resume` and disk replay can rerun an interrupted opening with those initial values. The retained checkpoint covers the selected attempt. It does not rerun the preceding portfolio.
+* **Candidate bounds.** Both endpoints of a `try-model` slice must be valid array indices in 0–1,048,575. Reversed ranges and overflowing inclusive lengths fail before allocation.
+
+### Comparing work-v10 runs
+
+The counter weights are unchanged. Regenerate baselines collected with the earlier v40 preview. Its checkpoints lack the new replay state. The first line remains `Pilot-v40-work-v10` and the second line is `and-feedback-2`. Use the original binary to resume older snapshots.
+
+| Operation | What the work counters include |
+|---|---|
+| `factor` | One decomposition per decision, including union-find scratch, clause redistribution, component ordering, variable lists and the merged model buffer. Each visited edge copies just its selected formula. |
+| `factor:merge` | Per-component witness writes and index checks, attributed to the splitting policy with the current selector byte carry. |
+| `probe` | Input snapshot reads and writes, binding and metric copies, telemetry, and a full-scan estimate for parent witness verification. |
+| `try-model` | Range checks, source reads, the temporary candidate vector, and model construction and verification. |
+| Explicit `cubesplit` | Cover setup, variable searches, assignment scratch writes, blocking clauses and attempted RUP checks. |
+| Polynomial exits and integer operations | Graph and queue scratch writes, occurrence degree updates, and ten word operations per SplitMix64 hash in addition to expression evaluation. |
+| `restart` | Dispatch, reset and one word operation per discarded edge, visit and AND group. |
+
+`audit-work` checks that ledgers agree. The regression tests also check raw work on fixed examples because a missing charge can leave every ledger in agreement.
+
+Section 32g of the Coq specification models decisions, root reset and transformations that preserve satisfiability and lift witnesses. The proof derives sound SAT and UNSAT conclusions at an empty trail. The Rust tests separately check that Pilot enforces those premises.
 
 ### Example: Pure-Pilot WalkSAT With `try-model`, `hash`, Bitwise Ops & Occurrence Lists
 

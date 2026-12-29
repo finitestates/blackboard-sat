@@ -47,6 +47,8 @@ impl OccCache {
                     }
                     if is_bin {
                         bin_deg[v] += 1;
+                        w.word_ops += 1;
+                        w.bytes_copied += 4;
                     }
                     w.bytes_copied += 4;
                 }
@@ -116,6 +118,7 @@ pub(super) fn solve_2sat_formula(
         w.bytes_copied += 4;
     }
     for cid in 0..m {
+        w.clause_visits += 1;
         let cl = f.clause(cid);
         w.literal_reads += cl.len() as u64;
         if cl.len() == 1 {
@@ -144,6 +147,7 @@ pub(super) fn solve_2sat_formula(
     w.bytes_copied += num_nodes as u64 * 13;
 
     for start in 0..num_nodes {
+        w.word_ops += 1;
         if index[start] != u32::MAX {
             continue;
         }
@@ -154,12 +158,14 @@ pub(super) fn solve_2sat_formula(
         on_stack[start] = true;
         call_stack.push((start, 0));
         w.scc_vertices += 1;
+        w.bytes_copied += 33; // index, low, flag, vertex and DFS frame
 
         while let Some((u, ei)) = call_stack.last_mut() {
             let u = *u;
             if *ei < adj[u].len() {
                 let v = adj[u][*ei] as usize;
                 *ei += 1;
+                w.bytes_copied += 8;
                 w.scc_edges += 1;
                 if index[v] == u32::MAX {
                     index[v] = next_idx;
@@ -169,8 +175,10 @@ pub(super) fn solve_2sat_formula(
                     on_stack[v] = true;
                     call_stack.push((v, 0));
                     w.scc_vertices += 1;
+                    w.bytes_copied += 33;
                 } else if on_stack[v] && index[v] < low[u] {
                     low[u] = index[v];
+                    w.bytes_copied += 4;
                     w.word_ops += 2;
                 }
             } else {
@@ -178,6 +186,7 @@ pub(super) fn solve_2sat_formula(
                 if let Some(&(parent, _)) = call_stack.last() {
                     if low[u] < low[parent] {
                         low[parent] = low[u];
+                        w.bytes_copied += 4;
                         w.word_ops += 2;
                     }
                 }
@@ -186,6 +195,7 @@ pub(super) fn solve_2sat_formula(
                         let node = tarjan_stack.pop().unwrap();
                         on_stack[node] = false;
                         comp[node] = num_comp;
+                        w.bytes_copied += 5;
                         w.word_ops += 2;
                         if node == u {
                             break;
@@ -208,6 +218,7 @@ pub(super) fn solve_2sat_formula(
             return Ok(None);
         }
         model[v] = u8::from(pos_c < neg_c);
+        w.bytes_copied += 1;
     }
     Ok(Some(model))
 }
@@ -244,6 +255,7 @@ pub(super) fn solve_horn_formula(
                 return Ok(None);
             }
             forced_false[v] = true;
+            w.bytes_copied += 1;
         } else {
             if forced_false[v] {
                 return Ok(None);
@@ -251,6 +263,7 @@ pub(super) fn solve_horn_formula(
             if !forced_true[v] {
                 forced_true[v] = true;
                 queue.push(v);
+                w.bytes_copied += 9; // forced flag and queue entry
                 w.trail_pushes += 1;
             }
         }
@@ -280,6 +293,7 @@ pub(super) fn solve_horn_formula(
                 p = Some(v);
             }
         }
+        w.bytes_copied += 12;
         neg_count[cid] = negs;
         pos_lit[cid] = p;
         if negs == 0 {
@@ -290,6 +304,7 @@ pub(super) fn solve_horn_formula(
                 if !forced_true[v] {
                     forced_true[v] = true;
                     queue.push(v);
+                    w.bytes_copied += 9; // forced flag and queue entry
                     w.trail_pushes += 1;
                 }
             } else {
@@ -309,6 +324,7 @@ pub(super) fn solve_horn_formula(
             w.word_ops += 2;
             if neg_count[cid] > 0 {
                 neg_count[cid] -= 1;
+                w.bytes_copied += 4;
                 if neg_count[cid] == 0 {
                     match pos_lit[cid] {
                         None => return Ok(None),
@@ -319,6 +335,7 @@ pub(super) fn solve_horn_formula(
                             if !forced_true[pv] {
                                 forced_true[pv] = true;
                                 queue.push(pv);
+                                w.bytes_copied += 9; // forced flag and queue entry
                                 w.trail_pushes += 1;
                             }
                         }
@@ -334,6 +351,7 @@ pub(super) fn solve_horn_formula(
         w.word_ops += 1;
         if forced_true[v] {
             model[v] = 1;
+            w.bytes_copied += 1;
         }
     }
     Ok(Some(model))
@@ -354,6 +372,7 @@ pub(super) fn check_candidate_model(
         let var = i + 1;
         if var <= n {
             model[var] = u8::from(v > 0);
+            w.bytes_copied += 1;
             w.word_ops += 1;
         }
     }
@@ -425,10 +444,14 @@ pub(super) fn verify_cube_cover(
         let mut c_seen = BTreeSet::new();
         for &l in cube {
             let v = lit_var(l);
+            w.literal_reads += 1;
+            w.word_ops += 3;
+            w.bytes_copied += 8;
             if !c_seen.insert(v) {
                 return Err(format!("Duplicate variable {v} inside cubesplit cube"));
             }
             if seen.insert(v) {
+                w.bytes_copied += 16;
                 vars.push(v);
             }
         }
@@ -441,7 +464,11 @@ pub(super) fn verify_cube_cover(
         .iter()
         .map(|cube| cube.iter().map(|&l| lit_neg(l)).collect())
         .collect();
-    w.bytes_copied += (cubes.iter().map(Vec::len).sum::<usize>() * 4) as u64;
+    let count = cubes.iter().map(Vec::len).sum::<usize>() as u64;
+    w.bytes_copied += 4 * count + k as u64;
+    w.literal_reads += count;
+    w.literal_writes += count;
+    w.word_ops += count;
 
     // Backtracking DPLL over `vars` searching for partial assignments that satisfy all `~K_i`
     // (i.e. falsify every cube `K_i`). Each uncovered partial cube `trail` must have its
@@ -467,6 +494,8 @@ pub(super) fn verify_cube_cover(
                 w.word_ops += 2;
                 let v = lit_var(l);
                 let idx = vars.iter().position(|&x| x == v).unwrap();
+                w.literal_reads += 1;
+                w.word_ops += idx as u64 + 1; // linear position search
                 let a = assign[idx];
                 if a == 0 {
                     has_unassigned = true;
@@ -491,10 +520,17 @@ pub(super) fn verify_cube_cover(
             }
             let mut blocking = Vec::new();
             for (i, &a) in assign.iter().enumerate() {
+                w.word_ops += 1;
                 if a != 0 {
+                    w.literal_writes += 1;
+                    w.bytes_copied += 4;
                     let v = vars[i];
                     // If a > 0 (v=true), blocking clause contains ~v; if a < 0 (v=false), contains +v.
-                    blocking.push(if a > 0 { lit_neg(lit_pos(v)) } else { lit_pos(v) });
+                    blocking.push(if a > 0 {
+                        lit_neg(lit_pos(v))
+                    } else {
+                        lit_pos(v)
+                    });
                 }
             }
             if blocking.is_empty() {
@@ -507,7 +543,10 @@ pub(super) fn verify_cube_cover(
         if pos >= vars.len() {
             return false;
         }
+        w.bytes_copied += 1; // reset, including early return
         for val in [1i8, -1i8] {
+            w.bytes_copied += 1;
+            w.word_ops += 1;
             assign[pos] = val;
             if !dfs(pos + 1, vars, assign, neg_clauses, f, w, rup_checks) {
                 assign[pos] = 0;
@@ -518,5 +557,13 @@ pub(super) fn verify_cube_cover(
         true
     }
 
-    Ok(dfs(0, &vars, &mut assign, &neg_clauses, f, w, &mut rup_checks))
+    Ok(dfs(
+        0,
+        &vars,
+        &mut assign,
+        &neg_clauses,
+        f,
+        w,
+        &mut rup_checks,
+    ))
 }

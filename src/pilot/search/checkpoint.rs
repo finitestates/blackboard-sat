@@ -222,7 +222,7 @@ fields!(
     depth,
     lit
 );
-fields!(Visit, before, path, trail, lit, ticks, nodes, open, models, removed, imbalance, after);
+fields!(Visit, before, path, trail, lit, ticks, nodes, open, satisfied, removed, imbalance, after);
 impl Disk for memory::Bank {
     fn put(&self, s: &mut String) {
         self.as_ref().put(s)
@@ -420,7 +420,6 @@ fields!(
     and_stack,
     restarts,
     root_prior,
-    models,
     graph_node,
     graph_ticks,
     scc_history,
@@ -521,6 +520,10 @@ impl Search {
             }
             let split = p.branch.clone().ok_or("Missing checkpoint decision")?;
             let children = split.children();
+            let apply = |step: &BranchStep, f: &Formula| match split.component(step) {
+                Some(part) => Ok(Some((*part).clone())),
+                None => step.apply(f),
+            };
             let formula = Arc::new(p.formula);
             let mut pending = children.iter().rev();
             while edges.peek().is_some_and(|e| e.0 == d) {
@@ -529,11 +532,12 @@ impl Search {
                     return Err("Invalid pending branch".into());
                 }
                 let ready = if ready {
-                    Some(step.apply(&formula)?.ok_or("Invalid pending restriction")?)
+                    Some(apply(&step, &formula)?.ok_or("Invalid pending restriction")?)
                 } else {
                     None
                 };
                 search.stack.push(Edge {
+                    component: split.component(&step),
                     path: p.memory.path.clone(),
                     trail_lits: cur_trail.clone(),
                     after: p.after.clone(),
@@ -558,7 +562,7 @@ impl Search {
                 return Err("Invalid accounting carry".into());
             }
             let child = PilotFrame {
-                formula: step.apply(&formula)?.ok_or("Invalid decision")?,
+                formula: apply(&step, &formula)?.ok_or("Invalid decision")?,
                 depth: frame.depth + d,
                 subtree_flags: frame.subtree_flags,
                 label: String::new(),
@@ -593,6 +597,8 @@ impl Checkpoint {
         let mut text = String::new();
         let s = &mut text;
         VERSION.to_string().put(s);
+        "and-feedback-2".to_string().put(s);
+        self.initial.put(s);
         self.hash.put(s);
         self.flags.put(s);
         self.depth.put(s);
@@ -646,6 +652,10 @@ impl Checkpoint {
         if l.next() != Some(VERSION) {
             return Err("Unsupported checkpoint version".into());
         }
+        if l.next() != Some("and-feedback-2") {
+            return Err("Unsupported v40 checkpoint layout".into());
+        }
+        let initial = <memory::Memory as Disk>::get(l)?;
         let hash = String::get(l)?;
         let flags = SubtreeFlags::get(l)?;
         let depth = usize::get(l)?;
@@ -688,7 +698,17 @@ impl Checkpoint {
             // Ancestors may have taken different decisions under earlier budgets.
             let mut original = config.clone();
             original.flight = FlightLimits::get(l)?;
-            let p = Program::run(frame, &original, &macros, &body, Option::get(l)?)?;
+            let p = Program::run_with_prior(
+                frame,
+                &original,
+                &macros,
+                &body,
+                Option::get(l)?,
+                History {
+                    memory: initial.clone(),
+                    ..Default::default()
+                },
+            )?;
             let f = Search::restore(l, frame, &config, &macros, &p)?;
             (Some(p), Some(Box::new(f)))
         } else {
@@ -698,6 +718,7 @@ impl Checkpoint {
             return Err("Trailing checkpoint data".into());
         }
         Ok(Self {
+            initial,
             hash,
             summary,
             flags,

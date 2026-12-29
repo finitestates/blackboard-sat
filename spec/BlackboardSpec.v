@@ -5277,18 +5277,54 @@ Proof.
     + exists C. split; [left; reflexivity | exact HunsatC].
 Qed.
 
-(* 32g. Search-Wide Restarts (`restart` & `portfolio --keep-tables`) Soundness:
-   Aborting arbitrarily many partial search attempts (which may update heuristic
-   tables or learned state without modifying `F`) and solving `F` on a final
-   attempt preserves both SAT and UNSAT soundness. *)
-Theorem restart_refutation_sound : forall F (prior_aborted_attempts : nat),
-  prior_aborted_attempts >= 0 ->
-  (CDRefutes F [] -> forall rho, ~ sat_cnf rho F) /\
-  ((exists rho, sat_cnf rho F) -> exists rho, sat_cnf rho F).
+(* 32g. An attempt may abort at any decision trail. A fresh root always
+   starts from F, discarding that trail and its reconstruction stack.
+   Heuristic state can change arbitrarily because the same obligations
+   apply to every transformation it selects. *)
+Inductive RestartReach (F : list (list Lit)) :
+    nat -> list (list Lit) -> (Env -> Env) -> list Lit -> Prop :=
+| restart_initial : RestartReach F 0 F (fun rho => rho) []
+| restart_decide : forall n G lift trail l,
+    RestartReach F n G lift trail ->
+    RestartReach F n G lift (l :: trail)
+| restart_reset : forall n G lift (abandoned : list Lit),
+    RestartReach F n G lift abandoned ->
+    RestartReach F (S n) F (fun rho => rho) []
+| restart_transform : forall n G lift H undo,
+    RestartReach F n G lift [] ->
+    (forall rho, sat_cnf rho G -> exists sigma, sat_cnf sigma H) ->
+    (forall sigma, sat_cnf sigma H -> sat_cnf (undo sigma) G) ->
+    RestartReach F n H (fun sigma => lift (undo sigma)) [].
+
+(* A decision restriction alone cannot discharge the forward obligation.
+   Every reachable root both preserves satisfiability and lifts witnesses. *)
+Lemma restart_root_invariant : forall F n G lift trail,
+  RestartReach F n G lift trail ->
+  (forall rho, sat_cnf rho F -> exists sigma, sat_cnf sigma G) /\
+  (forall sigma, sat_cnf sigma G -> sat_cnf (lift sigma) F).
 Proof.
-  intros F _ _. split.
-  - exact (conflict_driven_root_unsat_sound F).
-  - intro H. exact H.
+  intros F n G lift trail run.
+  induction run as [|n G lift trail l run IH|n G lift abandoned run IH|n G lift H undo run IH forward backward].
+  - split; intros rho Hr; [exists rho | ]; assumption.
+  - exact IH.
+  - split; intros rho Hr; [exists rho | ]; assumption.
+  - destruct IH as [preserve reconstruct]. split.
+    + intros rho Hr. destruct (preserve rho Hr) as [sigma Hs].
+      exact (forward sigma Hs).
+    + intros sigma Hs. exact (reconstruct _ (backward sigma Hs)).
+Qed.
+
+Theorem restart_refutation_sound : forall F n G lift,
+  RestartReach F n G lift [] ->
+  (CDRefutes G [] -> forall rho, ~ sat_cnf rho F) /\
+  (forall sigma, sat_cnf sigma G -> sat_cnf (lift sigma) F).
+Proof.
+  intros F n G lift run.
+  destruct (restart_root_invariant F n G lift [] run) as [preserve reconstruct].
+  split.
+  - intros refute rho Hr. destruct (preserve rho Hr) as [sigma Hs].
+    exact (conflict_driven_root_unsat_sound G refute sigma Hs).
+  - exact reconstruct.
 Qed.
 
 (* --- Native OCaml Extraction for Differential Fuzzing -------------------- *)

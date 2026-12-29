@@ -222,6 +222,104 @@ class PilotDiagnosticsTests(unittest.TestCase):
             events.setdefault(row["event"], []).append(row)
         return events
 
+    def pilot_errors(self, commands):
+        output = subprocess.check_output([BINARY, "--pilot-solo", "--json", self.cnf],
+                                         text=True, input=commands + "\nquit\n", timeout=15)
+        return [row["message"] for row in map(json.loads, output.splitlines())
+                if row["event"] == "error"]
+
+    def test_v40_restart_cannot_certify_a_restricted_root(self):
+        self.cnf.write_text("p cnf 2 2\n1 2 0\n1 -2 0\n")
+        self.assertEqual(self.fly("eval-seq solve-leaf")["eval_seq"][0]["verdict"], "SAT")
+        for finish in ("solve-leaf", "solve-2sat", "pass t0"):
+            errors = self.pilot_errors(
+                "macro fly = if get(search.r) == 0 then { set search.r = 1 ; restart } "
+                "else { assume -1 ; " + finish + " }\neval-seq fly")
+            self.assertEqual(len(errors), 1)
+            self.assertIn("problem-preserving", errors[0])
+
+    def test_v40_component_witness_does_not_satisfy_parent(self):
+        # The second component refutes both root branches after a partial witness.
+        self.cnf.write_text("p cnf 6 7\n1 2 0\n1 -2 0\n3 4 0\n-3 4 0\n"
+                            "3 -4 0\n-3 -4 0\n5 6 0\n")
+        policy = ("macro leaf = solve-leaf\nmacro fact = factor recurse leaf\n"
+                  "macro note = set search.c = get(search.c) + last_child_conflict\n"
+                  "eval-seq split 5 recurse fact after note\n")
+        log = self.fly(policy + "registers\naudit-work")
+        self.assertEqual(log["eval_seq"][0]["verdict"], "UNSAT")
+        self.assertEqual(log["registers"][0]["registers"]["search"]["c"], 2)
+        self.assertTrue(log["registers"][0]["last_child"]["conflict"])
+        self.assertTrue(log["audit_work"][0]["consistent"])
+        cp = self.cnf.with_suffix(".pilotcp")
+        self.fly("cutoff-total 450\n" + policy + f"checkpoint c\nsave-checkpoint c {cp}")
+        resumed = self.fly(f"load-checkpoint c {cp}\nresume c 10000")["resume"][0]
+        self.assertEqual(resumed["policy_profile"], log["eval_seq"][0]["policy_profile"])
+        self.assertEqual(resumed["total_ticks"], log["eval_seq"][0]["total_ticks"])
+
+    def test_v40_portfolio_checkpoint_inherits_both_banks(self):
+        self.cnf.write_text("p cnf 2 2\n1 2 0\n1 -2 0\n")
+        policy = ("macro seed = set search.flag = 1 ; set table.warm[1] = 7 ; solve-leaf\n"
+                  "macro leaf = solve-leaf\nmacro fly = if get(search.flag) == 1 and "
+                  "table.warm[1] == 7 then split 1 recurse leaf else noop\n")
+        full = self.fly(policy + "portfolio --keep-tables seed:20 fly:10000")
+        attempt = full["portfolio"][0]["attempts"][1]
+        cp = self.cnf.with_suffix(".pilotcp")
+        for limit in (10, 25):
+            ram = self.fly(policy + f"portfolio --keep-tables --keep=2:c seed:20 fly:{limit}\n"
+                           f"save-checkpoint c {cp}\nresume c 10000\naudit-work")
+            disk = self.fly(f"load-checkpoint c {cp}\nresume c 10000\naudit-work")
+            for log in (ram, disk):
+                row = log["resume"][0]
+                self.assertEqual(row["verdict"], "SAT")
+                self.assertEqual(row["total_ticks"], attempt["total_ticks"])
+                self.assertEqual(row["policy_profile"]["registers"], attempt["profile"]["registers"])
+                self.assertTrue(log["audit_work"][0]["consistent"])
+
+    def test_v40_probe_history_is_private_but_work_is_billed(self):
+        self.hook_problem()
+        log = self.fly("macro norm = fixpoint compact ; scc\n"
+                       "eval-seq probe { normalize track fixpoint norm } ; "
+                       "set search.calls = recent_scc_calls ; set search.p = probe_status ; "
+                       "solve-leaf\nregisters\naudit-work")
+        self.assertEqual(log["registers"][0]["registers"]["search"], {"calls": 0, "p": 0})
+        costs = log["eval_seq"][0]["policy_profile"]["costs"]
+        for op in ("scc", "scc-history", "probe", "probe:metrics"):
+            self.assertGreater(costs[op]["ticks"], 0)
+        self.assertTrue(log["audit_work"][0]["consistent"])
+
+    def test_v40_factor_prices_one_decomposition_and_two_merges(self):
+        self.cnf.write_text("p cnf 4 2\n-1 2 0\n-3 4 0\n")
+        log = self.fly("macro leaf = solve-leaf\neval-seq factor recurse leaf\nverify-model\naudit-work")
+        row = log["eval_seq"][0]
+        work = row["policy_profile"]["policy_work"]
+        self.assertEqual([work[k] for k in ("lit_r", "lit_w", "cl_v", "bytes")], [8, 4, 4, 306])
+        self.assertEqual(row["policy_profile"]["costs"]["factor:merge"]["calls"], 2)
+        # Restriction copies just two 2-literal components, once each.
+        self.assertEqual(row["move_ticks"], 28)
+        self.assertTrue(log["audit_work"][0]["consistent"])
+
+    def test_v40_model_span_rejects_overflow_without_panicking(self):
+        for source in ("scratch", "table candidate"):
+            errors = self.pilot_errors("eval-seq int x = -9223372036854775807 - 1 ; "
+                                       f"try-model {source} x..9223372036854775807")
+            self.assertEqual(len(errors), 1)
+            self.assertIn("range exceeds", errors[0])
+
+    def test_v40_raw_metering(self):
+        self.cnf.write_text("p cnf 4 2\n-1 2 0\n-3 4 0\n")
+        ops = ["probe { noop }", "try-model scratch 0..7", "int y = hash(1)",
+               "cubesplit 1 | -1 recurse leaf", "solve-2sat", "solve-horn"]
+        log = self.fly("macro leaf = solve-leaf\n" +
+                       "\n".join(f"eval-seq {op}\naudit-work" for op in ops))
+        rows = log["eval_seq"]
+        probe, model, hashed, cover = [r["policy_profile"]["policy_work"] for r in rows[:4]]
+        self.assertEqual(probe["lit_w"], 4)
+        self.assertGreaterEqual(model["bytes"], 2 * 8 * 8)
+        self.assertEqual(hashed["wops"], 18)
+        self.assertEqual([cover[k] for k in ("lit_r", "lit_w", "wops", "bytes")], [9, 2, 25, 44])
+        self.assertEqual([r["solver_ticks"] for r in rows[4:]], [104, 33])
+        self.assertTrue(all(a["consistent"] for a in log["audit_work"]))
+
     def hook_problem(self):
         # All eight signed triples force UNSAT without root unit propagation.
         self.cnf.write_text("p cnf 6 8\n" + "".join(

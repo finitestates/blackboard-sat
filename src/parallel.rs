@@ -132,6 +132,7 @@ pub(crate) fn count_connected_components(
     fn find(parent: &mut [usize], mut x: usize, w: &mut crate::work::Work) -> usize {
         while parent[x] != x {
             parent[x] = parent[parent[x]];
+            w.bytes_copied += 8;
             x = parent[x];
             w.word_ops += 2;
         }
@@ -145,6 +146,7 @@ pub(crate) fn count_connected_components(
         w.word_ops += 2;
         if v > 0 && v <= n {
             active[v] = true;
+            w.bytes_copied += 1;
         }
     }
     for cid in 0..m {
@@ -156,14 +158,17 @@ pub(crate) fn count_connected_components(
         let v0 = lit_var(cl[0]);
         w.literal_reads += 1;
         active[v0] = true;
+        w.bytes_copied += 1;
         let r0 = find(&mut parent, v0, w);
         for &l in &cl[1..] {
             let v = lit_var(l);
             w.literal_reads += 1;
             active[v] = true;
+            w.bytes_copied += 1;
             let rv = find(&mut parent, v, w);
             if r0 != rv {
                 parent[rv] = r0;
+                w.bytes_copied += 8;
                 w.word_ops += 1;
             }
         }
@@ -173,13 +178,14 @@ pub(crate) fn count_connected_components(
         w.word_ops += 1;
         if active[v] {
             let r = find(&mut parent, v, w);
-            roots.insert(r);
+            w.word_ops += 1;
+            if roots.insert(r) { w.bytes_copied += 8; }
         }
     }
     roots.len()
 }
 
-/// Exact metered O(n + L) connected-component factoring preserving original variable IDs
+/// Metered connected-component factoring preserving original variable IDs
 /// `1..=formula.num_vars` (handling both clauses and `unit_lits`).
 /// Returns `None` if `formula` has <= 1 component; otherwise returns `(sub_formula, active_vars)`
 /// sorted deterministically smallest-first by `(lit_count, min_var)`.
@@ -201,6 +207,7 @@ pub(crate) fn split_connected_components_orig(
     fn find(parent: &mut [usize], mut x: usize, w: &mut crate::work::Work) -> usize {
         while parent[x] != x {
             parent[x] = parent[parent[x]];
+            w.bytes_copied += 8;
             x = parent[x];
             w.word_ops += 2;
         }
@@ -214,6 +221,7 @@ pub(crate) fn split_connected_components_orig(
         w.word_ops += 2;
         if v > 0 && v <= n {
             active[v] = true;
+            w.bytes_copied += 1;
         }
     }
     for cid in 0..m {
@@ -225,14 +233,17 @@ pub(crate) fn split_connected_components_orig(
         let v0 = lit_var(cl[0]);
         w.literal_reads += 1;
         active[v0] = true;
+        w.bytes_copied += 1;
         let r0 = find(&mut parent, v0, w);
         for &l in &cl[1..] {
             let v = lit_var(l);
             w.literal_reads += 1;
             active[v] = true;
+            w.bytes_copied += 1;
             let rv = find(&mut parent, v, w);
             if r0 != rv {
                 parent[rv] = r0;
+                w.bytes_copied += 8;
                 w.word_ops += 1;
             }
         }
@@ -250,10 +261,13 @@ pub(crate) fn split_connected_components_orig(
         }
         let r = find(&mut parent, v, w);
         let comp_idx = *root_to_cid.entry(r).or_insert_with(|| {
+            w.bytes_copied += 16;
             let idx = comp_vars.len();
             comp_vars.push(Vec::new());
             idx
         });
+        w.word_ops += 2;
+        w.bytes_copied += 16;
         comp_vars[comp_idx].push(v);
         var_to_comp[v] = comp_idx;
     }
@@ -263,6 +277,7 @@ pub(crate) fn split_connected_components_orig(
     }
 
     let k = comp_vars.len();
+    w.bytes_copied += 4 * k as u64; // initial offsets
     let mut comp_slabs: Vec<Vec<Lit>> = vec![Vec::new(); k];
     let mut comp_offs: Vec<Vec<u32>> = vec![vec![0]; k];
     let mut comp_units: Vec<Vec<Lit>> = vec![Vec::new(); k];
@@ -271,6 +286,9 @@ pub(crate) fn split_connected_components_orig(
         let v = lit_var(u);
         if v > 0 && v <= n && var_to_comp[v] != usize::MAX {
             comp_units[var_to_comp[v]].push(u);
+            w.literal_reads += 1;
+            w.word_ops += 3;
+            w.bytes_copied += 4;
             w.literal_writes += 1;
         }
     }
@@ -280,6 +298,9 @@ pub(crate) fn split_connected_components_orig(
             continue;
         }
         let comp_idx = var_to_comp[lit_var(cl[0])];
+        w.clause_visits += 1;
+        w.literal_reads += cl.len() as u64;
+        w.word_ops += 2;
         let slab = &mut comp_slabs[comp_idx];
         slab.extend_from_slice(cl);
         comp_offs[comp_idx].push(slab.len() as u32);

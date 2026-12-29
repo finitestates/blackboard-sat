@@ -549,7 +549,7 @@ impl Expr<'_, '_> {
                             a.signum()
                         }
                         "hash" => {
-                            self.work.word_ops += 6;
+                            self.work.word_ops += 10; // add, four shifts in the mixer/output, three XORs, two multiplies
                             splitmix64_hash(a)
                         }
                         _ => {
