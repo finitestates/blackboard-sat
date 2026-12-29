@@ -446,6 +446,80 @@ fn v38_1_auto_symmetry_discovery_and_top_sym_selector() {
         "expected strided 3-color symmetry discovery on Schur(3,14): {slog}"
     );
     assert_audit_ok(&slog);
+
+    // Block-reversal mirror: palindromic 2-color 3-AP on 1..6 (12 vars, reversal 1<->6, 2<->5, 3<->4).
+    // Break the 2-color swap first? Even simpler: an asymmetric color coloring with palindromic reversal!
+    // Use 3 blocks of 2 vars: (1,2), (3,4), (5,6) where block 0 <-> block 2 preserves the formula,
+    // while color 0 and color 1 have DIFFERENT clauses so only block reversal is a symmetry.
+    let pal = "p cnf 6 5\n1 3 0\n5 3 0\n-1 -5 0\n2 4 6 0\n-2 -6 0\n";
+    let plog = run_log(
+        pal,
+        "eval-seq try sym-break limit=8 auto else noop ; solve-leaf\nfallbacks\naudit-work\n",
+    );
+    assert!(!plog.contains(r#""event":"error""#), "{plog}");
+    assert!(
+        !plog.contains(r#""no_symmetry":"#),
+        "expected block-reversal mirror discovery: {plog}"
+    );
+    assert_audit_ok(&plog);
 }
+
+#[test]
+fn v38_1_brace_blocks_and_sweep_param_budget() {
+    let cnf = "p cnf 4 6\n1 2 0\n-1 -2 0\n3 4 0\n-3 -4 0\n1 3 0\n-2 -4 0\n";
+    let log = run_log(
+        cnf,
+        "macro leaf = solve-leaf\n\
+         macro go = let x = @top-bal-var ; \
+           if active x then { set search.a = 1 ; try sym-break auto else { set search.b = 2 ; split x recurse leaf } } \
+           else { set search.c = 3 ; solve-leaf } ; solve-leaf\n\
+         eval-seq --model go\n\
+         registers\n\
+         audit-work\n",
+    );
+    assert!(!log.contains(r#""event":"error""#), "{log}");
+    assert!(log.contains(r#""logical_verdict":"SAT""#), "{log}");
+    assert!(log.contains(r#""a":1"#), "{log}");
+    assert!(log.contains(r#""sym-break":"#), "{log}");
+    assert_audit_ok(&log);
+
+    // Braced multi-statement body inside `for` with `{i}` interpolation.
+    let flog = run_log(
+        cnf,
+        "eval-seq for i = 1..3 do { set search[{i}] = {i} * 10 ; noop } ; solve-leaf\nregisters\naudit-work\n",
+    );
+    assert!(!flog.contains(r#""event":"error""#), "{flog}");
+    assert!(flog.contains(r#""_1":10,"_2":20,"_3":30"#), "{flog}");
+    assert_audit_ok(&flog);
+
+    // `try { if ... } else ...` works cleanly when braced.
+    let tlog = run_log(
+        cnf,
+        "eval-seq try { if n > 0 then sym-break 1:3 else noop } else solve-leaf\naudit-work\n",
+    );
+    assert!(!tlog.contains(r#""event":"error""#), "{tlog}");
+    assert!(tlog.contains(r#""logical_verdict":"SAT""#), "{tlog}");
+    assert_audit_ok(&tlog);
+
+    // `sweep-param --budget=TICKS` caps each trial independently.
+    let slog = run_log(
+        cnf,
+        "macro leaf = solve-leaf\n\
+         macro strat(SEL) = split SEL recurse leaf\n\
+         sweep-param --budget=50 strat SEL=@top-var,@top-bal-var\n\
+         sweep-param --budget=50000 strat SEL=@top-var,@top-bal-var\n",
+    );
+    assert!(!slog.contains(r#""event":"error""#), "{slog}");
+    let rows: Vec<&str> = slog
+        .lines()
+        .filter(|l| l.contains(r#""event":"sweep_param""#))
+        .collect();
+    assert_eq!(rows.len(), 4, "{slog}");
+    assert!(rows[0].contains(r#""verdict":"CUTOFF""#), "{}", rows[0]);
+    assert!(rows[1].contains(r#""verdict":"CUTOFF""#), "{}", rows[1]);
+    assert!(rows[2].contains(r#""verdict":"SAT""#), "{}", rows[2]);
+    assert!(rows[3].contains(r#""verdict":"SAT""#), "{}", rows[3]);
+}
+
 
 

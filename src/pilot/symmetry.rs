@@ -188,21 +188,27 @@ fn has_binary_exclusion(original: &[Vec<Lit>], x: Lit, y: Lit, w: &mut Work) -> 
     false
 }
 
-fn verify_involution(
+fn verify_cycles(
     f: &Formula,
     original: &[Vec<Lit>],
-    pairs: &[(usize, usize)],
+    cycles: &[Vec<usize>],
     w: &mut Work,
 ) -> bool {
     let mut perm = vec![0usize; f.num_vars + 1];
     w.bytes_copied += 8 * perm.len() as u64;
-    for &(u, v) in pairs {
-        if u == 0 || v == 0 || u == v || u > f.num_vars || v > f.num_vars || perm[u] != 0 || perm[v] != 0 {
+    for cyc in cycles {
+        if cyc.len() < 2 {
             return false;
         }
-        perm[u] = v;
-        perm[v] = u;
-        w.word_ops += 4;
+        for i in 0..cyc.len() {
+            let u = cyc[i];
+            let v = cyc[(i + 1) % cyc.len()];
+            if u == 0 || v == 0 || u == v || u > f.num_vars || v > f.num_vars || perm[u] != 0 {
+                return false;
+            }
+            perm[u] = v;
+            w.word_ops += 4;
+        }
     }
     let mut image = Vec::with_capacity(original.len());
     for row in (0..f.num_clauses())
@@ -261,42 +267,48 @@ fn discover_symmetry(
         ));
     }
 
-    let mut tried: BTreeSet<Vec<(usize, usize)>> = BTreeSet::new();
+    let mut tried: BTreeSet<Vec<Vec<usize>>> = BTreeSet::new();
     let mut checks = 0usize;
-    let mut test_cand =
-        |raw_pairs: Vec<(usize, usize)>, checks: &mut usize, w: &mut Work| -> Option<Vec<(Lit, Lit)>> {
-            if raw_pairs.is_empty() || *checks >= limit {
+    let mut test_cycles =
+        |raw_cycles: Vec<Vec<usize>>, checks: &mut usize, w: &mut Work| -> Option<Vec<(Lit, Lit)>> {
+            if raw_cycles.is_empty() || *checks >= limit {
                 return None;
             }
-            let mut norm: Vec<(usize, usize)> = raw_pairs
+            let mut norm: Vec<Vec<usize>> = raw_cycles
                 .into_iter()
-                .map(|(a, b)| (a.min(b), a.max(b)))
+                .filter(|c| c.len() >= 2)
+                .map(|mut c| {
+                    if c.len() == 2 && c[0] > c[1] {
+                        c.swap(0, 1);
+                    }
+                    c
+                })
                 .collect();
             norm.sort_unstable();
-            if !tried.insert(norm.clone()) {
+            if norm.is_empty() || !tried.insert(norm.clone()) {
                 return None;
             }
+            let pairs: Vec<(Lit, Lit)> = norm
+                .iter()
+                .flat_map(|c| c.windows(2).map(|p| (lit_pos(p[0]), lit_pos(p[1]))))
+                .collect();
             if let Some(k) = prefix_len {
-                if k > norm.len() || (compact && k > 8) {
+                if k > pairs.len() || (compact && k > 8) {
                     return None;
                 }
             }
             if compact {
-                let check_n = prefix_len.unwrap_or_else(|| norm.len().min(8));
-                if !norm[..check_n]
+                let check_n = prefix_len.unwrap_or_else(|| pairs.len().min(8));
+                if !pairs[..check_n]
                     .iter()
-                    .all(|&(u, v)| has_binary_exclusion(&original, lit_pos(u), lit_pos(v), w))
+                    .all(|&(x, y)| has_binary_exclusion(&original, x, y, w))
                 {
                     return None;
                 }
             }
             *checks += 1;
-            if verify_involution(f, &original, &norm, w) {
-                Some(
-                    norm.into_iter()
-                        .map(|(u, v)| (lit_pos(u), lit_pos(v)))
-                        .collect(),
-                )
+            if verify_cycles(f, &original, &norm, w) {
+                Some(pairs)
             } else {
                 None
             }
@@ -375,7 +387,7 @@ fn discover_symmetry(
                 }
                 direct_probes += 1;
                 if local_transposition_ok(g[i], g[j], w) {
-                    if let Some(found) = test_cand(vec![(g[i], g[j])], &mut checks, w) {
+                    if let Some(found) = test_cycles(vec![vec![g[i], g[j]]], &mut checks, w) {
                         return Ok((found, original));
                     }
                 }
@@ -383,7 +395,103 @@ fn discover_symmetry(
         }
     }
 
-    // Pass 2: uniform-stride block involutions (e.g. PHP pigeon/hole swaps, graph-coloring color swaps).
+    // Pass 2a: strided and contiguous k-cycles (3 <= k <= 8), e.g. 3-color cycles (Schur/VdW/Grötzsch)
+    // and cyclic pigeon/hole shifts (PHP). Tried before 2-swaps because a k-cycle breaks a larger orbit.
+    for g in groups.iter().take(4) {
+        if checks >= limit || g.len() < 3 {
+            break;
+        }
+        let u0 = g[0];
+        let d = g[1] - u0;
+        let mut base_cyc = vec![u0];
+        let mut next_v = u0 + d;
+        while base_cyc.len() < 8 && next_v <= n && active[next_v] && sigs[next_v] == sigs[u0] {
+            base_cyc.push(next_v);
+            next_v = next_v.saturating_add(d);
+        }
+        let k = base_cyc.len();
+        if k < 3 {
+            continue;
+        }
+        // Contiguous block k-cycle (stride 1 when d >= 2), e.g. PHP cyclic shift across H holes.
+        if d >= 2 {
+            let mut cycs = Vec::new();
+            let mut used = vec![false; n + 1];
+            for off in 0..d {
+                let mut c = Vec::with_capacity(k);
+                let mut ok = true;
+                for &base in &base_cyc {
+                    let v = base + off;
+                    if v > n || !active[v] || sigs[v] != sigs[base_cyc[0] + off] || used[v] {
+                        ok = false;
+                        break;
+                    }
+                    c.push(v);
+                }
+                if !ok {
+                    break;
+                }
+                for &v in &c {
+                    used[v] = true;
+                }
+                cycs.push(c);
+                w.word_ops += k as u64;
+            }
+            if !cycs.is_empty() {
+                if let Some(found) = test_cycles(cycs, &mut checks, w) {
+                    return Ok((found, original));
+                }
+            }
+        }
+        // Strided block k-cycle (stride s > 1), e.g. 3-color cycle 1:2:3 4:5:6 ... across all vertices/ints.
+        let span = (k - 1) * d;
+        let mut strides = Vec::new();
+        for x in (u0 + 1)..=n.saturating_sub(span) {
+            if base_cyc.contains(&x) || !active[x] {
+                continue;
+            }
+            if (1..k).all(|j| active[x + j * d] && sigs[x + j * d] == sigs[x]) {
+                let s = x - u0;
+                if s > 1 && !strides.contains(&s) {
+                    strides.push(s);
+                    if strides.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        for s in strides {
+            if checks >= limit {
+                break;
+            }
+            let mut cycs = Vec::new();
+            let mut used = vec![false; n + 1];
+            let mut a = u0;
+            while a + span <= n {
+                if active[a]
+                    && (0..k).all(|j| {
+                        let v = a + j * d;
+                        active[v] && sigs[v] == sigs[a] && !used[v]
+                    })
+                {
+                    let c: Vec<usize> = (0..k).map(|j| a + j * d).collect();
+                    for &v in &c {
+                        used[v] = true;
+                    }
+                    cycs.push(c);
+                }
+                w.word_ops += k as u64;
+                a += s;
+            }
+            if cycs.len() >= 2 {
+                if let Some(found) = test_cycles(cycs, &mut checks, w) {
+                    return Ok((found, original));
+                }
+            }
+        }
+    }
+
+    // Pass 2b: uniform-stride block involutions (e.g. PHP pigeon/hole swaps, graph-coloring color swaps).
     let mut seed_pairs = Vec::new();
     for g in &groups {
         for j in 1..g.len().min(4) {
@@ -397,7 +505,7 @@ fn discover_symmetry(
         let d = v - u;
         // Contiguous block swap (stride 1), e.g. pigeon p <-> p+1 across H holes.
         if d >= 2 {
-            let mut pairs = Vec::new();
+            let mut cycs = Vec::new();
             let mut used = vec![false; n + 1];
             for k in 0..d {
                 let (a, b) = (u + k, v + k);
@@ -406,11 +514,11 @@ fn discover_symmetry(
                 }
                 used[a] = true;
                 used[b] = true;
-                pairs.push((a, b));
+                cycs.push(vec![a, b]);
                 w.word_ops += 3;
             }
-            if pairs.len() >= 2 {
-                if let Some(found) = test_cand(pairs, &mut checks, w) {
+            if cycs.len() >= 2 {
+                if let Some(found) = test_cycles(cycs, &mut checks, w) {
                     return Ok((found, original));
                 }
             }
@@ -432,7 +540,7 @@ fn discover_symmetry(
             if checks >= limit {
                 break;
             }
-            let mut pairs = Vec::new();
+            let mut cycs = Vec::new();
             let mut used = vec![false; n + 1];
             let mut a = u;
             while a + d <= n {
@@ -440,20 +548,20 @@ fn discover_symmetry(
                 if active[a] && active[b] && sigs[a] == sigs[b] && !used[a] && !used[b] {
                     used[a] = true;
                     used[b] = true;
-                    pairs.push((a, b));
+                    cycs.push(vec![a, b]);
                 }
                 w.word_ops += 3;
                 a += s;
             }
-            if pairs.len() >= 2 {
-                if let Some(found) = test_cand(pairs, &mut checks, w) {
+            if cycs.len() >= 2 {
+                if let Some(found) = test_cycles(cycs, &mut checks, w) {
                     return Ok((found, original));
                 }
             }
         }
     }
 
-    // Pass 3: mirror / reflection involutions (e.g. N-Queens board reflection).
+    // Pass 3a: intra-block mirror / reflection involutions (e.g. N-Queens horizontal reflection).
     for &(u, v) in &seed_pairs {
         if checks >= limit {
             break;
@@ -469,7 +577,7 @@ fn discover_symmetry(
                 }
             }
             if row_ok {
-                let mut pairs = Vec::new();
+                let mut cycs = Vec::new();
                 let mut used = vec![false; n + 1];
                 let mut base = u;
                 while base + span - 1 <= n {
@@ -481,22 +589,66 @@ fn discover_symmetry(
                             ok = false;
                             break;
                         }
-                        block_pairs.push((a, b));
+                        block_pairs.push(vec![a, b]);
                     }
                     if !ok {
                         break;
                     }
-                    for (a, b) in block_pairs {
-                        used[a] = true;
-                        used[b] = true;
-                        pairs.push((a, b));
+                    for pair in block_pairs {
+                        used[pair[0]] = true;
+                        used[pair[1]] = true;
+                        cycs.push(pair);
                     }
                     base += span;
                     w.word_ops += span as u64;
                 }
-                if pairs.len() >= 2 {
-                    if let Some(found) = test_cand(pairs, &mut checks, w) {
+                if cycs.len() >= 2 {
+                    if let Some(found) = test_cycles(cycs, &mut checks, w) {
                         return Ok((found, original));
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 3b: block-reversal mirrors (e.g. palindromic reversal i <-> N+1-i in Van der Waerden).
+    if let Some(first_g) = groups.first() {
+        let u = first_g[0];
+        for &v in first_g.iter().rev().take(4) {
+            if checks >= limit || v <= u {
+                break;
+            }
+            let bw = n.saturating_sub(v) + u;
+            if (1..=16).contains(&bw) && (v - u) % bw == 0 {
+                let num_blocks = (v - u) / bw + 1;
+                if num_blocks >= 2 {
+                    let mut cycs = Vec::new();
+                    let mut used = vec![false; n + 1];
+                    for blk in 0..(num_blocks / 2) {
+                        let lo = u + blk * bw;
+                        let hi = v - blk * bw;
+                        for c in 0..bw {
+                            let (a, b) = (lo + c, hi + c);
+                            if a <= n
+                                && b <= n
+                                && a != b
+                                && active[a]
+                                && active[b]
+                                && sigs[a] == sigs[b]
+                                && !used[a]
+                                && !used[b]
+                            {
+                                used[a] = true;
+                                used[b] = true;
+                                cycs.push(vec![a, b]);
+                            }
+                        }
+                        w.word_ops += 2 * bw as u64;
+                    }
+                    if cycs.len() >= 2 {
+                        if let Some(found) = test_cycles(cycs, &mut checks, w) {
+                            return Ok((found, original));
+                        }
                     }
                 }
             }

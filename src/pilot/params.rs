@@ -120,33 +120,54 @@ pub fn sweep<W: Write>(
     cfg: &PilotConfig,
     macros: &Macros,
     limit: Option<u64>,
-    rest: &str,
+    mut rest: &str,
 ) -> Result<(), String> {
+    let mut trial_budget: Option<u64> = None;
+    while let Some(flag) = rest.split_whitespace().next() {
+        if let Some(val) = flag.strip_prefix("--budget=") {
+            if trial_budget.is_some() {
+                return Err("Duplicate --budget= option in sweep-param".into());
+            }
+            let b = val
+                .parse::<u64>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or("Expected positive integer in --budget=TICKS")?;
+            trial_budget = Some(b);
+            rest = rest.trim_start()[flag.len()..].trim_start();
+        } else {
+            break;
+        }
+    }
+    let mut local = cfg.clone();
+    if let Some(b) = trial_budget {
+        local.flight.total = Some(b.min(cfg.flight.total.unwrap_or(u64::MAX)));
+    }
     for call in grid(macros, rest.split_whitespace(), &mut Work::default())? {
         let start = Instant::now();
-        let res = program::Program::run(frame, cfg, macros, &call, limit)
-            .and_then(|p| search::Search::evaluate(&p, frame, cfg, macros, limit, None, false));
+        let res = program::Program::run(frame, &local, macros, &call, limit)
+            .and_then(|p| search::Search::evaluate(&p, frame, &local, macros, limit, None, false));
         let run = match res {
             Ok(r) => r,
             Err(e) => {
-                emit_error(out, cfg.json_mode, "sweep-param", &format!("{call}: {e}"));
+                emit_error(out, local.json_mode, "sweep-param", &format!("{call}: {e}"));
                 continue;
             }
         };
         let s = &run.score;
         let ticks = s.ticks();
         let total = ticks.saturating_add(run.selector_ticks);
-        if cfg.json_mode {
+        if local.json_mode {
             let _ = writeln!(
                 out,
-                r#"{{"event":"sweep_param","call":"{call}","verdict":"{}","cache_ticks":{ticks},"selector_ticks":{},"total_ticks":{total},"native_calls":{},"policy_nodes":{},"selector_ns":{},"wall_ms":{:.3},"policy_profile":{},"by_depth":{},{}}}"#,
+                r#"{{"event":"sweep_param","call":"{call}","verdict":"{}","cache_ticks":{ticks},"solver_ticks":{ticks},"selector_ticks":{},"total_ticks":{total},"native_calls":{},"policy_nodes":{},"selector_ns":{},"wall_ms":{:.3},"policy_profile":{},"by_depth":{},{}}}"#,
                 s.verdict(),
                 run.selector_ticks,
                 run.native_calls,
                 run.policy_nodes,
                 run.selector_ns,
                 start.elapsed().as_secs_f64() * 1000.,
-                run.profile_json(cfg, limit),
+                run.profile_json(&local, limit),
                 run.telemetry(),
                 s.details()
             );
