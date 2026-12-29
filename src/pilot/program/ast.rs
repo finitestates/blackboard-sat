@@ -116,8 +116,19 @@ pub(super) fn parse_step(step: &str, depth: usize) -> Result<Stmt, String> {
     if step.contains('{') && !matches!(head, "for" | "if" | "try" | "while" | "repeat") {
         return Ok(Stmt::Interpolated(step.to_owned()));
     }
-    if step.contains('(') && !step.contains(char::is_whitespace) {
-        return Ok(Stmt::ParamCall(step.to_owned()));
+    if let Some((head_name, rest)) = step.split_once('(') {
+        if let Some(inner) = rest.strip_suffix(')') {
+            if !head_name.is_empty()
+                && !head_name.contains(char::is_whitespace)
+                && head_name.starts_with(|c: char| c.is_ascii_alphabetic())
+                && head_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                && !inner.contains(['(', ')'])
+            {
+                return Ok(Stmt::ParamCall(step.to_owned()));
+            }
+        }
     }
     let (raw_op, args) = step.split_once(char::is_whitespace).unwrap_or((step, ""));
     let args = args.trim();
@@ -312,7 +323,7 @@ pub(super) fn parse_step(step: &str, depth: usize) -> Result<Stmt, String> {
                 || yes_w.contains(&"then")
                 || yes_w.contains(&"try")
                 || no_w.is_some_and(|a| {
-                    a[0] != "if"
+                    !matches!(a[0], "if" | "try")
                         && (a.contains(&"else") || a.contains(&"then") || a.contains(&"try"))
                 })
             {

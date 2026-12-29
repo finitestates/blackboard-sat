@@ -763,7 +763,7 @@ pub(super) fn inspect(
     let overhead = hooks.saturating_sub(l.registers.values().map(|r| r.hook_ticks).sum::<u64>());
     let rows = log.rows.into_iter().collect::<Vec<_>>().join(",");
     Ok(format!(
-        r#"{{"event":"inspect_learning","policy":{},"verdict":"{}","total_ticks":{total},"audit":{},"arm":{},"transitions":{},"hook_ticks":{hooks},"hook_overhead":{overhead},"registers":{{{registers}}},"strategies":{{{strategies}}},"truncated":{},"trajectory":[{rows}]}}"#,
+        r#"{{"event":"inspect_learning","policy":{},"verdict":"{}","total_ticks":{total},"audit":{},"arm":{},"transitions":{},"hook_ticks":{hooks},"hook_overhead":{overhead},"hook_overhead_ticks":{overhead},"registers":{{{registers}}},"strategies":{{{strategies}}},"truncated":{},"trajectory":[{rows}]}}"#,
         quote(name),
         run.score.verdict(),
         run.audit_json(total),

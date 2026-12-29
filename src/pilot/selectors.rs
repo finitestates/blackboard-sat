@@ -688,7 +688,7 @@ impl SelectorValue {
 
 pub(super) type SelectorCache = flight::Cache;
 
-pub(super) const SUPPORTED_SELECTORS: &str = "@top-amo-var, @top-eo-var, @smallest-eo, @tightest-eo, @top-var, @top-jw, @top-bal-var, @top-big-var, @top-bve-var, @top-bve-shrink, @top-cut-var, @top-wave, @top-wave-var, @top-er, @top-eq, @top-sim-eq, @top-xor3, @top-xor3-miss, @top-bva, @top-bridge, @split:<rule>";
+pub(super) const SUPPORTED_SELECTORS: &str = "@top-amo-var, @top-eo-var, @smallest-eo, @tightest-eo, @top-var, @top-jw, @top-bal-var, @top-big-var, @top-bve-var, @top-bve-shrink, @top-cut-var, @top-wave, @top-wave-var, @top-er, @top-eq, @top-sim-eq, @top-xor3, @top-xor3-miss, @top-bva, @top-bridge, @top-sym, @split:<rule>";
 
 pub(super) fn is_single_lit_selector(sel: &str) -> bool {
     matches!(
@@ -744,6 +744,7 @@ pub(super) fn parse_selector_token(tok: &str) -> Result<(&str, usize, bool), Str
             | "@top-xor3-miss"
             | "@top-bva"
             | "@top-bridge"
+            | "@top-sym"
     ) {
         return Err(format!(
             "Unknown selector '{sel}' (supported: {SUPPORTED_SELECTORS}; append #k for 1-based rank)"
@@ -1307,6 +1308,26 @@ pub(super) fn probe_selector(
         }
     }
     let idx = rank - 1;
+    if sel == "@top-sym" {
+        let mut w = Work::default();
+        let value = if idx == 0 {
+            symmetry::discover_pair(cur, 32, &mut w)
+                .map(|(u, v)| SelectorValue::Lits(vec![u as i64, v as i64]))
+        } else {
+            None
+        };
+        if let Some(c) = cache {
+            if value.is_some() {
+                w.bytes_copied += 16;
+            }
+            c.profile.bill(&key, &c.owner, w, ticks, false);
+            c.profile.rows.get_mut(&key).unwrap().misses += u64::from(value.is_none());
+            c.values.insert((sel.to_owned(), rank), value.clone());
+            return Ok(value);
+        }
+        *ticks += w.cache_ticks();
+        return Ok(value);
+    }
     if matches!(sel, "@top-amo-var" | "@top-eo-var" | "@smallest-eo" | "@tightest-eo") {
         let mut w = Work::default();
         if let Some(c) = cache {

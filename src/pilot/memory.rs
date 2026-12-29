@@ -44,8 +44,8 @@ pub(super) fn feedback(x: &str) -> bool {
 }
 pub(super) fn indexed(scope: &str, index: i64, w: &mut Work) -> Result<String, String> {
     w.word_ops += 3;
-    if !(0..16).contains(&index) {
-        return Err("Register index outside 0..15".into());
+    if index < 0 {
+        return Err("Register index must be non-negative".into());
     }
     Ok(format!("{scope}._{index}"))
 }
@@ -71,8 +71,8 @@ pub(super) fn key(k: &str) -> Result<(&str, &str), String> {
         || !(program::control::identifier(name)
             || name
                 .strip_prefix('_')
-                .and_then(|x| x.parse::<u8>().ok())
-                .is_some_and(|i| i < 16 && name == format!("_{i}")))
+                .and_then(|x| x.parse::<u64>().ok())
+                .is_some_and(|i| name == format!("_{i}")))
     {
         return Err(format!("Invalid register {k}"));
     }
@@ -88,6 +88,11 @@ impl Memory {
         };
         w.word_ops += 2 + k.len() as u64;
         w.bytes_copied += 8;
+        if bank.len() > 16 {
+            let depth = (usize::BITS - bank.len().leading_zeros()) as u64;
+            w.word_ops += depth;
+            w.bytes_copied += 8 * depth;
+        }
         Ok(bank.get(name).copied().unwrap_or(0))
     }
     pub fn numeric(&self, k: &str, w: &mut Work) -> Result<Option<f64>, String> {
@@ -162,10 +167,8 @@ impl Memory {
             &mut self.search
         };
         let old = bank.get(name).copied();
-        if old.is_none() && bank.len() >= 16 {
-            return Err("Register bank exceeds 16 names".into());
-        }
         // Always copy on write, independent of Arc reference counts or checkpoint replay.
+        // Cost scales linearly with bank size so large register banks are budgeted accurately.
         w.word_ops += 3 + lhs.len() as u64 + bank.len() as u64;
         w.bytes_copied += bank.keys().map(|k| k.len() as u64 + 8).sum::<u64>() + 8;
         if old.is_none() {
@@ -194,51 +197,258 @@ impl Memory {
         )
     }
 }
+
+#[derive(Clone, Debug)]
+enum HookCond {
+    Cmp(&'static str, String, String),
+    And(Box<HookCond>, Box<HookCond>),
+    Or(Box<HookCond>, Box<HookCond>),
+}
+
+fn split_top_level<'a>(s: &'a str, sep: char) -> Result<Vec<&'a str>, String> {
+    let mut out = Vec::new();
+    let mut brace = 0usize;
+    let mut start = 0;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '{' => brace += 1,
+            '}' => {
+                if brace == 0 {
+                    return Err("Unmatched '}' in hook".into());
+                }
+                brace -= 1;
+            }
+            c if c == sep && brace == 0 => {
+                let piece = s[start..i].trim();
+                if !piece.is_empty() {
+                    out.push(piece);
+                }
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    if brace != 0 {
+        return Err("Unclosed '{' in hook".into());
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    Ok(out)
+}
+
+fn split_hook_else(s: &str) -> Result<(&str, Option<&str>), String> {
+    let mut brace = 0usize;
+    let bytes = s.as_bytes();
+    let mut found = None;
+    for i in 0..bytes.len() {
+        match bytes[i] {
+            b'{' => brace += 1,
+            b'}' => {
+                if brace == 0 {
+                    return Err("Unmatched '}' in hook".into());
+                }
+                brace -= 1;
+            }
+            _ if brace == 0 && s[i..].starts_with(" else ") => {
+                if found.is_some() {
+                    return Err("Unexpected hook else".into());
+                }
+                found = Some(i);
+            }
+            _ => {}
+        }
+    }
+    if brace != 0 {
+        return Err("Unclosed '{' in hook".into());
+    }
+    Ok(match found {
+        Some(pos) => (s[..pos].trim(), Some(s[pos + 6..].trim())),
+        None => (s.trim(), None),
+    })
+}
+
+fn strip_outer_parens(mut s: &str) -> Result<&str, String> {
+    loop {
+        s = s.trim();
+        if !(s.starts_with('(') && s.ends_with(')')) {
+            return Ok(s);
+        }
+        let mut depth = 0usize;
+        let mut wraps_all = true;
+        for (i, ch) in s.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    if depth == 0 {
+                        return Err("Unmatched ')' in hook condition".into());
+                    }
+                    depth -= 1;
+                    if depth == 0 && i + 1 < s.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return Err("Unclosed '(' in hook condition".into());
+        }
+        if wraps_all {
+            s = &s[1..s.len() - 1];
+        } else {
+            return Ok(s);
+        }
+    }
+}
+
+fn find_top_level_kw(s: &str, kw: &str) -> Result<Option<usize>, String> {
+    let mut depth = 0usize;
+    let mut last = None;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return Err("Unmatched ')' in hook condition".into());
+                }
+                depth -= 1;
+            }
+            _ if depth == 0 && s[i..].starts_with(kw) => {
+                last = Some(i);
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err("Unclosed '(' in hook condition".into());
+    }
+    Ok(last)
+}
+
+fn parse_hook_cond(raw: &str) -> Result<HookCond, String> {
+    let s = strip_outer_parens(raw)?;
+    if let Some(pos) = find_top_level_kw(s, " or ")? {
+        return Ok(HookCond::Or(
+            Box::new(parse_hook_cond(&s[..pos])?),
+            Box::new(parse_hook_cond(&s[pos + 4..])?),
+        ));
+    }
+    if let Some(pos) = find_top_level_kw(s, " and ")? {
+        return Ok(HookCond::And(
+            Box::new(parse_hook_cond(&s[..pos])?),
+            Box::new(parse_hook_cond(&s[pos + 5..])?),
+        ));
+    }
+    let (op, a, b) = ["==", "!=", ">=", "<=", ">", "<"]
+        .iter()
+        .find_map(|op| s.split_once(op).map(|(a, b)| (*op, a, b)))
+        .ok_or("Expected integer comparison in hook")?;
+    program::control::validate_expr(a)?;
+    program::control::validate_expr(b)?;
+    Ok(HookCond::Cmp(op, a.trim().to_owned(), b.trim().to_owned()))
+}
+
+fn eval_hook_cond(
+    cond: &HookCond,
+    vars: &BTreeMap<String, i64>,
+    mem: &Memory,
+    w: &mut Work,
+) -> Result<bool, String> {
+    match cond {
+        HookCond::Cmp(op, a, b) => {
+            let a = program::control::value(a, vars, mem, w)?;
+            let b = program::control::value(b, vars, mem, w)?;
+            w.word_ops += 1;
+            Ok(match *op {
+                "==" => a == b,
+                "!=" => a != b,
+                ">=" => a >= b,
+                "<=" => a <= b,
+                ">" => a > b,
+                _ => a < b,
+            })
+        }
+        HookCond::And(lhs, rhs) => {
+            if !eval_hook_cond(lhs, vars, mem, w)? {
+                return Ok(false);
+            }
+            w.word_ops += 1;
+            eval_hook_cond(rhs, vars, mem, w)
+        }
+        HookCond::Or(lhs, rhs) => {
+            if eval_hook_cond(lhs, vars, mem, w)? {
+                return Ok(true);
+            }
+            w.word_ops += 1;
+            eval_hook_cond(rhs, vars, mem, w)
+        }
+    }
+}
+
+fn parse_hook_arm(arm: &str) -> Result<Vec<&str>, String> {
+    let arm = arm.trim();
+    let inner = if let Some(rest) = arm.strip_prefix('{') {
+        rest.strip_suffix('}')
+            .ok_or("Unclosed '{' in hook arm")?
+            .trim()
+    } else {
+        arm
+    };
+    let steps = split_top_level(inner, ';')?;
+    if steps.is_empty() {
+        return Err("Hook requires set search.NAME = expression".into());
+    }
+    let mut assigns = Vec::with_capacity(steps.len());
+    for s in steps {
+        let rest = s
+            .strip_prefix("set ")
+            .ok_or("Hook requires set search.NAME = expression")?;
+        let (lhs, rhs) = rest
+            .split_once('=')
+            .ok_or("Hook requires set search.NAME = expression")?;
+        let (scope, idx) = target(lhs.trim())?;
+        if scope != "search" {
+            return Err("Hooks may only update search registers".into());
+        }
+        if let Some(expr) = idx {
+            program::control::validate_expr(expr)?;
+        }
+        program::control::validate_expr(rhs)?;
+        assigns.push(rest);
+    }
+    Ok(assigns)
+}
+
 // Hooks are deliberately non-recursive. No general Pilot dispatch occurs here.
 pub(super) fn validate_hook(body: &str) -> Result<(), String> {
     if body.len() > 4096 {
         return Err("Hook exceeds 4096 bytes".into());
     }
-    let mut n = 0;
-    for step in body.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-        n += 1;
-        if step.matches(" else ").count() > usize::from(step.starts_with("if ")) {
-            return Err("Unexpected hook else".into());
-        }
-        let step = if let Some(cond) = step.strip_prefix("if ") {
+    let steps = split_top_level(body, ';')?;
+    let mut total_assigns = 0usize;
+    for step in steps {
+        if let Some(cond) = step.strip_prefix("if ") {
             let (test, rest) = cond
                 .split_once(" then ")
                 .ok_or("Expected hook condition then set")?;
-            for clause in test.split(" and ") {
-                let (_, a, b) = ["==", "!=", ">=", "<=", ">", "<"]
-                    .iter()
-                    .find_map(|op| clause.split_once(op).map(|(a, b)| (*op, a, b)))
-                    .ok_or("Expected integer comparison in hook")?;
-                program::control::validate_expr(a)?;
-                program::control::validate_expr(b)?;
+            parse_hook_cond(test)?;
+            let (yes, no) = split_hook_else(rest)?;
+            total_assigns += parse_hook_arm(yes)?.len();
+            if let Some(no) = no {
+                total_assigns += parse_hook_arm(no)?.len();
             }
-            rest
         } else {
-            step
-        };
-        for arm in step.split(" else ") {
-            let (lhs, rhs) = arm
-                .trim()
-                .strip_prefix("set ")
-                .and_then(|s| s.split_once('='))
-                .ok_or("Hook requires set search.NAME = expression")?;
-            let (scope, idx) = target(lhs.trim())?;
-            if scope != "search" {
-                return Err("Hooks may only update search registers".into());
+            if step.contains(" else ") {
+                return Err("Unexpected hook else".into());
             }
-            if let Some(expr) = idx {
-                program::control::validate_expr(expr)?;
-            }
-            program::control::validate_expr(rhs)?;
+            total_assigns += parse_hook_arm(step)?.len();
         }
     }
-    if !(1..=32).contains(&n) {
-        return Err("Hooks require 1..32 assignments".into());
+    if !(1..=64).contains(&total_assigns) {
+        return Err("Hooks require 1..64 assignments".into());
     }
     Ok(())
 }
@@ -246,52 +456,30 @@ pub(super) fn hook(mem: &mut Memory, body: &str, w: &mut Work) -> Result<Vec<Str
     validate_hook(body)?;
     let vars = BTreeMap::new();
     let mut writes = vec![];
-    for step in body.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+    for step in split_top_level(body, ';')? {
         trace::hook_start(*w);
         w.word_ops += 1;
-        let step = if let Some(cond) = step.strip_prefix("if ") {
-            let (test, step) = cond.split_once(" then ").unwrap();
-            let (yes, no) = step
-                .split_once(" else ")
-                .map_or((step, None), |(a, b)| (a, Some(b)));
-            let mut take = true;
-            for (i, test) in test.split(" and ").enumerate() {
-                if i > 0 {
-                    w.word_ops += 1;
-                }
-                let (op, a, b) = ["==", "!=", ">=", "<=", ">", "<"]
-                    .iter()
-                    .find_map(|op| test.split_once(op).map(|(a, b)| (*op, a, b)))
-                    .ok_or("Expected integer comparison in hook")?;
-                let a = program::control::value(a, &vars, mem, w)?;
-                let b = program::control::value(b, &vars, mem, w)?;
-                w.word_ops += 1;
-                if !(match op {
-                    "==" => a == b,
-                    "!=" => a != b,
-                    ">=" => a >= b,
-                    "<=" => a <= b,
-                    ">" => a > b,
-                    _ => a < b,
-                }) {
-                    take = false;
-                    break;
-                }
-            }
+        let assigns = if let Some(cond) = step.strip_prefix("if ") {
+            let (test, rest) = cond.split_once(" then ").unwrap();
+            let parsed = parse_hook_cond(test)?;
+            let (yes, no) = split_hook_else(rest)?;
+            let take = eval_hook_cond(&parsed, &vars, mem, w)?;
             if no.is_some() {
                 w.word_ops += 1;
             }
             if take {
-                yes
+                parse_hook_arm(yes)?
             } else if let Some(no) = no {
-                no
+                parse_hook_arm(no)?
             } else {
                 continue;
             }
         } else {
-            step
+            parse_hook_arm(step)?
         };
-        writes.push(mem.assign(&step[4..], &vars, w, true, &mut program::control::unknown)?);
+        for assign in assigns {
+            writes.push(mem.assign(assign, &vars, w, true, &mut program::control::unknown)?);
+        }
     }
     Ok(writes)
 }

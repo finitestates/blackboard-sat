@@ -33,16 +33,38 @@ fn definition<'a>(macros: &'a Macros, name: &str) -> Result<(Vec<&'a str>, &'a s
         .ok_or_else(|| format!("Unknown macro '{name}'"))?;
     Ok((signature(key)?.1, body))
 }
+fn is_valid_arg(a: &str) -> bool {
+    if a.is_empty() || a.len() > 64 {
+        return false;
+    }
+    if a.parse::<f64>().is_ok_and(f64::is_finite) {
+        return true;
+    }
+    let lower = a.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "nan" | "+nan" | "-nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
+    ) {
+        return false;
+    }
+    let sel = a.strip_prefix('-').unwrap_or(a);
+    if let Some(name) = sel.strip_prefix('@') {
+        return !name.is_empty()
+            && name.as_bytes()[0].is_ascii_alphanumeric()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    }
+    a.starts_with(|c: char| c.is_ascii_alphabetic())
+        && a.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 pub fn bind(macros: &Macros, call: &str) -> Result<String, String> {
     let (name, args) = signature(call)?;
     let (params, body) = definition(macros, name)?;
-    if args.len() != params.len()
-        || args
-            .iter()
-            .any(|a| !a.parse::<f64>().is_ok_and(f64::is_finite))
-    {
+    if args.len() != params.len() || args.iter().any(|a| !is_valid_arg(a)) {
         return Err(format!(
-            "{name} expects {} finite numeric arguments",
+            "{name} expects {} finite numeric, selector, or identifier arguments",
             params.len()
         ));
     }
@@ -85,11 +107,9 @@ pub(super) fn values(spec: &str) -> Result<Vec<String>, String> {
         }
         Ok(v)
     } else {
-        let v: Vec<_> = spec.split(',').map(str::to_owned).collect();
-        if v.iter()
-            .any(|s| !s.parse::<f64>().is_ok_and(f64::is_finite))
-        {
-            return Err("Expected numeric values".into());
+        let v: Vec<_> = spec.split(',').map(|s| s.trim().to_owned()).collect();
+        if v.is_empty() || v.iter().any(|s| !is_valid_arg(s)) {
+            return Err("Expected numeric, selector, or identifier values".into());
         }
         Ok(v)
     }

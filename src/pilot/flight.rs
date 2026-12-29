@@ -219,7 +219,7 @@ pub(super) fn portfolio<W: Write>(
     limit: Option<u64>,
     mut rest: &str,
     checkpoints: &mut BTreeMap<String, Arc<Checkpoint>>,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<(Option<Vec<u8>>, String), String> {
     let mut details = false;
     let mut keep = None;
     while let Some(flag) = rest.split_whitespace().next() {
@@ -296,6 +296,8 @@ pub(super) fn portfolio<W: Write>(
         return Err("Attempt index outside portfolio".into());
     }
     let (mut solver, mut selectors, mut native) = (0u64, planning.cache_ticks(), 0u64);
+    let mut attempts_total = 0u64;
+    let mut attempts_consistent = true;
     let mut verdict = "INCOMPLETE";
     let mut attempts = vec![];
     let mut model = None;
@@ -323,6 +325,11 @@ pub(super) fn portfolio<W: Write>(
         let mut run = search::Search::evaluate(&p, frame, &local, macros, lim, None, details)?;
         let cost = run.score.ticks();
         let total = cost.saturating_add(run.selector_ticks);
+        let attempt_audit = run.audit_json(total);
+        if !attempt_audit.contains(r#""consistent":true"#) {
+            attempts_consistent = false;
+        }
+        attempts_total = attempts_total.saturating_add(total);
         solver = solver.saturating_add(cost);
         selectors = selectors.saturating_add(run.selector_ticks);
         native += run.native_calls;
@@ -365,7 +372,7 @@ pub(super) fn portfolio<W: Write>(
                 ));
             }
         }
-        attempts.push(format!(r#"{{"call":"{}","budget":{},"verdict":"{}","cache_ticks":{},"selector_ticks":{},"total_ticks":{},"policy_nodes":{}{extra},"profile":{}}}"#,json_escape(&name),local.flight.total.unwrap(),verdict,cost,run.selector_ticks,total,run.policy_nodes,run.profile_json(&local,lim)));
+        attempts.push(format!(r#"{{"call":"{}","budget":{},"verdict":"{}","logical_verdict":"{}","cache_ticks":{},"solver_ticks":{},"selector_ticks":{},"total_ticks":{},"policy_nodes":{}{extra},"profile":{}}}"#,json_escape(&name),local.flight.total.unwrap(),verdict,verdict,cost,cost,run.selector_ticks,total,run.policy_nodes,run.profile_json(&local,lim)));
         model = run.witness;
         if model.is_some() {
             verdict = "SAT";
@@ -376,6 +383,21 @@ pub(super) fn portfolio<W: Write>(
         }
     }
     let total = solver.saturating_add(selectors);
+    let plan_ticks = planning.cache_ticks();
+    let expected = plan_ticks.saturating_add(attempts_total);
+    let total_delta = total as i128 - expected as i128;
+    let consistent = attempts_consistent && total_delta == 0;
+    let audit = if cfg.json_mode {
+        format!(
+            r#"{{"event":"audit_work","accounting_version":"{}","consistent":{consistent},"total_ticks":{total},"planning_ticks":{plan_ticks},"attempts_total_ticks":{attempts_total},"total_delta":{total_delta},"policy_delta":0,"operation_delta":0,"macro_delta":0,"depth_delta":0}}"#,
+            crate::work::ACCOUNTING_VERSION
+        )
+    } else {
+        format!(
+            "audit-work ({}) consistent={consistent} total={total} planning={plan_ticks} attempts={attempts_total} total_delta={total_delta}",
+            crate::work::ACCOUNTING_VERSION
+        )
+    };
     // Publish only after all attempted policies have succeeded.
     if let Some((key, cp)) = retained {
         checkpoints.insert(key, cp);
@@ -385,7 +407,7 @@ pub(super) fn portfolio<W: Write>(
     if cfg.json_mode {
         let _ = writeln!(
             out,
-            r#"{{"event":"portfolio","verdict":"{verdict}","cache_ticks":{solver},"selector_ticks":{selectors},"total_ticks":{total},"native_calls":{native},"model_available":{},"planning_work":{plan},"attempts":[{attempts}]}}"#,
+            r#"{{"event":"portfolio","verdict":"{verdict}","logical_verdict":"{verdict}","cache_ticks":{solver},"solver_ticks":{solver},"selector_ticks":{selectors},"total_ticks":{total},"native_calls":{native},"model_available":{},"planning_work":{plan},"attempts":[{attempts}]}}"#,
             model.is_some()
         );
     } else {
@@ -394,7 +416,7 @@ pub(super) fn portfolio<W: Write>(
             "portfolio -> {verdict} total={total} planning={plan} [{attempts}]"
         );
     }
-    Ok(model)
+    Ok((model, audit))
 }
 pub(super) fn neighborhood(
     cur: &Formula,

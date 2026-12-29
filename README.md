@@ -1,4 +1,4 @@
-# `blackboard_sat` (v38)
+# `blackboard_sat` (v38.1)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `CacheTicks` (`work-v8`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
@@ -238,57 +238,61 @@ Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_pri
 
 ## Changelog
 
+### v38.1 · Pilot Ergonomics, Uncapped Metered Registers, Rich Hooks & `sym-break auto`
+
+The [Pilot manual](PILOT_MANUAL.md#v381--uncapped-metered-registers-rich-hooks-else-try-symbolic-params--sym-break-auto) covers uncapped metered `path`/`search` register banks (linear CoW writes + B-tree lookup billing above 16 entries, arbitrary non-negative indices), richer `after` hooks (`or`, parentheses, `{ set ... ; set ... }` multi-assignment arms), inline right-recursive `else if` / `else try` chains, symbolic macro parameters (`@selector`, identifiers) in calls/`sweep-param`/`portfolio`, metered automatic symmetry discovery (`sym-break auto` and `@top-sym`), `sym-break` composition guidelines, `audit-work` support after `portfolio`, harmonized JSON output schemas, and zero-warning `coqc` builds (`Pilot-v38.1-work-v8`).
+
 ### v38 · Certified Pilot Language, Compiled AST, `work-v8`, Coq Sections 27–30 & Modular Pilot
 
-Consolidates the `v37-a` through `v37-u` Pilot macro language development into `main` with full formal certification. The [Pilot manual](PILOT_MANUAL.md#v38--compiled-ast-work-v8-and-coq-certification) details the compiled top-level statement AST (`src/pilot/program/ast.rs`), bound-EO ALO re-verification for `choicesplit`, eager hook and indexed-`get` validation, `work-v8` scan/window reconciliations, Coq Sections 27–30 (`233 Qed.`), and the modular refactoring of `src/pilot.rs`. Use `Pilot-v38-work-v8` checkpoints.
+Consolidates the `v37-a` through `v37-u` Pilot macro language development into `main` with full formal certification. The [Pilot manual](PILOT_MANUAL.md#v38--compiled-ast-work-v8-and-coq-certification) details the compiled top-level statement AST (`src/pilot/program/ast.rs`), bound-EO ALO re-verification for `choicesplit`, eager hook and indexed-`get` validation, `work-v8` scan/window reconciliations, Coq Sections 27–30 (`233 Qed.`), and the modular refactoring of `src/pilot.rs`.
 
 ### v37-u · Learning during search
 
-The [Pilot manual](PILOT_MANUAL.md#v37-u--learning-during-search) shows how to store policy measurements, update indexed scores from child work and inspect strategy changes with `inspect-learning`. Accounting remains `work-v7`. Use the matching v37-u checkpoint format.
+The [Pilot manual](PILOT_MANUAL.md#v37-u--learning-during-search) shows how to store policy measurements, update indexed scores from child work and inspect strategy changes with `inspect-learning` (originally released under `work-v7`).
 
 ### v37-t · Registers and child feedback
 
-The [Pilot manual](PILOT_MANUAL.md#v37-t--registers-and-child-feedback) covers bounded path and search registers, post-child policies, and path or formula alignment. Recompute comparisons with `work-v7` and use the original binary for older checkpoints.
+The [Pilot manual](PILOT_MANUAL.md#v37-t--registers-and-child-feedback) covers bounded path and search registers, post-child policies, and path or formula alignment.
 
 ### v37-s · Adaptive sweeps and paired diagnostics
 
-The [Pilot manual](PILOT_MANUAL.md#v37-s--adaptive-sweeps-and-paired-diagnostics) covers last-step metrics, SCC history suffixes, early active-variable tests, filtered native traces and paired search diagnostics. Accounting remains `work-v7`.
+The [Pilot manual](PILOT_MANUAL.md#v37-s--adaptive-sweeps-and-paired-diagnostics) covers last-step metrics, SCC history suffixes, early active-variable tests, filtered native traces and paired search diagnostics.
 
 ### v37-r · Resampling and decision traces
 
-The [Pilot manual](PILOT_MANUAL.md#v37-r--resampling-and-decision-traces) covers selective residual caches, SCC retry clocks, bounded traces and collection scores with cutoffs. Accounting remains `work-v7`.
+The [Pilot manual](PILOT_MANUAL.md#v37-r--resampling-and-decision-traces) covers selective residual caches, SCC retry clocks, bounded traces and collection scores with cutoffs.
 
 ### v37-q · Comparing search policies
 
-The [Pilot manual](PILOT_MANUAL.md#v37-q--comparing-search-policies) shows how to cache residual counts, choose SCC actions with arithmetic and Boolean guards, and compare complete policies across collections. Accounting remains `work-v7`.
+The [Pilot manual](PILOT_MANUAL.md#v37-q--comparing-search-policies) shows how to cache residual counts, choose SCC actions with arithmetic and Boolean guards, and compare complete policies across collections.
 
 ### v37-p · Adaptive normalization
 
-The [Pilot manual](PILOT_MANUAL.md#v37-p--adaptive-normalization) covers conditional recipes, implication graph checks, normalization counters, rolling SCC history and isolated comparisons. Accounting remains `work-v7`.
+The [Pilot manual](PILOT_MANUAL.md#v37-p--adaptive-normalization) covers conditional recipes, implication graph checks, normalization counters, rolling SCC history and isolated comparisons.
 
 ### v37-o · Programmable Tier 0
 
-Use [Pilot normalization recipes](PILOT_MANUAL.md#v37-o--programming-tier-0) to compose compaction and SCC fixpoints, or omit individual stages for experiments. The accounting version is `work-v7`. Checkpoints start with `Pilot-v37-t-work-v7`.
+Use [Pilot normalization recipes](PILOT_MANUAL.md#v37-o--programming-tier-0) to compose compaction and SCC fixpoints, or omit individual stages for experiments.
 
 ### v37-n · Bounded programs and compact symmetry chains
 
-The [Pilot manual](PILOT_MANUAL.md#v37-n--bounded-programs-and-compact-symmetry-chains) covers checked integer bindings, bounded loops, verified compact symmetry chains, cached liveness, fallback diagnostics and adaptive policy counters. Current accounting is `work-v7`. Use `Pilot-v37-t-work-v7` checkpoints with this release.
+The [Pilot manual](PILOT_MANUAL.md#v37-n--bounded-programs-and-compact-symmetry-chains) covers checked integer bindings, bounded loops, verified compact symmetry chains, cached liveness, fallback diagnostics and adaptive policy counters.
 
 ### v37-m · Compact & block-strided `sym-break`
 
-The [Pilot manual](PILOT_MANUAL.md#v37-m--compact-and-block-strided-sym-break) adds `blocks=COUNTxSTRIDE [skip=K]` template expansion, `mode=compact` (enforcing zero helper variables, auto-capping to at most 8 comparisons, and failing cleanly when binary exclusions are absent), and fail-fast `prefix=K` bounds validation before multiset sorting. Pilot validates block bounds before expansion. Only recoverable target or verification failures before any move or binding write in the attempted step can trigger `else`. Current accounting is `work-v7`. Use `Pilot-v37-t-work-v7` checkpoints with this release.
+The [Pilot manual](PILOT_MANUAL.md#v37-m--compact-and-block-strided-sym-break) adds `blocks=COUNTxSTRIDE [skip=K]` template expansion, `mode=compact` (enforcing zero helper variables, auto-capping to at most 8 comparisons, and failing cleanly when binary exclusions are absent), and fail-fast `prefix=K` bounds validation before multiset sorting. Pilot validates block bounds before expansion. Only recoverable target or verification failures before any move or binding write in the attempted step can trigger `else`.
 
 ### v37-l · Lexical bindings, liveness checks and pre-commit `try`
 
-The [Pilot manual](PILOT_MANUAL.md#v37-l--lexical-bindings-liveness-checks-and-pre-commit-try) adds `let NAME = EXPR`, the `active NAME_OR_ID` condition predicate, `try STEP else FALLBACK`, and `choicesplit` support for bound exactly-one handles (`@smallest-eo`, `@tightest-eo`). Bindings are lexically scoped per node, failed pre-commit attempts keep all spent `work-v7` ticks without refunds, and tick/depth cutoffs always punch through `try`. Use `Pilot-v37-t-work-v7` checkpoints with this release.
+The [Pilot manual](PILOT_MANUAL.md#v37-l--lexical-bindings-liveness-checks-and-pre-commit-try) adds `let NAME = EXPR`, the `active NAME_OR_ID` condition predicate, `try STEP else FALLBACK`, and `choicesplit` support for bound exactly-one handles (`@smallest-eo`, `@tightest-eo`). Bindings are lexically scoped per node, failed pre-commit attempts keep all spent ticks without refunds, and tick/depth cutoffs always punch through `try`.
 
 ### v37-k · Adaptive Solo search
 
-The [Pilot manual](PILOT_MANUAL.md#v37-k--adaptive-budgets-portfolios-and-verified-symmetry) covers remaining-budget predicates, open residual statistics, `portfolio --stats --keep=INDEX:NAME`, `sample-total` and `sym-break`. Pilot verifies proposed variable cycles against the current CNF before applying a lexicographic symmetry constraint. Current search accounting is `work-v7`. Use `Pilot-v37-t-work-v7` checkpoints with this release.
+The [Pilot manual](PILOT_MANUAL.md#v37-k--adaptive-budgets-portfolios-and-verified-symmetry) covers remaining-budget predicates, open residual statistics, `portfolio --stats --keep=INDEX:NAME`, `sample-total` and `sym-break`. Pilot verifies proposed variable cycles against the current CNF before applying a lexicographic symmetry constraint.
 
 ### v37-j · Budgeted discovery and flight diagnostics
 
-See the [Pilot manual](PILOT_MANUAL.md#v37-j--budgeted-discovery-and-flight-diagnostics) for wave and BVA trial limits, cutoff attribution, `portfolio --stats`, checkpoint coverage and `audit-work`. Current accounting is `work-v7`. Use the original build to resume older checkpoints.
+See the [Pilot manual](PILOT_MANUAL.md#v37-j--budgeted-discovery-and-flight-diagnostics) for wave and BVA trial limits, cutoff attribution, `portfolio --stats`, checkpoint coverage and `audit-work`.
 
 ### v37-i · Work-v5 accounting
 
