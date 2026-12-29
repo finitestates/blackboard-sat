@@ -539,7 +539,7 @@ pub struct ReduceStats {
     pub t4_horn_runs: usize,
     pub final_has_xor: bool,
     pub final_has_amo: bool,
-    /// Machine-independent computational work vector (`work-v9`).
+    /// Machine-independent computational work vector (`work-v10`).
     pub work: Work,
 }
 

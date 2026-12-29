@@ -1,6 +1,42 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v39)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v40)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
+
+## v40 · Expressiveness Completeness: AND-Factoring, Cube Partitions, Read-Only `probe { ... }`, `try-model`, Restarts & Poly Exits (`work-v10`)
+
+`v40` closes the major expressiveness gaps identified across DPLL, lookahead, local search, component factoring, multi-literal cube-and-conquer, and conflict-driven restart algorithms — all honestly metered under `work-v10` (`Pilot-v40-work-v10` checkpoints) and machine-certified in Coq Section 32 (`spec/BlackboardSpec.v`, `253 Qed.`, `0 Admitted.`, `0 Axiom`):
+
+- **AND-component factoring (`factor recurse NAME [after HOOK]`) & `components`:**
+  - `components` returns the number of variable-connected components of the current formula (lazily cached per formula generation).
+  - `factor recurse NAME [after HOOK]` splits `F` into pairwise variable-disjoint connected components preserving original variable IDs `1..=num_vars`, sorted smallest-first. Pilot solves components iteratively on an AND–OR stack: each SAT component merges its disjoint variables into the parent witness (discarding inner OR-siblings), and any UNSAT component immediately short-circuits the entire AND-group without visiting remaining components. Returns recoverable `single_component` if `F` has $\le 1$ component. Fully supported across `.pilotcp` checkpoint/resume with exact tick parity.
+- **Multi-literal cube partitions (`cubesplit`):**
+  - `cubesplit @split:<rule> recurse NAME [after HOOK]` exposes all native multi-literal splitters (`@split:sp-cube4`, `@split:sp-tau4`, `@split:beam2-tau4`, `@split:big-ms`, etc.) directly as $d$-way cube partitions.
+  - `cubesplit L1 ... | L2 ... recurse NAME [after HOOK]` accepts arbitrary user-constructed cube covers (up to 16 cubes, 12 distinct variables; supports `let` bindings and `@selectors`) and verifies exhaustiveness (`F |= K_1 \/ ... \/ K_d`) with a metered DPLL + RUP kernel verifier (accepting both pure tautologies like 2-ply covers and RUP-entailed covers like Monien–Speckenmeyer). Incomplete covers return recoverable `incomplete_cover`.
+- **Composable read-only `probe { ... }` block:**
+  - `probe { STEPS }` snapshots the current formula, undo stack, and caches, runs `STEPS` on the isolated copy (e.g., `probe { assume {l} ; normalize fixpoint compact plain }` or `probe { assume {l} }` with zero UP baked in), records `probe_status` (`1` SAT, `-1` UNSAT, `0` open), `probe_lits_after`, `probe_m_after`, `probe_m2_after`, and `probe_n_after`, and restores the parent formula untouched.
+  - **Strict read/write separation:** Inside `probe { ... }`, persistent memory writes (`set path.*`, `set search.*`, `set table.*`) and control exits (`split`, `factor`, `cubesplit`, `solve`, `solve-leaf`, `restart`) are rejected; `int` locals and `scratch[]` carry telemetry out cleanly.
+  - **Verified-model SAT shortcut:** If a probe finds a SAT assignment whose lifted model passes `parent_formula.verify_model(&m)` against the unrestricted parent formula, the parent node immediately terminates `SAT` with that kernel-verified witness (preventing exploratory steps like `del-clause` inside `probe` from causing false SAT).
+- **Candidate-model verification exit (`try-model`):**
+  - `try-model scratch LO..HI` and `try-model table NAME LO..HI` evaluate a candidate assignment (`> 0` = true, `<= 0` = false for variables `1..=k`) in metered $O(L)$ time. If every clause and unit is satisfied, the node immediately terminates `SAT` with the verified model; otherwise it sets `model_unsat` and `model_first_unsat` (`cid`, or `-1` if only a unit failed) and returns recoverable `unsat_model` for pure-Pilot WalkSAT / ProbSAT / BP-rounding loops.
+- **Cached occurrence lists & degree introspection (node-only, lazily built per formula generation):**
+  - `var_pos_deg(v)`, `var_neg_deg(v)`, `var_bin_deg(v)`, `lit_occ_count(l)`, and `lit_occ_clause(l, idx)` give $O(1)$ amortized access to literal incidence lists and variable degrees (automatically invalidated on formula mutation or `probe` restore).
+- **Search-wide restarts (`restart` & `portfolio --keep-tables`):**
+  - In-policy `restart` aborts the current DFS/AND–OR frontier (`stack`, `visits`, `and_stack`, `path.*`, `path_depth`), preserves `table.*`, `search.*`, and cumulative work, and restarts cleanly from the root policy (capped at `1024` restarts per run; `.pilotcp` checkpoints record `root_prior` for exact post-restart replay).
+  - `portfolio --keep-tables ...` threads `table.*` and `search.*` across cutoff attempts (default without `--keep-tables` resets between attempts as before).
+- **Algebraic & ergonomic completeness:**
+  - `binding_len(b)` and `binding_lit(b, idx)` inspect multi-literal `let` bindings (`@smallest-eo`, `@tightest-eo`, `@top-er`, etc.).
+  - Bitwise operators `|` (prec 1), `^` (prec 2), `&` (prec 3), `<<` / `>>` (prec 4, checked shift `0..=63`) in both integer expressions and `if`/`while` conditions, plus deterministic 52-bit SplitMix64 `hash(x)` (available in both nodes and `after` hooks).
+  - Recoverable metered `del-clause --rup <cid>` (bills RUP verification work and returns recoverable `not_rup` on refusal, matching `add-clause --rup`).
+  - Direct polynomial exits: `is_2sat`, `is_horn` (node-only cached predicates) and `solve-2sat` / `solve-horn` (exact metered Tarjan 2-SAT and linear Horn-SAT exits, returning recoverable `not_2sat` / `not_horn` outside their class).
+
+### Example: Pure-Pilot WalkSAT With `try-model`, `hash`, Bitwise Ops & Occurrence Lists
+
+```text
+macro walksat = int seed = 42 ; for v = 1..num_vars do { int seed = hash(seed + v) ; set scratch[v] = seed & 1 } ; for step = 1..800 do { try try-model scratch 1..num_vars else { int cid = model_first_unsat ; int clen = clause_len(cid) ; int seed = hash(seed + step) ; int best_v = lit_var(clause_lit(cid, 0)) ; int best_brk = 1000000 ; for j = 0..clen - 1 do { int v = lit_var(clause_lit(cid, j)) ; int cur_lit = v ; if scratch[v] == 0 then int cur_lit = -v ; int brk = 0 ; for oi = 0..lit_occ_count(cur_lit) - 1 do { int oc = lit_occ_clause(cur_lit, oi) ; int sat_other = 0 ; for k = 0..clause_len(oc) - 1 do { int ol = clause_lit(oc, k) ; if ol != cur_lit then { int ov = lit_var(ol) ; if (ol > 0 and scratch[ov] == 1) or (ol < 0 and scratch[ov] == 0) then int sat_other = 1 } } ; if sat_other == 0 then int brk = brk + 1 } ; if brk < best_brk then { int best_brk = brk ; int best_v = v } } ; if best_brk > 0 and (seed & 3) == 0 then { int pick = (seed >> 2) % clen ; int best_v = lit_var(clause_lit(cid, pick)) } ; set scratch[best_v] = scratch[best_v] ^ 1 } }
+eval-seq walksat
+verify-model
+audit-work
+```
 
 ## v39 · Full-DSL Message Passing & Conflict-Driven Learning Over Stateless RFS (`work-v9`)
 

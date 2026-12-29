@@ -4,6 +4,7 @@ use crate::pilot_ops::{check_clause_rup, RupStatus};
 mod ast;
 pub(super) mod control;
 mod normal;
+pub(super) mod poly;
 pub(super) use normal::compare;
 
 pub(super) type Macros = BTreeMap<String, String>;
@@ -15,6 +16,8 @@ pub(super) enum SplitKind {
     Xor(Vec<usize>),
     Clause(Vec<Lit>),
     Choice(Vec<Lit>),
+    Cubes(Vec<Vec<Lit>>),
+    Factor(Vec<Vec<usize>>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +26,8 @@ pub(super) enum BranchStep {
     Eq { v1: usize, v2: usize, neg: bool },
     Xor { vars: Vec<usize>, odd: bool },
     Clause { lits: Vec<Lit>, add_clause: bool },
+    Cube(Vec<Lit>),
+    Component { index: usize, total: usize },
 }
 
 impl Default for BranchStep {
@@ -35,6 +40,13 @@ impl SplitKind {
     pub(super) fn children(&self) -> Vec<BranchStep> {
         match self {
             Self::Choice(g) => return g.iter().copied().map(BranchStep::Lit).collect(),
+            Self::Cubes(cs) => return cs.iter().cloned().map(BranchStep::Cube).collect(),
+            Self::Factor(comps) => {
+                let total = comps.len();
+                return (0..total)
+                    .map(|index| BranchStep::Component { index, total })
+                    .collect();
+            }
             Self::Lit(l) => [BranchStep::Lit(*l), BranchStep::Lit(lit_neg(*l))],
             Self::Eq(v1, v2) => [
                 BranchStep::Eq {
@@ -105,6 +117,8 @@ impl BranchStep {
                     format!("clause_neg{}", format_cube(&neg))
                 }
             }
+            Self::Cube(lits) => format!("cube{}", format_cube(lits)),
+            Self::Component { index, total } => format!("comp({}/{})", index + 1, total),
         }
     }
 
@@ -127,6 +141,16 @@ impl BranchStep {
                     Ok(restrict_formula_lits(parent, &neg))
                 }
             }
+            Self::Cube(lits) => Ok(restrict_formula_lits(parent, lits)),
+            Self::Component { index, total } => {
+                let mut w = Work::default();
+                let comps = crate::parallel::split_connected_components_orig(parent, &mut w)
+                    .ok_or("Component split no longer has multiple components")?;
+                if comps.len() != *total || *index >= comps.len() {
+                    return Err("Component index mismatch".into());
+                }
+                Ok(Some(comps.into_iter().nth(*index).unwrap().0))
+            }
         }
     }
 
@@ -138,12 +162,17 @@ impl BranchStep {
             Self::Eq { v1, v2, neg } => {
                 model[*v2] = if *neg { 1 - model[*v1] } else { model[*v1] };
             }
-            Self::Xor { .. } => {}
+            Self::Xor { .. } | Self::Component { .. } => {}
             Self::Clause { lits, add_clause } => {
                 if !*add_clause {
                     for &l in lits {
                         model[lit_var(l)] = u8::from(lit_is_neg(l));
                     }
+                }
+            }
+            Self::Cube(lits) => {
+                for &l in lits {
+                    model[lit_var(l)] = u8::from(!lit_is_neg(l));
                 }
             }
         }
@@ -152,6 +181,7 @@ impl BranchStep {
     pub(super) fn decision_lit(&self) -> i64 {
         match self {
             Self::Lit(l) => lit_to_dimacs(*l) as i64,
+            Self::Cube(lits) => lits.first().map_or(0, |&l| lit_to_dimacs(l) as i64),
             _ => 0,
         }
     }
@@ -199,8 +229,15 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
                 | "eqsplit"
                 | "xorsplit"
                 | "clausesplit"
+                | "cubesplit"
+                | "factor"
                 | "solve-leaf"
+                | "solve-2sat"
+                | "solve-horn"
                 | "solve"
+                | "probe"
+                | "try-model"
+                | "restart"
                 | "set"
                 | "get"
                 | "after"
@@ -319,6 +356,8 @@ pub(super) struct Program {
     pub branch: Option<SplitKind>,
     pub recurse: Option<String>,
     pub finish: Option<Finish>,
+    pub restart: bool,
+    pub source: String,
     pub selectors: std::time::Duration,
     pub stopped: bool,
     pub stop_reason: Option<&'static str>,
@@ -334,6 +373,8 @@ pub(super) struct Program {
     integers: BTreeMap<String, i64>,
     pub(super) scratch: Vec<i64>,
     pub(super) active_cache: Option<Vec<bool>>,
+    pub(super) occ_cache: Option<poly::OccCache>,
+    pub(super) in_probe: bool,
     pub(super) loop_vars: BTreeSet<String>,
     validated: BTreeMap<String, bool>,
 }
@@ -444,6 +485,8 @@ impl Program {
             removed: 0,
             recurse: None,
             finish: None,
+            restart: false,
+            source: text.to_owned(),
             formula: frame.formula.clone(),
             work: Work::default(),
             steps: vec![],
@@ -468,6 +511,8 @@ impl Program {
             integers: Default::default(),
             scratch: Vec::new(),
             active_cache: None,
+            occ_cache: None,
+            in_probe: false,
             loop_vars: BTreeSet::new(),
             validated: Default::default(),
         };
@@ -506,6 +551,7 @@ impl Program {
         state.integers.clear();
         state.scratch.clear();
         state.active_cache = None;
+        state.occ_cache = None;
         state.loop_vars.clear();
         state.validated.clear();
         // A retained root/checkpoint needs the counters, never the scratch.
@@ -581,6 +627,7 @@ impl Program {
                     let mut env = control::EvalEnv {
                         formula: Some(formula),
                         active: Some(&mut self.active_cache),
+                        occ: Some(&mut self.occ_cache),
                         bindings: Some(&self.bindings),
                         scratch: Some(&mut self.scratch),
                     };
@@ -629,6 +676,34 @@ impl Program {
                     '*' => a * b,
                     '/' => a / b,
                     '%' => a % b,
+                    '&' | '|' | '^' | 'L' | 'R' => {
+                        if a.fract() != 0. || b.fract() != 0. {
+                            return Err("Bitwise operators require integer operands".into());
+                        }
+                        let ai = a as i64;
+                        let bi = b as i64;
+                        let res = match op {
+                            '&' => ai & bi,
+                            '|' => ai | bi,
+                            '^' => ai ^ bi,
+                            'L' => {
+                                if !(0..=63).contains(&bi) {
+                                    return Err("Shift count must be in 0..=63".into());
+                                }
+                                ai.wrapping_shl(bi as u32)
+                            }
+                            _ => {
+                                if !(0..=63).contains(&bi) {
+                                    return Err("Shift count must be in 0..=63".into());
+                                }
+                                ai.wrapping_shr(bi as u32)
+                            }
+                        };
+                        if res.unsigned_abs() > 1u64 << 53 {
+                            return Err("Integer outside exact guard range".into());
+                        }
+                        res as f64
+                    }
                     _ => unreachable!(),
                 };
                 if !v.is_finite() {
@@ -968,6 +1043,9 @@ impl Program {
             if self.finish.is_some() {
                 return Err("A solve instruction must be last".into());
             }
+            if self.restart {
+                return Err("A restart instruction must be last".into());
+            }
             let spent = if self.is_compute_stmt(stmt) {
                 self.begin_compute_instruction(ctx)?
             } else {
@@ -1042,6 +1120,15 @@ impl Program {
                 self.control_bill(ctx, "clear", 2, 0);
             }
             ast::Stmt::Set { args } => {
+                if self.in_probe {
+                    let lhs = args.split_once('=').map(|(l, _)| l.trim()).unwrap_or("");
+                    if !lhs.starts_with("scratch[") {
+                        return Err(
+                            "probe { ... } may only write to int locals and scratch[] (persistent memory is read-only)"
+                                .into(),
+                        );
+                    }
+                }
                 let mut w = Work::default();
                 let update = {
                     let formula = &self.formula;
@@ -1072,6 +1159,7 @@ impl Program {
                     let mut env = control::EvalEnv {
                         formula: Some(formula),
                         active: Some(&mut self.active_cache),
+                        occ: Some(&mut self.occ_cache),
                         bindings: Some(&self.bindings),
                         scratch: Some(&mut self.scratch),
                     };
@@ -1113,6 +1201,9 @@ impl Program {
                 self.exec_chain(ctx, args, depth)?;
             }
             ast::Stmt::Solve { leaf } => {
+                if self.in_probe {
+                    return Err("Cannot call solve or solve-leaf inside probe { ... }".into());
+                }
                 let op = if *leaf { "solve-leaf" } else { "solve" };
                 self.finish = Some(if *leaf {
                     if self.formula.active_vars() > MAX_LEAF_LIMIT {
@@ -1130,7 +1221,229 @@ impl Program {
                 self.expanded.push(op.into());
                 self.steps.push(op.into());
             }
+            ast::Stmt::Solve2Sat | ast::Stmt::SolveHorn => {
+                let is_2sat = matches!(stmt, ast::Stmt::Solve2Sat);
+                let op = if is_2sat { "solve-2sat" } else { "solve-horn" };
+                let mut w = Work::default();
+                let res = if is_2sat {
+                    poly::solve_2sat_formula(&self.formula, &mut w)
+                } else {
+                    poly::solve_horn_formula(&self.formula, &mut w)
+                };
+                let mut after = spent;
+                after += w;
+                let cost = after.cache_ticks() - spent.cache_ticks();
+                self.work += w;
+                self.selector_cache
+                    .profile
+                    .charge(op, &self.owner, cost);
+                self.expanded.push(op.into());
+                match res {
+                    Err(reason) => {
+                        return Err(StepError::Target(
+                            reason,
+                            format!("{op}: formula is {reason}"),
+                        ));
+                    }
+                    Ok(Some(m)) => {
+                        self.model = Some(m);
+                        self.terminal = Some("SAT");
+                        self.steps.push(format!("{op}:sat"));
+                    }
+                    Ok(None) => {
+                        self.terminal = Some("UNSAT");
+                        self.steps.push(format!("{op}:unsat"));
+                    }
+                }
+                self.check_budget(ctx, &after);
+            }
+            ast::Stmt::Probe(body) => {
+                if self.in_probe {
+                    return Err("Nested probe { ... } blocks are not supported".into());
+                }
+                let saved_formula = self.formula.clone();
+                let saved_undo = std::mem::take(&mut self.undo);
+                let saved_model = self.model.take();
+                let saved_exploratory = self.exploratory;
+                let saved_terminal = self.terminal.take();
+                let saved_formula_gen = self.formula_gen;
+                let saved_active = self.active_cache.clone();
+                let saved_occ = self.occ_cache.clone();
+                let saved_sel_values = self.selector_cache.values.clone();
+                let saved_sel_scratch = self.selector_cache.scratch.clone();
+                let saved_validated = self.validated.clone();
+                let saved_steps = self.steps.len();
+                let saved_removed = self.removed;
+
+                let snap_w = transform_work(&self.formula, None);
+                self.bill_work(ctx, "probe", snap_w);
+                if self.stopped {
+                    self.undo = saved_undo;
+                    self.model = saved_model;
+                    self.terminal = saved_terminal;
+                    return Ok(());
+                }
+
+                self.in_probe = true;
+                let res = self.execute_stmts(ctx, body, depth + 1);
+                self.in_probe = false;
+
+                let mut telemetry: Option<(i64, usize, usize, usize, usize)> = None;
+                let mut promoted_model: Option<Vec<u8>> = None;
+                if res.is_ok() && !self.stopped {
+                    let status: i64 = match self.terminal {
+                        Some("SAT") => 1,
+                        Some("UNSAT") => -1,
+                        _ if self.formula.unsat_on_load => -1,
+                        _ if self.formula.input_lits() == 0 => 1,
+                        _ => 0,
+                    };
+                    let (lits_after, m_after, m2_after, n_after) = if status != 0 {
+                        (0, 0, 0, 0)
+                    } else {
+                        let mut mw = Work::default();
+                        let lits_after = self.formula.input_lits();
+                        let m_after = self.formula.num_clauses() + self.formula.unit_lits.len();
+                        let mut m2_after = 0usize;
+                        for cid in 0..self.formula.num_clauses() {
+                            mw.clause_visits += 1;
+                            if self.formula.clause(cid).len() == 2 {
+                                m2_after += 1;
+                                mw.word_ops += 1;
+                            }
+                        }
+                        let n_after = active_count(&self.formula, None, &mut mw);
+                        self.bill_work(ctx, "probe:metrics", mw);
+                        (lits_after, m_after, m2_after, n_after)
+                    };
+                    telemetry = Some((status, lits_after, m_after, m2_after, n_after));
+
+                    if status == 1 && !self.stopped {
+                        let need_len = saved_formula.num_vars.max(self.formula.num_vars) + 1;
+                        let mut m = self.model.take().unwrap_or_else(|| vec![0u8; need_len]);
+                        if m.len() < need_len {
+                            m.resize(need_len, 0);
+                        }
+                        self.undo.reconstruct_self(&mut m);
+                        m.truncate(saved_formula.num_vars + 1);
+                        let verify_w = transform_work(&saved_formula, None);
+                        self.bill_work(ctx, "probe:verify", verify_w);
+                        if !self.stopped && saved_formula.verify_model(&m) {
+                            promoted_model = Some(m);
+                        }
+                    }
+                }
+
+                // Always restore parent formula and caches untouched.
+                self.formula = saved_formula;
+                self.undo = saved_undo;
+                self.model = saved_model;
+                self.exploratory = saved_exploratory;
+                self.terminal = saved_terminal;
+                self.formula_gen = saved_formula_gen;
+                self.active_cache = saved_active;
+                self.occ_cache = saved_occ;
+                self.selector_cache.values = saved_sel_values;
+                self.selector_cache.scratch = saved_sel_scratch;
+                self.validated = saved_validated;
+                self.steps.truncate(saved_steps);
+                self.removed = saved_removed;
+
+                res?;
+                if let Some((status, lits_after, m_after, m2_after, n_after)) = telemetry {
+                    self.metrics.insert("probe_status".into(), status as f64);
+                    self.metrics
+                        .insert("probe_lits_after".into(), lits_after as f64);
+                    self.metrics.insert("probe_m_after".into(), m_after as f64);
+                    self.metrics
+                        .insert("probe_m2_after".into(), m2_after as f64);
+                    self.metrics.insert("probe_n_after".into(), n_after as f64);
+                }
+                if let Some(m) = promoted_model {
+                    self.model = Some(m);
+                    self.terminal = Some("SAT");
+                    self.steps.push("probe:sat".into());
+                }
+            }
+            ast::Stmt::TryModel { source, range } => {
+                let (lo_s, hi_s) = range
+                    .split_once("..")
+                    .ok_or("Expected LO..HI in try-model")?;
+                let lo = self.integer(ctx, lo_s)?;
+                if self.stopped {
+                    return Ok(());
+                }
+                let hi = self.integer(ctx, hi_s)?;
+                if self.stopped {
+                    return Ok(());
+                }
+                if hi < lo {
+                    return Err("Invalid empty range in try-model".into());
+                }
+                let len = hi.abs_diff(lo) + 1;
+                if len as usize > memory::MAX_ARRAY_LEN {
+                    return Err("try-model range exceeds maximum array length".into());
+                }
+                let mut read_w = Work::default();
+                let mut vals = Vec::with_capacity(len as usize);
+                match source {
+                    ast::ModelSource::Scratch => {
+                        for idx in lo..=hi {
+                            vals.push(memory::scratch_get(&self.scratch, idx, &mut read_w)?);
+                        }
+                    }
+                    ast::ModelSource::Table(tname) => {
+                        for idx in lo..=hi {
+                            vals.push(self.memory.table_get(tname, idx, &mut read_w)?);
+                        }
+                    }
+                }
+                self.bill_work(ctx, "try-model:read", read_w);
+                if self.stopped {
+                    return Ok(());
+                }
+                let mut check_w = Work::default();
+                let (unsat, first_unsat, model_opt) =
+                    poly::check_candidate_model(&self.formula, &vals, &mut check_w);
+                let mut after = spent;
+                after += check_w;
+                let cost = after.cache_ticks() - spent.cache_ticks();
+                self.work += check_w;
+                self.selector_cache
+                    .profile
+                    .charge("try-model", &self.owner, cost);
+                self.metrics.insert("model_unsat".into(), unsat as f64);
+                self.metrics
+                    .insert("model_first_unsat".into(), first_unsat as f64);
+                if self.check_budget(ctx, &after) {
+                    return Ok(());
+                }
+                if let Some(m) = model_opt {
+                    self.model = Some(m);
+                    self.terminal = Some("SAT");
+                    self.expanded.push("try-model".into());
+                    self.steps.push("try-model:sat".into());
+                } else {
+                    return Err(StepError::Target(
+                        "unsat_model",
+                        format!(
+                            "Candidate model has {unsat} unsatisfied clauses (first cid={first_unsat})"
+                        ),
+                    ));
+                }
+            }
+            ast::Stmt::Restart => {
+                if self.in_probe {
+                    return Err("Cannot restart inside probe { ... }".into());
+                }
+                self.restart = true;
+                self.expanded.push("restart".into());
+                self.steps.push("restart".into());
+            }
             ast::Stmt::Split(spec) => {
+                if self.in_probe {
+                    return Err("Cannot split inside probe { ... }".into());
+                }
                 let op = spec.op.as_str();
                 let after = if let Some(hook) = &spec.after {
                     memory::validate_hook(ctx.macros.get(hook).ok_or("Unknown after hook")?)?;
@@ -1138,6 +1451,55 @@ impl Program {
                 } else {
                     None
                 };
+                if op == "factor" {
+                    let name = spec.target.as_str();
+                    if name.contains('(') {
+                        params::bind(ctx.macros, name)?;
+                    } else if !ctx.macros.contains_key(name) {
+                        return Err(format!("Unknown recursive policy '{name}'").into());
+                    }
+                    if self.formula.unsat_on_load || self.formula.input_lits() == 0 {
+                        self.terminal = Some(if self.formula.unsat_on_load {
+                            "UNSAT"
+                        } else {
+                            "SAT"
+                        });
+                        return Ok(());
+                    }
+                    let start = Instant::now();
+                    let mut w = Work::default();
+                    let comps_opt =
+                        crate::parallel::split_connected_components_orig(&self.formula, &mut w);
+                    self.selector_cache.profile.bill(
+                        "factor",
+                        &self.selector_cache.owner,
+                        w,
+                        &mut self.selector_ticks,
+                        false,
+                    );
+                    self.selectors += start.elapsed();
+                    if self.check_budget(ctx, &spent) {
+                        return Ok(());
+                    }
+                    let Some(comps) = comps_opt else {
+                        return Err(StepError::Target(
+                            "single_component",
+                            "Formula has only one connected component".into(),
+                        ));
+                    };
+                    let comp_vars: Vec<Vec<usize>> =
+                        comps.into_iter().map(|(_, vars)| vars).collect();
+                    self.branch = Some(SplitKind::Factor(comp_vars));
+                    self.recurse = Some(name.to_string());
+                    self.after = after;
+                    let mut line = format!("factor recurse {name}");
+                    if let Some(h) = &self.after {
+                        line.push_str(&format!(" after {h}"));
+                    }
+                    self.steps.push(line.clone());
+                    self.expanded.push(line);
+                    return Ok(());
+                }
                 let cs_is_bound_eo =
                     op == "choicesplit" && self.bindings.get(&spec.first_arg).is_some_and(|b| b.eo);
                 let order = if op == "choicesplit" {
@@ -1165,7 +1527,12 @@ impl Program {
                 } else {
                     "natural"
                 };
-                let raw_args = self.resolve_bindings(ctx, &spent, op, &spec.raw_args_pre)?;
+                let pre_spec = if op == "cubesplit" {
+                    spec.raw_args_pre.replace('|', " | ")
+                } else {
+                    spec.raw_args_pre.clone()
+                };
+                let raw_args = self.resolve_bindings(ctx, &spent, op, &pre_spec)?;
                 if self.stopped {
                     return Ok(());
                 }
@@ -1181,6 +1548,105 @@ impl Program {
                     } else {
                         "SAT"
                     });
+                    return Ok(());
+                }
+                if op == "cubesplit" {
+                    let trimmed = raw_args.trim();
+                    let (cubes, display_arg) = if let Some(rule_name) = trimmed
+                        .strip_prefix("@split:")
+                        .filter(|_| !trimmed.contains(char::is_whitespace) && !trimmed.contains('|'))
+                    {
+                        let start = Instant::now();
+                        let rule = SplitRule::parse(rule_name)
+                            .map_err(|e| format!("Unknown cubesplit rule '{trimmed}': {e}"))?;
+                        let w = crate::rfs::estimate_split_work(&self.formula, rule);
+                        let cubes: Vec<Vec<Lit>> =
+                            split_cubes(&self.formula, rule).take(64).collect();
+                        self.selector_cache.profile.bill(
+                            trimmed,
+                            &self.selector_cache.owner,
+                            w,
+                            &mut self.selector_ticks,
+                            false,
+                        );
+                        self.selectors += start.elapsed();
+                        if self.check_budget(ctx, &spent) {
+                            return Ok(());
+                        }
+                        if cubes.is_empty() {
+                            return Err(StepError::Target(
+                                "no_cubes",
+                                format!("cubesplit {trimmed} produced no cubes"),
+                            ));
+                        }
+                        (cubes, trimmed.to_owned())
+                    } else {
+                        let start = Instant::now();
+                        let mut cubes: Vec<Vec<Lit>> = Vec::new();
+                        for seg in trimmed.split('|') {
+                            let seg = seg.trim();
+                            if seg.is_empty() {
+                                return Err("Empty cube in cubesplit".into());
+                            }
+                            let resolved = if seg.contains('@') {
+                                self.discovery_limit(ctx, spent.cache_ticks());
+                                resolve_seq_selectors_cached(
+                                    &self.formula,
+                                    ctx.config,
+                                    op,
+                                    seg,
+                                    &mut self.selector_ticks,
+                                    Some(&mut self.selector_cache),
+                                )?
+                            } else {
+                                seg.to_owned()
+                            };
+                            if self.check_budget(ctx, &spent) {
+                                return Ok(());
+                            }
+                            let lits = parse_lits_in_range(&resolved, self.formula.num_vars)?;
+                            cubes.push(lits);
+                        }
+                        let mut w = Work::default();
+                        let ok = poly::verify_cube_cover(&self.formula, &cubes, &mut w)?;
+                        self.selector_cache.profile.bill(
+                            "cubesplit:verify",
+                            &self.selector_cache.owner,
+                            w,
+                            &mut self.selector_ticks,
+                            false,
+                        );
+                        self.selectors += start.elapsed();
+                        if self.check_budget(ctx, &spent) {
+                            return Ok(());
+                        }
+                        if !ok {
+                            return Err(StepError::Target(
+                                "incomplete_cover",
+                                "Explicit cubesplit cubes do not form a verified cover of F".into(),
+                            ));
+                        }
+                        let disp = cubes
+                            .iter()
+                            .map(|c| {
+                                c.iter()
+                                    .map(|&l| lit_to_dimacs(l).to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        (cubes, disp)
+                    };
+                    self.branch = Some(SplitKind::Cubes(cubes));
+                    self.recurse = Some(name.to_string());
+                    self.after = after;
+                    let mut line = format!("cubesplit {display_arg} recurse {name}");
+                    if let Some(h) = &self.after {
+                        line.push_str(&format!(" after {h}"));
+                    }
+                    self.steps.push(line.clone());
+                    self.expanded.push(line);
                     return Ok(());
                 }
                 let start = Instant::now();
@@ -1317,7 +1783,7 @@ impl Program {
                 for _ in 0..*count {
                     let before = formula_fingerprint(&self.formula);
                     self.execute_stmts(ctx, body, depth + 1)?;
-                    if self.branch.is_some() || self.finish.is_some() {
+                    if self.branch.is_some() || self.finish.is_some() || self.restart {
                         return Err("Put search instructions after repeat".into());
                     }
                     if self.stopped
@@ -1431,6 +1897,7 @@ impl Program {
                         || self.binding_writes != writes
                         || self.branch.is_some()
                         || self.finish.is_some()
+                        || self.restart
                         || self.terminal.is_some()
                     {
                         return Err(err);
@@ -1498,7 +1965,7 @@ impl Program {
                     }
                     let before = formula_fingerprint(&self.formula);
                     self.execute_stmts(ctx, body, depth + 1)?;
-                    if self.branch.is_some() || self.finish.is_some() {
+                    if self.branch.is_some() || self.finish.is_some() || self.restart {
                         return Err("Put search instructions after while".into());
                     }
                     if self.stopped
@@ -1580,6 +2047,9 @@ impl Program {
                 let line = format!("{op} {expanded}").trim_end().to_string();
                 self.expanded.push(line.clone());
                 if op == "eval-var" {
+                    if self.in_probe {
+                        return Err("Cannot use eval-var inside probe { ... }".into());
+                    }
                     let lits = policy_assumptions(&expanded, &self.formula)?;
                     if lits.len() != 1 {
                         return Err("Expected eval-var LITERAL".into());
@@ -1857,6 +2327,31 @@ impl Program {
                             )
                         }
                     }
+                } else if op == "del-clause" && expanded.split_whitespace().next() == Some("--rup") {
+                    let (_, cid_str) = parse_rup_flag(&expanded);
+                    let cid = cid_str
+                        .parse::<usize>()
+                        .map_err(|_| "Usage in seq: del-clause [--rup] <cid>".to_string())?;
+                    let (nf, _, rup) = delete_clause(&self.formula, cid, false)?;
+                    if !rup.is_rup() {
+                        let rup_work = rup.move_work(&self.formula, None);
+                        let mut after = spent;
+                        after += rup_work;
+                        let cost = after.cache_ticks() - spent.cache_ticks();
+                        self.work += rup_work;
+                        self.selector_cache
+                            .profile
+                            .charge("del-clause", &self.owner, cost);
+                        return Err(StepError::Target(
+                            "not_rup",
+                            format!(
+                                "Clause deletion refused under --rup: clause {cid} is not RUP ({})",
+                                rup.probe_status
+                            ),
+                        ));
+                    }
+                    let w = rup.move_work(&self.formula, Some(&nf));
+                    SeqStepOutcome::Next(nf, w, format!("del-clause({cid}:{})", rup.status.as_str()))
                 } else {
                     apply_seq_step(
                         &self.formula,
@@ -1954,6 +2449,7 @@ impl Program {
                         if !unchanged {
                             self.formula_gen += 1;
                             self.active_cache = None;
+                            self.occ_cache = None;
                             if !self.validated.is_empty() {
                                 let n = self.validated.len() as u64;
                                 self.validated.clear();
@@ -2103,6 +2599,13 @@ fn is_known_metric(metric: &str) -> bool {
                 | "probe_selected"
                 | "probe_transient_bins"
                 | "probe_published_bins"
+                | "probe_status"
+                | "probe_lits_after"
+                | "probe_m_after"
+                | "probe_m2_after"
+                | "probe_n_after"
+                | "model_unsat"
+                | "model_first_unsat"
                 | "cone_vars"
                 | "cone_clauses"
                 | "cone_fraction"
@@ -2144,12 +2647,20 @@ fn is_dsl_fn_name(name: &str) -> bool {
             | "clause_lit"
             | "unit_lit"
             | "var_active"
+            | "var_pos_deg"
+            | "var_neg_deg"
+            | "var_bin_deg"
+            | "lit_occ_count"
+            | "lit_occ_clause"
+            | "binding_len"
+            | "binding_lit"
             | "var"
             | "lit"
             | "lit_var"
             | "lit_sign"
             | "abs"
             | "isqrt"
+            | "hash"
             | "min"
             | "max"
             | "clamp"
@@ -2157,7 +2668,16 @@ fn is_dsl_fn_name(name: &str) -> bool {
 }
 
 fn is_dsl_metric_expr(m: &str) -> bool {
-    if matches!(m, "num_vars" | "clause_count" | "unit_count" | "scratch_len") {
+    if matches!(
+        m,
+        "num_vars"
+            | "clause_count"
+            | "unit_count"
+            | "scratch_len"
+            | "is_2sat"
+            | "is_horn"
+            | "components"
+    ) {
         return true;
     }
     if m.contains('[') {
@@ -2216,7 +2736,11 @@ fn eval_metric_fields(
     if let Some(v) = metrics.get(metric) {
         return *v;
     }
-    if metric.starts_with("probe_") || metric.starts_with("cone_") || metric.starts_with("cut_") {
+    if metric.starts_with("probe_")
+        || metric.starts_with("model_")
+        || metric.starts_with("cone_")
+        || metric.starts_with("cut_")
+    {
         return 0.0;
     }
     let mut work = ctx.prior.work;
@@ -2491,7 +3015,21 @@ impl CondParser<'_> {
                         return self.tokens.get(self.pos + i + 1).is_some_and(|x| {
                             matches!(
                                 x.as_str(),
-                                "+" | "-" | "*" | "/" | "%" | "<" | "<=" | "==" | "!=" | ">" | ">="
+                                "+" | "-"
+                                    | "*"
+                                    | "/"
+                                    | "%"
+                                    | "&"
+                                    | "|"
+                                    | "^"
+                                    | "<<"
+                                    | ">>"
+                                    | "<"
+                                    | "<="
+                                    | "=="
+                                    | "!="
+                                    | ">"
+                                    | ">="
                             )
                         });
                     }
@@ -2551,9 +3089,13 @@ impl CondParser<'_> {
                 control::validate_expr(&full, self.locals, &mut is_known_metric)?;
                 Number::Metric(full)
             }
-            "num_vars" | "clause_count" | "unit_count" | "scratch_len" => {
-                Number::Metric(metric)
-            }
+            "num_vars"
+            | "clause_count"
+            | "unit_count"
+            | "scratch_len"
+            | "is_2sat"
+            | "is_horn"
+            | "components" => Number::Metric(metric),
             name if memory::feedback(name) => Number::Metric(name.into()),
             "misses" | "fallback_rate" => {
                 if self.next() != Some("(") {
@@ -2583,7 +3125,7 @@ impl CondParser<'_> {
             "-" => Number::Binary(
                 '-',
                 Box::new(Number::Value(0.)),
-                Box::new(self.number(3, depth + 1)?),
+                Box::new(self.number(7, depth + 1)?),
             ),
             _ => {
                 if let Ok(v) = metric.parse::<f64>() {
@@ -2599,15 +3141,23 @@ impl CondParser<'_> {
             }
         };
         loop {
-            let power = match self.peek() {
-                Some("+" | "-") => 1,
-                Some("*" | "/" | "%") => 2,
+            let (power, op) = match self.peek() {
+                Some("|") => (1, '|'),
+                Some("^") => (2, '^'),
+                Some("&") => (3, '&'),
+                Some("<<") => (4, 'L'),
+                Some(">>") => (4, 'R'),
+                Some("+") => (5, '+'),
+                Some("-") => (5, '-'),
+                Some("*") => (6, '*'),
+                Some("/") => (6, '/'),
+                Some("%") => (6, '%'),
                 _ => break,
             };
             if power < min {
                 break;
             }
-            let op = self.next().unwrap().chars().next().unwrap();
+            self.next();
             let rhs = self.number(power + 1, depth + 1)?;
             lhs = Number::Binary(op, Box::new(lhs), Box::new(rhs));
         }

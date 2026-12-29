@@ -24,6 +24,12 @@ pub(super) struct SplitSpec {
 }
 
 #[derive(Clone, Debug)]
+pub(super) enum ModelSource {
+    Scratch,
+    Table(String),
+}
+
+#[derive(Clone, Debug)]
 pub(super) enum Stmt {
     Interpolated(String),
     ParamCall(String),
@@ -38,6 +44,14 @@ pub(super) enum Stmt {
     },
     SymChain { args: String },
     Solve { leaf: bool },
+    Solve2Sat,
+    SolveHorn,
+    Probe(Vec<Stmt>),
+    TryModel {
+        source: ModelSource,
+        range: String,
+    },
+    Restart,
     Split(SplitSpec),
     Repeat { count: usize, body: Vec<Stmt> },
     Let { name: String, expr: String },
@@ -241,7 +255,9 @@ pub(super) fn parse_step(
     }
     let head = step.split_whitespace().next().unwrap();
     // Defer parsing of steps that require runtime `{expr}` interpolation before dispatch.
-    if step.contains('{') && !matches!(head, "for" | "if" | "try" | "while" | "repeat") {
+    if step.contains('{')
+        && !matches!(head, "for" | "if" | "try" | "while" | "repeat" | "probe")
+    {
         return Ok(Stmt::Interpolated(step.to_owned()));
     }
     if let Some((head_name, rest)) = step.split_once('(') {
@@ -315,11 +331,92 @@ pub(super) fn parse_step(
                 leaf: op == "solve-leaf",
             })
         }
-        "choicesplit" | "split" | "eqsplit" | "xorsplit" | "clausesplit" => {
+        "solve-2sat" => {
+            if !args.is_empty() {
+                return Err("solve-2sat takes no arguments".into());
+            }
+            Ok(Stmt::Solve2Sat)
+        }
+        "solve-horn" => {
+            if !args.is_empty() {
+                return Err("solve-horn takes no arguments".into());
+            }
+            Ok(Stmt::SolveHorn)
+        }
+        "probe" => {
+            if args.is_empty() {
+                return Err("Expected probe { STEPS }".into());
+            }
+            let body_src = strip_outer_braces(args)?.unwrap_or(args);
+            if body_src.is_empty() {
+                return Err("Expected at least one step inside probe { ... }".into());
+            }
+            let body = parse_seq_depth(body_src, depth + 1, locals)?;
+            Ok(Stmt::Probe(body))
+        }
+        "try-model" => {
+            let (kind, rest) = args
+                .split_once(char::is_whitespace)
+                .ok_or("Expected try-model scratch LO..HI or try-model table NAME LO..HI")?;
+            let rest = rest.trim();
+            if kind == "scratch" {
+                if !rest.contains("..") {
+                    return Err("Expected try-model scratch LO..HI".into());
+                }
+                Ok(Stmt::TryModel {
+                    source: ModelSource::Scratch,
+                    range: rest.to_owned(),
+                })
+            } else if kind == "table" {
+                let (tname, range) = rest
+                    .split_once(char::is_whitespace)
+                    .ok_or("Expected try-model table NAME LO..HI")?;
+                memory::table_name(tname)?;
+                let range = range.trim();
+                if !range.contains("..") {
+                    return Err("Expected try-model table NAME LO..HI".into());
+                }
+                Ok(Stmt::TryModel {
+                    source: ModelSource::Table(tname.to_owned()),
+                    range: range.to_owned(),
+                })
+            } else {
+                Err("Expected try-model scratch LO..HI or try-model table NAME LO..HI".into())
+            }
+        }
+        "restart" => {
+            if !args.is_empty() {
+                return Err("restart takes no arguments".into());
+            }
+            Ok(Stmt::Restart)
+        }
+        "factor" => {
+            let usage = "Expected factor recurse NAME [after HOOK]";
+            let parts: Vec<_> = args.split_whitespace().collect();
+            let after = if parts.len() == 4 && parts[0] == "recurse" && parts[2] == "after" {
+                Some(parts[3].to_owned())
+            } else if parts.len() == 2 && parts[0] == "recurse" {
+                None
+            } else {
+                return Err(usage.into());
+            };
+            Ok(Stmt::Split(SplitSpec {
+                op,
+                usage,
+                first_arg: String::new(),
+                raw_args_pre: String::new(),
+                pos: 0,
+                order_token: None,
+                target: parts[1].to_owned(),
+                after,
+            }))
+        }
+        "choicesplit" | "split" | "eqsplit" | "xorsplit" | "clausesplit" | "cubesplit" => {
             let usage = match op.as_str() {
                 "split" => "Expected split LITERAL recurse NAME",
                 "eqsplit" => "Expected eqsplit V1 V2 recurse NAME",
                 "xorsplit" => "Expected xorsplit V1 V2 [V3 ...] recurse NAME",
+                "cubesplit" => "Expected cubesplit (@split:<rule> | CUBE1 | CUBE2 ...) recurse NAME",
                 _ => "Expected clausesplit L1 [L2 ...] recurse NAME",
             };
             let parts: Vec<_> = args.split_whitespace().collect();

@@ -33,8 +33,8 @@ fn assert_audit_ok(log: &str) {
         .unwrap_or_else(|| panic!("audit_work missing in:\n{log}"));
     assert!(line.contains(r#""consistent":true"#), "audit failed: {line}");
     assert!(
-        line.contains(r#""accounting_version":"work-v9""#),
-        "expected work-v9 in audit: {line}"
+        line.contains(r#""accounting_version":"work-v10""#),
+        "expected work-v10 in audit: {line}"
     );
     for delta in [
         r#""total_delta":0"#,
@@ -160,7 +160,7 @@ fn v39_factor_graph_bindings_math_and_mutable_locals() {
     let cnf = "p cnf 5 3\n1 0\n-1 2 -3 0\n3 4 5 0\n";
     let log = run_log(
         cnf,
-        "macro probe = \
+        "macro inspect_fg = \
             set search.nv = num_vars ; \
             set search.cc = clause_count ; \
             set search.uc = unit_count ; \
@@ -193,7 +193,7 @@ fn v39_factor_graph_bindings_math_and_mutable_locals() {
             pass t0 ; \
             set search.a1_after = var_active(1) ; \
             solve-leaf\n\
-         eval-seq probe\n\
+         eval-seq inspect_fg\n\
          registers\n\
          audit-work\n",
     );

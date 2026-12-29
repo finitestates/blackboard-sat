@@ -26,6 +26,30 @@ impl Trail {
             current = parent;
         }
     }
+
+    fn lift_steps<'a>(&'a self, steps: usize, model: &mut [u8]) -> &'a Trail {
+        let mut current = self;
+        for _ in 0..steps {
+            current.undo.reconstruct_self(model);
+            let Some((parent, step)) = &current.previous else {
+                break;
+            };
+            step.lift(model);
+            current = parent;
+        }
+        current
+    }
+}
+
+#[derive(Clone, Default)]
+struct AndGroup {
+    depth: usize,
+    stack_base: usize,
+    remaining: usize,
+    cur_comp: usize,
+    open_before: u64,
+    comp_vars: Vec<Vec<usize>>,
+    merged_model: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -92,6 +116,9 @@ pub(super) struct Search {
     leaf_ticks: u64,
     pub memory: memory::Memory,
     visits: Vec<Visit>,
+    and_stack: Vec<AndGroup>,
+    restarts: u64,
+    root_prior: Option<History>,
     models: u64,
     counts: BTreeMap<String, u64>,
     pub score: Score,
@@ -329,6 +356,17 @@ impl Search {
         self.policy_splits += 1;
         self.score.splits += 1;
         self.depths.entry(d).or_default().splits += 1;
+        if let SplitKind::Factor(ref comp_vars) = choice {
+            self.and_stack.push(AndGroup {
+                depth: d,
+                stack_base: self.stack.len(),
+                remaining: comp_vars.len(),
+                cur_comp: 0,
+                open_before: self.score.open_branches,
+                comp_vars: comp_vars.clone(),
+                merged_model: vec![0u8; formula.num_vars + 1],
+            });
+        }
         let parent = Arc::new(formula);
         self.depths.entry(d + 1).or_default().first_size = None;
         let children = choice.children();
@@ -416,6 +454,155 @@ impl Search {
                 trail.lift(&mut m);
                 self.witness = Some(m);
             }
+        }
+    }
+
+    fn capture_at(&mut self, trail: &Trail, mut cur_depth: usize) {
+        let Some(mut m) = self.score.model.take() else {
+            return;
+        };
+        let mut cur_trail = trail;
+        while let Some(group) = self.and_stack.last_mut() {
+            let steps = cur_depth.saturating_sub(group.depth);
+            cur_trail = cur_trail.lift_steps(steps, &mut m);
+            cur_depth = group.depth;
+            let comp_idx = group.cur_comp;
+            for &v in &group.comp_vars[comp_idx] {
+                if v < group.merged_model.len() && v < m.len() {
+                    group.merged_model[v] = m[v];
+                }
+            }
+            self.models += 1;
+            let comp_floor = group.stack_base + group.remaining - 1;
+            self.stack.truncate(comp_floor);
+            group.remaining -= 1;
+            group.cur_comp += 1;
+            if group.remaining > 0 {
+                self.score.sat = false;
+                return;
+            }
+            let done = self.and_stack.pop().unwrap();
+            m = done.merged_model;
+        }
+        self.models += 1;
+        self.score.sat = true;
+        if self.witness.is_none() {
+            cur_trail.lift(&mut m);
+            self.witness = Some(m);
+        }
+    }
+
+    fn do_restart(
+        &mut self,
+        frame: &PilotFrame,
+        cfg: &PilotConfig,
+        macros: &Macros,
+        root_source: &str,
+        limit: Option<u64>,
+    ) -> Result<bool, String> {
+        loop {
+            if self.restarts >= 1024 {
+                return Err("Search exceeded 1024 restarts".into());
+            }
+            self.restarts += 1;
+            self.stack.clear();
+            self.visits.clear();
+            self.and_stack.clear();
+            self.branch = None;
+            self.covered = 0.0;
+            self.memory.path = Default::default();
+            self.memory.trail = Default::default();
+            self.memory.child = Default::default();
+
+            let w = Work {
+                word_ops: 16,
+                bytes_copied: 64,
+                ..Default::default()
+            };
+            let profile = &mut self.depths.entry(0).or_default().profile;
+            profile.carry = self.carry;
+            profile.bill("restart", "restart", w, &mut self.selector_ticks, false);
+            self.carry = profile.carry;
+            self.last = "restart".into();
+            self.last_ticks = profile.last_ticks;
+            self.last_depth = 0;
+
+            if let Some(reason) = cfg.flight.stop(limit, self.score.ticks(), self.selector_ticks) {
+                self.score.stopped = true;
+                self.incomplete(&frame.formula, reason, frame.depth, 1);
+                return Ok(false);
+            }
+
+            let prior = self.prior(cfg.flight, limit);
+            self.root_prior = Some(prior.clone());
+            let new_root = Program::run_with_prior(frame, cfg, macros, root_source, limit, prior)?;
+            if new_root.exploratory && new_root.recurse.is_some() {
+                return Err("Recursive search requires a problem-preserving opening".into());
+            }
+            self.score.downstream += new_root.work;
+            self.record(&new_root, 0);
+            let trail = Arc::new(Trail {
+                prior: Default::default(),
+                previous: None,
+                undo: new_root.undo.clone(),
+            });
+            if new_root.stopped {
+                self.score.stopped = true;
+                self.incomplete(
+                    &new_root.formula,
+                    new_root.stop_reason.unwrap_or("cutoff"),
+                    frame.depth,
+                    1,
+                );
+                return Ok(false);
+            }
+            if new_root.restart {
+                continue;
+            }
+            if let Some(v) = new_root.terminal {
+                self.score.sat = v == "SAT";
+                if self.score.sat {
+                    self.score.model = Some(
+                        new_root
+                            .model
+                            .clone()
+                            .unwrap_or_else(|| vec![0; new_root.formula.num_vars + 1]),
+                    );
+                    self.capture(&trail);
+                }
+                return Ok(false);
+            }
+            if let Some(choice) = new_root.branch.clone() {
+                self.split(
+                    new_root.formula.clone(),
+                    choice,
+                    new_root.recurse.clone(),
+                    new_root.after.clone(),
+                    0,
+                    trail,
+                );
+                return Ok(true);
+            }
+            if let Some(reason) = cfg.flight.stop(limit, self.score.ticks(), self.selector_ticks) {
+                self.score.stopped = true;
+                self.incomplete(&new_root.formula, reason, frame.depth, 1);
+                return Ok(false);
+            }
+            self.finish(
+                &new_root.formula,
+                new_root.finish,
+                make_rfs_cfg(
+                    frame,
+                    cfg,
+                    false,
+                    cfg.flight.solver_limit(limit, self.selector_ticks),
+                ),
+                cfg.solo,
+                0,
+                frame.depth,
+            );
+            self.capture(&trail);
+            return Ok(false);
         }
     }
 
@@ -513,6 +700,8 @@ impl Search {
                     frame.depth,
                     1,
                 );
+            } else if root.restart {
+                s.do_restart(frame, cfg, macros, &root.source, limit)?;
             } else if let Some(v) = root.terminal {
                 s.score.sat = v == "SAT";
                 if s.score.sat {
@@ -564,7 +753,7 @@ impl Search {
             run.completed = 1;
             run.covered = 1.0;
         }
-        run.drive(frame, cfg, macros, limit)?;
+        run.drive(frame, cfg, macros, &root.source, limit)?;
         if let Some(interval) = cfg.flight.sample {
             run.sample(interval, true);
             if let Some(saved) = &mut run.paused {
@@ -589,6 +778,7 @@ impl Search {
         frame: &PilotFrame,
         cfg: &PilotConfig,
         macros: &Macros,
+        root_source: &str,
         limit: Option<u64>,
     ) -> Result<(), String> {
         while !self.stack.is_empty() {
@@ -730,6 +920,13 @@ impl Search {
                     self.record(&p, d);
                     self.score.downstream += p.work;
                     trail.undo = std::mem::take(&mut p.undo);
+                    if p.restart {
+                        if self.do_restart(frame, cfg, macros, root_source, limit)? {
+                            continue;
+                        } else {
+                            break;
+                        }
+                    }
                     if let Some(v) = p.terminal {
                         conflict = v == "UNSAT";
                         if v == "SAT" {
@@ -786,7 +983,21 @@ impl Search {
                         frame.depth,
                     );
                 }
-                self.capture(&trail);
+                self.capture_at(&trail, d);
+            }
+            if !self.score.stopped && !self.score.sat {
+                while let Some(group) = self.and_stack.last() {
+                    let comp_floor = group.stack_base + group.remaining - 1;
+                    if self.stack.len() == comp_floor {
+                        let done = self.and_stack.pop().unwrap();
+                        if self.score.open_branches > done.open_before {
+                            self.score.open_branches += (done.remaining - 1) as u64;
+                        }
+                        self.stack.truncate(done.stack_base);
+                    } else {
+                        break;
+                    }
+                }
             }
             if !self.score.stopped && self.score.open_branches == open_before {
                 self.completed += 1;

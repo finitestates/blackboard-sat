@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v39-work-v9";
+const VERSION: &str = "Pilot-v40-work-v10";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -97,6 +97,15 @@ impl Disk for BranchStep {
                 lits.put(s);
                 add_clause.put(s);
             }
+            Self::Cube(lits) => {
+                4u8.put(s);
+                lits.put(s);
+            }
+            Self::Component { index, total } => {
+                5u8.put(s);
+                index.put(s);
+                total.put(s);
+            }
         }
     }
     fn get(l: &mut Lines<'_>) -> Result<Self> {
@@ -114,6 +123,11 @@ impl Disk for BranchStep {
             3 => Ok(Self::Clause {
                 lits: Vec::get(l)?,
                 add_clause: bool::get(l)?,
+            }),
+            4 => Ok(Self::Cube(Vec::get(l)?)),
+            5 => Ok(Self::Component {
+                index: usize::get(l)?,
+                total: usize::get(l)?,
             }),
             _ => Err("Invalid checkpoint branch".into()),
         }
@@ -385,6 +399,16 @@ fields!(
     all_branches,
     branches
 );
+fields!(
+    AndGroup,
+    depth,
+    stack_base,
+    remaining,
+    cur_comp,
+    open_before,
+    comp_vars,
+    merged_model
+);
 // The stack is rebuilt separately. A live frontier has no nested paused search.
 fields!(
     Search,
@@ -393,6 +417,9 @@ fields!(
     leaf_ticks,
     memory,
     visits,
+    and_stack,
+    restarts,
+    root_prior,
     models,
     graph_node,
     graph_ticks,
@@ -472,7 +499,13 @@ impl Search {
             return Err("Invalid checkpoint depth".into());
         }
         let mut edges = edges.into_iter().peekable();
-        let mut p = root.clone();
+        let mut p = if let Some(rp) = search.root_prior.clone() {
+            let mut orig = cfg.clone();
+            orig.flight = rp.limits;
+            Program::run_with_prior(frame, &orig, macros, &root.source, rp.solver_limit, rp)?
+        } else {
+            root.clone()
+        };
         let mut trail = Arc::new(Trail {
             prior: Default::default(),
             previous: None,

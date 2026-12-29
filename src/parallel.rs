@@ -113,6 +113,202 @@ pub(crate) fn split_connected_components(formula: &Formula) -> Option<Vec<(Formu
     Some(out)
 }
 
+/// Metered connected-component count over active variables (clauses + unit_lits).
+pub(crate) fn count_connected_components(
+    formula: &Formula,
+    w: &mut crate::work::Work,
+) -> usize {
+    let n = formula.num_vars;
+    let m = formula.num_clauses();
+    if n == 0 || (m == 0 && formula.unit_lits.is_empty()) {
+        w.word_ops += 1;
+        return 0;
+    }
+    let mut parent: Vec<usize> = (0..=n).collect();
+    let mut active = vec![false; n + 1];
+    w.bytes_copied += (n + 1) as u64 * 9;
+    w.word_ops += (n + 1) as u64;
+
+    fn find(parent: &mut [usize], mut x: usize, w: &mut crate::work::Work) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+            w.word_ops += 2;
+        }
+        w.word_ops += 1;
+        x
+    }
+
+    for &u in &formula.unit_lits {
+        let v = lit_var(u);
+        w.literal_reads += 1;
+        w.word_ops += 2;
+        if v > 0 && v <= n {
+            active[v] = true;
+        }
+    }
+    for cid in 0..m {
+        w.clause_visits += 1;
+        let cl = formula.clause(cid);
+        if cl.is_empty() {
+            continue;
+        }
+        let v0 = lit_var(cl[0]);
+        w.literal_reads += 1;
+        active[v0] = true;
+        let r0 = find(&mut parent, v0, w);
+        for &l in &cl[1..] {
+            let v = lit_var(l);
+            w.literal_reads += 1;
+            active[v] = true;
+            let rv = find(&mut parent, v, w);
+            if r0 != rv {
+                parent[rv] = r0;
+                w.word_ops += 1;
+            }
+        }
+    }
+    let mut roots = std::collections::BTreeSet::new();
+    for v in 1..=n {
+        w.word_ops += 1;
+        if active[v] {
+            let r = find(&mut parent, v, w);
+            roots.insert(r);
+        }
+    }
+    roots.len()
+}
+
+/// Exact metered O(n + L) connected-component factoring preserving original variable IDs
+/// `1..=formula.num_vars` (handling both clauses and `unit_lits`).
+/// Returns `None` if `formula` has <= 1 component; otherwise returns `(sub_formula, active_vars)`
+/// sorted deterministically smallest-first by `(lit_count, min_var)`.
+pub(crate) fn split_connected_components_orig(
+    formula: &Formula,
+    w: &mut crate::work::Work,
+) -> Option<Vec<(Formula, Vec<usize>)>> {
+    let n = formula.num_vars;
+    let m = formula.num_clauses();
+    if formula.unsat_on_load || n == 0 || (m + formula.unit_lits.len()) <= 1 {
+        w.word_ops += 1;
+        return None;
+    }
+    let mut parent: Vec<usize> = (0..=n).collect();
+    let mut active = vec![false; n + 1];
+    w.bytes_copied += (n + 1) as u64 * 9;
+    w.word_ops += (n + 1) as u64;
+
+    fn find(parent: &mut [usize], mut x: usize, w: &mut crate::work::Work) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+            w.word_ops += 2;
+        }
+        w.word_ops += 1;
+        x
+    }
+
+    for &u in &formula.unit_lits {
+        let v = lit_var(u);
+        w.literal_reads += 1;
+        w.word_ops += 2;
+        if v > 0 && v <= n {
+            active[v] = true;
+        }
+    }
+    for cid in 0..m {
+        w.clause_visits += 1;
+        let cl = formula.clause(cid);
+        if cl.is_empty() {
+            return None;
+        }
+        let v0 = lit_var(cl[0]);
+        w.literal_reads += 1;
+        active[v0] = true;
+        let r0 = find(&mut parent, v0, w);
+        for &l in &cl[1..] {
+            let v = lit_var(l);
+            w.literal_reads += 1;
+            active[v] = true;
+            let rv = find(&mut parent, v, w);
+            if r0 != rv {
+                parent[rv] = r0;
+                w.word_ops += 1;
+            }
+        }
+    }
+
+    let mut root_to_cid: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    let mut comp_vars: Vec<Vec<usize>> = Vec::new();
+    let mut var_to_comp: Vec<usize> = vec![usize::MAX; n + 1];
+    w.bytes_copied += (n + 1) as u64 * 8;
+
+    for v in 1..=n {
+        w.word_ops += 1;
+        if !active[v] {
+            continue;
+        }
+        let r = find(&mut parent, v, w);
+        let comp_idx = *root_to_cid.entry(r).or_insert_with(|| {
+            let idx = comp_vars.len();
+            comp_vars.push(Vec::new());
+            idx
+        });
+        comp_vars[comp_idx].push(v);
+        var_to_comp[v] = comp_idx;
+    }
+
+    if comp_vars.len() <= 1 {
+        return None;
+    }
+
+    let k = comp_vars.len();
+    let mut comp_slabs: Vec<Vec<Lit>> = vec![Vec::new(); k];
+    let mut comp_offs: Vec<Vec<u32>> = vec![vec![0]; k];
+    let mut comp_units: Vec<Vec<Lit>> = vec![Vec::new(); k];
+
+    for &u in &formula.unit_lits {
+        let v = lit_var(u);
+        if v > 0 && v <= n && var_to_comp[v] != usize::MAX {
+            comp_units[var_to_comp[v]].push(u);
+            w.literal_writes += 1;
+        }
+    }
+    for cid in 0..m {
+        let cl = formula.clause(cid);
+        if cl.is_empty() {
+            continue;
+        }
+        let comp_idx = var_to_comp[lit_var(cl[0])];
+        let slab = &mut comp_slabs[comp_idx];
+        slab.extend_from_slice(cl);
+        comp_offs[comp_idx].push(slab.len() as u32);
+        w.literal_writes += cl.len() as u64;
+        w.bytes_copied += 4 * cl.len() as u64 + 4;
+    }
+
+    let mut out: Vec<(Formula, Vec<usize>)> = Vec::with_capacity(k);
+    for idx in 0..k {
+        let sub_f = Formula {
+            num_vars: n,
+            lit_slab: std::mem::take(&mut comp_slabs[idx]),
+            clause_offs: std::mem::take(&mut comp_offs[idx]),
+            unit_lits: std::mem::take(&mut comp_units[idx]),
+            unsat_on_load: false,
+        };
+        out.push((sub_f, std::mem::take(&mut comp_vars[idx])));
+    }
+
+    out.sort_by_key(|(f, vars)| {
+        (
+            f.lit_slab.len() + f.unit_lits.len(),
+            vars.first().copied().unwrap_or(usize::MAX),
+        )
+    });
+    w.word_ops += k as u64 * (1 + k.max(1).ilog2() as u64);
+    Some(out)
+}
+
 fn add_stats(dst: &mut SolverStats, src: &SolverStats) {
     dst.splits += src.splits;
     dst.conflicts += src.conflicts;

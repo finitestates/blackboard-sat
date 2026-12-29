@@ -221,10 +221,13 @@ pub(super) fn portfolio<W: Write>(
     checkpoints: &mut BTreeMap<String, Arc<Checkpoint>>,
 ) -> Result<(Option<Vec<u8>>, String), String> {
     let mut details = false;
+    let mut keep_tables = false;
     let mut keep = None;
     while let Some(flag) = rest.split_whitespace().next() {
         if flag == "--stats" {
             details = true;
+        } else if flag == "--keep-tables" {
+            keep_tables = true;
         } else if let Some(value) = flag.strip_prefix("--keep=") {
             if !cfg.solo || keep.is_some() {
                 return Err("Use one --keep=INDEX:NAME in Solo mode".into());
@@ -301,6 +304,8 @@ pub(super) fn portfolio<W: Write>(
     let mut verdict = "INCOMPLETE";
     let mut attempts = vec![];
     let mut model = None;
+    let mut carried_tables = memory::Tables::new();
+    let mut carried_search = memory::Bank::default();
     for (name, budget) in plans {
         if cfg.flight.stop(limit, solver, selectors).is_some() {
             verdict = "CUTOFF";
@@ -318,11 +323,22 @@ pub(super) fn portfolio<W: Write>(
             ),
         );
         let start = Instant::now();
-        let p = program::Program::run(frame, &local, macros, &name, lim)?;
+        let p = if keep_tables && (!carried_tables.is_empty() || !carried_search.is_empty()) {
+            let mut prior = History::default();
+            prior.memory.tables = carried_tables.clone();
+            prior.memory.search = carried_search.clone();
+            program::Program::run_with_prior(frame, &local, macros, &name, lim, prior)?
+        } else {
+            program::Program::run(frame, &local, macros, &name, lim)?
+        };
         if p.exploratory {
             return Err("Portfolio requires problem-preserving policies".into());
         }
         let mut run = search::Search::evaluate(&p, frame, &local, macros, lim, None, details)?;
+        if keep_tables {
+            carried_tables = run.memory.tables.clone();
+            carried_search = run.memory.search.clone();
+        }
         let cost = run.score.ticks();
         let total = cost.saturating_add(run.selector_ticks);
         let attempt_audit = run.audit_json(total);
