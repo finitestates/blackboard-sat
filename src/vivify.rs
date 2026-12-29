@@ -252,6 +252,7 @@ pub fn vivify_clauses(
 ) -> VivifyResult {
     let n = f.num_vars;
     let m = f.num_clauses();
+    scratch.work.word_ops += 1;
     if m < 2 {
         return VivifyResult {
             at_deleted: 0,

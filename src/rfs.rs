@@ -206,7 +206,7 @@ pub struct RfsStats {
     pub peak_queue_len: usize,
     /// Aggregated pass counters across all descendant (`depth > 0`) reductions.
     pub tree_reduce: ReduceStats,
-    /// Total machine-independent computational work vector (`work-v11-a`).
+    /// Total machine-independent computational work vector (`work-v11-b`).
     pub work: Work,
 }
 
@@ -435,9 +435,10 @@ impl GraphScratch {
 
     /// Zero-allocation O(L) check for whether `formula` has 2+ disconnected components.
     /// Avoids calling `split_connected_components` (and its HashMap/Vec allocations) on the 99% single-component path.
-    fn has_multiple_components(&mut self, formula: &Formula) -> bool {
+    fn has_multiple_components(&mut self, formula: &Formula, w: &mut Work) -> bool {
         let n = formula.num_vars;
         let m = formula.num_clauses();
+        w.word_ops += 2;
         if n == 0 || m <= 1 {
             return false;
         }
@@ -446,40 +447,53 @@ impl GraphScratch {
             self.uf_parent[v] = v;
             self.used[v] = false;
         }
+        w.bytes_copied += (n + 1) as u64 * 9;
+        w.word_ops += (n + 1) as u64;
 
         #[inline]
-        fn find(parent: &mut [usize], mut x: usize) -> usize {
+        fn find(parent: &mut [usize], mut x: usize, w: &mut Work) -> usize {
             while parent[x] != x {
                 parent[x] = parent[parent[x]];
+                w.bytes_copied += 8;
                 x = parent[x];
+                w.word_ops += 2;
             }
+            w.word_ops += 1;
             x
         }
 
         for cid in 0..m {
+            w.clause_visits += 1;
             let cl = formula.clause(cid);
             if cl.is_empty() {
                 continue;
             }
             let v0 = lit_var(cl[0]);
+            w.literal_reads += 1;
             self.used[v0] = true;
-            let r0 = find(&mut self.uf_parent, v0);
+            w.bytes_copied += 1;
+            let r0 = find(&mut self.uf_parent, v0, w);
             for &l in &cl[1..] {
                 let v = lit_var(l);
+                w.literal_reads += 1;
                 self.used[v] = true;
-                let rv = find(&mut self.uf_parent, v);
+                w.bytes_copied += 1;
+                let rv = find(&mut self.uf_parent, v, w);
                 if r0 != rv {
                     self.uf_parent[rv] = r0;
+                    w.bytes_copied += 8;
+                    w.word_ops += 1;
                 }
             }
         }
 
         let mut first_root: Option<usize> = None;
         for v in 1..=n {
+            w.word_ops += 1;
             if !self.used[v] {
                 continue;
             }
-            let r = find(&mut self.uf_parent, v);
+            let r = find(&mut self.uf_parent, v, w);
             match first_root {
                 None => first_root = Some(r),
                 Some(fr) if fr != r => return true,
@@ -1133,25 +1147,36 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
 
 /// Renumbers active variables of `formula` into `1..=k` when density drops below 75%.
 /// Used inline inside `solve_rfs_node` (no hidden recursion!).
-fn compact_active_vars(formula: &Formula, scratch: &mut GraphScratch) -> Option<(Formula, Vec<usize>)> {
+fn compact_active_vars(
+    formula: &Formula,
+    scratch: &mut GraphScratch,
+    w: &mut Work,
+) -> Option<(Formula, Vec<usize>)> {
     let n = formula.num_vars;
     if n <= 16 {
         return None;
     }
     scratch.ensure_vars(n);
     scratch.used[..=n].fill(false);
+    w.bytes_copied += (n + 1) as u64;
     let mut active_cnt = 0usize;
     for &u in &formula.unit_lits {
+        w.literal_reads += 1;
+        w.word_ops += 2;
         let v = lit_var(u);
         if v <= n && !scratch.used[v] {
             scratch.used[v] = true;
+            w.bytes_copied += 1;
             active_cnt += 1;
         }
     }
     for &l in &formula.lit_slab {
+        w.literal_reads += 1;
+        w.word_ops += 2;
         let v = lit_var(l);
         if v <= n && !scratch.used[v] {
             scratch.used[v] = true;
+            w.bytes_copied += 1;
             active_cnt += 1;
         }
     }
@@ -1162,10 +1187,12 @@ fn compact_active_vars(formula: &Formula, scratch: &mut GraphScratch) -> Option<
     let mut local_to_global = Vec::with_capacity(active_cnt + 1);
     local_to_global.push(0);
     for v in 1..=n {
+        w.word_ops += 1;
         if scratch.used[v] {
             let lv = local_to_global.len();
             local_to_global.push(v);
             scratch.global_to_local[v] = lv;
+            w.bytes_copied += 16;
         }
     }
 
@@ -1188,6 +1215,9 @@ fn compact_active_vars(formula: &Formula, scratch: &mut GraphScratch) -> Option<
         unit_lits,
         unsat_on_load: formula.unsat_on_load,
     };
+    w.literal_reads += formula.input_lits() as u64;
+    w.literal_writes += compact.input_lits() as u64;
+    w.bytes_copied += compact.payload_bytes();
     Some((compact, local_to_global))
 }
 
@@ -1204,14 +1234,64 @@ pub(crate) fn transform_work(parent: &Formula, child: Option<&Formula>) -> Work 
     }
 }
 
-fn charge_remap(f: &Formula, work: &mut Work, obs: Option<&Arc<Observatory>>, path: &str) {
-    let delta = Work {
-        bytes_copied: f.payload_bytes(),
-        literal_writes: f.input_lits() as u64,
-        ..Work::default()
+fn compact_metered(
+    formula: &Formula,
+    scratch: &mut GraphScratch,
+    work: &mut Work,
+    obs: Option<&Arc<Observatory>>,
+    path: &str,
+) -> (Option<Formula>, Option<Vec<usize>>) {
+    let mut delta = Work::default();
+    let res = match compact_active_vars(formula, scratch, &mut delta) {
+        Some((c, map)) => (Some(c), Some(map)),
+        None => (None, None),
     };
-    *work += delta;
-    if let Some(o) = obs { o.emit_work(path, "remap", &delta); }
+    if !delta.is_zero() {
+        *work += delta;
+        if let Some(o) = obs {
+            o.emit_work(path, "remap", &delta);
+        }
+    }
+    res
+}
+
+fn active_vars_metered_obs(
+    formula: &Formula,
+    work: &mut Work,
+    obs: Option<&Arc<Observatory>>,
+    path: &str,
+) -> usize {
+    let mut delta = Work::default();
+    let count = formula.active_vars_metered(&mut delta);
+    if !delta.is_zero() {
+        *work += delta;
+        if let Some(o) = obs {
+            o.emit_work(path, "active_vars", &delta);
+        }
+    }
+    count
+}
+
+fn factor_metered(
+    cur: &Formula,
+    scratch: &mut GraphScratch,
+    work: &mut Work,
+    obs: Option<&Arc<Observatory>>,
+    path: &str,
+) -> Option<Vec<(Formula, Vec<usize>)>> {
+    let mut delta = Work::default();
+    let components = if scratch.has_multiple_components(cur, &mut delta) {
+        split_connected_components(cur, &mut delta)
+    } else {
+        None
+    };
+    if !delta.is_zero() {
+        *work += delta;
+        if let Some(o) = obs {
+            o.emit_work(path, "factor", &delta);
+        }
+    }
+    components
 }
 
 fn restrict_metered(
@@ -1635,7 +1715,7 @@ fn pick_split_big_ms(
     // variable-bearing pieces with at least 4 variables outside the largest piece,
     // splitting on `[v] / [~v]` guarantees Step 4 AND-factoring fires on BOTH children!
     if n >= 9 {
-        scratch.art.compute_cut_balance(formula);
+        scratch.art.compute_cut_balance(formula, &mut scratch.work);
         let mut best_cut_v = 0usize;
         let mut best_cut_key = (0u32, 0u32);
         for v in 1..=n {
@@ -1992,7 +2072,7 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
 
     // 1-Separator Tarjan articulation-vertex priority (identical to BigMs).
     if n >= 9 {
-        scratch.art.compute_cut_balance(formula);
+        scratch.art.compute_cut_balance(formula, &mut scratch.work);
         let mut best_cut_v = 0usize;
         let mut best_cut_key = (0u32, 0u32);
         for v in 1..=n {
@@ -2242,7 +2322,7 @@ fn try_articulation_cut_split(formula: &Formula, scratch: &mut SplitScratch) -> 
     if n < 9 {
         return None;
     }
-    scratch.art.compute_cut_balance(formula);
+    scratch.art.compute_cut_balance(formula, &mut scratch.work);
     let mut best_cut_v = 0usize;
     let mut best_cut_key = (0u32, 0u32);
     for v in 1..=n {
@@ -4022,18 +4102,12 @@ fn solve_rfs_node(
 
     // Step 1: Compact sparse variable IDs in-place (kept as a local remap frame, never recurses).
     let (work_owned, remap): (Option<Formula>, Option<Vec<usize>>) =
-        match compact_active_vars(input, &mut scratch.graph) {
-            Some((c, map)) => {
-                charge_remap(&c, &mut stats.work, obs, node_path);
-                (Some(c), Some(map))
-            }
-            None => (None, None),
-        };
+        compact_metered(input, &mut scratch.graph, &mut stats.work, obs, node_path);
     let work: &Formula = work_owned.as_ref().unwrap_or(input);
     let leaf_cap = cfg.leaf_limit.min(MAX_LEAF_LIMIT);
 
     // Step 2: Fast bit-parallel leaf shortcut before reduction when already tiny.
-    if (depth > 0 || cfg.root_leaf) && leaf_cap > 0 && work.active_vars() <= leaf_cap {
+    if (depth > 0 || cfg.root_leaf) && leaf_cap > 0 && active_vars_metered_obs(work, &mut stats.work, obs, node_path) <= leaf_cap {
         stats.leaf_calls += 1;
         let (model, leaf) = measured_leaf(work);
         stats.leaf_stats.merge(&leaf);
@@ -4213,7 +4287,7 @@ fn solve_rfs_node(
     let root_rs = if depth == 0 { Some(rstats) } else { None };
 
     // Post-reduction leaf check.
-    if leaf_cap > 0 && cur.active_vars() <= leaf_cap {
+    if leaf_cap > 0 && active_vars_metered_obs(&cur, &mut stats.work, obs, node_path) <= leaf_cap {
         stats.leaf_calls += 1;
         let (model, leaf) = measured_leaf(&cur);
         stats.leaf_stats.merge(&leaf);
@@ -4242,8 +4316,7 @@ fn solve_rfs_node(
     }
 
     // Step 4: Factor disconnected components (local `space_closed` per component).
-    if scratch.graph.has_multiple_components(&cur) {
-        if let Some(components) = split_connected_components(&cur) {
+    if let Some(components) = factor_metered(&cur, &mut scratch.graph, &mut stats.work, obs, node_path) {
             stats.comp_splits += 1;
             if let Some(o) = obs {
                 let sizes: Vec<(usize, usize)> = components
@@ -4319,7 +4392,6 @@ fn solve_rfs_node(
             }
             let lifted = lift_model(combined, Some(&undo), remap.as_deref(), input.num_vars);
             return (SolveOutcome::Sat(lifted), root_rs);
-        }
     }
 
     // Step 5: Pure, read-only zero-lookahead split rule (`cfg.split_rule`).
@@ -4879,18 +4951,12 @@ fn solve_rfs_parallel_inner(
         }
     };
     let (work_owned, remap): (Option<Formula>, Option<Vec<usize>>) =
-        match compact_active_vars(input, &mut scratch.graph) {
-            Some((c, map)) => {
-                charge_remap(&c, &mut stats.work, obs, node_path);
-                (Some(c), Some(map))
-            }
-            None => (None, None),
-        };
+        compact_metered(input, &mut scratch.graph, &mut stats.work, obs, node_path);
     let work: &Formula = work_owned.as_ref().unwrap_or(input);
     let leaf_cap = cfg.leaf_limit.min(MAX_LEAF_LIMIT);
 
     // Step 2: Fast pre-reduction leaf shortcut when starting in-tree on a tiny node.
-    if (start_depth > 0 || cfg.root_leaf) && leaf_cap > 0 && work.active_vars() <= leaf_cap {
+    if (start_depth > 0 || cfg.root_leaf) && leaf_cap > 0 && active_vars_metered_obs(work, &mut stats.work, obs, node_path) <= leaf_cap {
         stats.leaf_calls += 1;
         let (model, leaf) = measured_leaf(work);
         stats.leaf_stats.merge(&leaf);
@@ -5006,7 +5072,7 @@ fn solve_rfs_parallel_inner(
     };
 
     // Post-reduction leaf check at root.
-    if leaf_cap > 0 && cur.active_vars() <= leaf_cap {
+    if leaf_cap > 0 && active_vars_metered_obs(&cur, &mut stats.work, obs, node_path) <= leaf_cap {
         stats.leaf_calls += 1;
         let (model, leaf) = measured_leaf(&cur);
         stats.leaf_stats.merge(&leaf);
@@ -5035,8 +5101,7 @@ fn solve_rfs_parallel_inner(
     }
 
     // Step 4 (root): Connected-component AND-factoring with strict OS-thread cap.
-    if scratch.graph.has_multiple_components(&cur) {
-        if let Some(components) = split_connected_components(&cur) {
+    if let Some(components) = factor_metered(&cur, &mut scratch.graph, &mut stats.work, obs, node_path) {
             stats.comp_splits += 1;
             if let Some(o) = obs {
                 let sizes: Vec<(usize, usize)> = components
@@ -5232,7 +5297,6 @@ fn solve_rfs_parallel_inner(
             }
             let lifted = lift_model(combined, Some(&undo), remap.as_deref(), input.num_vars);
             return (SolveOutcome::Sat(lifted), stats, rstats);
-        }
     }
 
     // Step 5 (root): Pure-`&Formula` Split -> bounded stateless work-stealing OR-pool.
@@ -5650,17 +5714,11 @@ fn solve_rfs_node_par(
         }
     };
     let (work_owned, remap): (Option<Formula>, Option<Vec<usize>>) =
-        match compact_active_vars(input, &mut scratch.graph) {
-            Some((c, map)) => {
-                charge_remap(&c, &mut stats.work, obs, node_path);
-                (Some(c), Some(map))
-            }
-            None => (None, None),
-        };
+        compact_metered(input, &mut scratch.graph, &mut stats.work, obs, node_path);
     let work: &Formula = work_owned.as_ref().unwrap_or(input);
     let leaf_cap = cfg.leaf_limit.min(MAX_LEAF_LIMIT);
 
-    if (depth > 0 || cfg.root_leaf) && leaf_cap > 0 && work.active_vars() <= leaf_cap {
+    if (depth > 0 || cfg.root_leaf) && leaf_cap > 0 && active_vars_metered_obs(work, &mut stats.work, obs, node_path) <= leaf_cap {
         stats.leaf_calls += 1;
         let (model, leaf) = measured_leaf(work);
         stats.leaf_stats.merge(&leaf);
@@ -5771,7 +5829,7 @@ fn solve_rfs_node_par(
         low_structure: flags.low_structure,
     };
 
-    if leaf_cap > 0 && cur.active_vars() <= leaf_cap {
+    if leaf_cap > 0 && active_vars_metered_obs(&cur, &mut stats.work, obs, node_path) <= leaf_cap {
         stats.leaf_calls += 1;
         let (model, leaf) = measured_leaf(&cur);
         stats.leaf_stats.merge(&leaf);
@@ -5799,8 +5857,7 @@ fn solve_rfs_node_par(
         };
     }
 
-    if scratch.graph.has_multiple_components(&cur) {
-        if let Some(components) = split_connected_components(&cur) {
+    if let Some(components) = factor_metered(&cur, &mut scratch.graph, &mut stats.work, obs, node_path) {
             stats.comp_splits += 1;
             if let Some(o) = obs {
                 let sizes: Vec<(usize, usize)> = components
@@ -5869,7 +5926,6 @@ fn solve_rfs_node_par(
             }
             let lifted = lift_model(combined, Some(&undo), remap.as_deref(), input.num_vars);
             return (SolveOutcome::Sat(lifted), None);
-        }
     }
 
     let plan = cfg.split_rule.pick(&cur, &mut scratch.split);
@@ -6240,7 +6296,7 @@ pub fn replay_to_node(
     let expected_hops = hops.len() + 1;
     for hop in hops {
         // Step 1: Compact
-        let work_owned = compact_active_vars(&cur, &mut scratch.graph).map(|(c, _)| c);
+        let work_owned = compact_active_vars(&cur, &mut scratch.graph, &mut Work::default()).map(|(c, _)| c);
         let work: &Formula = work_owned.as_ref().unwrap_or(&cur);
 
         // Step 3: Reduce using the trace's original config
@@ -6318,7 +6374,7 @@ pub fn replay_to_node(
 
         match hop {
             PathHop::Comp(ci) => {
-                let comps = split_connected_components(&reduced).ok_or_else(|| {
+                let comps = split_connected_components(&reduced, &mut Work::default()).ok_or_else(|| {
                     format!("Expected factor split at '{cur_path}' for hop c{ci}, found single component")
                 })?;
                 if ci >= comps.len() {
@@ -6436,7 +6492,7 @@ pub(crate) fn split_cubes(formula: &Formula, rule: SplitRule) -> SplitCubes {
     metered_split(formula,rule).settle(&mut Work::default())
 }
 pub(crate) fn metered_split(formula:&Formula,rule:SplitRule)->crate::work::Metered<SplitCubes>{
-    let mut scratch=SplitScratch::new(formula.num_vars);
+    let mut scratch = SplitScratch::new(if rule == SplitRule::VanillaMs { 0 } else { formula.num_vars });
     let plan=rule.pick(formula,&mut scratch);
     crate::work::Metered::new(SplitCubes(plan.map(SplitPlan::into_cursor)),scratch.work)
 }

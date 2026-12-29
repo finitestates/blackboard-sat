@@ -153,8 +153,13 @@ pub(crate) fn metered_define_bva(
             });
             rem.dedup();
             meter.bytes_copied += 4 * rem.len() as u64;
-            let slots = by_rem.entry(rem).or_insert_with(|| vec![Vec::new(); p]);
+            meter.tree_access(by_rem.len());
+            let slots = by_rem.entry(rem).or_insert_with(|| {
+                meter.bytes_copied += 24 + 24 * p as u64;
+                vec![Vec::new(); p]
+            });
             slots[idx].push(cid);
+            meter.bytes_copied += 8;
         }
     }
 
@@ -1017,53 +1022,126 @@ pub(crate) fn metered_bridges(
     w: &mut Work,
     stop: impl Fn(Work) -> bool,
 ) -> Vec<BridgeCandidate> {
-    *w += transform_work(f, None);
+    let num_lits = 2 * (f.num_vars + 1);
+    let mut bin_by_lit: Vec<BTreeSet<Lit>> = vec![BTreeSet::new(); num_lits];
+    w.bytes_copied += 8 * num_lits as u64;
+    let mut bin_count = 0usize;
+    for cid in 0..f.num_clauses() {
+        if stop(*w) {
+            return Vec::new();
+        }
+        let mut view = crate::lit::MeteredFormula::new(f, w);
+        let mut cl = view.clause(cid);
+        let mut len = 0usize;
+        let mut l0 = 0;
+        let mut l1 = 0;
+        for l in cl.iter() {
+            if len == 0 {
+                l0 = l;
+            } else if len == 1 {
+                l1 = l;
+            } else {
+                len = 3;
+                break;
+            }
+            len += 1;
+        }
+        w.word_ops += 2;
+        if len == 2 && lit_var(l0) != lit_var(l1) {
+            let ai = l0 as usize;
+            let bi = l1 as usize;
+            if ai < num_lits && bi < num_lits {
+                w.tree_access(bin_by_lit[ai].len());
+                if bin_by_lit[ai].insert(l1) {
+                    w.bytes_copied += 4;
+                }
+                w.tree_access(bin_by_lit[bi].len());
+                if bin_by_lit[bi].insert(l0) {
+                    w.bytes_copied += 4;
+                }
+                bin_count += 1;
+            }
+        }
+    }
+    if bin_count == 0 {
+        return Vec::new();
+    }
     let base_eff = crate::reduce::metered_binary_count(f, w);
-    let (bin_by_lit, _) = build_bin_adj_and_set(f);
     let mut pair_w: BTreeMap<(Lit, Lit), BTreeSet<Lit>> = BTreeMap::new();
 
     for cid in 0..f.num_clauses() {
-        let cl = f.clause(cid);
-        if cl.len() != 3 || is_tautology(cl) {
+        if stop(*w) {
+            return Vec::new();
+        }
+        let mut lits = [0u32; 3];
+        let mut len = 0usize;
+        {
+            let mut view = crate::lit::MeteredFormula::new(f, w);
+            let mut cl = view.clause(cid);
+            for l in cl.iter() {
+                if len < 3 {
+                    lits[len] = l;
+                }
+                len += 1;
+                if len > 3 {
+                    break;
+                }
+            }
+        }
+        w.word_ops += 2;
+        if len != 3 || is_tautology(&lits) {
             continue;
         }
-        let mut lits = [cl[0], cl[1], cl[2]];
         lits.sort_unstable();
+        w.word_ops += 6;
         if lit_var(lits[0]) == lit_var(lits[1]) || lit_var(lits[1]) == lit_var(lits[2]) {
             continue;
         }
-        pair_w
-            .entry((lits[0], lits[1]))
-            .or_default()
-            .insert(lits[2]);
-        pair_w
-            .entry((lits[0], lits[2]))
-            .or_default()
-            .insert(lits[1]);
-        pair_w
-            .entry((lits[1], lits[2]))
-            .or_default()
-            .insert(lits[0]);
+        for (pair, other) in [
+            ((lits[0], lits[1]), lits[2]),
+            ((lits[0], lits[2]), lits[1]),
+            ((lits[1], lits[2]), lits[0]),
+        ] {
+            w.tree_access(pair_w.len());
+            let set = pair_w.entry(pair).or_insert_with(|| {
+                w.bytes_copied += 24;
+                BTreeSet::new()
+            });
+            w.tree_access(set.len());
+            if set.insert(other) {
+                w.bytes_copied += 4;
+            }
+        }
     }
 
     let mut raw: Vec<(Lit, Lit, usize, usize)> = Vec::new();
     for ((l1, l2), w_set) in pair_w {
+        if stop(*w) {
+            return Vec::new();
+        }
         let v1 = lit_var(l1);
         let v2 = lit_var(l2);
         let c_pos = w_set.len();
+        w.word_ops += 3;
         if c_pos == 0 {
             continue;
         }
         let nl1 = lit_neg(l1) as usize;
         let nl2 = lit_neg(l2) as usize;
-        let c_neg = bin_by_lit[nl1]
-            .intersection(&bin_by_lit[nl2])
+        let s1 = &bin_by_lit[nl1];
+        let s2 = &bin_by_lit[nl2];
+        w.binary_edges += (s1.len() + s2.len()) as u64;
+        w.word_ops += (s1.len() + s2.len()) as u64;
+        let c_neg = s1
+            .intersection(s2)
             .filter(|&&u| lit_var(u) != v1 && lit_var(u) != v2)
             .count();
         if c_neg >= 1 {
+            w.bytes_copied += 24;
             raw.push((l1, l2, c_pos, c_neg));
         }
     }
+    w.sort_work(raw.len(), 24);
     raw.sort_by(|a, b| {
         (b.2 * b.3)
             .cmp(&(a.2 * a.3))
@@ -1077,7 +1155,6 @@ pub(crate) fn metered_bridges(
             break;
         }
         w.word_ops += 4;
-        *w += transform_work(f, None);
         let hbr_pairs = c_pos * c_neg;
         let factor_bins = c_pos + c_neg;
         let use_factorize = hbr_pairs > factor_bins;
@@ -1087,8 +1164,12 @@ pub(crate) fn metered_bridges(
                 *w += transform_work(f, Some(&formula));
                 crate::reduce::metered_binary_count(&formula, w) - base_eff
             }
-            _ => 0.0,
+            _ => {
+                *w += transform_work(f, None);
+                0.0
+            }
         };
+        w.bytes_copied += 48;
         out.push(BridgeCandidate {
             l1,
             l2,
@@ -1100,6 +1181,7 @@ pub(crate) fn metered_bridges(
             d_m2_eff,
         });
     }
+    w.sort_work(out.len(), 48);
     out.sort_by(|a, b| {
         b.d_m2_eff
             .total_cmp(&a.d_m2_eff)

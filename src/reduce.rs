@@ -539,7 +539,7 @@ pub struct ReduceStats {
     pub t4_horn_runs: usize,
     pub final_has_xor: bool,
     pub final_has_amo: bool,
-    /// Machine-independent computational work vector (`work-v11-a`).
+    /// Machine-independent computational work vector (`work-v11-b`).
     pub work: Work,
 }
 
@@ -1069,11 +1069,16 @@ pub(crate) fn metered_binary_count(f:&Formula,w:&mut Work)->f64{
     n as f64 * cross / m2 as f64
 }
 
-pub fn fl_passes_fss_gate_with_metric(f: &Formula, reach: Option<f64>, metric: FlFssMetric) -> bool {
+pub(crate) fn fl_passes_fss_gate_metered(
+    f: &Formula,
+    reach: Option<f64>,
+    metric: FlFssMetric,
+    w: &mut Work,
+) -> bool {
     let Some(r) = reach else {
         return true;
     };
-    let n = f.active_vars();
+    let n = f.active_vars_metered(w);
     if n == 0 {
         return false;
     }
@@ -1085,14 +1090,20 @@ pub fn fl_passes_fss_gate_with_metric(f: &Formula, reach: Option<f64>, metric: F
         FlFssMetric::Raw => {
             let mut m2 = 0usize;
             for cid in 0..f.num_clauses() {
+                w.clause_visits += 1;
+                w.word_ops += 1;
                 if f.clause(cid).len() == 2 {
                     m2 += 1;
                 }
             }
             (m2 as f64) >= min_bins
         }
-        FlFssMetric::Effective => effective_binary_count(f) >= min_bins,
+        FlFssMetric::Effective => metered_binary_count(f, w) >= min_bins,
     }
+}
+
+pub fn fl_passes_fss_gate_with_metric(f: &Formula, reach: Option<f64>, metric: FlFssMetric) -> bool {
+    fl_passes_fss_gate_metered(f, reach, metric, &mut Work::default())
 }
 
 #[allow(dead_code)]
@@ -1477,8 +1488,6 @@ fn pass_tier1_xor(ctx: &mut ReduceCtx<'_>) -> RuleStep {
         ctx.stats.final_has_xor = false;
         return RuleStep::NoChange;
     }
-    ctx.stats.work.clause_visits += ctx.cur.num_clauses() as u64;
-    ctx.stats.work.literal_reads += ctx.cur.input_lits() as u64;
     let mut xor = WatchedXor::from_formula(&ctx.cur);
     let mut xcur = 0usize;
     let mut bb_xors = Vec::new();
@@ -1491,6 +1500,7 @@ fn pass_tier1_xor(ctx: &mut ReduceCtx<'_>) -> RuleStep {
     }
     ctx.stats.final_has_xor = !xor.is_empty();
     if xor.is_empty() {
+        ctx.stats.work += xor.work;
         return RuleStep::NoChange;
     }
 
@@ -1499,11 +1509,13 @@ fn pass_tier1_xor(ctx: &mut ReduceCtx<'_>) -> RuleStep {
     let mut trail = Trail::new(ctx.cur.num_vars);
     match xor.propagate(&mut trail) {
         PropResult::Conflict => {
+            ctx.stats.work += xor.work;
             ctx.bb.mark_unsat();
             ctx.stats.solved_by = Some("t1_xor_prop");
             return RuleStep::Unsat;
         }
         PropResult::SatModel(mut m) => {
+            ctx.stats.work += xor.work;
             ctx.undo.reconstruct(ctx.bb, ctx.orig_vars, &mut m);
             ctx.stats.solved_by = Some("t1_xor_sat");
             return RuleStep::Sat(m);
@@ -1511,8 +1523,7 @@ fn pass_tier1_xor(ctx: &mut ReduceCtx<'_>) -> RuleStep {
         PropResult::NoChange | PropResult::Enqueued => {}
     }
     let result = xor.run_gauss_exit(&mut trail, &ctx.cur.lit_slab, &ctx.cur.clause_offs, ctx.bb);
-    // Each pass constructs a new matrix. Account for it before any early return.
-    ctx.stats.work.word_ops += xor.rref_word_ops;
+    ctx.stats.work += xor.work;
     match result {
         PropResult::Conflict => {
             ctx.bb.mark_unsat();
@@ -1548,14 +1559,17 @@ fn pass_tier1_amo(ctx: &mut ReduceCtx<'_>) -> RuleStep {
     }
     let mut amo = WatchedAmo::from_formula(&ctx.cur);
     ctx.stats.final_has_amo = !amo.is_empty();
-    if amo.is_empty() && !has_binary_clauses(&ctx.cur) {
+    if amo.is_empty() && !has_binary_clauses(&ctx.cur, &mut ctx.stats.work) {
+        ctx.stats.work += amo.work;
         return RuleStep::NoChange;
     }
 
     ctx.stats.t1_amo_runs += 1;
     let ep_before = ctx.bb.epoch();
     let mut trail = Trail::new(ctx.cur.num_vars);
-    match amo.run_packing_exit(&mut trail, &ctx.cur.lit_slab, &ctx.cur.clause_offs) {
+    let result = amo.run_packing_exit(&mut trail, &ctx.cur.lit_slab, &ctx.cur.clause_offs);
+    ctx.stats.work += amo.work;
+    match result {
         PropResult::Conflict => {
             ctx.bb.mark_unsat();
             ctx.stats.solved_by = Some("t1_amo_packing");
@@ -1587,7 +1601,7 @@ fn pass_tier1_amk(ctx: &mut ReduceCtx<'_>) -> RuleStep {
     if !ctx.cfg.enable_amk || !ctx.cfg.enable_tier2 || ctx.bb.stats_summary().4 >= BB_STAB_CAP {
         return RuleStep::NoChange;
     }
-    match extract_amk_counters(&ctx.cur, ctx.bb) {
+    match extract_amk_counters(&ctx.cur, ctx.bb, &mut ctx.stats.work) {
         Ok(cnt) => {
             ctx.stats.t1_amk_stabs += cnt;
             // Fall straight through to Tier 2 so newly published CardStabs are consumed immediately.
@@ -1655,9 +1669,7 @@ fn pass_tier2_cross_algebra(ctx: &mut ReduceCtx<'_>) -> RuleStep {
 }
 
 fn pass_tier3_fl_probe(ctx: &mut ReduceCtx<'_>) -> RuleStep {
-    if !ctx.cfg.enable_fl_probe
-        || !fl_passes_fss_gate_with_metric(&ctx.cur, ctx.cfg.fl_fss_reach, ctx.cfg.fl_fss_metric)
-    {
+    if !ctx.cfg.enable_fl_probe {
         return RuleStep::NoChange;
     }
     let ep_before = ctx.bb.epoch();
@@ -1736,14 +1748,15 @@ fn pass_tier3_hbr_subsumption(ctx: &mut ReduceCtx<'_>) -> RuleStep {
         return RuleStep::NoChange;
     }
     let ep_before = ctx.bb.epoch();
-    let (next_formula, subsumed_cnt) = match binary_hyper_subsumption(&ctx.cur, ctx.bb) {
-        Ok(res) => res,
-        Err(()) => {
-            ctx.bb.mark_unsat();
-            ctx.stats.solved_by = Some("t3_hbr_sub_unsat");
-            return RuleStep::Unsat;
-        }
-    };
+    let (next_formula, subsumed_cnt) =
+        match binary_hyper_subsumption(&ctx.cur, ctx.bb, &mut ctx.stats.work) {
+            Ok(res) => res,
+            Err(()) => {
+                ctx.bb.mark_unsat();
+                ctx.stats.solved_by = Some("t3_hbr_sub_unsat");
+                return RuleStep::Unsat;
+            }
+        };
     ctx.stats.t3_hbr_subsumed += subsumed_cnt;
     if subsumed_cnt > 0 || ctx.bb.epoch() != ep_before {
         ctx.cur = next_formula;
@@ -1758,23 +1771,30 @@ fn pass_tier3_probe_hbr(ctx: &mut ReduceCtx<'_>) -> RuleStep {
         return RuleStep::NoChange;
     }
     let ep_before = ctx.bb.epoch();
+    ctx.stats.work.word_ops += 1;
     let mut solver = Solver::new(&ctx.cur, Arc::clone(ctx.bb));
     ctx.stats.work.bytes_copied += ctx.cur.payload_bytes();
+    let fold_solver_work = |stats: &mut ReduceStats, s: &Solver| {
+        stats.work += s.cnf.work;
+        stats.work += s.xor.work;
+        stats.work += s.amo.work;
+        stats.work += s.horn.work;
+    };
     if solver.sync_blackboard().is_err() {
-        ctx.stats.work += solver.cnf.work;
+        fold_solver_work(&mut ctx.stats, &solver);
         ctx.bb.mark_unsat();
         ctx.stats.solved_by = Some("t3_probe_sync_unsat");
         return RuleStep::Unsat;
     }
     match solver.propagate_cheap() {
         PropResult::Conflict => {
-            ctx.stats.work += solver.cnf.work;
+            fold_solver_work(&mut ctx.stats, &solver);
             ctx.bb.mark_unsat();
             ctx.stats.solved_by = Some("t3_probe_prop_unsat");
             return RuleStep::Unsat;
         }
         PropResult::SatModel(mut m) => {
-            ctx.stats.work += solver.cnf.work;
+            fold_solver_work(&mut ctx.stats, &solver);
             ctx.undo.reconstruct(ctx.bb, ctx.orig_vars, &mut m);
             ctx.stats.solved_by = Some("t3_probe_sat");
             return RuleStep::Sat(m);
@@ -1782,12 +1802,12 @@ fn pass_tier3_probe_hbr(ctx: &mut ReduceCtx<'_>) -> RuleStep {
         PropResult::NoChange | PropResult::Enqueued => {}
     }
     if probe_hbr_level0(&mut solver, &ctx.cur, ctx.bb, &mut ctx.stats).is_err() {
-        ctx.stats.work += solver.cnf.work;
+        fold_solver_work(&mut ctx.stats, &solver);
         ctx.bb.mark_unsat();
         ctx.stats.solved_by = Some("t3_probe_unsat");
         return RuleStep::Unsat;
     }
-    ctx.stats.work += solver.cnf.work;
+    fold_solver_work(&mut ctx.stats, &solver);
     if ctx.bb.epoch() != ep_before {
         return RuleStep::Progress(DELTA_MONOTONE);
     }
@@ -1798,7 +1818,7 @@ fn pass_tier3_gate_hash(ctx: &mut ReduceCtx<'_>) -> RuleStep {
     if !ctx.cfg.enable_gate_hash {
         return RuleStep::NoChange;
     }
-    match gate_structural_hash(&ctx.cur, ctx.bb, ctx.scratch) {
+    match gate_structural_hash(&ctx.cur, ctx.bb, ctx.scratch, &mut ctx.stats.work) {
         Ok(0) => RuleStep::NoChange,
         Ok(merged) => {
             ctx.stats.t3_gate_equivs += merged;
@@ -1813,7 +1833,9 @@ fn pass_tier3_gate_hash(ctx: &mut ReduceCtx<'_>) -> RuleStep {
 }
 
 fn pass_tier3_ple(ctx: &mut ReduceCtx<'_>) -> RuleStep {
-    if let Some((next_f, ple_cnt)) = pure_literal_elim(&ctx.cur, &mut ctx.undo, ctx.scratch) {
+    if let Some((next_f, ple_cnt)) =
+        pure_literal_elim(&ctx.cur, &mut ctx.undo, ctx.scratch, &mut ctx.stats.work)
+    {
         ctx.stats.t3_ple_vars += ple_cnt;
         ctx.cur = next_f;
         ctx.scratch.fl_probe.clear_cache();
@@ -1839,6 +1861,7 @@ fn pass_tier3_autarky(ctx: &mut ReduceCtx<'_>) -> RuleStep {
         &mut ctx.scratch.pos_occ,
         &mut ctx.scratch.neg_occ,
         &mut ctx.scratch.autarky,
+        &mut ctx.stats.work,
     ) {
         ctx.stats.t3_autarky_vars += aut_cnt;
         ctx.cur = next_f;
@@ -1858,7 +1881,13 @@ fn pass_tier3_bve(ctx: &mut ReduceCtx<'_>) -> RuleStep {
     if !ctx.cfg.enable_bve {
         return RuleStep::NoChange;
     }
-    match mass_bounded_var_elim(&ctx.cur, ctx.bb, &mut ctx.undo, ctx.scratch) {
+    match mass_bounded_var_elim(
+        &ctx.cur,
+        ctx.bb,
+        &mut ctx.undo,
+        ctx.scratch,
+        &mut ctx.stats.work,
+    ) {
         Ok(Some((next_f, bve_cnt, gate_bve_cnt))) => {
             ctx.stats.t3_bve_vars += bve_cnt;
             ctx.stats.t3_gate_bve_vars += gate_bve_cnt;
@@ -1885,7 +1914,7 @@ fn pass_tier3_bce(ctx: &mut ReduceCtx<'_>) -> RuleStep {
     if !ctx.cfg.enable_bce {
         return RuleStep::NoChange;
     }
-    let (next_f, bce_cnt) = blocked_clause_elim(&ctx.cur, &mut ctx.undo);
+    let (next_f, bce_cnt) = blocked_clause_elim(&ctx.cur, &mut ctx.undo, &mut ctx.stats.work);
     if bce_cnt > 0 {
         ctx.stats.t3_bce_clauses += bce_cnt;
         ctx.cur = next_f;
@@ -1985,10 +2014,14 @@ fn finalize_reduce_stats(
 }
 
 /// Returns whether `pid` is active under the current `ReduceConfig` and dynamic state.
-/// Disabled passes short-circuit in O(1) before work accounting or `pass_end` emission so
-/// inactive passes never incur spurious fallback clause-scan cost.
+/// Disabled passes short-circuit in O(1) before `run_metered_pass` or `pass_end` emission.
 #[inline]
-fn is_pass_active(pid: PassId, ctx: &mut ReduceCtx<'_>) -> bool {
+fn is_pass_active(
+    pid: PassId,
+    ctx: &mut ReduceCtx<'_>,
+    obs: Option<&Arc<Observatory>>,
+    node_path: &str,
+) -> bool {
     match pid {
         PassId::T0 | PassId::Ple => true,
         PassId::OnewayFl => ctx.cfg.enable_oneway_bin || ctx.cfg.enable_fl_probe,
@@ -2021,12 +2054,23 @@ fn is_pass_active(pid: PassId, ctx: &mut ReduceCtx<'_>) -> bool {
         PassId::Ssr => ctx.cfg.enable_ssr,
         PassId::GateHash => ctx.cfg.enable_gate_hash,
         PassId::Fl => {
-            ctx.cfg.enable_fl_probe
-                && fl_passes_fss_gate_with_metric(
-                    &ctx.cur,
-                    ctx.cfg.fl_fss_reach,
-                    ctx.cfg.fl_fss_metric,
-                )
+            if !ctx.cfg.enable_fl_probe {
+                return false;
+            }
+            let mut gate_work = Work::default();
+            let open = fl_passes_fss_gate_metered(
+                &ctx.cur,
+                ctx.cfg.fl_fss_reach,
+                ctx.cfg.fl_fss_metric,
+                &mut gate_work,
+            );
+            ctx.stats.work += gate_work;
+            if let Some(o) = obs {
+                if !gate_work.is_zero() {
+                    o.emit_work(node_path, "fl_fss_gate", &gate_work);
+                }
+            }
+            open
         }
         PassId::Fl1 | PassId::Dl => ctx.cfg.enable_fl_probe,
         PassId::Vivify => ctx.cfg.enable_vivify,
@@ -2056,12 +2100,11 @@ fn run_metered_pass(
     } else {
         None
     };
-    let pre_clauses = ctx.cur.num_clauses() as u64;
-    let pre_lits = ctx.cur.input_lits() as u64;
     let fl_work_before = ctx.scratch.fl_probe.work;
     let oneway_work_before = ctx.scratch.oneway.work;
     let sub_work_before = ctx.scratch.subsumption.work;
     let viv_work_before = ctx.scratch.vivify.work;
+    let horn_work_before = ctx.scratch.horn.work;
     let work_before = ctx.stats.work;
     let ded_before = (ctx.stats.units_removed
         + ctx.stats.equivs_substituted
@@ -2073,35 +2116,23 @@ fn run_metered_pass(
 
     let step_res = (pid.entry().run)(ctx);
 
-    // Fold exact fine-grained work from instrumented engines (FL, oneway BIG,
-    // subsumption/SSR, vivify) and direct pass writers (T0, XOR, ProbeHbr) without
-    // double-counting against the 1x linear-scan fallback.
-    let direct_delta = ctx.stats.work.delta(&work_before);
-    let fl_delta = ctx.scratch.fl_probe.work.delta(&fl_work_before);
-    let oneway_delta = ctx.scratch.oneway.work.delta(&oneway_work_before);
-    let sub_delta = ctx.scratch.subsumption.work.delta(&sub_work_before);
-    let viv_delta = ctx.scratch.vivify.work.delta(&viv_work_before);
-    ctx.stats.work += fl_delta;
-    ctx.stats.work += oneway_delta;
-    ctx.stats.work += sub_delta;
-    ctx.stats.work += viv_delta;
-    let instrumented = !direct_delta.is_zero()
-        || !fl_delta.is_zero()
-        || !oneway_delta.is_zero()
-        || !sub_delta.is_zero()
-        || !viv_delta.is_zero();
-    if !instrumented {
-        let post_lits = ctx.cur.input_lits() as u64;
-        ctx.stats.work.clause_visits += pre_clauses;
-        ctx.stats.work.literal_reads += pre_lits;
-        if post_lits != pre_lits || matches!(step_res, RuleStep::Progress(_)) {
-            ctx.stats.work.literal_writes += post_lits;
-        }
-    }
+    // Fold exact fine-grained work from scratch-backed engines (FL, oneway BIG,
+    // subsumption/SSR, vivify, Horn) alongside direct pass writers. Every active
+    // pass must meter its own real work; silent linear-scan fallbacks are forbidden.
+    ctx.stats.work += ctx.scratch.fl_probe.work.delta(&fl_work_before);
+    ctx.stats.work += ctx.scratch.oneway.work.delta(&oneway_work_before);
+    ctx.stats.work += ctx.scratch.subsumption.work.delta(&sub_work_before);
+    ctx.stats.work += ctx.scratch.vivify.work.delta(&viv_work_before);
+    ctx.stats.work += ctx.scratch.horn.work.delta(&horn_work_before);
+    let work_delta = ctx.stats.work.delta(&work_before);
+    assert!(
+        !work_delta.is_zero(),
+        "reduce pass {} executed without metering any work",
+        pid.name()
+    );
 
     if emit_pass {
         let obs_ref = obs.unwrap();
-        let work_delta = ctx.stats.work.delta(&work_before);
         let mut cum_work = base_cum_work;
         cum_work += ctx.stats.work;
         let after_snap = FormulaSnap::of(&ctx.cur);
@@ -2133,7 +2164,7 @@ fn run_metered_pass(
             ded_after.saturating_sub(ded_before),
         );
     } else if let Some(o) = obs {
-        o.emit_work(node_path, pid.name(), &ctx.stats.work.delta(&work_before));
+        o.emit_work(node_path, pid.name(), &work_delta);
     }
     (step_res, before_snap)
 }
@@ -2184,7 +2215,7 @@ pub fn reduce_with_config_scratch_obs(
             let entry = pid.entry();
             if (pending[idx] & entry.triggers) != 0 {
                 pending[idx] = 0;
-                if !is_pass_active(pid, &mut ctx) {
+                if !is_pass_active(pid, &mut ctx, obs, node_path) {
                     continue;
                 }
                 let (step_res, before_snap) = run_metered_pass(
@@ -2243,9 +2274,19 @@ pub fn reduce_with_config_scratch_obs(
             }
             // Early handoff to SWAR bit-parallel leaf solver once Tier 0 is clean:
             // never spend heavy DL/TL/Vivify/BVE budgets on sub-leaf cores.
-            if idx == 0 && cfg.leaf_bailout > 0 && ctx.cur.active_vars() <= cfg.leaf_bailout {
-                stop_reason = ReduceStopReason::LeafBailout;
-                break 'fixpoint;
+            if idx == 0 && cfg.leaf_bailout > 0 {
+                let mut check_work = Work::default();
+                let active = ctx.cur.active_vars_metered(&mut check_work);
+                ctx.stats.work += check_work;
+                if let Some(o) = obs {
+                    if !check_work.is_zero() {
+                        o.emit_work(node_path, "leaf_bailout_check", &check_work);
+                    }
+                }
+                if active <= cfg.leaf_bailout {
+                    stop_reason = ReduceStopReason::LeafBailout;
+                    break 'fixpoint;
+                }
             }
         }
         stop_reason = ReduceStopReason::Fixpoint;
@@ -2286,8 +2327,9 @@ pub fn reduce_with_config_scratch_obs(
 }
 
 #[inline]
-fn has_binary_clauses(f: &Formula) -> bool {
+fn has_binary_clauses(f: &Formula, work: &mut Work) -> bool {
     for cid in 0..f.num_clauses() {
+        work.clause_visits += 1;
         if f.clause(cid).len() == 2 {
             return true;
         }
@@ -2328,13 +2370,19 @@ fn pure_literal_elim(
     f: &Formula,
     undo: &mut UndoStack,
     scratch: &mut ReduceScratch,
+    work: &mut Work,
 ) -> Option<(Formula, usize)> {
     let n = f.num_vars;
+    work.word_ops += 1;
     scratch.ensure_vars(n);
     scratch.seen_pos[..=n].fill(false);
     scratch.seen_neg[..=n].fill(false);
+    work.bytes_copied += (2 * (n + 1)) as u64;
     for cid in 0..f.num_clauses() {
-        for &l in f.clause(cid) {
+        let cl = f.clause(cid);
+        work.clause_visits += 1;
+        work.literal_reads += cl.len() as u64;
+        for &l in cl {
             let v = lit_var(l);
             if lit_is_neg(l) {
                 scratch.seen_neg[v] = true;
@@ -2345,6 +2393,7 @@ fn pure_literal_elim(
     }
 
     scratch.is_pure[..=n].fill(0);
+    work.word_ops += n as u64;
     let mut pure_cnt = 0usize;
     for v in 1..=n {
         if scratch.seen_pos[v] && !scratch.seen_neg[v] {
@@ -2368,8 +2417,18 @@ fn pure_literal_elim(
     clause_offs.push(0);
     for cid in 0..f.num_clauses() {
         let cl = f.clause(cid);
-        let sat = cl.iter().any(|&l| scratch.is_pure[lit_var(l)] != 0);
+        work.clause_visits += 1;
+        let mut sat = false;
+        for &l in cl {
+            work.literal_reads += 1;
+            if scratch.is_pure[lit_var(l)] != 0 {
+                sat = true;
+                break;
+            }
+        }
         if !sat {
+            work.literal_writes += cl.len() as u64;
+            work.bytes_copied += 4;
             lit_slab.extend_from_slice(cl);
             clause_offs.push(lit_slab.len() as u32);
         }
@@ -2401,9 +2460,11 @@ fn mass_bounded_var_elim(
     bb: &GlobalBlackboard,
     undo: &mut UndoStack,
     scratch: &mut ReduceScratch,
+    work: &mut Work,
 ) -> Result<Option<(Formula, usize, usize)>, ()> {
     let n = f.num_vars;
     let m = f.num_clauses();
+    work.word_ops += 1;
     if m == 0 || m > 32_768 {
         return Ok(None);
     }
@@ -2414,8 +2475,12 @@ fn mass_bounded_var_elim(
         scratch.neg_occ[v].clear();
     }
     for cid in 0..m {
-        for &l in f.clause(cid) {
+        let cl = f.clause(cid);
+        work.clause_visits += 1;
+        work.literal_reads += cl.len() as u64;
+        for &l in cl {
             let v = lit_var(l);
+            work.bytes_copied += 8;
             if lit_is_neg(l) {
                 scratch.neg_occ[v].push(cid);
             } else {
@@ -2429,6 +2494,7 @@ fn mass_bounded_var_elim(
     }
     scratch.deleted[..m].fill(false);
     scratch.touched_var[..=n].fill(false);
+    work.bytes_copied += (m + n + 1) as u64;
     let check_cuts = n >= 8;
     let mut cuts_computed = false;
     let mut new_clauses: Vec<Vec<Lit>> = Vec::new();
@@ -2436,16 +2502,19 @@ fn mass_bounded_var_elim(
     let mut gate_elim_cnt = 0usize;
 
     for v in 1..=n {
+        work.word_ops += 1;
         if scratch.touched_var[v] {
             continue;
         }
         scratch.pos_live.clear();
+        work.word_ops += scratch.pos_occ[v].len() as u64;
         for &c in &scratch.pos_occ[v] {
             if !scratch.deleted[c] {
                 scratch.pos_live.push(c);
             }
         }
         scratch.neg_live.clear();
+        work.word_ops += scratch.neg_occ[v].len() as u64;
         for &c in &scratch.neg_occ[v] {
             if !scratch.deleted[c] {
                 scratch.neg_live.push(c);
@@ -2468,7 +2537,7 @@ fn mass_bounded_var_elim(
         let gate = if is_bin_sub {
             None
         } else {
-            detect_gate(v, f, &scratch.pos_live, &scratch.neg_live)
+            detect_gate(v, f, &scratch.pos_live, &scratch.neg_live, work)
         };
         if !is_bin_sub && gate.is_none() {
             continue;
@@ -2477,7 +2546,7 @@ fn mass_bounded_var_elim(
         // substitution already preserves 1-separators by contracting the bridge edge onto `a`).
         if check_cuts && !is_bin_sub {
             if !cuts_computed {
-                scratch.art.compute_cut_balance(f);
+                scratch.art.compute_cut_balance(f, work);
                 cuts_computed = true;
             }
             if scratch.art.min_side(v) >= 3 {
@@ -2486,6 +2555,7 @@ fn mass_bounded_var_elim(
         }
 
         let old_clauses = scratch.pos_live.len() + scratch.neg_live.len();
+        work.clause_visits += old_clauses as u64;
         let old_lits: usize = scratch.pos_live.iter().map(|&c| f.clause(c).len()).sum::<usize>()
             + scratch.neg_live.iter().map(|&c| f.clause(c).len()).sum::<usize>();
 
@@ -2493,9 +2563,11 @@ fn mass_bounded_var_elim(
         let mut new_lits = 0usize;
         let mut exceeded = false;
 
-        let mut try_resolve_pair = |pc: usize, nc: usize, res_buf: &mut Vec<Lit>| -> Result<bool, ()> {
+        let mut try_resolve_pair = |pc: usize, nc: usize, res_buf: &mut Vec<Lit>, work: &mut Work| -> Result<bool, ()> {
             let pcl = f.clause(pc);
             let ncl = f.clause(nc);
+            work.clause_visits += 2;
+            work.literal_reads += (pcl.len() + ncl.len()) as u64;
             res_buf.clear();
             for &l in pcl {
                 if lit_var(l) != v {
@@ -2507,8 +2579,10 @@ fn mass_bounded_var_elim(
                     res_buf.push(l);
                 }
             }
+            work.sort_work(res_buf.len(), 4);
             res_buf.sort_unstable();
             res_buf.dedup();
+            work.word_ops += res_buf.len() as u64;
             let is_taut = res_buf
                 .windows(2)
                 .any(|w| lit_var(w[0]) == lit_var(w[1]) && w[0] != w[1]);
@@ -2522,6 +2596,7 @@ fn mass_bounded_var_elim(
             if new_lits > old_lits || resolvents.len() + 1 > old_clauses {
                 return Ok(false);
             }
+            work.bytes_copied += (res_buf.len() * 4) as u64;
             resolvents.push(res_buf.clone());
             Ok(true)
         };
@@ -2533,7 +2608,7 @@ fn mass_bounded_var_elim(
                     if g.def_neg.contains(&nc) {
                         continue;
                     }
-                    if !try_resolve_pair(pc, nc, &mut scratch.res_buf)? {
+                    if !try_resolve_pair(pc, nc, &mut scratch.res_buf, work)? {
                         exceeded = true;
                         break 'g_outer1;
                     }
@@ -2545,7 +2620,7 @@ fn mass_bounded_var_elim(
                         continue;
                     }
                     for &nc in &g.def_neg {
-                        if !try_resolve_pair(pc, nc, &mut scratch.res_buf)? {
+                        if !try_resolve_pair(pc, nc, &mut scratch.res_buf, work)? {
                             exceeded = true;
                             break 'g_outer2;
                         }
@@ -2558,7 +2633,7 @@ fn mass_bounded_var_elim(
                 let pc = scratch.pos_live[pi];
                 for ni in 0..scratch.neg_live.len() {
                     let nc = scratch.neg_live[ni];
-                    if !try_resolve_pair(pc, nc, &mut scratch.res_buf)? {
+                    if !try_resolve_pair(pc, nc, &mut scratch.res_buf, work)? {
                         exceeded = true;
                         break 'outer;
                     }
@@ -2581,7 +2656,10 @@ fn mass_bounded_var_elim(
                 None => true,
             };
             let mut without_v = if save_for_undo { Vec::new() } else { Vec::new() };
-            for &l in f.clause(pc) {
+            let cl = f.clause(pc);
+            work.clause_visits += 1;
+            work.literal_reads += cl.len() as u64;
+            for &l in cl {
                 let lv = lit_var(l);
                 scratch.touched_var[lv] = true;
                 if save_for_undo && lv != v {
@@ -2589,6 +2667,7 @@ fn mass_bounded_var_elim(
                 }
             }
             if save_for_undo {
+                work.bytes_copied += (without_v.len() * 4) as u64;
                 saved_pos.push(without_v);
             }
         }
@@ -2598,7 +2677,10 @@ fn mass_bounded_var_elim(
         for ni in 0..scratch.neg_live.len() {
             let nc = scratch.neg_live[ni];
             scratch.deleted[nc] = true;
-            for &l in f.clause(nc) {
+            let cl = f.clause(nc);
+            work.clause_visits += 1;
+            work.literal_reads += cl.len() as u64;
+            for &l in cl {
                 scratch.touched_var[lit_var(l)] = true;
             }
         }
@@ -2632,11 +2714,18 @@ fn mass_bounded_var_elim(
     clause_offs.push(0);
     for cid in 0..m {
         if !scratch.deleted[cid] {
-            lit_slab.extend_from_slice(f.clause(cid));
+            let cl = f.clause(cid);
+            work.clause_visits += 1;
+            work.literal_reads += cl.len() as u64;
+            work.literal_writes += cl.len() as u64;
+            work.bytes_copied += 4;
+            lit_slab.extend_from_slice(cl);
             clause_offs.push(lit_slab.len() as u32);
         }
     }
     for cl in new_clauses {
+        work.literal_writes += cl.len() as u64;
+        work.bytes_copied += 4;
         lit_slab.extend_from_slice(&cl);
         clause_offs.push(lit_slab.len() as u32);
     }
@@ -2656,21 +2745,27 @@ fn mass_bounded_var_elim(
 
 /// Blocked Clause Elimination (BCE): strictly deletes any clause `C` containing a literal `l`
 /// such that every clause `D` containing `~l` resolves tautologically with `C`.
-fn blocked_clause_elim(f: &Formula, undo: &mut UndoStack) -> (Formula, usize) {
+fn blocked_clause_elim(f: &Formula, undo: &mut UndoStack, work: &mut Work) -> (Formula, usize) {
     let m = f.num_clauses();
+    work.word_ops += 1;
     if m == 0 || m > 8192 {
         return (f.clone(), 0);
     }
     let num_lits = (f.num_vars + 1) * 2;
     let mut occ: Vec<Vec<usize>> = vec![Vec::new(); num_lits];
     for cid in 0..m {
-        for &l in f.clause(cid) {
+        let cl = f.clause(cid);
+        work.clause_visits += 1;
+        work.literal_reads += cl.len() as u64;
+        for &l in cl {
+            work.bytes_copied += 8;
             occ[l as usize].push(cid);
         }
     }
 
     let mut deleted = vec![false; m];
     let mut mark = vec![0u32; num_lits];
+    work.bytes_copied += (m + num_lits * 4) as u64;
     let mut ep = 0u32;
     let mut bce_cnt = 0usize;
 
@@ -2679,6 +2774,8 @@ fn blocked_clause_elim(f: &Formula, undo: &mut UndoStack) -> (Formula, usize) {
             continue;
         }
         let cl = f.clause(cid);
+        work.clause_visits += 1;
+        work.literal_reads += cl.len() as u64;
         if cl.len() < 2 {
             continue;
         }
@@ -2700,9 +2797,15 @@ fn blocked_clause_elim(f: &Formula, undo: &mut UndoStack) -> (Formula, usize) {
                     continue;
                 }
                 let ocl = f.clause(other_cid);
-                let has_comp = ocl
-                    .iter()
-                    .any(|&ol| ol != neg_p && mark[lit_neg(ol) as usize] == ep);
+                work.clause_visits += 1;
+                let mut has_comp = false;
+                for &ol in ocl {
+                    work.literal_reads += 1;
+                    if ol != neg_p && mark[lit_neg(ol) as usize] == ep {
+                        has_comp = true;
+                        break;
+                    }
+                }
                 if !has_comp {
                     all_taut = false;
                     break;
@@ -2716,6 +2819,7 @@ fn blocked_clause_elim(f: &Formula, undo: &mut UndoStack) -> (Formula, usize) {
 
         if let Some(pivot) = blocked_pivot {
             deleted[cid] = true;
+            work.bytes_copied += (cl.len() * 4) as u64;
             undo.push(UndoOp::BlockedClause {
                 pivot,
                 clause: cl.to_vec(),
@@ -2733,7 +2837,12 @@ fn blocked_clause_elim(f: &Formula, undo: &mut UndoStack) -> (Formula, usize) {
     clause_offs.push(0);
     for cid in 0..m {
         if !deleted[cid] {
-            lit_slab.extend_from_slice(f.clause(cid));
+            let cl = f.clause(cid);
+            work.clause_visits += 1;
+            work.literal_reads += cl.len() as u64;
+            work.literal_writes += cl.len() as u64;
+            work.bytes_copied += 4;
+            lit_slab.extend_from_slice(cl);
             clause_offs.push(lit_slab.len() as u32);
         }
     }
@@ -2763,13 +2872,18 @@ fn run_tier2_cross_algebra(
     eliminated_var: &[bool],
     stats: &mut ReduceStats,
 ) -> Result<(), ()> {
+    stats.work.word_ops += 1;
     let mut bin_set: HashSet<u64> = HashSet::new();
     let mut bins: Vec<(Lit, Lit)> = Vec::new();
     for cid in 0..f.num_clauses() {
         let cl = f.clause(cid);
+        stats.work.clause_visits += 1;
+        stats.work.literal_reads += cl.len() as u64;
         if cl.len() == 2 {
             let p = pack_bin(cl[0], cl[1]);
+            stats.work.word_ops += 2;
             if bin_set.insert(p) {
+                stats.work.bytes_copied += 8;
                 bins.push((cl[0], cl[1]));
             }
         }
@@ -2779,12 +2893,15 @@ fn run_tier2_cross_algebra(
     if !bins.is_empty() {
         for cid in 0..f.num_clauses() {
             let cl = f.clause(cid);
+            stats.work.clause_visits += 1;
+            stats.work.literal_reads += cl.len() as u64;
             if cl.len() < 3 || cl.len() > 8 {
                 continue;
             }
             let mut is_eo = true;
             'pairs: for i in 0..cl.len() {
                 for j in (i + 1)..cl.len() {
+                    stats.work.word_ops += 2;
                     if !amo.has_static_excl(cl[i], cl[j]) {
                         is_eo = false;
                         break 'pairs;
@@ -2812,7 +2929,9 @@ fn run_tier2_cross_algebra(
 
     let mut all_xors: Vec<(Vec<u32>, u8)> = Vec::new();
     for (vars, rhs) in xor.rows_iter() {
+        stats.work.word_ops += vars.len() as u64;
         if vars.len() >= 2 && vars.iter().all(|&v| !eliminated_var[v as usize]) {
+            stats.work.bytes_copied += (vars.len() * 4) as u64;
             all_xors.push((vars.to_vec(), rhs));
         }
     }
@@ -2821,9 +2940,11 @@ fn run_tier2_cross_algebra(
         let mut bb_xors = Vec::new();
         bb.read_xors_since(&mut xcur, &mut bb_xors);
         for xc in bb_xors {
+            stats.work.word_ops += xc.k as u64;
             if xc.k >= 2
                 && (0..(xc.k as usize)).all(|i| !eliminated_var[xc.vars[i] as usize])
             {
+                stats.work.bytes_copied += (xc.k as u64) * 4;
                 all_xors.push((xc.vars[..(xc.k as usize)].to_vec(), xc.rhs & 1));
             }
         }
@@ -2849,6 +2970,7 @@ fn run_tier2_cross_algebra(
                 let lb_opts = [lit_pos(vb), lit_neg(lit_pos(vb))];
                 for &la in &la_opts {
                     for &lb in &lb_opts {
+                        stats.work.word_ops += 2;
                         if !bin_set.contains(&pack_bin(la, lb)) {
                             continue;
                         }
@@ -2859,6 +2981,7 @@ fn run_tier2_cross_algebra(
                             lit_pos(vc)
                         };
                         for &(x, y) in &[(c_star, la), (c_star, lb)] {
+                            stats.work.word_ops += 2;
                             let p = pack_bin(x, y);
                             if !bin_set.contains(&p) {
                                 match bb.publish_bin(x, y) {
@@ -2880,7 +3003,9 @@ fn run_tier2_cross_algebra(
         let num_lits = (f.num_vars + 1) * 2;
         let mut lit_to_clq = vec![u32::MAX; num_lits];
         let mut var_to_clqs: Vec<Vec<(u32, Lit)>> = vec![Vec::new(); f.num_vars + 1];
+        stats.work.bytes_copied += (num_lits * 4) as u64;
         for (qid, clq) in cliques.iter().enumerate() {
+            stats.work.word_ops += clq.len() as u64;
             for &l in clq {
                 lit_to_clq[l as usize] = qid as u32;
                 var_to_clqs[lit_var(l)].push((qid as u32, l));
@@ -2888,6 +3013,7 @@ fn run_tier2_cross_algebra(
         }
 
         for &(a, b) in &bins {
+            stats.work.word_ops += 4;
             let qa = lit_to_clq[a as usize];
             let qb = lit_to_clq[b as usize];
             let qna = lit_to_clq[lit_neg(a) as usize];
@@ -2900,6 +3026,7 @@ fn run_tier2_cross_algebra(
                     PublishRes::AlreadyKnown => {}
                 }
                 for &other in &cliques[qa as usize] {
+                    stats.work.word_ops += 1;
                     if other != a && other != b {
                         match bb.publish_unit(lit_neg(other)) {
                             PublishRes::GlobalUnsat => return Err(()),
@@ -2940,6 +3067,7 @@ fn run_tier2_cross_algebra(
                     let mut lit_rhs = *rhs & 1;
                     let mut all_in_clq = true;
                     for &v_u32 in vars {
+                        stats.work.word_ops += 2;
                         let v = v_u32 as usize;
                         let lp = lit_pos(v);
                         let ln = lit_neg(lp);
@@ -2966,6 +3094,7 @@ fn run_tier2_cross_algebra(
                         }
                     } else if matched_lits.len() < cliques[qid as usize].len() {
                         for &l in &cliques[qid as usize] {
+                            stats.work.word_ops += matched_lits.len() as u64;
                             if !matched_lits.contains(&l) {
                                 match bb.publish_unit(lit_neg(l)) {
                                     PublishRes::GlobalUnsat => return Err(()),
@@ -2997,6 +3126,7 @@ fn run_tier2_cross_algebra(
             let mut active_terms: Vec<(Lit, u32)> = Vec::new();
             let mut cap = stab.cap;
             for &(raw_l, w) in &stab.terms {
+                stats.work.word_ops += active_terms.len() as u64 + 2;
                 if w == 0 {
                     continue;
                 }
@@ -3034,6 +3164,7 @@ fn run_tier2_cross_algebra(
             }
 
             // 7b. CardStab + Bin: At-Least-One Bound Peeling & Implication Unit
+            stats.work.word_ops += (bins.len() * (active_terms.len() + 1)) as u64;
             for &(a, b) in &bins {
                 if let (Some(ia), Some(ib)) = (
                     active_terms.iter().position(|&(l, w)| l == a && w > 0),
@@ -3088,6 +3219,7 @@ fn run_tier2_cross_algebra(
                     let mut lit_rhs = *rhs & 1;
                     let mut all_in = true;
                     for &v_u32 in vars {
+                        stats.work.word_ops += active_terms.len() as u64;
                         let v = v_u32 as usize;
                         let lp = lit_pos(v);
                         let ln = lit_neg(lp);
@@ -3137,6 +3269,7 @@ fn run_tier2_cross_algebra(
 
             // 7e. GCD Chvatal-Gomory Rounding
             let mut g = 0u32;
+            stats.work.word_ops += active_terms.len() as u64;
             for &(_, w) in &active_terms {
                 g = gcd_u32(g, w);
             }
@@ -3163,8 +3296,10 @@ fn run_tier2_cross_algebra(
                 for i in 0..active_terms.len() {
                     let (l1, w1) = active_terms[i];
                     for &(l2, w2) in &active_terms[(i + 1)..] {
+                        stats.work.word_ops += 1;
                         if w1.saturating_add(w2) > cap {
                             let p = pack_bin(lit_neg(l1), lit_neg(l2));
+                            stats.work.word_ops += 2;
                             if !bin_set.contains(&p) {
                                 match bb.publish_bin(lit_neg(l1), lit_neg(l2)) {
                                     PublishRes::GlobalUnsat => return Err(()),
@@ -3177,6 +3312,7 @@ fn run_tier2_cross_algebra(
                 }
             }
 
+            stats.work.sort_work(active_terms.len(), 8);
             active_terms.sort_unstable_by_key(|&(l, _)| lit_var(l));
             if !active_terms.is_empty() {
                 normalized_stabs.push((active_terms, cap));
@@ -3188,6 +3324,7 @@ fn run_tier2_cross_algebra(
             let (ref t1, b1) = normalized_stabs[i];
             for j in (i + 1)..normalized_stabs.len() {
                 let (ref t2, b2) = normalized_stabs[j];
+                stats.work.word_ops += 1;
                 if t1.len() != t2.len() {
                     continue;
                 }
@@ -3195,6 +3332,7 @@ fn run_tier2_cross_algebra(
                 let mut max_w = 0u32;
                 let mut all_unit_w = true;
                 for k in 0..t1.len() {
+                    stats.work.word_ops += 1;
                     if t1[k].0 != lit_neg(t2[k].0) || t1[k].1 != t2[k].1 {
                         is_comp = false;
                         break;
@@ -3270,6 +3408,7 @@ fn probe_hbr_level0(
     stats: &mut ReduceStats,
 ) -> Result<(), ()> {
     let n = solver.trail.num_vars;
+    stats.work.word_ops += 1;
     if n > 2000 || solver.cnf.num_clauses() > 16_384 {
         return Ok(());
     }
@@ -3277,12 +3416,18 @@ fn probe_hbr_level0(
     let mut existing_bins: HashSet<u64> = HashSet::new();
     for cid in 0..f.num_clauses() {
         let cl = f.clause(cid);
+        stats.work.clause_visits += 1;
+        stats.work.literal_reads += cl.len() as u64;
         if cl.len() == 2 {
+            stats.work.word_ops += 2;
             existing_bins.insert(pack_bin(cl[0], cl[1]));
         }
     }
 
     let mut cands: Vec<Lit> = Vec::with_capacity(64);
+    stats.work.clause_visits += solver.cnf.num_clauses() as u64;
+    stats.work.literal_reads += f.input_lits() as u64;
+    stats.work.sort_work(n, 16);
     solver.brancher.top_k_candidates(
         &solver.trail,
         &solver.cnf.lit_slab,
@@ -3295,6 +3440,7 @@ fn probe_hbr_level0(
 
     let num_lits = (n + 1) * 2;
     let mut pos_mark = vec![0u32; num_lits];
+    stats.work.bytes_copied += (num_lits * 4) as u64;
     let mut ep = 0u32;
     let mut pos_lits: Vec<Lit> = Vec::new();
     let mut neg_lits: Vec<Lit> = Vec::new();
@@ -3311,6 +3457,7 @@ fn probe_hbr_level0(
         ep += 1;
         pos_lits.clear();
         let mut pos_conf = false;
+        stats.work.trail_pushes += 1;
         if solver.trail.new_decision(lp).is_err() {
             pos_conf = true;
         } else {
@@ -3321,9 +3468,11 @@ fn probe_hbr_level0(
                         pos_mark[l as usize] = ep;
                         pos_lits.push(l);
                     }
+                    stats.work.word_ops += pos_lits.len() as u64;
                 }
             }
         }
+        stats.work.trail_pops += solver.trail.len().saturating_sub(base_len) as u64;
         solver.backtrack_to(0);
 
         if pos_conf {
@@ -3343,6 +3492,7 @@ fn probe_hbr_level0(
 
         neg_lits.clear();
         let mut neg_conf = false;
+        stats.work.trail_pushes += 1;
         if solver.trail.new_decision(ln).is_err() {
             neg_conf = true;
         } else {
@@ -3352,9 +3502,11 @@ fn probe_hbr_level0(
                     for &l in &solver.trail.lits[(base_len + 1)..] {
                         neg_lits.push(l);
                     }
+                    stats.work.word_ops += neg_lits.len() as u64;
                 }
             }
         }
+        stats.work.trail_pops += solver.trail.len().saturating_sub(base_len) as u64;
         solver.backtrack_to(0);
 
         if neg_conf {
@@ -3372,6 +3524,7 @@ fn probe_hbr_level0(
             continue;
         }
 
+        stats.work.word_ops += (neg_lits.len() * 2) as u64;
         for &u in &neg_lits {
             if pos_mark[u as usize] == ep {
                 match bb.publish_unit(u) {
@@ -3396,6 +3549,7 @@ fn probe_hbr_level0(
             if added >= 4 {
                 break;
             }
+            stats.work.word_ops += 2;
             let p = pack_bin(ln, u);
             if existing_bins.contains(&p) {
                 continue;
@@ -3414,6 +3568,7 @@ fn probe_hbr_level0(
             if added >= 8 {
                 break;
             }
+            stats.work.word_ops += 2;
             let p = pack_bin(lp, u);
             if existing_bins.contains(&p) {
                 continue;
@@ -3437,13 +3592,18 @@ fn probe_hbr_level0(
 fn binary_hyper_subsumption(
     f: &Formula,
     bb: &GlobalBlackboard,
+    work: &mut Work,
 ) -> Result<(Formula, usize), ()> {
     let num_clauses = f.num_clauses();
+    work.word_ops += 1;
     let mut bin_set: HashSet<u64> = HashSet::new();
 
     for cid in 0..num_clauses {
         let cl = f.clause(cid);
+        work.clause_visits += 1;
+        work.literal_reads += cl.len() as u64;
         if cl.len() == 2 {
+            work.word_ops += 2;
             bin_set.insert(pack_bin(cl[0], cl[1]));
         }
     }
@@ -3451,6 +3611,8 @@ fn binary_hyper_subsumption(
     let mut by_rest: BTreeMap<Vec<Lit>, Vec<(Lit, usize)>> = BTreeMap::new();
     for cid in 0..num_clauses {
         let cl = f.clause(cid);
+        work.clause_visits += 1;
+        work.literal_reads += cl.len() as u64;
         if cl.len() < 3 || cl.len() > 6 {
             continue;
         }
@@ -3462,6 +3624,8 @@ fn binary_hyper_subsumption(
                     rest.push(x);
                 }
             }
+            work.tree_access(by_rest.len());
+            work.bytes_copied += ((cl.len() - 1) * 4 + 12) as u64;
             by_rest.entry(rest).or_default().push((l, cid));
         }
     }
@@ -3472,6 +3636,7 @@ fn binary_hyper_subsumption(
 
     // Overlapping pairs compete for clauses. Visit remainders in canonical order.
     for (rest, entries) in by_rest {
+        work.word_ops += 1;
         if entries.len() < 2 {
             continue;
         }
@@ -3486,6 +3651,7 @@ fn binary_hyper_subsumption(
                 if deleted[cid2] || l1 == l2 {
                     continue;
                 }
+                work.word_ops += 2;
                 let need_bin = pack_bin(lit_neg(l1), lit_neg(l2));
                 if l1 == lit_neg(l2) || bin_set.contains(&need_bin) {
                     matched_pair = Some((cid1, cid2));
@@ -3506,6 +3672,7 @@ fn binary_hyper_subsumption(
                 }
                 2 => {
                     let p = pack_bin(rest[0], rest[1]);
+                    work.word_ops += 2;
                     if !bin_set.contains(&p)
                         && bb.publish_bin(rest[0], rest[1]) == PublishRes::GlobalUnsat
                     {
@@ -3529,10 +3696,17 @@ fn binary_hyper_subsumption(
         if deleted[cid] {
             continue;
         }
-        lit_slab.extend_from_slice(f.clause(cid));
+        let cl = f.clause(cid);
+        work.clause_visits += 1;
+        work.literal_reads += cl.len() as u64;
+        work.literal_writes += cl.len() as u64;
+        work.bytes_copied += 4;
+        lit_slab.extend_from_slice(cl);
         clause_offs.push(lit_slab.len() as u32);
     }
     for cl in new_clauses {
+        work.literal_writes += cl.len() as u64;
+        work.bytes_copied += 4;
         lit_slab.extend_from_slice(&cl);
         clause_offs.push(lit_slab.len() as u32);
     }

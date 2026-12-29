@@ -33,8 +33,8 @@ fn assert_audit_ok(log: &str) {
         .unwrap_or_else(|| panic!("audit_work missing in:\n{log}"));
     assert!(line.contains(r#""consistent":true"#), "audit failed: {line}");
     assert!(
-        line.contains(r#""accounting_version":"work-v11-a""#),
-        "expected work-v11-a in audit: {line}"
+        line.contains(r#""accounting_version":"work-v11-b""#),
+        "expected work-v11-b in audit: {line}"
     );
     for delta in [
         r#""total_delta":0"#,

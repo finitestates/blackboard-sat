@@ -3,7 +3,7 @@
 /// Variables are 1-indexed (`1..=num_vars`); `0` is reserved as invalid/sentinel.
 pub type Lit = u32;
 
-/// Shared work-v11-a price for each inspected occurrence and first bitmap mark.
+/// Shared work-v11-b price for each inspected occurrence and first bitmap mark.
 pub(crate) fn mark_active(lit: Lit, seen: &mut [bool], w: &mut crate::work::Work) -> bool {
     w.literal_reads += 1;
     w.word_ops += 2;
@@ -156,6 +156,26 @@ impl Formula {
             if v < seen.len() && !seen[v] {
                 seen[v] = true;
                 count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn active_vars_metered(&self, w: &mut crate::work::Work) -> usize {
+        let mut seen = vec![false; self.num_vars + 1];
+        w.bytes_copied += seen.len() as u64;
+        let mut count = 0usize;
+        for &u in &self.unit_lits {
+            if mark_active(u, &mut seen, w) {
+                count += 1;
+            }
+        }
+        for cid in 0..self.num_clauses() {
+            w.clause_visits += 1;
+            for &l in self.clause(cid) {
+                if mark_active(l, &mut seen, w) {
+                    count += 1;
+                }
             }
         }
         count
@@ -432,10 +452,11 @@ impl ArticulationScratch {
     /// `min_side[v] = (comp_vars - 1) - max_remaining_component_vars(G \ {v})`.
     /// `min_side[v] > 0` iff removing `v` disconnects its primal component into >= 2
     /// variable-containing subformulas, with at least `min_side[v]` variables outside the largest piece.
-    pub fn compute_cut_balance(&mut self, f: &Formula) -> &[u32] {
+    pub fn compute_cut_balance(&mut self, f: &Formula, work: &mut crate::work::Work) -> &[u32] {
         let n = f.num_vars;
         let m = f.num_clauses();
         let total_nodes = n + m + 1;
+        work.word_ops += 2;
 
         if self.var_deg.len() <= n {
             self.var_deg.resize(n + 1, 0);
@@ -447,6 +468,7 @@ impl ArticulationScratch {
         self.detached_sum[..=n].fill(0);
         self.detached_max[..=n].fill(0);
         self.min_side[..=n].fill(0);
+        work.bytes_copied += 16 * (n + 1) as u64;
 
         if n < 3 || m < 2 {
             return &self.min_side[..=n];
@@ -462,20 +484,43 @@ impl ArticulationScratch {
         self.disc[..total_nodes].fill(0);
         self.to.clear();
         self.next.clear();
+        work.bytes_copied += 8 * total_nodes as u64;
 
         for cid in 0..m {
-            let cl = f.clause(cid);
-            if cl.len() < 2 {
+            let mut view = MeteredFormula::new(f, work);
+            let mut cl = view.clause(cid);
+            let mut lits = [0u32; 8];
+            let mut len = 0usize;
+            let mut overflow: Vec<Lit> = Vec::new();
+            for l in cl.iter() {
+                if len < lits.len() {
+                    lits[len] = l;
+                } else {
+                    if overflow.is_empty() {
+                        overflow.extend_from_slice(&lits);
+                    }
+                    overflow.push(l);
+                }
+                len += 1;
+            }
+            if len < 2 {
                 continue;
             }
             let c_node = (n + 1 + cid) as u32;
-            for &l in cl {
+            let slice: &[Lit] = if overflow.is_empty() {
+                &lits[..len]
+            } else {
+                &overflow
+            };
+            for &l in slice {
                 let v = lit_var(l);
+                work.word_ops += 2;
                 if v >= 1 && v <= n {
                     let vu = v as u32;
                     self.var_deg[v] = self.var_deg[v].saturating_add(1);
                     self.add_edge(vu, c_node);
                     self.add_edge(c_node, vu);
+                    work.bytes_copied += 16;
                 }
             }
         }
@@ -484,6 +529,7 @@ impl ArticulationScratch {
         let mut timer = 0u32;
 
         for start_v in 1..=n {
+            work.word_ops += 1;
             if self.var_deg[start_v] == 0 || self.disc[start_v] != 0 {
                 continue;
             }
@@ -497,11 +543,14 @@ impl ArticulationScratch {
             self.sub_vars[start_v] = 1;
             self.comp_vars.push(start);
             self.dfs.push((start, 0, self.head[start_v]));
+            work.scc_vertices += 1;
+            work.bytes_copied += 24;
 
             while let Some((u, parent, edge)) = self.dfs.pop() {
                 if edge != u32::MAX {
                     self.dfs.push((u, parent, self.next[edge as usize]));
                     let w = self.to[edge as usize];
+                    work.scc_edges += 1;
                     if w == parent {
                         continue;
                     }
@@ -517,10 +566,13 @@ impl ArticulationScratch {
                             self.sub_vars[wi] = 0;
                         }
                         self.dfs.push((w, u, self.head[wi]));
+                        work.scc_vertices += 1;
+                        work.bytes_copied += 24;
                     } else if self.disc[wi] < self.low[u as usize] {
                         self.low[u as usize] = self.disc[wi];
                     }
                 } else if parent != 0 {
+                    work.word_ops += 3;
                     let ui = u as usize;
                     let pi = parent as usize;
                     let sv = self.sub_vars[ui];
@@ -543,6 +595,7 @@ impl ArticulationScratch {
             let comp_total = self.comp_vars.len() as u32;
             if comp_total >= 3 {
                 for &vu in &self.comp_vars {
+                    work.word_ops += 3;
                     let vi = vu as usize;
                     let dsum = self.detached_sum[vi];
                     if dsum > 0 {

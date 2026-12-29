@@ -254,11 +254,6 @@ pub(super) fn run_fl_local(
                 return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
             }
 
-            // Bill the 2x clause-slab scan performed by `fl_probe_depth1_with_cands`
-            // (degree count pass + binary/2WL watchlist populate pass).
-            work.clause_visits += (m as u64).saturating_mul(2);
-            work.literal_reads += (cur.lit_slab.len() as u64).saturating_mul(2);
-
             let bb = Arc::new(GlobalBlackboard::new(n));
             let mut scratch = FlProbeScratch::new(n);
             let res = fl_probe_depth1_with_cands(cur, &bb, &mut scratch, Some(&cands), 40_000);
@@ -379,11 +374,6 @@ pub(super) fn run_fl_local(
                 work.bytes_copied += cur.payload_bytes();
                 return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
             }
-
-            // Bill the 2x clause-slab scan performed by `fl_probe_depth1_with_cands`
-            // strictly on the compact cone sub-formula.
-            work.clause_visits += (f_cone.num_clauses() as u64).saturating_mul(2);
-            work.literal_reads += (f_cone.lit_slab.len() as u64).saturating_mul(2);
 
             let bb_cone = GlobalBlackboard::new(k);
             let mut scratch = FlProbeScratch::new(k);

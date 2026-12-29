@@ -1,6 +1,7 @@
 use crate::lit::{lit_is_neg, lit_neg, lit_var, Formula, Lit};
 use crate::prop::PropResult;
 use crate::trail::Trail;
+use crate::work::Work;
 
 /// Tier 3 (quiescence) Polynomial Horn, Dual-Horn & Aspvall O(L) Renamable-Horn Exit:
 /// 1. Fast-path O(L) check for pure Horn, pure Dual-Horn, or the cached best renaming `best_flip`.
@@ -12,6 +13,8 @@ pub struct HornExit {
     num_vars: usize,
     pub sat_exits: u64,
     pub ren_horn_exits: u64,
+    /// Cumulative metered work performed by Horn recognition, Aspvall 2-SAT, and Horn fixpoint.
+    pub work: Work,
     /// Best known polarity renaming (`flip[v] == 1` flips variable `v`'s sign).
     /// Initialized at root via O(L) majority + greedy 1-flip descent; updated whenever
     /// Aspvall 2-SAT finds an exact Renamable-Horn renaming.
@@ -35,11 +38,13 @@ pub struct HornExit {
 impl HornExit {
     pub fn from_formula(formula: &Formula) -> Self {
         let num_vars = formula.num_vars;
-        let best_flip = compute_best_renaming(formula);
+        let mut work = Work::default();
+        let best_flip = compute_best_renaming_metered(formula, &mut work);
         Self {
             num_vars,
             sat_exits: 0,
             ren_horn_exits: 0,
+            work,
             best_flip,
             aspvall_calls: 0,
             cl_buf: Vec::with_capacity(64),
@@ -61,6 +66,7 @@ impl HornExit {
             num_vars: max_vars,
             sat_exits: 0,
             ren_horn_exits: 0,
+            work: Work::default(),
             best_flip: vec![0; max_vars + 1],
             aspvall_calls: 0,
             cl_buf: Vec::with_capacity(64),
@@ -98,6 +104,7 @@ impl HornExit {
         cnf_lit_slab: &[Lit],
         cnf_offs: &[u32],
     ) -> PropResult {
+        self.work.word_ops += 1;
         let num_clauses = cnf_offs.len().saturating_sub(1);
         let mut is_horn = true;
         let mut is_dual_horn = true;
@@ -105,6 +112,7 @@ impl HornExit {
         let mut active_3plus = 0usize;
 
         for cid in 0..num_clauses {
+            self.work.clause_visits += 1;
             let s = cnf_offs[cid] as usize;
             let e = cnf_offs[cid + 1] as usize;
             let mut pos_cnt = 0usize;
@@ -113,6 +121,7 @@ impl HornExit {
             let mut unass = 0usize;
             let mut sat = false;
             for &l in &cnf_lit_slab[s..e] {
+                self.work.literal_reads += 1;
                 let ev = trail.eval(l);
                 if ev > 0 {
                     sat = true;
@@ -150,8 +159,14 @@ impl HornExit {
 
         if is_horn {
             self.cand_flip.fill(0);
-            if let Some(m) = self.solve_renamed_horn(trail, cnf_lit_slab, cnf_offs, &self.cand_flip)
-            {
+            if let Some(m) = solve_renamed_horn_inner(
+                self.num_vars,
+                trail,
+                cnf_lit_slab,
+                cnf_offs,
+                &self.cand_flip,
+                &mut self.work,
+            ) {
                 self.sat_exits += 1;
                 return PropResult::SatModel(m);
             } else {
@@ -160,8 +175,14 @@ impl HornExit {
         }
         if is_dual_horn {
             self.cand_flip.fill(1);
-            if let Some(m) = self.solve_renamed_horn(trail, cnf_lit_slab, cnf_offs, &self.cand_flip)
-            {
+            if let Some(m) = solve_renamed_horn_inner(
+                self.num_vars,
+                trail,
+                cnf_lit_slab,
+                cnf_offs,
+                &self.cand_flip,
+                &mut self.work,
+            ) {
                 self.sat_exits += 1;
                 return PropResult::SatModel(m);
             } else {
@@ -169,8 +190,14 @@ impl HornExit {
             }
         }
         if ren_violations == 0 {
-            if let Some(m) = self.solve_renamed_horn(trail, cnf_lit_slab, cnf_offs, &self.best_flip)
-            {
+            if let Some(m) = solve_renamed_horn_inner(
+                self.num_vars,
+                trail,
+                cnf_lit_slab,
+                cnf_offs,
+                &self.best_flip,
+                &mut self.work,
+            ) {
                 self.sat_exits += 1;
                 self.ren_horn_exits += 1;
                 return PropResult::SatModel(m);
@@ -196,8 +223,14 @@ impl HornExit {
 
         if should_run_aspvall && self.find_aspvall_renaming(trail, cnf_lit_slab, cnf_offs) {
             self.best_flip.copy_from_slice(&self.cand_flip);
-            if let Some(m) = self.solve_renamed_horn(trail, cnf_lit_slab, cnf_offs, &self.best_flip)
-            {
+            if let Some(m) = solve_renamed_horn_inner(
+                self.num_vars,
+                trail,
+                cnf_lit_slab,
+                cnf_offs,
+                &self.best_flip,
+                &mut self.work,
+            ) {
                 self.sat_exits += 1;
                 self.ren_horn_exits += 1;
                 return PropResult::SatModel(m);
@@ -229,6 +262,8 @@ impl HornExit {
         self.to.push(to);
         self.next.push(self.head[fi]);
         self.head[fi] = idx;
+        self.work.binary_edges += 1;
+        self.work.bytes_copied += 8;
     }
 
     /// Adds implication `a -> b` and its contrapositive `~b -> ~a`.
@@ -256,6 +291,7 @@ impl HornExit {
         let base_nodes = (self.num_vars + 1) * 2;
         self.ensure_node_capacity(base_nodes);
         self.head[..base_nodes].fill(u32::MAX);
+        self.work.bytes_copied += (base_nodes * 4) as u64;
         self.to.clear();
         self.next.clear();
 
@@ -263,11 +299,13 @@ impl HornExit {
         let num_clauses = cnf_offs.len().saturating_sub(1);
 
         for cid in 0..num_clauses {
+            self.work.clause_visits += 1;
             let s = cnf_offs[cid] as usize;
             let e = cnf_offs[cid + 1] as usize;
             self.cl_buf.clear();
             let mut sat = false;
             for &l in &cnf_lit_slab[s..e] {
+                self.work.literal_reads += 1;
                 let ev = trail.eval(l);
                 if ev > 0 {
                     sat = true;
@@ -298,6 +336,7 @@ impl HornExit {
                 let old_nodes = next_var * 2;
                 self.ensure_node_capacity(needed_nodes);
                 self.head[old_nodes..needed_nodes].fill(u32::MAX);
+                self.work.bytes_copied += ((needed_nodes - old_nodes) * 4) as u64;
 
                 let mut prev = self.cl_buf[0];
                 for i in 1..(k - 1) {
@@ -318,6 +357,7 @@ impl HornExit {
         self.index[..total_nodes].fill(0);
         self.comp[..total_nodes].fill(u32::MAX);
         self.on_stack[..total_nodes].fill(0);
+        self.work.bytes_copied += (total_nodes * 9) as u64;
         self.stack.clear();
         self.dfs.clear();
 
@@ -332,6 +372,7 @@ impl HornExit {
                 continue;
             }
             timer += 1;
+            self.work.scc_vertices += 1;
             self.index[start] = timer;
             self.low[start] = timer;
             self.on_stack[start] = 1;
@@ -341,11 +382,13 @@ impl HornExit {
             while let Some((u, edge)) = self.dfs.pop() {
                 let ui = u as usize;
                 if edge != u32::MAX {
+                    self.work.scc_edges += 1;
                     self.dfs.push((u, self.next[edge as usize]));
                     let w = self.to[edge as usize];
                     let wi = w as usize;
                     if self.index[wi] == 0 {
                         timer += 1;
+                        self.work.scc_vertices += 1;
                         self.index[wi] = timer;
                         self.low[wi] = timer;
                         self.on_stack[wi] = 1;
@@ -378,6 +421,7 @@ impl HornExit {
         }
 
         // Check 2-SAT consistency across all original + auxiliary variables.
+        self.work.word_ops += next_var.saturating_sub(1) as u64;
         for v in 1..next_var {
             let p = v << 1;
             let n = p | 1;
@@ -402,60 +446,66 @@ impl HornExit {
 
         true
     }
+}
 
-    /// Fixed-point Horn solver under polarity renaming `flip`:
-    /// For each unassigned variable `v`, default `model[v] = flip[v]` (which falsifies its
-    /// unique positive-after-flip polarity and satisfies its negative-after-flip polarity),
-    /// flipping to `1 - flip[v]` only when forced as the unique head of an unsatisfied clause.
-    fn solve_renamed_horn(
-        &self,
-        trail: &Trail,
-        cnf_lit_slab: &[Lit],
-        cnf_offs: &[u32],
-        flip: &[u8],
-    ) -> Option<Vec<u8>> {
-        let mut model = vec![0u8; self.num_vars + 1];
-        for v in 1..=self.num_vars {
-            if trail.vals[v] != 0 {
-                model[v] = if trail.vals[v] > 0 { 1 } else { 0 };
-            } else {
-                model[v] = flip[v];
+/// Fixed-point Horn solver under polarity renaming `flip`:
+/// For each unassigned variable `v`, default `model[v] = flip[v]` (which falsifies its
+/// unique positive-after-flip polarity and satisfies its negative-after-flip polarity),
+/// flipping to `1 - flip[v]` only when forced as the unique head of an unsatisfied clause.
+fn solve_renamed_horn_inner(
+    num_vars: usize,
+    trail: &Trail,
+    cnf_lit_slab: &[Lit],
+    cnf_offs: &[u32],
+    flip: &[u8],
+    work: &mut Work,
+) -> Option<Vec<u8>> {
+    let mut model = vec![0u8; num_vars + 1];
+    work.bytes_copied += (num_vars + 1) as u64;
+    work.word_ops += num_vars as u64;
+    for v in 1..=num_vars {
+        if trail.vals[v] != 0 {
+            model[v] = if trail.vals[v] > 0 { 1 } else { 0 };
+        } else {
+            model[v] = flip[v];
+        }
+    }
+
+    let num_clauses = cnf_offs.len().saturating_sub(1);
+    loop {
+        let mut changed = false;
+        for cid in 0..num_clauses {
+            work.clause_visits += 1;
+            let s = cnf_offs[cid] as usize;
+            let e = cnf_offs[cid + 1] as usize;
+            let mut sat = false;
+            let mut head_var = 0usize;
+            for &l in &cnf_lit_slab[s..e] {
+                work.literal_reads += 1;
+                let v = lit_var(l);
+                let val = model[v] != 0;
+                let is_neg = lit_is_neg(l);
+                if val != is_neg {
+                    sat = true;
+                    break;
+                }
+                // The unique literal whose polarity becomes positive after `flip` is the head.
+                let is_head = is_neg == (flip[v] != 0);
+                if is_head && trail.vals[v] == 0 {
+                    head_var = v;
+                }
+            }
+            if !sat {
+                if head_var == 0 {
+                    return None; // Provably UNSAT under this valid Horn renaming!
+                }
+                model[head_var] = 1 - flip[head_var];
+                work.trail_pushes += 1;
+                changed = true;
             }
         }
-
-        let num_clauses = cnf_offs.len().saturating_sub(1);
-        loop {
-            let mut changed = false;
-            for cid in 0..num_clauses {
-                let s = cnf_offs[cid] as usize;
-                let e = cnf_offs[cid + 1] as usize;
-                let mut sat = false;
-                let mut head_var = 0usize;
-                for &l in &cnf_lit_slab[s..e] {
-                    let v = lit_var(l);
-                    let val = model[v] != 0;
-                    let is_neg = lit_is_neg(l);
-                    if val != is_neg {
-                        sat = true;
-                        break;
-                    }
-                    // The unique literal whose polarity becomes positive after `flip` is the head.
-                    let is_head = is_neg == (flip[v] != 0);
-                    if is_head && trail.vals[v] == 0 {
-                        head_var = v;
-                    }
-                }
-                if !sat {
-                    if head_var == 0 {
-                        return None; // Provably UNSAT under this valid Horn renaming!
-                    }
-                    model[head_var] = 1 - flip[head_var];
-                    changed = true;
-                }
-            }
-            if !changed {
-                return Some(model);
-            }
+        if !changed {
+            return Some(model);
         }
     }
 }
@@ -463,9 +513,16 @@ impl HornExit {
 /// Computes a low-residual Horn polarity renaming `flip[1..=num_vars]` in O(L) time
 /// by comparing pure Horn, pure Dual-Horn, and majority-sign initialization, followed by
 /// strictly descending 1-flip greedy local search on the non-Horn clause count.
+#[allow(dead_code)]
 pub fn compute_best_renaming(formula: &Formula) -> Vec<u8> {
+    let mut work = Work::default();
+    compute_best_renaming_metered(formula, &mut work)
+}
+
+fn compute_best_renaming_metered(formula: &Formula, work: &mut Work) -> Vec<u8> {
     let n = formula.num_vars;
     let m = formula.num_clauses();
+    work.word_ops += 1;
     if n == 0 || m == 0 {
         return vec![0u8; n + 1];
     }
@@ -473,8 +530,12 @@ pub fn compute_best_renaming(formula: &Formula) -> Vec<u8> {
     let mut pos_occ: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
     let mut neg_occ: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
     for cid in 0..m {
-        for &l in formula.clause(cid) {
+        let cl = formula.clause(cid);
+        work.clause_visits += 1;
+        work.literal_reads += cl.len() as u64;
+        for &l in cl {
             let v = lit_var(l);
+            work.bytes_copied += 4;
             if lit_is_neg(l) {
                 neg_occ[v].push(cid as u32);
             } else {
@@ -484,6 +545,7 @@ pub fn compute_best_renaming(formula: &Formula) -> Vec<u8> {
     }
 
     let mut majority_init = vec![0u8; n + 1];
+    work.word_ops += n as u64;
     for v in 1..=n {
         if pos_occ[v].len() > neg_occ[v].len() {
             majority_init[v] = 1;
@@ -498,8 +560,11 @@ pub fn compute_best_renaming(formula: &Formula) -> Vec<u8> {
     for mut flip in starts {
         let mut viol = 0usize;
         for cid in 0..m {
+            let cl = formula.clause(cid);
+            work.clause_visits += 1;
+            work.literal_reads += cl.len() as u64;
             let mut cnt = 0u32;
-            for &l in formula.clause(cid) {
+            for &l in cl {
                 if lit_is_neg(l) == (flip[lit_var(l)] != 0) {
                     cnt += 1;
                 }
@@ -522,6 +587,7 @@ pub fn compute_best_renaming(formula: &Formula) -> Vec<u8> {
                 } else {
                     (&neg_occ[v], &pos_occ[v])
                 };
+                work.word_ops += (cur_pos_list.len() + cur_neg_list.len()) as u64;
                 let mut delta: isize = 0;
                 for &cid in cur_pos_list {
                     if cl_pos[cid as usize] == 2 {
@@ -535,6 +601,7 @@ pub fn compute_best_renaming(formula: &Formula) -> Vec<u8> {
                 }
                 if delta < 0 {
                     flip[v] ^= 1;
+                    work.word_ops += (cur_pos_list.len() + cur_neg_list.len()) as u64;
                     for &cid in cur_pos_list {
                         cl_pos[cid as usize] -= 1;
                     }

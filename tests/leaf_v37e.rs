@@ -66,11 +66,15 @@ fn opt_in_root_uses_measured_work_once_serial_and_parallel() {
     let f = fixed(14);
     let cfg = RfsConfig { leaf_limit: 14, root_leaf: true, ..Default::default() };
     let (_, expected) = measured_leaf(&f);
+    let mut check_work = blackboard_sat::work::Work::default();
+    assert_eq!(f.active_vars_metered(&mut check_work), 14);
+    let mut expected_total = expected.work;
+    expected_total += check_work;
     for (result, stats, _) in [solve_rfs(&f, cfg), solve_rfs_parallel(&f, cfg, 4)] {
         assert!(matches!(result, SolveOutcome::Sat(_)));
         assert_eq!(stats.leaf_calls, 1);
         assert_eq!(stats.leaf_stats, expected);
-        assert_eq!(stats.work, expected.work);
+        assert_eq!(stats.work, expected_total);
     }
     for other in [RfsConfig { root_leaf: false, ..cfg }, RfsConfig { leaf_limit: 0, ..cfg },
                   RfsConfig { leaf_limit: 13, ..cfg }] {

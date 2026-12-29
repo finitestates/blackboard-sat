@@ -55,6 +55,36 @@ def counterfactuals(binary):
     assert dense['total_cost'] > sparse['total_cost']
     return [e['total_cost'] for e in (low, high, sparse, dense)]
 
+def structured_calibration_clauses():
+    """Structured CNF mixing binaries, AMO/EO cliques, XOR3 blocks, BVA pairs, and bridges."""
+    clauses = []
+    # 200 random 3-clauses + 30 XOR3 blocks + BVA pairs first so shortest-clause scanners
+    # do non-trivial work before reaching the binary AMO/EO edges.
+    rng = random.Random(41)
+    for _ in range(200):
+        clauses.append([x * rng.choice([-1, 1]) for x in rng.sample(range(1, 261), 3)])
+    # 30 XOR3 blocks (vars 101..190)
+    for g in range(30):
+        a, b, c = 101 + g * 3, 102 + g * 3, 103 + g * 3
+        clauses.extend([[a, b, -c], [a, -b, c], [-a, b, c], [-a, -b, -c]])
+    # 40 BVA / bridge 3-clauses over vars 191..260
+    for i in range(20):
+        u, v = 191 + 2 * i, 192 + 2 * i
+        for k in range(3):
+            w = 231 + ((i + k) % 30)
+            clauses.append([u, v, w])
+            clauses.append([u, -v, w])
+    # 20 disjoint EO cliques of size 5 (vars 1..100): ALO + pairwise AMO binaries
+    for g in range(20):
+        base = g * 5 + 1
+        lits = list(range(base, base + 5))
+        clauses.append(lits)
+        for i in range(5):
+            for j in range(i + 1, 5):
+                clauses.append([-lits[i], -lits[j]])
+    return clauses
+
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('binary')
@@ -65,6 +95,16 @@ def main():
     fixtures = list(cases())
     if not args.legacy:
         fixtures.append(("normalize", [[1],[-1,2]], "macro step = fixpoint compact ; if m2 > 0 then compact plain\neval-seq normalize step ; solve-leaf"))
+        # Renamable-Horn parity check: native `pass horn` vs Pilot `solve-horn` on pure Horn & renamable-Horn.
+        pure_horn = [[-1, -2, 3], [-2, 1], [-3, 2], [-1, 2]]
+        ren_horn = [[1, 2, 3], [1, -2, -3], [-1, 2, -3], [1, 2, -3]]
+        fixtures.append(("pass-horn", ren_horn, "eval-seq pass horn"))
+        fixtures.append(("solve-horn", pure_horn, "eval-seq solve-horn"))
+        # Selector cutoff boundaries (verify interruption & exact cost admission).
+        struct_small = [[1,2,-3],[1,-2,3],[-1,2,3],[-1,-2,-3],[-1,-4],[-2,-4],[4,5,6],[5,6,7],[6,7,8],[7,8,4]]
+        fixtures.append(("sel-cut", struct_small, "eval-seq if has @top-cut-var then solve-leaf else solve-leaf"))
+        fixtures.append(("sel-bva", struct_small, "eval-seq if has @top-bva then solve-leaf else solve-leaf"))
+        fixtures.append(("sel-eo", struct_small, "eval-seq if has @smallest-eo then solve-leaf else solve-leaf"))
     for name,cs,cmd in fixtures:
         full=run(args.binary,cs,cmd)
         c=full[key]
@@ -82,27 +122,30 @@ def main():
     if args.calibrate:
         print('ER clustered/spread and EQ cycle/hubs', counterfactuals(args.binary))
         rng=random.Random(41)
-        cs=[[x*rng.choice([-1,1]) for x in rng.sample(range(1,471),3)] for _ in range(2000)]
-        ratios={}
+        rand_cs=[[x*rng.choice([-1,1]) for x in rng.sample(range(1,471),3)] for _ in range(2000)]
         selectors = ("@top-amo-var @top-eo-var @smallest-eo @tightest-eo @top-var @top-jw "
                      "@top-bal-var @top-big-var @top-bve-var @top-bve-shrink @top-cut-var "
                      "@top-wave @top-wave-var @top-er @top-eq @top-sim-eq @top-xor3 "
                      "@top-xor3-miss @top-bva @top-bridge @top-sym").split()
         selectors += ["@split:"+x for x in ('up-big big-ms sym-ms asymm-ms vanilla-ms polar-heavy sp-tau4 beam2-tau4 sp-cube4').split()]
-        for op in selectors:
-            cmd=f'eval-seq if has {op} then noop'
-            samples=[run(args.binary,cs,cmd) for _ in range(3)]
-            ratios[op]=statistics.median(e[key]*1e6/max(e['selector_ns'],1) for e in samples)
-        mid=statistics.median(ratios.values())
+        for label, cs in (("random-3sat", rand_cs), ("structured-mix", structured_calibration_clauses())):
+            ratios={}
+            for op in selectors:
+                cmd=f'eval-seq if has {op} then noop'
+                samples=[run(args.binary,cs,cmd) for _ in range(3)]
+                ratios[op]=statistics.median(e[key]*1e6/max(e['selector_ns'],1) for e in samples)
+            mid=statistics.median(ratios.values())
+            lo, hi = min(ratios.values()), max(ratios.values())
+            print(f"=== {label} calibration: median={round(mid,2)} cost/ms, spread={round(hi/max(lo,1e-9),2)}x (min={round(lo,2)}, max={round(hi,2)}) ===")
+            for op,r in sorted(ratios.items(),key=lambda kv:kv[1]):
+                print(op,round(r,2),'cost/ms','inspect' if r>10*mid or r<mid/10 else '')
         # Both policies compute the number of clauses falsified by all-false.
         # Interpreter and indexing overhead are deliberately visible.
-        native=run(args.binary,cs,'eval-seq try try-model scratch 1..num_vars else set search.bad = model_unsat')
-        pure=run(args.binary,cs,'eval-seq int bad = 0 ; for i = 0..clause_count - 1 do { int sat = 0 ; for j = 0..clause_len(i) - 1 do { if clause_lit(i,j) < 0 then int sat = 1 } ; int bad = bad + 1 - sat } ; set search.bad = bad')
+        native=run(args.binary,rand_cs,'eval-seq try try-model scratch 1..num_vars else set search.bad = model_unsat')
+        pure=run(args.binary,rand_cs,'eval-seq int bad = 0 ; for i = 0..clause_count - 1 do { int sat = 0 ; for j = 0..clause_len(i) - 1 do { if clause_lit(i,j) < 0 then int sat = 1 } ; int bad = bad + 1 - sat } ; set search.bad = bad')
         for r in (native,pure):
-            assert r['policy_profile']['registers']['search']['bad']==sum(all(l>0 for l in c) for c in cs)
+            assert r['policy_profile']['registers']['search']['bad']==sum(all(l>0 for l in c) for c in rand_cs)
         ratio = pure[key] / native[key]
         print("All-false model check, Pilot/native cost ratio", round(ratio,2), "inspect" if ratio > 5 or ratio < 0.2 else "")
-        for op,r in sorted(ratios.items(),key=lambda kv:kv[1]):
-            print(op,round(r,2),'cost/ms','inspect' if r>10*mid or r<mid/10 else '')
 if __name__=='__main__':
     main()
