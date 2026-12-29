@@ -1,6 +1,81 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-s)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v37-t)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
+
+## v37-t · Registers and child feedback
+
+Start with `--pilot-solo`. The following policy counts completed children and switches which polarity it visits first after three refuted children. The switch illustrates feedback. It is not a recommended threshold for every formula.
+
+```text
+macro learn = set search.children = get(search.children) + 1 ; if last_child_conflict == 1 then set search.failures = get(search.failures) + 1
+macro branch = if get(search.failures) >= 3 then split -@top-var recurse fly after learn else split @top-var recurse fly after learn
+macro fly = set path.level = get(path.level) + 1 ; pass t0 ; if active-at-most 16 then solve-leaf else branch
+eval-seq fly
+registers
+audit-work
+trace-policy fly only=after tail=3
+```
+
+### Choose a lifetime
+
+| Syntax | Lifetime |
+|---|---|
+| `int k = 1` | Local to one policy node. Read with `{k}`. |
+| `set path.k = get(path.k) + 1` | Children inherit the parent's snapshot. Each return restores that snapshot before the hook runs. |
+| `set search.k = get(search.k) + 1` | Persists across backtracking and siblings in one DFS evaluation. |
+
+Each persistent bank holds up to 16 written names. Unwritten names read as zero without consuming a slot. Use a letter followed by letters, digits or underscores, with at most 32 ASCII characters in total. The two banks have independent names. A fresh evaluation, trace, or comparison side starts with empty banks. A checkpoint resumes its own banks, pending callbacks and histories.
+
+Use checked signed 64-bit integer arithmetic for assignments, including local integers, `get(scope.name)`, child measurements, parentheses and `+ - * / %`. Integer division truncates toward zero. Overflow and division by zero fail. For example, `set search.limit = get(search.limit) * 2` doubles a limit. Initialize it first if you need a positive value. Register reads also work in ordinary and normalization guards. Those guards use Pilot's numeric expressions and reject register operands outside ±2^53. A normalization recipe can read registers. Put assignments in the enclosing policy.
+
+```text
+macro test = fixpoint compact ; if scc_calls == 0 or last_scc_equivs >= get(path.threshold) then scc
+eval-seq set path.threshold = 8 ; normalize track fixpoint test
+registers
+```
+
+`registers` shows the final banks and last child of the most recent evaluation or resume. JSON also exposes `policy_profile.registers` and `policy_profile.last_child`. A cutoff report may show partial node work. Replay starts at the saved frontier, so discarded partial writes never accumulate twice. `trace-policy fly only=register` shows ordinary assignments. Use `only=after` for grouped hook updates.
+
+### Learn from a completed child
+
+Append `after NAME` to a recursive `split`, `eqsplit`, `xorsplit`, `clausesplit` or `choicesplit`. The named hook runs once on return from each decided child, including immediate conflicts. Inner returns run first. On an early SAT exit the successful path unwinds. Unvisited siblings, partial children and unresolved subtrees do not generate completion updates.
+
+Hooks contain 1–32 semicolon-separated assignments within 4096 bytes. Each has the form `set search.NAME = EXPR` or `if A OP B then set search.NAME = EXPR`, where OP is one integer comparison. The hook reads the restored parent path, current search registers and returning child's measurements. It has no node-local variables. Later assignments see earlier writes. Hooks cannot change the formula, choose a branch, override a verdict or launch more search. A return and its hook finish atomically before the next edge budget check. Allow for overshoot when sizing a tight budget.
+
+The latest completed child is readable in subsequent nodes, including without a hook. Before the first completion these values are zero.
+
+| Metric | Meaning |
+|---|---|
+| `last_child_ticks` | Solver and selector cost from restriction through the subtree, including nested hooks and excluding this return's hook |
+| `last_child_nodes` | Change in solver-reported search nodes over the subtree. An immediate conflict can use zero nodes. |
+| `last_child_removed` | Input literals removed by the initial branch restriction, clamped at zero |
+| `last_child_conflict` | 1 for a refuted child, 0 for a successful child |
+| `last_child_depth` | Child depth relative to the evaluation root |
+| `last_split_imbalance` | Absolute gap in restricted input literal counts for the second child of each consecutive sibling pair, zero on the first |
+
+Do not add subtree ticks across all depths to reconstruct the total. Ancestors include descendants. For a nonoverlapping sum, filter by depth, for example `if last_child_depth == 1 then set search.cost = get(search.cost) + last_child_ticks`.
+
+### Match search contexts
+
+```text
+macro plain = pass t0 ; if active-at-most 16 then solve-leaf else split @top-var recurse plain
+diff-policy fly plain align=path count=128
+diff-policy fly plain align=residual count=128
+```
+
+`align=dfs` keeps the original traversal-order comparison. `align=path` matches ordered decision labels from the root, so reversing sibling order still matches the same signed decisions. `align=residual` matches the ordered **incoming** formula fingerprint before running the policy. Repeated keys pair in encounter order without reuse. Each side retains at most the requested prefix (1–1024 nodes). Check `paired_nodes` and `truncated`. Unmatched nodes can occur even when the prefix fits. Matching a path does not establish equal formulas. Matching a fingerprint does not establish identical history.
+
+* `left_node` and `right_node` identify the paired DFS indices. First differences follow left traversal order. `first_state` reports post-policy register, feedback and SCC history differences independently of the structural differences that define the work boundary.
+* `selector_delta` and `operation_deltas` are right minus left over the full runs. Each side includes `operations`, `selector_ticks`, `leaf_sizes`, final registers and the audit. Operations already include selector charges.
+* `common_nodes` counts pairs with equal incoming fingerprint, post-policy residual or terminal result, and branch or finish decision. `common_node_ticks` and `other_node_ticks` measure recorded nodes in and outside that set. A split owns its restrictions and hooks. A node owns its explicit leaf solve. `outside_node_ticks` accounts for the remaining work, including beyond the prefix. The three tick fields sum to the side's total.
+
+### Accounting migration
+
+Use **work-v7** baselines and `Pilot-v37-t-work-v7` checkpoints. Resume old checkpoints with their original binary. The tick weights are unchanged. The active-variable audit found that identical `n` scans received different charges inside and outside recipes. Both now use the same bitmap traversal as `active-at-most` and cached active marking.
+
+* Bitmap initialization costs one logical byte per slot. Each visited occurrence bills one literal read and two word operations. A first mark adds one byte and one increment. A bounded scan additionally bills its bound checks and stops on the first excess variable. Cached accumulation also initializes an eight-byte counter.
+* Empty banks have implicit zero values. Register access bills name handling and an eight-byte value. A write copies the occupied bank's logical names and values and charges the new write. Snapshot sharing across siblings costs no payload copy. This rule is independent of host reference counts.
+* Arithmetic, feedback reads and hook updates bill selector work. Hook dispatch includes eight word operations and 48 logical bytes for the feedback snapshot. Profile reporting, trace formatting and alignment are diagnostic work outside the strategy clock.
 
 ## v37-s · Adaptive sweeps and paired diagnostics
 
@@ -55,14 +130,14 @@ Use `trace-policy NAME [from=I] [count=N] [only=FILTER] [tail=K]`. The original 
 * `first_normalization` reports the first different executed compact or SCC step. Step indices start at zero. A guard with the same resulting steps requires a guard trace to distinguish it.
 * `first_residual` compares ordered formula fingerprints after the policy at each node, or the terminal verdict. A different fingerprint need not mean a different solution set.
 * `first_branch` compares depth and ordered split or finish decisions. `same_decisions` describes those decisions only. A null comparison means insufficient coverage. Inspect `truncated`, `paired_nodes` and both verdicts before drawing conclusions.
-* Nodes are paired by DFS index. After paths separate, subsequent pairs can represent different subproblems. A null first difference means none was observed among paired nodes.
+* By default nodes are paired by DFS index. After paths separate, subsequent pairs can represent different subproblems. A null first difference means none was observed among paired nodes.
 * `before_ticks` is work entering the earliest differing node. `from_divergence_ticks` includes that whole node and the rest of the run. Both are null if no difference was observed. Full-run totals include selector work. SCC and leaf figures describe their individual components. Check each side's audit for reconciliation.
 
-Tracing and fingerprinting are diagnostic overhead outside logical policy work. Accounting remains `work-v6`. Save new checkpoints as `Pilot-v37-s-work-v6` and use the original binary for older files.
+Tracing and fingerprinting are diagnostic overhead outside logical policy work. Accounting remains `work-v7`. Save new checkpoints as `Pilot-v37-t-work-v7` and use the original binary for older files.
 
 ### Local counters
 
-For checked increments and decrements, reassign a node-local integer and read it with braces. For example, `eval-seq int k = 1 ; int k = k + 1 ; int k = k - 1 ; if {k} == 1 then noop`. Use tracked history when decisions depend on observations across nodes.
+For checked increments and decrements, reassign a node-local integer and read it with braces. For example, `eval-seq int k = 1 ; int k = k + 1 ; int k = k - 1 ; if {k} == 1 then noop`. Use persistent registers or tracked history for decisions across nodes.
 
 ## v37-r · Resampling and decision traces
 
@@ -105,7 +180,7 @@ Only `normalize track` updates the 32-attempt window and the two clocks. These m
 | `nodes_since_scc` | Difference in DFS policy node indices since the last tracked graph |
 | `ticks_since_scc` | Solver plus selector ticks elapsed since that graph finished, including its history write |
 
-Before the first tracked graph both clocks measure from search start. Skips enter the window but leave the clocks running. The clocks span siblings and survive resume. Accounting stays at `work-v6`. History writes include the two 64-bit clock values on a graph traversal. Read costs include the clock arithmetic or the window scan. Use `Pilot-v37-s-work-v6` checkpoints with this build and resume older files with their original binary.
+Before the first tracked graph both clocks measure from search start. Skips enter the window but leave the clocks running. The clocks span siblings and survive resume. Accounting stays at `work-v7`. History writes include the two 64-bit clock values on a graph traversal. Read costs include the clock arithmetic or the window scan. Use `Pilot-v37-t-work-v7` checkpoints with this build and resume older files with their original binary.
 
 ### Inspect a decision
 
@@ -157,7 +232,7 @@ Use small inputs for this leaf-only example. Files and directories are accepted.
 
 ## v37-p · Adaptive normalization
 
-The accounting model remains `work-v6`. The checkpoint header is `Pilot-v37-s-work-v6`. Resume old checkpoints with their original build.
+The accounting model remains `work-v7`. The checkpoint header is `Pilot-v37-t-work-v7`. Resume old checkpoints with their original build.
 
 ### Decide after compaction
 
@@ -269,15 +344,15 @@ Recipes use the normal nesting limit of 24 and share the node's 4096 instruction
 
 ### Comparing work
 
-Accounting is now `work-v6`. Recompute baselines and tune cutoffs again. The checkpoint header is `Pilot-v37-s-work-v6`. Use the original binary for older checkpoints.
+Accounting is now `work-v7`. Recompute baselines and tune cutoffs again. The checkpoint header is `Pilot-v37-t-work-v7`. Use the original binary for older checkpoints.
 
 For the complete recipe above, native T0 and Pilot use the same initialization, sweep and SCC implementations. They have separate control loops. With sufficient budget, the raw work vectors and CacheTicks match. The native profile has a `pass:t0` row. The recipe instead reports `normalize:init`, `compact` and `scc`, with charges attributed to the calling macros. Add the operation rows once. The macro rows are an alternative grouping. An early exit can omit later rows. A `compact plain` sweep has its own `compact:plain` row.
 
-Epoch reads and comparisons are included in the shared primitive costs. Pilot dispatch and profile reporting follow the existing macro convention. Explicit policy arithmetic, predicates, selectors and cache invalidations still carry their usual costs. The [accounting walkthrough](README.md#how-cacheticks-billing-works-work-v6) gives the complete four-variable example.
+Epoch reads and comparisons are included in the shared primitive costs. Pilot dispatch and profile reporting follow the existing macro convention. Explicit policy arithmetic, predicates, selectors and cache invalidations still carry their usual costs. The [accounting walkthrough](README.md#how-cacheticks-billing-works-work-v7) gives the complete four-variable example.
 
 ## v37-n · Bounded programs and compact symmetry chains
 
-The current accounting version is `work-v6`. Disk checkpoints use `Pilot-v37-s-work-v6`. Resume earlier checkpoints with the build that created them. New policy work can change tick totals, so measure a fresh baseline.
+The current accounting version is `work-v7`. Disk checkpoints use `Pilot-v37-t-work-v7`. Resume earlier checkpoints with the build that created them. New policy work can change tick totals, so measure a fresh baseline.
 
 ### Integer bindings and bounded iteration
 
@@ -332,7 +407,7 @@ The selector clock includes integer arithmetic, loop control, substitution, chai
 
 ## v37-m · Compact and block-strided `sym-break`
 
-Current accounting is `work-v6`. Checkpoints start with `Pilot-v37-s-work-v6`. Resume older checkpoints with their original build.
+Current accounting is `work-v7`. Checkpoints start with `Pilot-v37-t-work-v7`. Resume older checkpoints with their original build.
 
 ### Block-strided permutations and `mode=compact`
 
@@ -358,7 +433,7 @@ macro start = sym-break mode=compact blocks=9x1 1:10:19:28:37:46:55:64:73:82 ; e
 
 ## v37-l · Lexical bindings, liveness checks and pre-commit `try`
 
-Current accounting is `work-v6`. Checkpoints start with `Pilot-v37-s-work-v6`. Resume older checkpoints with their original build.
+Current accounting is `work-v7`. Checkpoints start with `Pilot-v37-t-work-v7`. Resume older checkpoints with their original build.
 
 ### Bind a selector or target once with `let`
 
@@ -401,7 +476,7 @@ audit-work
 
 ## v37-k · Adaptive budgets, portfolios and verified symmetry
 
-Current accounting is `work-v6`. Checkpoints start with `Pilot-v37-s-work-v6` and store the limits that governed earlier decisions. Resume older checkpoints with their original build.
+Current accounting is `work-v7`. Checkpoints start with `Pilot-v37-t-work-v7` and store the limits that governed earlier decisions. Resume older checkpoints with their original build.
 
 ### Keep one attempt and measure open residuals
 
@@ -494,7 +569,7 @@ eval-seq start
 audit-work
 ```
 
-Verification and construction are atomic solver work under `sym-break`. The work-v6 charge includes permutation and activity scratch, copied and mapped literals, deterministic sorting comparisons and exchanges, clause visits, prefix construction and the output formula payload. Verification may exceed a small cap. Pilot checks a user-supplied permutation and does not search for generators or certify arbitrary signed permutations.
+Verification and construction are atomic solver work under `sym-break`. The work-v7 charge includes permutation and activity scratch, copied and mapped literals, deterministic sorting comparisons and exchanges, clause visits, prefix construction and the output formula payload. Verification may exceed a small cap. Pilot checks a user-supplied permutation and does not search for generators or certify arbitrary signed permutations.
 
 ## v37-j · Budgeted discovery and flight diagnostics
 
@@ -558,11 +633,11 @@ Place `--stats` before the first call or grid name. Each attempt gains `stats` w
 | `operation_delta` | Sum of non-macro cost rows minus total ticks |
 | `macro_delta` | Sum of macro cost rows minus total ticks |
 
-All five differences must be zero for consistency. This checks reconciliation. A missing charge that all ledgers omit requires a separate pricing test. Reporting scans, diagnostic counters and output formatting remain outside the modeled policy score. Policy instructions, probe history and scratch operations retain work-v6 billing.
+All five differences must be zero for consistency. This checks reconciliation. A missing charge that all ledgers omit requires a separate pricing test. Reporting scans, diagnostic counters and output formatting remain outside the modeled policy score. Policy instructions, probe history and scratch operations retain work-v7 billing.
 
 ## v37-i · Reconciling work-v5
 
-Use a fresh baseline when comparing against earlier releases. The solver version is `v37-s`, the accounting version is `work-v6`, and saved checkpoints start with `Pilot-v37-s-work-v6`. Resume older files with the build that wrote them.
+Use a fresh baseline when comparing against earlier releases. The solver version is `v37-t`, the accounting version is `work-v7`, and saved checkpoints start with `Pilot-v37-t-work-v7`. Resume older files with the build that wrote them.
 
 ### Check a policy's costs
 
@@ -576,7 +651,7 @@ eval-seq inspect_wave
 cutoff-selector off
 ```
 
-The two arms deliberately perform the same operation to isolate discovery. With `work-v6`, the ten trials contribute 6,676 copied bytes, including T0 scratch and graph storage. Streaming those bytes adds 104 ticks to 2,202 other ticks. The 2,306-tick selector crosses the 2,305-tick limit, so Pilot stops before entering either arm.
+The two arms deliberately perform the same operation to isolate discovery. With `work-v7`, the ten trials contribute 6,676 copied bytes, including T0 scratch and graph storage. Streaming those bytes adds 104 ticks to 2,202 other ticks. The 2,306-tick selector crosses the 2,305-tick limit, so Pilot stops before entering either arm.
 
 For a completed `eval_seq` JSON record, check these identities.
 
@@ -601,7 +676,7 @@ Discovery includes internal cut, simulation, BVA preview and wave work. A cache 
 
 Register-only conversions between integers and internal literals carry no separate charge. Building a compact cone visits each selected clause, reads its literals and writes the remapped literals. The compact payload also contributes copied bytes. When probing proceeds, the degree and watchlist setup scans are charged separately. Lifting a unit back to the parent counts one literal write and four bytes. Each lifted equivalence or binary counts two writes and eight bytes.
 
-The Observatory analyzer checks journal ordering and cumulative work through work-v6, including the footer. It also includes the final snapshot in the run-wide clock when the footer advances beyond the last recorded point.
+The Observatory analyzer checks journal ordering and cumulative work through work-v7, including the footer. It also includes the final snapshot in the run-wide clock when the footer advances beyond the last recorded point.
 
 ## v37-h · Adaptive policies and accounting
 
@@ -673,14 +748,14 @@ The two scored modes include units in their counts. `expand-seq` shows the resul
 
 ### Audit the work
 
-Use the work-v6 accounting rules above for all policies.
+Use the work-v7 accounting rules above for all policies.
 
 * All numeric comparisons charge one word operation per evaluated operand, arithmetic operation and final comparison. This includes integer-valued expressions. Reading recent sums also charges the visited entries. Formula-derived expressions pay modeled scan and scratch costs. Skipped arms incur no execution charge.
 * Scratch initialization, copies, group ranking, child ordering and history maintenance use the existing Work counters. Byte counts describe logical payload, independent of allocator capacity. The model charges a tick per 64 copied bytes and carries the remainder across operations and recursive nodes in each work stream. Probes charge neighborhood work on the solver side when built there. An explicit measurement charges it on the selector side. Reusing the measurement avoids the second construction.
 * `policy_profile.policy_work` reports the metered policy counters. They are already included in `selector_ticks`. Use `billed_policy_ticks` for a depth's actual contribution because a cache line may span two depths. At run level the metered counters reconcile with that contribution. Macro rows and operation rows are two views of the same costs.
 * `cutoff-selector` and `cutoff-total` apply to this work. Wave and BVA discovery also check between trials. `expand-seq` reports the local profile without launching children. Use `eval-seq` for the full search.
 
-Disk checkpoints use `Pilot-v37-s-work-v6`. They preserve the history window, accounting carry, ordered pending branches and profile. Scratch is rebuilt during path reconstruction. Finish older checkpoints with the version that wrote them.
+Disk checkpoints use `Pilot-v37-t-work-v7`. They preserve the history window, accounting carry, ordered pending branches and profile. Scratch is rebuilt during path reconstruction. Finish older checkpoints with the version that wrote them.
 
 ## v37-g · Adaptive Solo search
 
@@ -761,7 +836,7 @@ JSON for `eval-seq`, `resume` and `sweep-param` includes `policy_profile`. Each 
 * `probing` sums probe metrics over all probes in scope. Read the depth rows to see where larger candidate limits pay off.
 * `last_operation` identifies the final profiled operation. Run-level `overshoot_ticks` gives the largest excess over an active tick limit. Limits are checked between atomic operations, so a terminal result may also report an excess.
 
-The checkpoint format is now `Pilot-v37-s-work-v6`. It preserves pending multiway decisions and profile counters. Finish older checkpoints using their original Pilot version. The accounting version is `work-v6`.
+The checkpoint format is now `Pilot-v37-t-work-v7`. It preserves pending multiway decisions and profile counters. Finish older checkpoints using their original Pilot version. The accounting version is `work-v7`.
 
 ## Solo flight in v37-b
 
@@ -795,12 +870,12 @@ The first evaluation satisfies the clause on the positive branch and stops. The 
 fl-local [cands|cone] [hops=0..4] [limit=1..64] <var|lit|@selector> [...]
 ```
 
-`fl-local` runs depth-1 failed-literal probing (including backbone units, equivalences, transient HBR, 3-clause case-split deductions, and transient binary SCC) anchored to one or more seed variables/literals or `@selectors` (e.g., `fl-local cone @top-sim-eq`, `fl-local cands hops=0 @top-bal-var`). It works directly in the REPL and inside `seq`, `eval-seq`, Solo macros, `if`, and `while`, with full `UndoStack` SAT witness lifting and exact `work-v6` billing:
+`fl-local` runs depth-1 failed-literal probing (including backbone units, equivalences, transient HBR, 3-clause case-split deductions, and transient binary SCC) anchored to one or more seed variables/literals or `@selectors` (e.g., `fl-local cone @top-sim-eq`, `fl-local cands hops=0 @top-bal-var`). It works directly in the REPL and inside `seq`, `eval-seq`, Solo macros, `if`, and `while`, with full `UndoStack` SAT witness lifting and exact `work-v7` billing:
 
 - **Candidate-scoped (`cands`, default):** Expands `hops` BFS hops from the seeds (default `hops=1`, `0..=4`), ranks active non-unit neighborhood variables with binary degree `> 0` by `(hop_dist asc, bin_deg desc, var asc)` up to `limit` (default `16`, `1..=64`), and runs full-formula 2WL UP. Because propagation uses the full formula, `cands` catches distant global cascades triggered by the local seeds while avoiding probing unrelated hubs.
 - **Cone-scoped (`cone`):** Extracts the compact induced `hops`-hop sub-formula `C_local ⊆ F` (for `hops >= 1`, all clauses whose variables lie within distance `<= hops`; for `hops=0`, all clauses touching any seed), remaps its variables to `1..=k`, builds 2WL watchlists strictly over `O(|C_local|)` clauses, and passes published units, equivalences and binary clauses to T0 in the original variable numbering. Temporary binary edges stay in the probe graph.
   - **Soundness:** Because `C_local ⊆ F`, any UNSAT refutation, unit, equivalence, or binary clause entailed by `C_local` is globally valid for `F`. Conversely, a satisfying trail on `C_local` never claims `SAT` for `F`.
-- **Billing (`work-v6`):** Bills exact BFS scan clauses/literals, cone `bytes_copied` (in `cone` mode), watchlist setup on `F` (`cands`) or `C_local` (`cone`), all 2WL probe/SCC work, and T0 materialization work only when new facts are derived. Selector resolution in `eval-seq`/Solo bills into `selector_ticks` with `total_ticks = cache_ticks + selector_ticks = move_ticks + downstream_ticks + selector_ticks`.
+- **Billing (`work-v7`):** Bills exact BFS scan clauses/literals, cone `bytes_copied` (in `cone` mode), watchlist setup on `F` (`cands`) or `C_local` (`cone`), all 2WL probe/SCC work, and T0 materialization work only when new facts are derived. Selector resolution in `eval-seq`/Solo bills into `selector_ticks` with `total_ticks = cache_ticks + selector_ticks = move_ticks + downstream_ticks + selector_ticks`.
 
 ### Reading a local probe result
 
@@ -844,7 +919,7 @@ verify-model
 
 - **Compound boolean expressions:** `if EXPR then STEP [else if EXPR then STEP ...] [else STEP]` supports `and`, `or`, `not` / `!`, and parentheses `( ... )` with standard precedence (`not`/`!` > `and` > `or`), mixing numeric comparisons (`EXPR OP EXPR`) and selector probes (`has @SELECTOR` / `!has @SELECTOR`). Nested `if` inside a `then` arm still requires a named macro to prevent dangling-`else` ambiguity.
 - **Up-front validation & strict short-circuiting:** The entire condition AST before `then` is parsed and validated before evaluation (so malformed metrics, operators, or selectors on a short-circuited right-hand side always error cleanly). Evaluation short-circuits left-to-right: in `if selector_fraction < 0.15 and has @top-cut-var then ...`, a false left-hand side still pays for the comparison and skips the cut lookup.
-- **No double counting, no zero counting:** Every executed `has @SELECTOR` atom bills its `work-v6` discovery cost into `selector_ticks` (even when empty) and immediately checks `cutoff-selector` / `cutoff-total` before evaluating subsequent atoms or arms. Results are cached per `(selector, rank)` for the current unchanged formula, so `if has @top-jw then split -@top-jw recurse go` pays only the cache-hit cost for the second lookup. Any formula-mutating step clears the cache.
+- **No double counting, no zero counting:** Every executed `has @SELECTOR` atom bills its `work-v7` discovery cost into `selector_ticks` (even when empty) and immediately checks `cutoff-selector` / `cutoff-total` before evaluating subsequent atoms or arms. Results are cached per `(selector, rank)` for the current unchanged formula, so `if has @top-jw then split -@top-jw recurse go` pays only the cache-hit cost for the second lookup. Any formula-mutating step clears the cache.
 - Leading `-` is rejected on `has` itself (write `if has @top-jw then split -@top-jw`, not `if has -@top-jw`) and on multi-token selectors (`@top-er`, `@top-bva`, `@top-bridge`, `@top-eq`, `@top-sim-eq`, `@top-xor3`, `@top-xor3-miss`).
 - **Conditional loops (`while`) and `noop`:** `while [N] EXPR do STEP` repeats `STEP` while `EXPR` is true, up to `N` iterations (`1..=256`, default `256`), stopping early on a terminal verdict, cutoff, or unchanged formula fingerprint. Put search instructions (`split`, `solve-leaf`, etc.) after `while`. Each guard evaluation consumes one instruction, including a false first check. Each body step also uses the same 4,096-instruction allowance. In Solo, exhausting it returns STOPPED with reason `fuel`. A `noop` consumes one instruction and zero solver ticks.
 - **Additional size/blowup metrics:** `lits` (total active literals), `max_len` (longest active clause, 1 for unit-only formulas and 0 when there are no clauses), `m4` (clauses of length ≥ 4), and `avg_len` (`lits / m`) are available in all `if` and `while` conditions.
@@ -862,7 +937,7 @@ Recursive policies are no longer limited to single-literal `split LIT recurse NA
 
 Recursive `clausesplit` checks variable identity after selector expansion. Both `1 1` and `1 -1` fail this check. A single literal is valid.
 
-These four binary split kinds require active, distinct variables, support symbolic selectors (`eqsplit @top-eq recurse ...`, `xorsplit @top-xor3 recurse ...`, `clausesplit @top-xor3-miss recurse ...`), share `set-max-depth`, `cutoff`, `cutoff-selector`, and `cutoff-total`, and serialize cleanly to disk in `.pilotcp` checkpoints (`Pilot-v37-s-work-v6`).
+These four binary split kinds require active, distinct variables, support symbolic selectors (`eqsplit @top-eq recurse ...`, `xorsplit @top-xor3 recurse ...`, `clausesplit @top-xor3-miss recurse ...`), share `set-max-depth`, `cutoff`, `cutoff-selector`, and `cutoff-total`, and serialize cleanly to disk in `.pilotcp` checkpoints (`Pilot-v37-t-work-v7`).
 
 ### Complete `@selector` reference
 
@@ -911,12 +986,12 @@ A call binds up to 16 distinct, case-sensitive names to finite numbers. Omit spa
 
 | Command | Scope |
 | --- | --- |
-| `cutoff N` | Existing solver budget in work-v6 CacheTicks |
+| `cutoff N` | Existing solver budget in work-v7 CacheTicks |
 | `cutoff-selector N` | Selector discovery budget for policy evaluation |
 | `cutoff-total N` | Combined budget for solver plus selector ticks |
 | `set-max-depth N` | Maximum decisions below the current frame, 1 through 4,096, default 256 |
 
-Enter a command alone to inspect its setting. Use `off` to remove a tick cap. The new caps apply to `eval-seq`, Solo `eval-var` and parameter sweeps. Manual transformations and expansion previews ignore them. Limits share the whole evaluation, including both siblings. At a boundary Pilot checks solver, selector and total limits in that order. The corresponding policy stop reasons are `cutoff`, `selector_cutoff` and `total_cutoff`. A single restriction, selector trial, reduction or leaf call can overshoot its limit. JSON `total_ticks` adds `cache_ticks` and `selector_ticks` without changing work-v6. Raising the decision guard does not change macro nesting or fuel limits.
+Enter a command alone to inspect its setting. Use `off` to remove a tick cap. The new caps apply to `eval-seq`, Solo `eval-var` and parameter sweeps. Manual transformations and expansion previews ignore them. Limits share the whole evaluation, including both siblings. At a boundary Pilot checks solver, selector and total limits in that order. The corresponding policy stop reasons are `cutoff`, `selector_cutoff` and `total_cutoff`. A single restriction, selector trial, reduction or leaf call can overshoot its limit. JSON `total_ticks` adds `cache_ticks` and `selector_ticks` without changing work-v7. Raising the decision guard does not change macro nesting or fuel limits.
 
 ### Branch on observed work
 
@@ -961,7 +1036,7 @@ resume restored 100000000
 
 Saving replaces the target file. Loading creates or replaces a named snapshot. Dropping a name leaves its file and any pending cutoff intact. Each resume increases every enabled saved tick cap by the supplied amount, measured from the greater of the cap and actual spend. With a single exhausted cap this grants the requested additional work even after an overshoot. Live session settings stay unchanged.
 
-The `.pilotcp` format (`Pilot-v37-s-work-v6`) stores the macros, Solo settings, counters, timing, history, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
+The `.pilotcp` format (`Pilot-v37-t-work-v7`) stores the macros, Solo settings, counters, timing, history, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
 
 ### Interpret resumed timing
 
@@ -1484,7 +1559,7 @@ The human output of `auto` and `eval-seq` includes a leaf summary. Their JSON re
 
 Check that `possible_blocks = tested_blocks + sieved_blocks + unvisited_blocks`. A SAT exit may leave valid blocks untouched. An UNSAT exit has no unvisited blocks.
 
-The current accounting version is `work-v6`. Partition checks stream eight-byte tuples and contribute to `bytes_copied` at one tick per 64 bytes. Each leaf call bills one word operation per four packed clause checks, rounded up. The counters still report the raw number of checks. T0 and instrumented reduction engines contribute their measured work directly. The fallback scan applies only when no instrumented writer contributed. These are modeled costs, not CPU cycles. The legacy leaf estimate is never charged. The analyzer validates work journals from v2 through v5 and suppresses ratios across accounting versions. Recompute older baselines before comparing them with v37-i.
+The current accounting version is `work-v7`. Partition checks stream eight-byte tuples and contribute to `bytes_copied` at one tick per 64 bytes. Each leaf call bills one word operation per four packed clause checks, rounded up. The counters still report the raw number of checks. T0 and instrumented reduction engines contribute their measured work directly. The fallback scan applies only when no instrumented writer contributed. These are modeled costs, not CPU cycles. The legacy leaf estimate is never charged. The analyzer validates work journals from v2 through v5 and suppresses ratios across accounting versions. Recompute older baselines before comparing them with v37-i.
 
 ### Experiment with adaptive limits
 

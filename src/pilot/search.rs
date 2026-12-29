@@ -30,6 +30,8 @@ impl Trail {
 
 #[derive(Clone)]
 struct Edge {
+    path: memory::Bank,
+    after: Option<String>,
     parent: Arc<Formula>,
     trail: Arc<Trail>,
     step: BranchStep,
@@ -38,6 +40,17 @@ struct Edge {
     ready: Option<Formula>,
 }
 
+#[derive(Clone, Default)]
+struct Visit {
+    path: memory::Bank,
+    ticks: u64,
+    nodes: u64,
+    open: u64,
+    models: u64,
+    removed: u64,
+    imbalance: u64,
+    after: Option<String>,
+}
 #[derive(Default, Clone)]
 struct Depth {
     weight: f64,
@@ -70,6 +83,9 @@ struct Branch {
 
 #[derive(Default, Clone)]
 pub(super) struct Search {
+    pub memory: memory::Memory,
+    visits: Vec<Visit>,
+    models: u64,
     counts: BTreeMap<String, u64>,
     pub score: Score,
     last: String,
@@ -95,7 +111,7 @@ pub(super) struct Search {
     branch: Option<Branch>,
     graph_node: u64,
     graph_ticks: u64,
-    scc_history:adaptive::Window,
+    scc_history: adaptive::Window,
     probes: adaptive::Window,
     carry: u64,
     recent: u32,
@@ -112,6 +128,7 @@ impl Search {
         let mut work = self.score.opening;
         work += self.score.downstream;
         History {
+            memory: self.memory.clone(),
             counts: self.counts.clone(),
             limits,
             solver_limit,
@@ -121,7 +138,7 @@ impl Search {
             nodes: self.policy_nodes,
             graph_node: self.graph_node,
             graph_ticks: self.graph_ticks,
-            scc_history:self.scc_history.clone(),
+            scc_history: self.scc_history.clone(),
             probes: self.probes.clone(),
             bits: self.recent,
             samples: self.samples,
@@ -162,8 +179,47 @@ impl Search {
             );
         let mut json = all.json();
         json.pop();
+        json.push_str(&format!(
+            r#","registers":{},"last_child":{}"#,
+            self.memory.json(),
+            self.memory.child.json()
+        ));
         json.push_str(&format!(r#","overshoot_ticks":{excess}}}"#));
         json
+    }
+    pub(in crate::pilot) fn operations(&self) -> BTreeMap<String, u64> {
+        self.combined_profile()
+            .rows
+            .into_iter()
+            .filter(|(k, _)| !k.starts_with("macro:"))
+            .map(|(k, v)| (k, v.ticks))
+            .collect()
+    }
+    pub(in crate::pilot) fn breakdown(&self) -> String {
+        let profile = self.combined_profile();
+        let ops = profile
+            .rows
+            .iter()
+            .filter(|(k, _)| !k.starts_with("macro:"))
+            .map(|(k, v)| format!(r#""{}":{}"#, json_escape(k), v.ticks))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut sizes = BTreeMap::new();
+        for d in self.depths.values() {
+            for (n, count) in &d.leaves {
+                *sizes.entry(*n).or_insert(0u64) += count;
+            }
+        }
+        let hist = sizes
+            .iter()
+            .map(|(k, v)| format!(r#""{k}":{v}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#""selector_ticks":{},"operations":{{{ops}}},"leaf_sizes":{{{hist}}},"registers":{}"#,
+            self.selector_ticks,
+            self.memory.json()
+        )
     }
     pub fn telemetry(&self) -> String {
         let rows=self.depths.iter().map(|(d,r)|{
@@ -187,6 +243,7 @@ impl Search {
         }
         let r = self.depths.entry(d).or_default();
         self.max_depth = self.max_depth.max(d);
+        self.memory = p.memory.clone();
         self.policy_nodes += 1;
         self.score.nodes += 1;
         r.nodes += 1;
@@ -194,7 +251,7 @@ impl Search {
         self.carry = p.selector_cache.profile.carry;
         self.graph_node = p.graph_node;
         self.graph_ticks = p.graph_ticks;
-        self.scc_history=p.scc_history.clone();
+        self.scc_history = p.scc_history.clone();
         self.probes = p.probes.clone();
         r.profile.merge(&p.selector_cache.profile);
         for (key, row) in &p.selector_cache.profile.rows {
@@ -244,6 +301,7 @@ impl Search {
         formula: Formula,
         choice: SplitKind,
         policy: Option<String>,
+        after: Option<String>,
         d: usize,
         trail: Arc<Trail>,
     ) {
@@ -257,6 +315,8 @@ impl Search {
         self.depths.get_mut(&(d + 1)).unwrap().weight = weight / children.len() as f64;
         for step in children.into_iter().rev() {
             self.stack.push(Edge {
+                path: self.memory.path.clone(),
+                after: after.clone(),
                 parent: parent.clone(),
                 trail: trail.clone(),
                 step,
@@ -309,6 +369,9 @@ impl Search {
             self.score.solve(f, config);
         }
         if mode == Some(Finish::Leaf) || !solo {
+            if mode.is_some() {
+                trace::attribute(d, self.score.ticks() - before);
+            }
             let r = self.depths.entry(d).or_default();
             let name = if mode == Some(Finish::Leaf) {
                 "solve-leaf"
@@ -325,6 +388,7 @@ impl Search {
 
     fn capture(&mut self, trail: &Trail) {
         if let Some(mut m) = self.score.model.take() {
+            self.models += 1;
             if self.witness.is_none() {
                 trail.lift(&mut m);
                 self.witness = Some(m);
@@ -437,7 +501,14 @@ impl Search {
                     s.capture(&trail);
                 }
             } else if let Some(choice) = root.branch.clone() {
-                s.split(root.formula.clone(), choice, root.recurse.clone(), 0, trail);
+                s.split(
+                    root.formula.clone(),
+                    choice,
+                    root.recurse.clone(),
+                    root.after.clone(),
+                    0,
+                    trail,
+                );
                 if !cfg.solo && root.recurse.is_none() {
                     s.score.splits = 0;
                 }
@@ -522,10 +593,26 @@ impl Search {
                 });
             }
             self.max_depth = self.max_depth.max(d);
+            trace::edge(d, &edge.step);
+            self.memory.path = edge.path.clone();
             let child = if edge.ready.is_some() {
                 edge.ready.take()
             } else {
                 let child = edge.step.apply(&edge.parent)?;
+                let size = child.as_ref().map_or(0, Formula::input_lits);
+                self.visits.push(Visit {
+                    path: edge.path.clone(),
+                    ticks: self.score.ticks() + self.selector_ticks,
+                    nodes: self.score.nodes,
+                    open: self.score.open_branches,
+                    models: self.models,
+                    removed: edge.parent.input_lits().saturating_sub(size) as u64,
+                    imbalance: self.depths[&d]
+                        .first_size
+                        .map_or(0, |v| v.abs_diff(size) as u64),
+                    after: edge.after.clone(),
+                });
+
                 let before = self.score.ticks();
                 let cost = transform_work(&edge.parent, child.as_ref());
                 if d == 1 {
@@ -538,6 +625,7 @@ impl Search {
                 let row = self.depths.entry(d).or_default();
                 row.profile
                     .charge(&name, &owner, self.score.ticks() - before);
+                trace::attribute(d - 1, self.score.ticks() - before);
                 self.last = name;
                 self.last_ticks = self.score.ticks() - before;
                 self.last_depth = d;
@@ -624,7 +712,7 @@ impl Search {
                             );
                         } else {
                             self.observe(false);
-                            self.split(p.formula, choice, p.recurse, d, Arc::new(trail));
+                            self.split(p.formula, choice, p.recurse, p.after, d, Arc::new(trail));
                             continue;
                         }
                     } else {
@@ -667,6 +755,60 @@ impl Search {
             }
             self.observe(conflict);
             let stop = self.score.stopped || (self.score.sat && !cfg.eval_all_branches);
+            if !self.score.stopped {
+                let next = if stop {
+                    0
+                } else {
+                    self.stack.last().map_or(0, |e| e.depth)
+                };
+                while !self.visits.is_empty() && self.visits.len() >= next {
+                    let depth = self.visits.len();
+                    let v = self.visits.pop().unwrap();
+                    self.memory.path = v.path;
+                    if self.score.open_branches != v.open {
+                        continue;
+                    }
+                    self.memory.child = memory::Child {
+                        depth,
+                        ticks: (self.score.ticks() + self.selector_ticks).saturating_sub(v.ticks),
+                        nodes: self.score.nodes.saturating_sub(v.nodes),
+                        conflict: self.models == v.models,
+                        removed: v.removed,
+                        imbalance: v.imbalance,
+                    };
+                    if let Some(name) = v.after {
+                        let start = Instant::now();
+                        let mut w = Work {
+                            word_ops: 8,
+                            bytes_copied: 48,
+                            ..Default::default()
+                        };
+                        let body = macros.get(&name).ok_or("Missing hook")?;
+                        let writes = memory::hook(&mut self.memory, body, &mut w)?;
+                        let profile = &mut self
+                            .depths
+                            .get_mut(&depth)
+                            .ok_or("Invalid hook depth")?
+                            .profile;
+                        profile.carry = self.carry;
+                        profile.bill("after", &name, w, &mut self.selector_ticks, false);
+                        *profile.invocations.entry(name.clone()).or_default() += 1;
+                        self.carry = profile.carry;
+                        self.last = "after".into();
+                        self.last_ticks = profile.last_ticks;
+                        self.last_depth = depth;
+                        trace::attribute(depth - 1, self.last_ticks);
+                        self.selector_ns += start.elapsed().as_nanos();
+                        trace::record(
+                            self.policy_nodes.saturating_sub(1),
+                            frame.depth + depth,
+                            "after",
+                            self.last_ticks,
+                            || format!("{name} {} {}", self.memory.child.json(), writes.join(", ")),
+                        );
+                    }
+                }
+            }
             if stop || self.stack.last().is_none_or(|e| e.depth == 1) {
                 self.close_branch();
             }

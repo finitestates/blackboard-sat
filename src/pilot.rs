@@ -103,6 +103,7 @@ impl PilotCutoff {
 
 #[derive(Clone, Default)]
 struct History {
+    memory:memory::Memory,
     graph_node: u64,
     graph_ticks: u64,
     scc_history: adaptive::Window,
@@ -1991,6 +1992,7 @@ impl SelectorValue {
     }
 }
 
+mod memory;
 mod adaptive;
 pub(crate) mod trace;
 mod flight;
@@ -2585,7 +2587,7 @@ fn probe_selector(
     let key = format!("{sel}#{rank}");
     if let Some(c) = cache.as_deref_mut() {
         if let Some(hit) = c.values.get(&(sel.to_string(), rank)) {
-            // work-v6: uniform cache-hit streaming cost across all selectors.
+            // work-v7: uniform cache-hit streaming cost across all selectors.
             let w = match hit.as_ref() {
                 Some(SelectorValue::Lits(xs)) => Work {
                     word_ops: 1,
@@ -3896,7 +3898,9 @@ fn write_help<W: Write>(out: &mut W) {
          portfolio --stats --keep=I:NAME ...   Retain one Solo cutoff\n  \
          int NAME = EXPR              Bind a checked integer in a sequence\n  \
          for I = A..B do STEP         Loop over inclusive bounds, up to 256 iterations\n  \
-         diff-policy A B [count=N]       Compare search prefixes\n  \
+         registers                     Last evaluation banks and child feedback\n  \
+         set path.NAME = EXPR / set search.NAME = EXPR (in seq)\n  \
+         diff-policy A B [count=N] [align=dfs|path|residual]\n  \
          trace-policy [N] NAME [from=I count=N only=FILTER tail=N]\n  \
          compare-policy NAME NAME ...   Independent matched searches\n  \
          compare-normalize [plain compact full]   Compare isolated reductions\n  \
@@ -3935,7 +3939,7 @@ fn write_help<W: Write>(out: &mut W) {
          sweep-ops [K]                Broad operator discovery sweep: vars + eq/clause/xor3/def-or/def-xor\n  \
          explain [auto|<rank>|<op>]   Pass-cost & decisive-pass breakdown (compare sweep rank #<N> vs autopilot)\n  \
          apply <rank> [branch_idx]    Commit ranked move #<N> from last sweep/sweep-ops directly\n  \
-         autopilot                    Finish current formula with configured v37-s solver and report CacheTicks\n  \
+         autopilot                    Finish current formula with configured v37-t solver and report CacheTicks\n  \
          undo [N|all]                 Pop N frames (default 1, or all back to step 0)\n  \
          mark <name> | goto <name>    Save or restore a named formula snapshot (list with marks)\n  \
          save <path.cnf>              Write current formula to DIMACS file\n  \
@@ -4000,6 +4004,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
     let mut last_sweep: Option<(String, Vec<(String, ExplainMove)>)> = None;
 
     let mut last_fallbacks = None;
+    let mut last_registers:Option<String>=None;
     let mut last_audit: Option<String> = None;
     let mut pending: Option<Arc<Checkpoint>> = None;
     let mut checkpoints = BTreeMap::<String, Arc<Checkpoint>>::new();
@@ -4088,7 +4093,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                         &mut out,
                         true,
                         "help",
-                        "commands: diff-policy, trace-policy, compare-policy, compare-normalize, sample-total, sym-break, sym-chain, normalize, int, for (in seq), fallbacks, audit-work, portfolio, sweep-param, set-max-depth, cutoff-selector, cutoff-total, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: registers, diff-policy, trace-policy, compare-policy, compare-normalize, sample-total, sym-break, sym-chain, normalize, int, for (in seq), fallbacks, audit-work, portfolio, sweep-param, set-max-depth, cutoff-selector, cutoff-total, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME [after HOOK] inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                 } else {
                     write_help(&mut out);
@@ -7863,6 +7868,10 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 let msg=cfg.flight.sample.map_or_else(||"off".to_string(),|v|v.to_string());
                 emit_info(&mut out,cfg.json_mode,"sample_total",&msg);
             }
+            "registers" => match &last_registers{
+                Some(row)=>{let _=writeln!(out,"{row}");}
+                None=>emit_error(&mut out,cfg.json_mode,&cmd,"Run eval-seq or resume first")
+            },
             "diff-policy" => {
                 match trace::diff(frame,&cfg,&macros,rest,cutoff.resolve(active_baseline_ticks)){
                     Ok(report)=>{let _=writeln!(out,"{report}");}
@@ -8092,6 +8101,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                     let profile = run.profile_json(&cfg, lim);
                     let total_ticks = run.score.ticks().saturating_add(selector_ticks);
                     last_fallbacks = Some(run.fallback_report(cfg.json_mode));
+                    last_registers=Some(format!(r#"{{"event":"registers","registers":{},"last_child":{}}}"#,run.memory.json(),run.memory.child.json()));
                     last_audit = Some(run.audit_json(total_ticks));
                     let mut diagnostics = run.cutoff_json(&cfg,lim);
                     diagnostics.push_str(&run.samples_json(cfg.flight.sample));

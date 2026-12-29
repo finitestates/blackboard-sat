@@ -56,9 +56,9 @@ fn reconcile(row: &str) {
 fn recursive_depth_reports_do_not_rebill_inherited_carry() {
     let r=run(&chain(20),"macro leaf = if n > 0 then solve-leaf\nmacro a = if n > 0 then split 1 recurse leaf\neval-all on\neval-seq a\n");
     let p = after(&r, "policy_profile");
-    // Three 21-byte active-variable masks never complete a cache line.
-    assert_eq!(val(after(p, "policy_work"), "bytes"), 63);
-    assert_eq!(val(&r, "selector_ticks"), 183);
+    // Three 21-byte masks plus 20+19+19 marks cross exactly one line.
+    assert_eq!(val(after(p, "policy_work"), "bytes"), 121);
+    assert_eq!(val(&r, "selector_ticks"), 111 + 289 + 1);
     assert_eq!(
         val(after(p, "macro:a"), "ticks") + val(after(p, "macro:leaf"), "ticks"),
         val(&r, "total_ticks")

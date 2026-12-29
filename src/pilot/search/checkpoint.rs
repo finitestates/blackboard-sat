@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v37-s-work-v6";
+const VERSION: &str = "Pilot-v37-t-work-v7";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -21,7 +21,7 @@ macro_rules! scalar {
         }
     )*}
 }
-scalar!(bool, u8, u32, u64, u128, usize, f64, String);
+scalar!(i64, bool, u8, u32, u64, u128, usize, f64, String);
 impl<T: Disk> Disk for Option<T> {
     fn put(&self, s: &mut String) {
         self.is_some().put(s);
@@ -191,6 +191,37 @@ fields!(
     work,
     legacy
 );
+fields!(
+    memory::Child,
+    ticks,
+    removed,
+    conflict,
+    nodes,
+    imbalance,
+    depth
+);
+fields!(Visit, path, ticks, nodes, open, models, removed, imbalance, after);
+impl Disk for memory::Bank {
+    fn put(&self, s: &mut String) {
+        self.as_ref().put(s)
+    }
+    fn get(l: &mut Lines<'_>) -> Result<Self> {
+        let n = usize::get(l)?;
+        if n > 16 {
+            return Err("Invalid register count".into());
+        }
+        let mut b = BTreeMap::new();
+        for _ in 0..n {
+            let key = String::get(l)?;
+            memory::key(&format!("path.{key}"))?;
+            if b.insert(key, i64::get(l)?).is_some() {
+                return Err("Duplicate register".into());
+            }
+        }
+        Ok(Arc::new(b))
+    }
+}
+fields!(memory::Memory, path, search, child);
 fields!(adaptive::Sample, conflicts, forced, ticks, removed);
 impl Disk for adaptive::Window {
     fn put(&self, s: &mut String) {
@@ -215,6 +246,7 @@ impl Disk for adaptive::Window {
 }
 fields!(
     History,
+    memory,
     graph_node,
     graph_ticks,
     scc_history,
@@ -287,6 +319,9 @@ fields!(
 // The stack is rebuilt separately. A live frontier has no nested paused search.
 fields!(
     Search,
+    memory,
+    visits,
+    models,
     graph_node,
     graph_ticks,
     scc_history,
@@ -358,6 +393,9 @@ impl Search {
             edges.push((usize::get(l)?, BranchStep::get(l)?, bool::get(l)?));
         }
         let depth = edges.last().unwrap().0;
+        if search.visits.len() != depth.saturating_sub(1) + usize::from(edges.last().unwrap().2) {
+            return Err("Invalid pending child feedback".into());
+        }
         if depth == 0 || depth > cfg.flight.max_depth {
             return Err("Invalid checkpoint depth".into());
         }
@@ -369,6 +407,11 @@ impl Search {
             undo: std::mem::take(&mut p.undo),
         });
         for d in 1..=depth {
+            if let Some(v) = search.visits.get(d - 1) {
+                if v.path != p.memory.path || v.after != p.after {
+                    return Err("Inconsistent saved hook or path state".into());
+                }
+            }
             let split = p.branch.clone().ok_or("Missing checkpoint decision")?;
             let children = split.children();
             let formula = Arc::new(p.formula);
@@ -384,6 +427,8 @@ impl Search {
                     None
                 };
                 search.stack.push(Edge {
+                    path: p.memory.path.clone(),
+                    after: p.after.clone(),
                     parent: formula.clone(),
                     trail: trail.clone(),
                     step,

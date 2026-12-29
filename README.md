@@ -1,6 +1,6 @@
-# `blackboard_sat` (v37-s)
+# `blackboard_sat` (v37-t)
 
-Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `CacheTicks` (`work-v6`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
+Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `CacheTicks` (`work-v7`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
 ## Quick Start & CLI Usage
 
@@ -125,13 +125,13 @@ Solve_{L, S}(F):
 - **Regime III — Standalone Logical Compiler (`--compile`, `--compile-fast`, `--witness`, `--reconstruct`)**
   - Compiles any DIMACS CNF to a fixpoint and emits a densely compacted `1..=k` CNF paired with a self-contained `.undo` witness file (`WitnessFile`). `--reconstruct` lifts external solver models (SAT-Competition, MiniSat, or raw) back to verified original variables.
 - **Regime IV — Accounting & Observatory (`src/work.rs`, `src/observatory.rs`, `scripts/analyze_observatory.py`)**
-  - Orthogonal 11-counter `Work` vector (`work-v6`) collected locally per worker with zero hot-path atomics, supporting `Uniform`, `CacheTicks`, and `MemTraffic` cost models.
+  - Orthogonal 11-counter `Work` vector (`work-v7`) collected locally per worker with zero hot-path atomics, supporting `Uniform`, `CacheTicks`, and `MemTraffic` cost models.
   - Zero-dependency JSONL Observatory (`obs-v1`) keyed by pure-Rust SHA-256 `formula_fingerprint` and deterministic structural `node_path` IDs (`"0"`, `"0.b1"`, `"0.b1.c0"`), plus `--replay` / `--strict-replay` / `--counterfactual`.
 - **Interactive Pilot (`src/pilot.rs`, `src/pilot/program.rs`, `src/pilot/search.rs`, `src/pilot_ops.rs`)**
   - Human and AI-driven mid-search workbench with manual cube/equivalence/XOR/cardinality/clause cuts, ER/BVA/ITE/bridge/resolution/HBR/RUP operators, macros (`macro`, `repeat`, `if`, `@top-*`), recursive search (`split ... recurse ...`, `solve-leaf`, `solve`), batch sweeps (`sweep`, `sweep-ops`), and `ready`-framed NDJSON (`--json`).
   - **Solo mode** (`--pilot-solo` or `solo on`) disables native scoring and fallback search. Use `eval-var` to inspect a decision or `eval-seq` to run a partial or complete policy. See [Solo flight](PILOT_MANUAL.md#solo-flight-in-v37-b) for branch accounting, explicit leaf solving and residuals.
 
-## How `CacheTicks` Billing Works (`work-v6`)
+## How `CacheTicks` Billing Works (`work-v7`)
 
 Every solver pass accumulates a raw `Work` vector locally (zero atomics on the hot path), which maps deterministically to `CacheTicks`:
 
@@ -139,6 +139,8 @@ Every solver pass accumulates a raw `Work` vector locally (zero atomics on the h
 ticks = 8*clause_visits + 4*watch_visits + 2*literal_writes + 2*scc_vertices + 2*scc_edges
       + literal_reads + binary_edges + trail_pushes + trail_pops + word_ops + bytes_copied/64
 ```
+
+The work-v7 audit reconciles Pilot active-variable scans. The same eight occurrences over four active variables and 100 declared slots previously cost 113 ticks for an outer `n <= 16` and 120 for the same normalization guard. Both now cost 32 ticks on a fresh clock, including the comparison. The bitmap has 101 bytes including slot zero, and four first marks write four more bytes. The scan bills eight literal reads and 20 word operations. The comparison adds three word operations. Cached counting and early termination use the same per-occurrence rules.
 
 ### Tier 0 walkthrough
 
@@ -155,7 +157,7 @@ For `p cnf 4 3` with clauses `1 2 0`, `2 3 0`, `3 4 0`, both `pass t0` and the [
 
 The other counters are zero. The byte term is rounded once for the aggregate. Direct instrumentation suppresses the generic fallback scan.
 
-`work-v6` retains the existing weights. It counts inspected input units including conflicting publications, actual compaction reads through early exits, output offsets, scratch writes, published binary reads and writes, graph construction, SCC preparation and model lifting. Each representative lookup and assignment test is a modeled word operation. Sorting, deduplication and the tautology check use a deterministic estimate of `k * (2 + ceil(log2(max(k,1))))` for a buffer of length `k`. Scratch sizes use logical widths. This is a machine-independent cost model, not a hardware instruction or allocator trace. Recompute totals before comparing runs across accounting versions.
+`work-v7` retains the existing weights. It counts inspected input units including conflicting publications, actual compaction reads through early exits, output offsets, scratch writes, published binary reads and writes, graph construction, SCC preparation and model lifting. Each representative lookup and assignment test is a modeled word operation. Sorting, deduplication and the tautology check use a deterministic estimate of `k * (2 + ceil(log2(max(k,1))))` for a buffer of length `k`. Scratch sizes use logical widths. This is a machine-independent cost model, not a hardware instruction or allocator trace. Recompute totals before comparing runs across accounting versions.
 
 ## Formal Verification (`spec/BlackboardSpec.v`)
 
@@ -234,45 +236,49 @@ Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_pri
 
 ## Changelog
 
+### v37-t · Registers and child feedback
+
+The [Pilot manual](PILOT_MANUAL.md#v37-t--registers-and-child-feedback) covers bounded path and search registers, post-child policies, and path or formula alignment. Recompute comparisons with `work-v7` and use the original binary for older checkpoints.
+
 ### v37-s · Adaptive sweeps and paired diagnostics
 
-The [Pilot manual](PILOT_MANUAL.md#v37-s--adaptive-sweeps-and-paired-diagnostics) covers last-step metrics, SCC history suffixes, early active-variable tests, filtered native traces and paired search diagnostics. Accounting remains `work-v6`.
+The [Pilot manual](PILOT_MANUAL.md#v37-s--adaptive-sweeps-and-paired-diagnostics) covers last-step metrics, SCC history suffixes, early active-variable tests, filtered native traces and paired search diagnostics. Accounting remains `work-v7`.
 
 ### v37-r · Resampling and decision traces
 
-The [Pilot manual](PILOT_MANUAL.md#v37-r--resampling-and-decision-traces) covers selective residual caches, SCC retry clocks, bounded traces and collection scores with cutoffs. Accounting remains `work-v6`.
+The [Pilot manual](PILOT_MANUAL.md#v37-r--resampling-and-decision-traces) covers selective residual caches, SCC retry clocks, bounded traces and collection scores with cutoffs. Accounting remains `work-v7`.
 
 ### v37-q · Comparing search policies
 
-The [Pilot manual](PILOT_MANUAL.md#v37-q--comparing-search-policies) shows how to cache residual counts, choose SCC actions with arithmetic and Boolean guards, and compare complete policies across collections. Accounting remains `work-v6`.
+The [Pilot manual](PILOT_MANUAL.md#v37-q--comparing-search-policies) shows how to cache residual counts, choose SCC actions with arithmetic and Boolean guards, and compare complete policies across collections. Accounting remains `work-v7`.
 
 ### v37-p · Adaptive normalization
 
-The [Pilot manual](PILOT_MANUAL.md#v37-p--adaptive-normalization) covers conditional recipes, implication graph checks, normalization counters, rolling SCC history and isolated comparisons. Accounting remains `work-v6`.
+The [Pilot manual](PILOT_MANUAL.md#v37-p--adaptive-normalization) covers conditional recipes, implication graph checks, normalization counters, rolling SCC history and isolated comparisons. Accounting remains `work-v7`.
 
 ### v37-o · Programmable Tier 0
 
-Use [Pilot normalization recipes](PILOT_MANUAL.md#v37-o--programming-tier-0) to compose compaction and SCC fixpoints, or omit individual stages for experiments. The accounting version is `work-v6`. Checkpoints start with `Pilot-v37-s-work-v6`.
+Use [Pilot normalization recipes](PILOT_MANUAL.md#v37-o--programming-tier-0) to compose compaction and SCC fixpoints, or omit individual stages for experiments. The accounting version is `work-v7`. Checkpoints start with `Pilot-v37-t-work-v7`.
 
 ### v37-n · Bounded programs and compact symmetry chains
 
-The [Pilot manual](PILOT_MANUAL.md#v37-n--bounded-programs-and-compact-symmetry-chains) covers checked integer bindings, bounded loops, verified compact symmetry chains, cached liveness, fallback diagnostics and adaptive policy counters. Current accounting is `work-v6`. Use `Pilot-v37-s-work-v6` checkpoints with this release.
+The [Pilot manual](PILOT_MANUAL.md#v37-n--bounded-programs-and-compact-symmetry-chains) covers checked integer bindings, bounded loops, verified compact symmetry chains, cached liveness, fallback diagnostics and adaptive policy counters. Current accounting is `work-v7`. Use `Pilot-v37-t-work-v7` checkpoints with this release.
 
 ### v37-m · Compact & block-strided `sym-break`
 
-The [Pilot manual](PILOT_MANUAL.md#v37-m--compact-and-block-strided-sym-break) adds `blocks=COUNTxSTRIDE [skip=K]` template expansion, `mode=compact` (enforcing zero helper variables, auto-capping to at most 8 comparisons, and failing cleanly when binary exclusions are absent), and fail-fast `prefix=K` bounds validation before multiset sorting. Pilot validates block bounds before expansion. Only recoverable target or verification failures before any move or binding write in the attempted step can trigger `else`. Current accounting is `work-v6`. Use `Pilot-v37-s-work-v6` checkpoints with this release.
+The [Pilot manual](PILOT_MANUAL.md#v37-m--compact-and-block-strided-sym-break) adds `blocks=COUNTxSTRIDE [skip=K]` template expansion, `mode=compact` (enforcing zero helper variables, auto-capping to at most 8 comparisons, and failing cleanly when binary exclusions are absent), and fail-fast `prefix=K` bounds validation before multiset sorting. Pilot validates block bounds before expansion. Only recoverable target or verification failures before any move or binding write in the attempted step can trigger `else`. Current accounting is `work-v7`. Use `Pilot-v37-t-work-v7` checkpoints with this release.
 
 ### v37-l · Lexical bindings, liveness checks and pre-commit `try`
 
-The [Pilot manual](PILOT_MANUAL.md#v37-l--lexical-bindings-liveness-checks-and-pre-commit-try) adds `let NAME = EXPR`, the `active NAME_OR_ID` condition predicate, `try STEP else FALLBACK`, and `choicesplit` support for bound exactly-one handles (`@smallest-eo`, `@tightest-eo`). Bindings are lexically scoped per node, failed pre-commit attempts keep all spent `work-v6` ticks without refunds, and tick/depth cutoffs always punch through `try`. Use `Pilot-v37-s-work-v6` checkpoints with this release.
+The [Pilot manual](PILOT_MANUAL.md#v37-l--lexical-bindings-liveness-checks-and-pre-commit-try) adds `let NAME = EXPR`, the `active NAME_OR_ID` condition predicate, `try STEP else FALLBACK`, and `choicesplit` support for bound exactly-one handles (`@smallest-eo`, `@tightest-eo`). Bindings are lexically scoped per node, failed pre-commit attempts keep all spent `work-v7` ticks without refunds, and tick/depth cutoffs always punch through `try`. Use `Pilot-v37-t-work-v7` checkpoints with this release.
 
 ### v37-k · Adaptive Solo search
 
-The [Pilot manual](PILOT_MANUAL.md#v37-k--adaptive-budgets-portfolios-and-verified-symmetry) covers remaining-budget predicates, open residual statistics, `portfolio --stats --keep=INDEX:NAME`, `sample-total` and `sym-break`. Pilot verifies proposed variable cycles against the current CNF before applying a lexicographic symmetry constraint. Current search accounting is `work-v6`. Use `Pilot-v37-s-work-v6` checkpoints with this release.
+The [Pilot manual](PILOT_MANUAL.md#v37-k--adaptive-budgets-portfolios-and-verified-symmetry) covers remaining-budget predicates, open residual statistics, `portfolio --stats --keep=INDEX:NAME`, `sample-total` and `sym-break`. Pilot verifies proposed variable cycles against the current CNF before applying a lexicographic symmetry constraint. Current search accounting is `work-v7`. Use `Pilot-v37-t-work-v7` checkpoints with this release.
 
 ### v37-j · Budgeted discovery and flight diagnostics
 
-See the [Pilot manual](PILOT_MANUAL.md#v37-j--budgeted-discovery-and-flight-diagnostics) for wave and BVA trial limits, cutoff attribution, `portfolio --stats`, checkpoint coverage and `audit-work`. Current accounting is `work-v6`. Use the original build to resume older checkpoints.
+See the [Pilot manual](PILOT_MANUAL.md#v37-j--budgeted-discovery-and-flight-diagnostics) for wave and BVA trial limits, cutoff attribution, `portfolio --stats`, checkpoint coverage and `audit-work`. Current accounting is `work-v7`. Use the original build to resume older checkpoints.
 
 ### v37-i · Work-v5 accounting
 
@@ -280,7 +286,7 @@ See the [Pilot accounting guide](PILOT_MANUAL.md#v37-i--reconciling-work-v5) for
 
 ### v37-h · Adaptive policies and accounting
 
-The [Pilot manual](PILOT_MANUAL.md#v37-h--adaptive-policies-and-accounting) covers reusable structural measurements, range portfolios and budget schedules, arithmetic guards, rolling probe history, and ordered choice splits. Use the current build for new checkpoints. Pilot reports additional scratch, memory and word operations under the `work-v6` model (unified `extended = true` predicate billing, unified `Profile::bill` selector & cache-hit billing, and `fl-local cone` lift-back writes).
+The [Pilot manual](PILOT_MANUAL.md#v37-h--adaptive-policies-and-accounting) covers reusable structural measurements, range portfolios and budget schedules, arithmetic guards, rolling probe history, and ordered choice splits. Use the current build for new checkpoints. Pilot reports additional scratch, memory and word operations under the `work-v7` model (unified `extended = true` predicate billing, unified `Profile::bill` selector & cache-hit billing, and `fl-local cone` lift-back writes).
 
 ### v37-g · Adaptive Solo search
 

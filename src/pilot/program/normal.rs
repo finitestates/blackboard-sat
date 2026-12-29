@@ -107,6 +107,7 @@ pub(super) fn require(x: &str, m: &BTreeMap<String, f64>) -> Result<(), String> 
     Ok(())
 }
 struct Runner<'a> {
+    memory: &'a memory::Memory,
     metrics: &'a mut BTreeMap<String, f64>,
     history: &'a mut adaptive::Window,
     track: bool,
@@ -403,6 +404,7 @@ impl Program {
             depth: ctx.frame.depth,
             graph_node: &mut self.graph_node,
             graph_ticks: &mut self.graph_ticks,
+            memory: &self.memory,
             history: &mut self.scc_history,
             metrics: &mut self.metrics,
             selectors: &mut self.selector_ticks,
@@ -788,10 +790,7 @@ pub(super) fn operand(
         return count as f64;
     }
     if x == "n" {
-        w.literal_reads += f.input_lits() as u64;
-        w.word_ops += (f.num_vars + f.input_lits()) as u64;
-        w.bytes_copied += (f.num_vars + 1 + f.input_lits()) as u64;
-        return f.active_vars() as f64;
+        return active_count(f, None, w) as f64;
     }
     let graph = x != "m2";
     let mut bins = 0;
@@ -910,7 +909,10 @@ fn validate(expr: &CondExpr) -> Result<(), String> {
         match n {
             Number::Value(_) => true,
             Number::Metric(x) => {
-                known(x) || matches!(x.as_str(), "m" | "m2" | "n" | "big_dual" | "big_acyclic")
+                memory::feedback(x)
+                    || x.starts_with("get(")
+                    || known(x)
+                    || matches!(x.as_str(), "m" | "m2" | "n" | "big_dual" | "big_acyclic")
             }
             Number::Binary(_, l, r) => valid(l) && valid(r),
         }
@@ -932,6 +934,9 @@ impl Runner<'_> {
         match n {
             Number::Value(v) => Ok(*v),
             Number::Metric(x) => {
+                if let Some(v) = self.memory.numeric(x, w)? {
+                    return Ok(v);
+                }
                 require(x, self.metrics)?;
                 if x == "nodes_since_scc" {
                     w.word_ops += 1;

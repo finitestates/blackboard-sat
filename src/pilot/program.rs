@@ -1,6 +1,6 @@
 //! Session-local Pilot programs. Expansion and evaluation use the same scratch frame.
 use super::*;
-mod control;
+pub(super) mod control;
 mod normal;
 pub(super) use normal::compare;
 
@@ -191,6 +191,9 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
                 | "clausesplit"
                 | "solve-leaf"
                 | "solve"
+                | "set"
+                | "get"
+                | "after"
                 | "recurse"
                 | "let"
                 | "try"
@@ -254,6 +257,8 @@ fn live(f: &Formula, targets: &[i64], w: &mut Work) -> bool {
 
 #[derive(Clone)]
 pub(super) struct Program {
+    pub memory: memory::Memory,
+    pub after: Option<String>,
     pub limits: FlightLimits,
     pub solver_limit: Option<u64>,
     pub graph_node: u64,
@@ -358,6 +363,8 @@ impl Program {
         prior: History,
     ) -> Result<Self, String> {
         let mut state = Self {
+            memory: prior.memory.clone(),
+            after: None,
             limits: config.flight,
             solver_limit: limit,
             graph_node: prior.graph_node,
@@ -417,6 +424,7 @@ impl Program {
         trace::begin(
             ctx.prior.nodes,
             frame.depth,
+            &frame.formula,
             &ctx.prior.work,
             ctx.prior.selectors,
         );
@@ -498,12 +506,7 @@ impl Program {
                     return f.input_lits() as f64;
                 }
                 if metric == "n" {
-                    if extended {
-                        bill.literal_reads += f.input_lits() as u64;
-                        bill.bytes_copied += (f.num_vars + 1) as u64;
-                        bill.word_ops += (f.num_vars + 1) as u64;
-                    }
-                    return f.active_vars() as f64;
+                    return active_count(f, None, bill) as f64;
                 }
                 if extended {
                     *bill += transform_work(f, None);
@@ -567,6 +570,9 @@ impl Program {
         match x {
             Number::Value(v) => Ok(*v),
             Number::Metric(m) => {
+                if let Some(v) = self.memory.numeric(m, w)? {
+                    return Ok(v);
+                }
                 normal::require(m, &self.metrics)?;
                 if m == "nodes_since_scc" {
                     w.word_ops += 1;
@@ -608,7 +614,7 @@ impl Program {
     fn eval_cond(&mut self, ctx: &Context, spent: &Work, expr: &CondExpr) -> Result<bool, String> {
         match expr {
             CondExpr::Compare { lhs, op, rhs } => {
-                // work-v6: apply uniform physical-cost billing to all comparisons
+                // work-v7: apply uniform physical-cost billing to all comparisons
                 // (operand word_ops, comparison word_op, and full metric scan work).
                 let extended = true;
                 let mut w = Work::default();
@@ -937,6 +943,20 @@ impl Program {
             let op = op.to_ascii_lowercase();
             self.owner.clone_from(&self.selector_cache.owner);
             match op.as_str() {
+                "set" => {
+                    let mut w = Work::default();
+                    let update = self.memory.assign(args, &self.integers, &mut w, false)?;
+                    self.control_bill(ctx, "set", w.word_ops, w.bytes_copied);
+                    self.binding_writes += 1;
+                    trace::record(
+                        ctx.prior.nodes,
+                        ctx.frame.depth,
+                        "register",
+                        self.selector_cache.profile.last_ticks,
+                        || update,
+                    );
+                    continue;
+                }
                 "int" | "for" | "sym-chain" => {
                     self.control(ctx, &op, args, depth)?;
                     continue;
@@ -978,7 +998,14 @@ impl Program {
                         return Err(usage.into());
                     }
                     let pos = recurse_positions[0];
-                    if pos == 0 || pos + 2 != parts.len() {
+                    let after = if parts.len() == pos + 4 && parts[pos + 2] == "after" {
+                        let hook = parts[pos + 3];
+                        memory::validate_hook(ctx.macros.get(hook).ok_or("Unknown after hook")?)?;
+                        Some(hook.to_owned())
+                    } else {
+                        None
+                    };
+                    if pos == 0 || (after.is_none() && pos + 2 != parts.len()) {
                         return Err(usage.into());
                     }
                     let cs_is_bound_eo =
@@ -1127,7 +1154,11 @@ impl Program {
                     };
                     self.branch = Some(kind);
                     self.recurse = Some(name.to_string());
-                    let line = format!("{op} {arg} recurse {name}");
+                    self.after = after;
+                    let mut line = format!("{op} {arg} recurse {name}");
+                    if let Some(h) = &self.after {
+                        line.push_str(&format!(" after {h}"));
+                    }
                     self.steps.push(line.clone());
                     self.expanded.push(line);
                 }
@@ -1176,6 +1207,9 @@ impl Program {
                                 | "noop"
                                 | "let"
                                 | "try"
+                                | "set"
+                                | "get"
+                                | "after"
                                 | "recurse"
                         )
                     {
@@ -1775,27 +1809,24 @@ enum CondExpr {
 // Match Formula::active_vars, including pending units. Charge only visited literals.
 fn active_at_most(f: &Formula, k: usize, w: &mut Work) -> bool {
     w.word_ops += 2;
-    if f.num_vars <= k {
-        return true;
-    }
+    f.num_vars <= k || active_count(f, Some(k), w) <= k
+}
+fn active_count(f: &Formula, bound: Option<usize>, w: &mut Work) -> usize {
     let mut seen = vec![false; f.num_vars + 1];
     w.bytes_copied += seen.len() as u64;
     let mut count = 0;
     for &lit in f.unit_lits.iter().chain(&f.lit_slab) {
-        w.literal_reads += 1;
-        w.word_ops += 2;
-        let v = lit_var(lit);
-        if !seen[v] {
-            seen[v] = true;
-            w.bytes_copied += 1;
+        if crate::lit::mark_active(lit, &mut seen, w) {
             count += 1;
-            w.word_ops += 2;
-            if count > k {
-                return false;
+            if let Some(k) = bound {
+                w.word_ops += 1;
+                if count > k {
+                    break;
+                }
             }
         }
     }
-    true
+    count
 }
 
 fn tokenize_cond(words: &[&str]) -> Vec<String> {
@@ -1930,6 +1961,18 @@ impl CondParser {
                 }
                 Number::Metric(format!("{name}({k})"))
             }
+            "get" => {
+                if self.next() != Some("(") {
+                    return Err("Expected get(scope.name)".into());
+                }
+                let key = self.next().ok_or("Missing register")?.to_owned();
+                memory::key(&key)?;
+                if self.next() != Some(")") {
+                    return Err("Expected closing register parenthesis".into());
+                }
+                Number::Metric(format!("get({key})"))
+            }
+            name if memory::feedback(name) => Number::Metric(name.into()),
             "misses" | "fallback_rate" => {
                 if self.next() != Some("(") {
                     return Err("Expected counter argument".into());

@@ -1,7 +1,7 @@
 //! Bounded integer control, validated handles and compact chain lowering.
 use super::*;
 
-pub(super) fn identifier(s: &str) -> bool {
+pub(in crate::pilot) fn identifier(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic())
         && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
@@ -9,6 +9,7 @@ pub(super) fn identifier(s: &str) -> bool {
 struct Expr<'a> {
     tail: &'a str,
     vars: &'a BTreeMap<String, i64>,
+    memory: &'a memory::Memory,
     work: Work,
 }
 impl Expr<'_> {
@@ -41,7 +42,15 @@ impl Expr<'_> {
             let (word, rest) = self.tail.split_at(len);
             self.tail = rest;
             self.work.word_ops += len as u64;
-            if identifier(word) {
+            if word == "get" && self.tail.starts_with('(') {
+                let (key, rest) = self.tail[1..]
+                    .split_once(')')
+                    .ok_or("Expected get(scope.name)")?;
+                self.tail = rest;
+                self.memory.get(key, &mut self.work)?
+            } else if let Some(v) = self.memory.read(word, &mut self.work)? {
+                v
+            } else if identifier(word) {
                 self.work.bytes_copied += 8;
                 *self
                     .vars
@@ -81,6 +90,25 @@ impl Expr<'_> {
     }
 }
 
+pub(in crate::pilot) fn value(
+    s: &str,
+    vars: &BTreeMap<String, i64>,
+    memory: &memory::Memory,
+    w: &mut Work,
+) -> Result<i64, String> {
+    let mut e = Expr {
+        tail: s,
+        vars,
+        memory,
+        work: Work::default(),
+    };
+    let x = e.parse(0, 0)?;
+    if !e.tail.is_empty() {
+        return Err("Unexpected register expression suffix".into());
+    }
+    *w += e.work;
+    Ok(x)
+}
 impl Program {
     pub(super) fn control_bill(&mut self, ctx: &Context, label: &str, ops: u64, bytes: u64) {
         self.selector_cache.profile.bill(
@@ -146,6 +174,7 @@ impl Program {
         let mut expr = Expr {
             tail: s,
             vars: &self.integers,
+            memory: &self.memory,
             work: Work::default(),
         };
         let x = expr.parse(0, 0)?;

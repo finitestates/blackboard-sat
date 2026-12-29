@@ -101,14 +101,8 @@ impl ResidualCounts {
             return;
         }
         for &l in c {
-            w.literal_reads += 1;
-            w.word_ops += 1;
-            let i = lit_var(l);
-            if !self.seen[i] {
-                self.seen[i] = true;
+            if crate::lit::mark_active(l, &mut self.seen, w) {
                 self.n += 1;
-                w.word_ops += 1;
-                w.bytes_copied += 1;
             }
         }
     }

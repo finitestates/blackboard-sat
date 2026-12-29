@@ -5,6 +5,11 @@ use std::{cell::RefCell, collections::VecDeque};
 
 #[derive(Default)]
 struct Node {
+    path: String,
+    input: String,
+    state: String,
+    prior: Work,
+    direct: u64,
     depth: usize,
     before: u64,
     steps: Vec<&'static str>,
@@ -13,6 +18,8 @@ struct Node {
 }
 #[derive(Default)]
 struct Log {
+    path: Vec<String>,
+    owners: Vec<u64>,
     from: u64,
     count: u64,
     tail: usize,
@@ -37,14 +44,46 @@ impl Drop for Reset {
         LOG.with(|l| l.replace(None));
     }
 }
-pub(super) fn begin(node: u64, depth: usize, work: &Work, selectors: u64) {
+// Charge restrictions and hooks to their split, and leaf work to the
+// requesting node. Ignore owners outside the diagnostic prefix.
+pub(super) fn attribute(depth: usize, ticks: u64) {
+    LOG.with(|c| {
+        let mut slot = c.borrow_mut();
+        if let Some(log) = slot.as_mut() {
+            if let Some(&owner) = log.owners.get(depth) {
+                if let Some(n) = log.nodes.get_mut(owner as usize) {
+                    n.direct += ticks
+                }
+            }
+        }
+    })
+}
+pub(super) fn edge(depth: usize, step: &program::BranchStep) {
+    LOG.with(|c| {
+        let mut slot = c.borrow_mut();
+        if let Some(l) = slot.as_mut() {
+            l.owners.truncate(depth);
+            if l.compare && l.nodes.len() < l.count as usize {
+                l.path.truncate(depth - 1);
+                l.path.push(step.label());
+            }
+        }
+    })
+}
+pub(super) fn begin(node: u64, depth: usize, formula: &Formula, work: &Work, selectors: u64) {
     LOG.with(|cell| {
         let mut slot = cell.borrow_mut();
         let Some(l) = slot.as_mut() else { return };
+        if l.compare {
+            l.owners.push(node);
+        }
         l.node = node;
         l.depth = depth;
         if l.compare && node < l.count {
             l.nodes.push(Node {
+                path: l.path.join("/"),
+                input: formula_fingerprint(formula),
+                prior: *work,
                 depth,
                 before: work.cache_ticks().saturating_add(selectors),
                 ..Default::default()
@@ -60,6 +99,22 @@ pub(super) fn end(p: &program::Program) {
             return;
         }
         let n = l.nodes.last_mut().unwrap();
+        let mut after = n.prior;
+        after += p.work;
+        n.direct = after.cache_ticks() - n.prior.cache_ticks() + p.selector_ticks;
+        n.state = format!(
+            r#"{{"registers":{},"child":{},"graph_node":{},"graph_ticks":{},"history":[{}]}}"#,
+            p.memory.json(),
+            p.memory.child.json(),
+            p.graph_node,
+            p.graph_ticks,
+            p.scc_history
+                .0
+                .iter()
+                .map(|s| format!("[{},{},{},{}]", s.ticks, s.removed, s.forced, s.conflicts))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
         n.residual = p
             .terminal
             .map(str::to_owned)
@@ -287,6 +342,8 @@ pub(super) fn run(
                         | "branch"
                         | "init"
                         | "short_circuit"
+                        | "register"
+                        | "after"
                         | "policy_guard"
                 ) =>
             {
@@ -322,13 +379,34 @@ pub(super) fn run(
 fn quote(s: &str) -> String {
     format!(r#""{}""#, json_escape(s))
 }
-fn first(a: &Log, b: &Log, field: &str) -> (Option<usize>, String) {
-    for (i, (x, y)) in a.nodes.iter().zip(&b.nodes).enumerate() {
+fn align(a: &Log, b: &Log, mode: &str) -> Vec<(usize, usize)> {
+    if mode == "dfs" {
+        return (0..a.nodes.len().min(b.nodes.len()))
+            .map(|i| (i, i))
+            .collect();
+    }
+    fn key<'a>(n: &'a Node, mode: &str) -> &'a str {
+        if mode == "path" {
+            &n.path
+        } else {
+            &n.input
+        }
+    }
+    let mut right = BTreeMap::<&str, VecDeque<usize>>::new();
+    for (i, n) in b.nodes.iter().enumerate() {
+        right.entry(key(n, mode)).or_default().push_back(i);
+    }
+    a.nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| Some((i, right.get_mut(key(n, mode))?.pop_front()?)))
+        .collect()
+}
+fn first(a: &Log, b: &Log, pairs: &[(usize, usize)], field: &str) -> (Option<usize>, String) {
+    for (index, &(i, j)) in pairs.iter().enumerate() {
+        let (x, y) = (&a.nodes[i], &b.nodes[j]);
         let (left, right) = match field {
-            "normalization" => {
-                if x.steps == y.steps {
-                    continue;
-                }
+            "normalization" if x.steps != y.steps => {
                 let pos = x
                     .steps
                     .iter()
@@ -343,16 +421,19 @@ fn first(a: &Log, b: &Log, field: &str) -> (Option<usize>, String) {
             "branch" if x.branch != y.branch || x.depth != y.depth => {
                 (x.branch.clone(), y.branch.clone())
             }
+            "state" if x.state != y.state => (x.state.clone(), y.state.clone()),
             _ => continue,
         };
+        let (left, right) = if field == "state" {
+            (left, right)
+        } else {
+            (quote(&left), quote(&right))
+        };
         return (
-            Some(i),
+            Some(index),
             format!(
-                r#"{{"node":{i},"left_depth":{},"right_depth":{},"left":{},"right":{}}}"#,
-                x.depth,
-                y.depth,
-                quote(&left),
-                quote(&right)
+                r#"{{"node":{i},"left_node":{i},"right_node":{j},"left_depth":{},"right_depth":{},"left":{left},"right":{right}}}"#,
+                x.depth, y.depth
             ),
         );
     }
@@ -369,12 +450,21 @@ pub(super) fn diff(
     let (Some(a), Some(b)) = (parts.next(), parts.next()) else {
         return Err("Expected diff-policy LEFT RIGHT [count=N]".into());
     };
-    let n = match parts.next() {
-        None => 1024,
-        Some(s) => count(s.strip_prefix("count=").ok_or("Expected count=N")?)?,
-    };
-    if parts.next().is_some() {
-        return Err("Unexpected diff-policy argument".into());
+    let mut n = 1024;
+    let mut mode = "dfs";
+    let mut seen = BTreeSet::new();
+    for opt in parts {
+        let (k, v) = opt
+            .split_once('=')
+            .ok_or("Expected count=N or align=dfs|path|residual")?;
+        if !seen.insert(k) {
+            return Err("Duplicate diff option".into());
+        }
+        match k {
+            "count" => n = count(v)?,
+            "align" if matches!(v, "dfs" | "path" | "residual") => mode = v,
+            _ => return Err("Invalid diff option".into()),
+        }
     }
     let fly = |name| {
         evaluate(
@@ -392,15 +482,27 @@ pub(super) fn diff(
     };
     let (ra, la) = fly(a)?;
     let (rb, lb) = fly(b)?;
-    let (i, normal) = first(&la, &lb, "normalization");
-    let (j, residual) = first(&la, &lb, "residual");
-    let (k, branch) = first(&la, &lb, "branch");
-    let paired = la.nodes.len().min(lb.nodes.len());
+    let pairs = align(&la, &lb, mode);
+    let (i, normal) = first(&la, &lb, &pairs, "normalization");
+    let (j, residual) = first(&la, &lb, &pairs, "residual");
+    let (k, branch) = first(&la, &lb, &pairs, "branch");
+    let (_, state) = first(&la, &lb, &pairs, "state");
+    let paired = pairs.len();
+    let common = pairs
+        .iter()
+        .filter(|&&(i, j)| {
+            let (x, y) = (&la.nodes[i], &lb.nodes[j]);
+            x.input == y.input && x.residual == y.residual && x.branch == y.branch
+        })
+        .copied()
+        .collect::<Vec<_>>();
     let truncated = ra.policy_nodes > n || rb.policy_nodes > n;
     let divergence = [i, j, k].into_iter().flatten().min();
     let same = if k.is_some() {
         "false"
     } else if truncated
+        || paired != la.nodes.len()
+        || paired != lb.nodes.len()
         || ![ra.score.verdict(), rb.score.verdict()]
             .iter()
             .all(|v| matches!(*v, "SAT" | "UNSAT"))
@@ -411,14 +513,24 @@ pub(super) fn diff(
     } else {
         "true"
     };
-    let side = |name: &str, r: &search::Search, l: &Log| {
+    let side = |name: &str, r: &search::Search, l: &Log, right: bool| {
+        let at = |(x, y): (usize, usize)| if right { y } else { x };
+        let shared: u64 = common.iter().map(|p| l.nodes[at(*p)].direct).sum();
+        let direct: u64 = l.nodes.iter().map(|n| n.direct).sum();
+        let divergent = direct - shared;
+        let breakdown = r.breakdown();
+        let outside = r
+            .score
+            .ticks()
+            .saturating_add(r.selector_ticks)
+            .saturating_sub(direct);
         let total = r.score.ticks().saturating_add(r.selector_ticks);
         let (before, after) = divergence.map_or(("null".into(), "null".into()), |idx| {
-            let t = l.nodes[idx].before;
+            let t = l.nodes[at(pairs[idx])].before;
             (t.to_string(), total.saturating_sub(t).to_string())
         });
         format!(
-            r#"{{"policy":{},"verdict":"{}","policy_nodes":{},"total_ticks":{total},"before_ticks":{before},"from_divergence_ticks":{after},"scc_calls":{},"scc_ticks":{},"scc_productive":{},"scc_equivs":{},"scc_conflicts":{},"leaf_calls":{},"leaf_ticks":{},"audit":{}}}"#,
+            r#"{{"policy":{},"verdict":"{}","policy_nodes":{},"outside_node_ticks":{outside},"common_node_ticks":{shared},"other_node_ticks":{divergent},{breakdown},"total_ticks":{total},"before_ticks":{before},"from_divergence_ticks":{after},"scc_calls":{},"scc_ticks":{},"scc_productive":{},"scc_equivs":{},"scc_conflicts":{},"leaf_calls":{},"leaf_ticks":{},"audit":{}}}"#,
             quote(name),
             r.score.verdict(),
             r.policy_nodes,
@@ -432,9 +544,26 @@ pub(super) fn diff(
             r.audit_json(total)
         )
     };
+    let aops = ra.operations();
+    let bops = rb.operations();
+    let names: BTreeSet<_> = aops.keys().chain(bops.keys()).collect();
+    let deltas = names
+        .into_iter()
+        .map(|k| {
+            format!(
+                "{}:{}",
+                quote(k),
+                bops.get(k).copied().unwrap_or(0) as i128
+                    - aops.get(k).copied().unwrap_or(0) as i128
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let selector_delta = rb.selector_ticks as i128 - ra.selector_ticks as i128;
     Ok(format!(
-        r#"{{"event":"diff_policy","paired_nodes":{paired},"truncated":{truncated},"same_decisions":{same},"first_normalization":{normal},"first_residual":{residual},"first_branch":{branch},"left":{},"right":{}}}"#,
-        side(a, &ra, &la),
-        side(b, &rb, &lb)
+        r#"{{"event":"diff_policy","selector_delta":{selector_delta},"operation_deltas":{{{deltas}}},"alignment":"{mode}","first_state":{state},"paired_nodes":{paired},"common_nodes":{},"truncated":{truncated},"same_decisions":{same},"first_normalization":{normal},"first_residual":{residual},"first_branch":{branch},"left":{},"right":{}}}"#,
+        common.len(),
+        side(a, &ra, &la, false),
+        side(b, &rb, &lb, true)
     ))
 }
