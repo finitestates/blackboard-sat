@@ -1,12 +1,24 @@
-//! Persistent policy state. Banks are immutable snapshots, shared across DFS edges.
+//! Persistent policy state, O(1) metered dense arrays (`scratch` / `table`),
+//! decision trails, and structured non-recursive `after` return hooks.
 use super::*;
+
 pub(super) type Bank = Arc<BTreeMap<String, i64>>;
+pub(super) type Tables = BTreeMap<String, Arc<Vec<i64>>>;
+pub(super) type TrailLits = Arc<Vec<i64>>;
+
+pub(super) const MAX_ARRAY_LEN: usize = 1_048_576;
+pub(super) const MAX_TABLES: usize = 64;
+const MAX_HOOK_OPS: usize = 65_536;
+
 #[derive(Clone, Default)]
 pub(super) struct Memory {
     pub path: Bank,
     pub search: Bank,
+    pub tables: Tables,
+    pub trail: TrailLits,
     pub child: Child,
 }
+
 #[derive(Default, Clone)]
 pub(super) struct Child {
     pub ticks: u64,
@@ -17,13 +29,14 @@ pub(super) struct Child {
     pub equivs: u64,
     pub splits: u64,
     pub leaf_calls: u64,
-
     pub removed: u64,
     pub conflict: bool,
     pub nodes: u64,
     pub imbalance: u64,
     pub depth: usize,
+    pub lit: i64,
 }
+
 pub(super) fn feedback(x: &str) -> bool {
     matches!(
         x,
@@ -40,8 +53,12 @@ pub(super) fn feedback(x: &str) -> bool {
             | "last_child_conflict"
             | "last_split_imbalance"
             | "last_child_depth"
+            | "last_child_lit"
+            | "last_child_var"
+            | "path_depth"
     )
 }
+
 pub(super) fn indexed(scope: &str, index: i64, w: &mut Work) -> Result<String, String> {
     w.word_ops += 3;
     if index < 0 {
@@ -49,19 +66,72 @@ pub(super) fn indexed(scope: &str, index: i64, w: &mut Work) -> Result<String, S
     }
     Ok(format!("{scope}._{index}"))
 }
-fn target(lhs: &str) -> Result<(&str, Option<&str>), String> {
-    if let Some((scope, index)) = lhs.split_once('[') {
-        if !matches!(scope, "path" | "search") {
-            return Err("Invalid indexed bank".into());
-        }
-        Ok((
-            scope,
-            Some(index.strip_suffix(']').ok_or("Expected closing index")?),
-        ))
-    } else {
-        Ok((key(lhs)?.0, None))
+
+pub(super) fn table_name(name: &str) -> Result<&str, String> {
+    if name.is_empty() || name.len() > 32 || !program::control::identifier(name) {
+        return Err(format!("Invalid table name '{name}'"));
     }
+    Ok(name)
 }
+
+pub(super) fn scratch_get(scratch: &[i64], index: i64, w: &mut Work) -> Result<i64, String> {
+    if index < 0 || index as usize >= MAX_ARRAY_LEN {
+        return Err(format!("scratch index out of range 0..{}", MAX_ARRAY_LEN));
+    }
+    w.word_ops += 2;
+    w.bytes_copied += 8;
+    Ok(scratch.get(index as usize).copied().unwrap_or(0))
+}
+
+pub(super) fn scratch_set(
+    scratch: &mut Vec<i64>,
+    index: i64,
+    val: i64,
+    w: &mut Work,
+) -> Result<String, String> {
+    if index < 0 || index as usize >= MAX_ARRAY_LEN {
+        return Err(format!("scratch index out of range 0..{}", MAX_ARRAY_LEN));
+    }
+    let idx = index as usize;
+    if idx >= scratch.len() {
+        let grow = (idx + 1 - scratch.len()) as u64;
+        w.word_ops += grow;
+        w.bytes_copied += 8 * grow;
+        scratch.resize(idx + 1, 0);
+    }
+    w.word_ops += 2;
+    w.bytes_copied += 8;
+    let old = scratch[idx];
+    scratch[idx] = val;
+    Ok(format!("scratch[{idx}] {old} -> {val}"))
+}
+
+enum AssignTarget<'a> {
+    Named(&'a str),
+    IndexedBank(&'a str, &'a str),
+    Scratch(&'a str),
+    Table(&'a str, &'a str),
+}
+
+fn parse_assign_target(lhs: &str) -> Result<AssignTarget<'_>, String> {
+    if let Some((prefix, rest)) = lhs.split_once('[') {
+        let expr = rest.strip_suffix(']').ok_or("Expected closing index")?;
+        if prefix == "scratch" {
+            return Ok(AssignTarget::Scratch(expr));
+        }
+        if let Some(tname) = prefix.strip_prefix("table.") {
+            table_name(tname)?;
+            return Ok(AssignTarget::Table(tname, expr));
+        }
+        if matches!(prefix, "path" | "search") {
+            return Ok(AssignTarget::IndexedBank(prefix, expr));
+        }
+        return Err("Invalid indexed bank".into());
+    }
+    key(lhs)?;
+    Ok(AssignTarget::Named(lhs))
+}
+
 pub(super) fn key(k: &str) -> Result<(&str, &str), String> {
     let (scope, name) = k
         .split_once('.')
@@ -78,6 +148,7 @@ pub(super) fn key(k: &str) -> Result<(&str, &str), String> {
     }
     Ok((scope, name))
 }
+
 impl Memory {
     pub fn get(&self, k: &str, w: &mut Work) -> Result<i64, String> {
         let (scope, name) = key(k)?;
@@ -95,6 +166,73 @@ impl Memory {
         }
         Ok(bank.get(name).copied().unwrap_or(0))
     }
+
+    pub fn table_get(&self, name: &str, index: i64, w: &mut Work) -> Result<i64, String> {
+        table_name(name)?;
+        if index < 0 || index as usize >= MAX_ARRAY_LEN {
+            return Err(format!("table index out of range 0..{}", MAX_ARRAY_LEN));
+        }
+        w.word_ops += 3;
+        w.bytes_copied += 8;
+        Ok(self
+            .tables
+            .get(name)
+            .and_then(|v| v.get(index as usize).copied())
+            .unwrap_or(0))
+    }
+
+    pub fn table_len(&self, name: &str, w: &mut Work) -> Result<i64, String> {
+        table_name(name)?;
+        w.word_ops += 2;
+        Ok(self.tables.get(name).map_or(0, |v| v.len() as i64))
+    }
+
+    pub fn table_set(
+        &mut self,
+        name: &str,
+        index: i64,
+        val: i64,
+        w: &mut Work,
+        hook: bool,
+    ) -> Result<String, String> {
+        table_name(name)?;
+        if index < 0 || index as usize >= MAX_ARRAY_LEN {
+            return Err(format!("table index out of range 0..{}", MAX_ARRAY_LEN));
+        }
+        if !self.tables.contains_key(name) && self.tables.len() >= MAX_TABLES {
+            return Err(format!("Exceeded {MAX_TABLES} named tables"));
+        }
+        let idx = index as usize;
+        let arc = self
+            .tables
+            .entry(name.to_owned())
+            .or_insert_with(|| Arc::new(Vec::new()));
+        // Arc::make_mut preserves Trail History snapshot isolation while allowing O(1)
+        // in-place updates within a node; logical billing is independent of refcounts.
+        let vec = Arc::make_mut(arc);
+        if idx >= vec.len() {
+            let grow = (idx + 1 - vec.len()) as u64;
+            w.word_ops += grow;
+            w.bytes_copied += 8 * grow;
+            vec.resize(idx + 1, 0);
+        }
+        w.word_ops += 3;
+        w.bytes_copied += 8;
+        let old = vec[idx];
+        vec[idx] = val;
+        trace::write(&format!("table.{name}"), old, val, hook, *w);
+        Ok(format!("table.{name}[{idx}] {old} -> {val}"))
+    }
+
+    pub fn trail_lit(&self, index: i64, w: &mut Work) -> Result<i64, String> {
+        w.word_ops += 2;
+        w.bytes_copied += 8;
+        if index < 0 || index as usize >= self.trail.len() {
+            return Err("Trail depth out of range".into());
+        }
+        Ok(self.trail[index as usize])
+    }
+
     pub fn numeric(&self, k: &str, w: &mut Work) -> Result<Option<f64>, String> {
         self.read(k, w)?
             .map(|v| {
@@ -105,6 +243,7 @@ impl Memory {
             })
             .transpose()
     }
+
     pub fn read(&self, k: &str, w: &mut Work) -> Result<Option<i64>, String> {
         if let Some(name) = k.strip_prefix("get(").and_then(|s| s.strip_suffix(')')) {
             if name.contains(',') {
@@ -113,6 +252,11 @@ impl Memory {
             return self.get(name, w).map(Some);
         }
         let c = &self.child;
+        if k == "last_child_lit" {
+            w.word_ops += 1;
+            w.bytes_copied += 8;
+            return Ok(Some(c.lit));
+        }
         let n = match k {
             "last_child_ticks" => c.ticks,
             "last_child_solver_ticks" => c.solver_ticks,
@@ -122,12 +266,13 @@ impl Memory {
             "last_child_equivs" => c.equivs,
             "last_child_splits" => c.splits,
             "last_child_leaf_calls" => c.leaf_calls,
-
             "last_child_nodes" => c.nodes,
             "last_child_removed" => c.removed,
             "last_child_conflict" => c.conflict as u64,
             "last_split_imbalance" => c.imbalance,
             "last_child_depth" => c.depth as u64,
+            "last_child_var" => c.lit.unsigned_abs(),
+            "path_depth" => self.trail.len() as u64,
             _ => return Ok(None),
         };
         w.word_ops += 1;
@@ -136,31 +281,61 @@ impl Memory {
             i64::try_from(n).map_err(|_| "Feedback outside signed integer range")?,
         ))
     }
+
     pub fn assign(
         &mut self,
         args: &str,
         vars: &BTreeMap<String, i64>,
         w: &mut Work,
         hook: bool,
+        env: &mut program::control::EvalEnv<'_>,
         metric: &mut dyn FnMut(&str, &mut Work) -> Result<i64, String>,
     ) -> Result<String, String> {
         let (lhs, rhs) = args
             .split_once('=')
             .ok_or("Expected set scope.NAME = integer")?;
         let lhs = lhs.trim();
-        let slot;
-        let lhs = if let (scope, Some(expr)) = target(lhs)? {
-            let index = program::control::value_with(expr, vars, self, w, metric)?;
-            slot = indexed(scope, index, w)?;
-            &slot
-        } else {
-            lhs
-        };
-        let (scope, name) = key(lhs)?;
-        if hook && scope != "search" {
-            return Err("Hooks may only update search registers".into());
+        let target = parse_assign_target(lhs)?;
+        match target {
+            AssignTarget::Scratch(idx_expr) => {
+                if hook {
+                    return Err("Hooks may only update search or table state".into());
+                }
+                let index = program::control::value_in(idx_expr, vars, self, env, w, metric)?;
+                let v = program::control::value_in(rhs, vars, self, env, w, metric)?;
+                let buf = env
+                    .scratch
+                    .as_deref_mut()
+                    .ok_or("scratch array is unavailable here")?;
+                scratch_set(buf, index, v, w)
+            }
+            AssignTarget::Table(tname, idx_expr) => {
+                let index = program::control::value_in(idx_expr, vars, self, env, w, metric)?;
+                let v = program::control::value_in(rhs, vars, self, env, w, metric)?;
+                self.table_set(tname, index, v, w, hook)
+            }
+            AssignTarget::IndexedBank(scope, idx_expr) => {
+                if hook && scope != "search" {
+                    return Err("Hooks may only update search registers".into());
+                }
+                let index = program::control::value_in(idx_expr, vars, self, env, w, metric)?;
+                let slot = indexed(scope, index, w)?;
+                let v = program::control::value_in(rhs, vars, self, env, w, metric)?;
+                self.assign_bank(&slot, v, w, hook)
+            }
+            AssignTarget::Named(full) => {
+                let (scope, _) = key(full)?;
+                if hook && scope != "search" {
+                    return Err("Hooks may only update search registers".into());
+                }
+                let v = program::control::value_in(rhs, vars, self, env, w, metric)?;
+                self.assign_bank(full, v, w, hook)
+            }
         }
-        let v = program::control::value_with(rhs, vars, self, w, metric)?;
+    }
+
+    fn assign_bank(&mut self, lhs: &str, v: i64, w: &mut Work, hook: bool) -> Result<String, String> {
+        let (scope, name) = key(lhs)?;
         let bank = if scope == "path" {
             &mut self.path
         } else {
@@ -180,6 +355,7 @@ impl Memory {
         trace::write(lhs, old.unwrap_or(0), v, hook, *w);
         Ok(format!("{lhs} {} -> {v}", old.unwrap_or(0)))
     }
+
     pub fn json(&self) -> String {
         fn bank(b: &Bank) -> String {
             format!(
@@ -190,11 +366,25 @@ impl Memory {
                     .join(",")
             )
         }
-        format!(
-            r#"{{"path":{},"search":{}}}"#,
-            bank(&self.path),
-            bank(&self.search)
-        )
+        if self.tables.is_empty() {
+            format!(
+                r#"{{"path":{},"search":{}}}"#,
+                bank(&self.path),
+                bank(&self.search)
+            )
+        } else {
+            let tabs = self
+                .tables
+                .iter()
+                .map(|(k, v)| format!(r#""{}":{{"len":{}}}"#, json_escape(k), v.len()))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"path":{},"search":{},"tables":{{{tabs}}}}}"#,
+                bank(&self.path),
+                bank(&self.search)
+            )
+        }
     }
 }
 
@@ -203,6 +393,26 @@ enum HookCond {
     Cmp(&'static str, String, String),
     And(Box<HookCond>, Box<HookCond>),
     Or(Box<HookCond>, Box<HookCond>),
+}
+
+#[derive(Clone, Debug)]
+enum HookStmt {
+    Set(String),
+    Int {
+        name: String,
+        expr: String,
+    },
+    If {
+        cond: HookCond,
+        yes: Vec<HookStmt>,
+        no: Option<Vec<HookStmt>>,
+    },
+    For {
+        var: String,
+        lo: String,
+        hi: String,
+        body: Vec<HookStmt>,
+    },
 }
 
 fn split_top_level<'a>(s: &'a str, sep: char) -> Result<Vec<&'a str>, String> {
@@ -236,6 +446,45 @@ fn split_top_level<'a>(s: &'a str, sep: char) -> Result<Vec<&'a str>, String> {
         out.push(tail);
     }
     Ok(out)
+}
+
+fn find_hook_word(s: &str, kw: &str) -> Result<Option<(usize, usize)>, String> {
+    let bytes = s.as_bytes();
+    let mut brace = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                brace += 1;
+                i += 1;
+            }
+            b'}' => {
+                if brace == 0 {
+                    return Err("Unmatched '}' in hook".into());
+                }
+                brace -= 1;
+                i += 1;
+            }
+            b if b.is_ascii_whitespace() => i += 1,
+            _ => {
+                let start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && bytes[i] != b'{'
+                    && bytes[i] != b'}'
+                {
+                    i += 1;
+                }
+                if brace == 0 && &s[start..i] == kw {
+                    return Ok(Some((start, i)));
+                }
+            }
+        }
+    }
+    if brace != 0 {
+        return Err("Unclosed '{' in hook".into());
+    }
+    Ok(None)
 }
 
 fn split_hook_else(s: &str) -> Result<(&str, Option<&str>), String> {
@@ -328,26 +577,26 @@ fn find_top_level_kw(s: &str, kw: &str) -> Result<Option<usize>, String> {
     Ok(last)
 }
 
-fn parse_hook_cond(raw: &str) -> Result<HookCond, String> {
+fn parse_hook_cond(raw: &str, locals: &BTreeSet<String>) -> Result<HookCond, String> {
     let s = strip_outer_parens(raw)?;
     if let Some(pos) = find_top_level_kw(s, " or ")? {
         return Ok(HookCond::Or(
-            Box::new(parse_hook_cond(&s[..pos])?),
-            Box::new(parse_hook_cond(&s[pos + 4..])?),
+            Box::new(parse_hook_cond(&s[..pos], locals)?),
+            Box::new(parse_hook_cond(&s[pos + 4..], locals)?),
         ));
     }
     if let Some(pos) = find_top_level_kw(s, " and ")? {
         return Ok(HookCond::And(
-            Box::new(parse_hook_cond(&s[..pos])?),
-            Box::new(parse_hook_cond(&s[pos + 5..])?),
+            Box::new(parse_hook_cond(&s[..pos], locals)?),
+            Box::new(parse_hook_cond(&s[pos + 5..], locals)?),
         ));
     }
     let (op, a, b) = ["==", "!=", ">=", "<=", ">", "<"]
         .iter()
         .find_map(|op| s.split_once(op).map(|(a, b)| (*op, a, b)))
         .ok_or("Expected integer comparison in hook")?;
-    program::control::validate_expr(a)?;
-    program::control::validate_expr(b)?;
+    program::control::validate_hook_expr(a, locals)?;
+    program::control::validate_hook_expr(b, locals)?;
     Ok(HookCond::Cmp(op, a.trim().to_owned(), b.trim().to_owned()))
 }
 
@@ -388,105 +637,254 @@ fn eval_hook_cond(
     }
 }
 
-fn parse_hook_arm(arm: &str) -> Result<Vec<&str>, String> {
-    let arm = arm.trim();
-    let inner = if let Some(rest) = arm.strip_prefix('{') {
+fn parse_hook_block(
+    raw: &str,
+    locals: &mut BTreeSet<String>,
+    total_stmts: &mut usize,
+    depth: usize,
+) -> Result<Vec<HookStmt>, String> {
+    if depth > 12 {
+        return Err("Hook nesting exceeds 12 levels".into());
+    }
+    let s = raw.trim();
+    let inner = if let Some(rest) = s.strip_prefix('{') {
         rest.strip_suffix('}')
             .ok_or("Unclosed '{' in hook arm")?
             .trim()
     } else {
-        arm
+        s
     };
     let steps = split_top_level(inner, ';')?;
     if steps.is_empty() {
         return Err("Hook requires set search.NAME = expression".into());
     }
-    let mut assigns = Vec::with_capacity(steps.len());
-    for s in steps {
-        let rest = s
-            .strip_prefix("set ")
-            .ok_or("Hook requires set search.NAME = expression")?;
-        let (lhs, rhs) = rest
-            .split_once('=')
-            .ok_or("Hook requires set search.NAME = expression")?;
-        let (scope, idx) = target(lhs.trim())?;
-        if scope != "search" {
-            return Err("Hooks may only update search registers".into());
-        }
-        if let Some(expr) = idx {
-            program::control::validate_expr(expr)?;
-        }
-        program::control::validate_expr(rhs)?;
-        assigns.push(rest);
-    }
-    Ok(assigns)
-}
-
-// Hooks are deliberately non-recursive. No general Pilot dispatch occurs here.
-pub(super) fn validate_hook(body: &str) -> Result<(), String> {
-    if body.len() > 4096 {
-        return Err("Hook exceeds 4096 bytes".into());
-    }
-    let steps = split_top_level(body, ';')?;
-    let mut total_assigns = 0usize;
+    let mut out = Vec::with_capacity(steps.len());
     for step in steps {
+        *total_stmts += 1;
+        if *total_stmts > 64 {
+            return Err("Hooks require 1..64 statements".into());
+        }
         if let Some(cond) = step.strip_prefix("if ") {
-            let (test, rest) = cond
-                .split_once(" then ")
+            let (ts, te) = find_hook_word(cond, "then")?
                 .ok_or("Expected hook condition then set")?;
-            parse_hook_cond(test)?;
-            let (yes, no) = split_hook_else(rest)?;
-            total_assigns += parse_hook_arm(yes)?.len();
-            if let Some(no) = no {
-                total_assigns += parse_hook_arm(no)?.len();
+            let test = cond[..ts].trim();
+            let rest = cond[te..].trim();
+            let parsed_cond = parse_hook_cond(test, locals)?;
+            let (yes_src, no_src) = split_hook_else(rest)?;
+            let mut yes_locals = locals.clone();
+            let yes = parse_hook_block(yes_src, &mut yes_locals, total_stmts, depth + 1)?;
+            let no = match no_src {
+                Some(ns) => {
+                    let mut no_locals = locals.clone();
+                    Some(parse_hook_block(ns, &mut no_locals, total_stmts, depth + 1)?)
+                }
+                None => None,
+            };
+            out.push(HookStmt::If {
+                cond: parsed_cond,
+                yes,
+                no,
+            });
+        } else if let Some(rest) = step.strip_prefix("for ") {
+            let (var, tail) = rest
+                .split_once('=')
+                .ok_or("Expected for NAME = LOW..HIGH do STEP in hook")?;
+            let var = var.trim();
+            if !program::control::identifier(var) {
+                return Err("Invalid integer name in hook for loop".into());
             }
+            let (ds, de) = find_hook_word(tail, "do")?
+                .ok_or("Expected for NAME = LOW..HIGH do STEP in hook")?;
+            let range = tail[..ds].trim();
+            let body_src = tail[de..].trim();
+            let (lo, hi) = range.split_once("..").ok_or("Expected LOW..HIGH in hook")?;
+            program::control::validate_hook_expr(lo, locals)?;
+            program::control::validate_hook_expr(hi, locals)?;
+            let mut body_locals = locals.clone();
+            body_locals.insert(var.to_owned());
+            let body = parse_hook_block(body_src, &mut body_locals, total_stmts, depth + 1)?;
+            out.push(HookStmt::For {
+                var: var.to_owned(),
+                lo: lo.trim().to_owned(),
+                hi: hi.trim().to_owned(),
+                body,
+            });
+        } else if let Some(rest) = step.strip_prefix("int ") {
+            let (name, expr) = rest
+                .split_once('=')
+                .ok_or("Expected int NAME = expression in hook")?;
+            let name = name.trim();
+            if !program::control::identifier(name) {
+                return Err("Invalid integer name in hook".into());
+            }
+            program::control::validate_hook_expr(expr, locals)?;
+            locals.insert(name.to_owned());
+            out.push(HookStmt::Int {
+                name: name.to_owned(),
+                expr: expr.trim().to_owned(),
+            });
         } else {
             if step.contains(" else ") {
                 return Err("Unexpected hook else".into());
             }
-            total_assigns += parse_hook_arm(step)?.len();
+            let rest = step
+                .strip_prefix("set ")
+                .ok_or("Hook requires set search.NAME = expression")?;
+            let (lhs, rhs) = rest
+                .split_once('=')
+                .ok_or("Hook requires set search.NAME = expression")?;
+            match parse_assign_target(lhs.trim())? {
+                AssignTarget::Named(k) => {
+                    if key(k)?.0 != "search" {
+                        return Err("Hooks may only update search registers".into());
+                    }
+                }
+                AssignTarget::IndexedBank(scope, idx) => {
+                    if scope != "search" {
+                        return Err("Hooks may only update search registers".into());
+                    }
+                    program::control::validate_hook_expr(idx, locals)?;
+                }
+                AssignTarget::Table(_, idx) => {
+                    program::control::validate_hook_expr(idx, locals)?;
+                }
+                AssignTarget::Scratch(_) => {
+                    return Err("Hooks may only update search or table state".into());
+                }
+            }
+            program::control::validate_hook_expr(rhs, locals)?;
+            out.push(HookStmt::Set(rest.to_owned()));
         }
     }
-    if !(1..=64).contains(&total_assigns) {
-        return Err("Hooks require 1..64 assignments".into());
+    Ok(out)
+}
+
+fn exec_hook_stmts(
+    stmts: &[HookStmt],
+    mem: &mut Memory,
+    vars: &mut BTreeMap<String, i64>,
+    locked: &mut BTreeSet<String>,
+    w: &mut Work,
+    writes: &mut Vec<String>,
+    ops: &mut usize,
+) -> Result<(), String> {
+    let mut env = program::control::EvalEnv::default();
+    for stmt in stmts {
+        *ops += 1;
+        if *ops > MAX_HOOK_OPS {
+            return Err(format!("Hook exceeded {MAX_HOOK_OPS} operations"));
+        }
+        trace::hook_start(*w);
+        w.word_ops += 1;
+        match stmt {
+            HookStmt::Set(assign) => {
+                writes.push(mem.assign(
+                    assign,
+                    vars,
+                    w,
+                    true,
+                    &mut env,
+                    &mut program::control::unknown,
+                )?);
+            }
+            HookStmt::Int { name, expr } => {
+                if locked.contains(name) {
+                    return Err("Cannot overwrite active loop variable in hook".into());
+                }
+                let v = program::control::value(expr, vars, mem, w)?;
+                w.word_ops += 1;
+                w.bytes_copied += 8;
+                vars.insert(name.clone(), v);
+            }
+            HookStmt::If { cond, yes, no } => {
+                let take = eval_hook_cond(cond, vars, mem, w)?;
+                if no.is_some() {
+                    w.word_ops += 1;
+                }
+                if take {
+                    exec_hook_stmts(yes, mem, vars, locked, w, writes, ops)?;
+                } else if let Some(other) = no {
+                    exec_hook_stmts(other, mem, vars, locked, w, writes, ops)?;
+                }
+            }
+            HookStmt::For { var, lo, hi, body } => {
+                if locked.contains(var) {
+                    return Err("Loop variable already bound in hook".into());
+                }
+                let lo = program::control::value(lo, vars, mem, w)?;
+                let hi = program::control::value(hi, vars, mem, w)?;
+                if hi >= lo {
+                    if hi.abs_diff(lo) >= MAX_HOOK_OPS as u64 {
+                        return Err(format!("Hook loop exceeds {MAX_HOOK_OPS} iterations"));
+                    }
+                    let prev = vars.get(var).copied();
+                    locked.insert(var.clone());
+                    for i in lo..=hi {
+                        w.word_ops += 2;
+                        vars.insert(var.clone(), i);
+                        let res = exec_hook_stmts(body, mem, vars, locked, w, writes, ops);
+                        if res.is_err() {
+                            locked.remove(var);
+                            match prev {
+                                Some(v) => {
+                                    vars.insert(var.clone(), v);
+                                }
+                                None => {
+                                    vars.remove(var);
+                                }
+                            }
+                            return res;
+                        }
+                    }
+                    locked.remove(var);
+                    match prev {
+                        Some(v) => {
+                            vars.insert(var.clone(), v);
+                        }
+                        None => {
+                            vars.remove(var);
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
-pub(super) fn hook(mem: &mut Memory, body: &str, w: &mut Work) -> Result<Vec<String>, String> {
-    validate_hook(body)?;
-    let vars = BTreeMap::new();
-    let mut writes = vec![];
-    for step in split_top_level(body, ';')? {
-        trace::hook_start(*w);
-        w.word_ops += 1;
-        let assigns = if let Some(cond) = step.strip_prefix("if ") {
-            let (test, rest) = cond.split_once(" then ").unwrap();
-            let parsed = parse_hook_cond(test)?;
-            let (yes, no) = split_hook_else(rest)?;
-            let take = eval_hook_cond(&parsed, &vars, mem, w)?;
-            if no.is_some() {
-                w.word_ops += 1;
-            }
-            if take {
-                parse_hook_arm(yes)?
-            } else if let Some(no) = no {
-                parse_hook_arm(no)?
-            } else {
-                continue;
-            }
-        } else {
-            parse_hook_arm(step)?
-        };
-        for assign in assigns {
-            writes.push(mem.assign(assign, &vars, w, true, &mut program::control::unknown)?);
-        }
+
+// Hooks are deliberately non-recursive. No general Pilot dispatch occurs here.
+pub(super) fn validate_hook(body: &str) -> Result<(), String> {
+    if body.len() > 8192 {
+        return Err("Hook exceeds 8192 bytes".into());
     }
+    let mut locals = BTreeSet::new();
+    let mut total = 0usize;
+    let stmts = parse_hook_block(body, &mut locals, &mut total, 0)?;
+    if stmts.is_empty() {
+        return Err("Hooks require 1..64 statements".into());
+    }
+    Ok(())
+}
+
+pub(super) fn hook(mem: &mut Memory, body: &str, w: &mut Work) -> Result<Vec<String>, String> {
+    if body.len() > 8192 {
+        return Err("Hook exceeds 8192 bytes".into());
+    }
+    let mut locals = BTreeSet::new();
+    let mut total = 0usize;
+    let stmts = parse_hook_block(body, &mut locals, &mut total, 0)?;
+    let mut vars = BTreeMap::new();
+    let mut locked = BTreeSet::new();
+    let mut writes = Vec::new();
+    let mut ops = 0usize;
+    exec_hook_stmts(&stmts, mem, &mut vars, &mut locked, w, &mut writes, &mut ops)?;
     Ok(writes)
 }
+
 impl Child {
     pub fn json(&self) -> String {
         format!(
-            r#"{{"depth":{},"ticks":{},"nodes":{},"removed":{},"conflict":{},"imbalance":{},"solver_ticks":{},"selector_ticks":{},"leaf_ticks":{},"scc_ticks":{},"equivs":{},"splits":{},"leaf_calls":{}}}"#,
+            r#"{{"depth":{},"ticks":{},"nodes":{},"removed":{},"conflict":{},"imbalance":{},"solver_ticks":{},"selector_ticks":{},"leaf_ticks":{},"scc_ticks":{},"equivs":{},"splits":{},"leaf_calls":{},"lit":{}}}"#,
             self.depth,
             self.ticks,
             self.nodes,
@@ -499,7 +897,8 @@ impl Child {
             self.scc_ticks,
             self.equivs,
             self.splits,
-            self.leaf_calls
+            self.leaf_calls,
+            self.lit
         )
     }
 }

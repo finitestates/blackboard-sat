@@ -31,6 +31,7 @@ impl Trail {
 #[derive(Clone)]
 struct Edge {
     path: memory::Bank,
+    trail_lits: memory::TrailLits,
     after: Option<String>,
     parent: Arc<Formula>,
     trail: Arc<Trail>,
@@ -44,6 +45,8 @@ struct Edge {
 struct Visit {
     before: memory::Child,
     path: memory::Bank,
+    trail: memory::TrailLits,
+    lit: i64,
     ticks: u64,
     nodes: u64,
     open: u64,
@@ -334,6 +337,7 @@ impl Search {
         for step in children.into_iter().rev() {
             self.stack.push(Edge {
                 path: self.memory.path.clone(),
+                trail_lits: self.memory.trail.clone(),
                 after: after.clone(),
                 parent: parent.clone(),
                 trail: trail.clone(),
@@ -614,6 +618,10 @@ impl Search {
             self.max_depth = self.max_depth.max(d);
             trace::edge(d, &edge.step);
             self.memory.path = edge.path.clone();
+            let step_lit = edge.step.decision_lit();
+            let mut next_trail = (*edge.trail_lits).clone();
+            next_trail.push(step_lit);
+            self.memory.trail = Arc::new(next_trail);
             let child = if edge.ready.is_some() {
                 edge.ready.take()
             } else {
@@ -631,6 +639,8 @@ impl Search {
                         ..Default::default()
                     },
                     path: edge.path.clone(),
+                    trail: edge.trail_lits.clone(),
+                    lit: step_lit,
                     ticks: self.score.ticks() + self.selector_ticks,
                     nodes: self.score.nodes,
                     open: self.score.open_branches,
@@ -794,6 +804,7 @@ impl Search {
                     let depth = self.visits.len();
                     let v = self.visits.pop().unwrap();
                     self.memory.path = v.path;
+                    self.memory.trail = v.trail;
                     if self.score.open_branches != v.open {
                         continue;
                     }
@@ -807,6 +818,7 @@ impl Search {
                         leaf_calls: self.leaf_calls.saturating_sub(v.before.leaf_calls),
 
                         depth,
+                        lit: v.lit,
                         ticks: (self.score.ticks() + self.selector_ticks).saturating_sub(v.ticks),
                         nodes: self.score.nodes.saturating_sub(v.nodes),
                         conflict: self.models == v.models,

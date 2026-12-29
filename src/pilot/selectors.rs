@@ -1278,7 +1278,7 @@ pub(super) fn probe_selector(
     let key = format!("{sel}#{rank}");
     if let Some(c) = cache.as_deref_mut() {
         if let Some(hit) = c.values.get(&(sel.to_string(), rank)) {
-            // work-v7: uniform cache-hit streaming cost across all selectors.
+            // work-v9: uniform cache-hit streaming cost across all selectors.
             let w = match hit.as_ref() {
                 Some(SelectorValue::Lits(xs)) => Work {
                     word_ops: 1,

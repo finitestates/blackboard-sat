@@ -28,6 +28,7 @@ pub(super) enum Stmt {
     Interpolated(String),
     ParamCall(String),
     Set { args: String },
+    ClearScratch,
     Int { name: String, expr: String },
     For {
         name: String,
@@ -195,16 +196,21 @@ fn has_top_level_word(s: &str, kws: &[&str]) -> Result<bool, String> {
 }
 
 pub(super) fn parse_seq(text: &str) -> Result<Vec<Stmt>, String> {
-    parse_seq_depth(text, 0)
+    let mut locals = BTreeSet::new();
+    parse_seq_depth(text, 0, &mut locals)
 }
 
-fn parse_seq_depth(text: &str, depth: usize) -> Result<Vec<Stmt>, String> {
+fn parse_seq_depth(
+    text: &str,
+    depth: usize,
+    locals: &mut BTreeSet<String>,
+) -> Result<Vec<Stmt>, String> {
     if depth > 24 {
         return Err("Macro recursion or nesting exceeds 24 levels".into());
     }
     let mut out = Vec::new();
     for step in split_seq_top_level(text)? {
-        out.push(parse_step(step, depth)?);
+        out.push(parse_step(step, depth, locals)?);
     }
     if out.is_empty() {
         return Err("Expected at least one sequence step".into());
@@ -212,7 +218,11 @@ fn parse_seq_depth(text: &str, depth: usize) -> Result<Vec<Stmt>, String> {
     Ok(out)
 }
 
-pub(super) fn parse_step(step: &str, depth: usize) -> Result<Stmt, String> {
+pub(super) fn parse_step(
+    step: &str,
+    depth: usize,
+    locals: &mut BTreeSet<String>,
+) -> Result<Stmt, String> {
     if depth > 24 {
         return Err("Macro recursion or nesting exceeds 24 levels".into());
     }
@@ -224,7 +234,7 @@ pub(super) fn parse_step(step: &str, depth: usize) -> Result<Stmt, String> {
         if inner.is_empty() {
             return Err("Expected at least one step inside '{ ... }'".into());
         }
-        return Ok(Stmt::Block(parse_seq_depth(inner, depth + 1)?));
+        return Ok(Stmt::Block(parse_seq_depth(inner, depth + 1, locals)?));
     }
     let head = step.split_whitespace().next().unwrap();
     // Defer parsing of steps that require runtime `{expr}` interpolation before dispatch.
@@ -252,6 +262,12 @@ pub(super) fn parse_step(step: &str, depth: usize) -> Result<Stmt, String> {
         "set" => Ok(Stmt::Set {
             args: args.to_owned(),
         }),
+        "clear" => {
+            if args != "scratch" {
+                return Err("Expected clear scratch".into());
+            }
+            Ok(Stmt::ClearScratch)
+        }
         "sym-chain" => Ok(Stmt::SymChain {
             args: args.to_owned(),
         }),
@@ -261,6 +277,7 @@ pub(super) fn parse_step(step: &str, depth: usize) -> Result<Stmt, String> {
             if !control::identifier(name) {
                 return Err("Invalid integer name".into());
             }
+            locals.insert(name.to_owned());
             Ok(Stmt::Int {
                 name: name.to_owned(),
                 expr: expr.to_owned(),
@@ -277,7 +294,9 @@ pub(super) fn parse_step(step: &str, depth: usize) -> Result<Stmt, String> {
             let range = expr[..do_start].trim();
             let body_src = expr[do_end..].trim();
             let (lo, hi) = range.split_once("..").ok_or("Expected LOW..HIGH")?;
-            let body = parse_seq_depth(body_src, depth + 1)?;
+            let mut body_locals = locals.clone();
+            body_locals.insert(name.to_owned());
+            let body = parse_seq_depth(body_src, depth + 1, &mut body_locals)?;
             Ok(Stmt::For {
                 name: name.to_owned(),
                 lo: lo.to_owned(),
@@ -343,7 +362,8 @@ pub(super) fn parse_step(step: &str, depth: usize) -> Result<Stmt, String> {
                 .ok()
                 .filter(|n| (1..=256).contains(n))
                 .ok_or("Repeat count must be 1..=256")?;
-            let body = parse_seq_depth(body_src, depth + 1)?;
+            let mut body_locals = locals.clone();
+            let body = parse_seq_depth(body_src, depth + 1, &mut body_locals)?;
             Ok(Stmt::Repeat { count, body })
         }
         "let" => {
@@ -380,8 +400,10 @@ pub(super) fn parse_step(step: &str, depth: usize) -> Result<Stmt, String> {
                     );
                 }
             }
-            let primary = parse_seq_depth(primary_src, depth + 1)?;
-            let fallback = parse_seq_depth(fallback_src, depth + 1)?;
+            let mut p_locals = locals.clone();
+            let mut f_locals = locals.clone();
+            let primary = parse_seq_depth(primary_src, depth + 1, &mut p_locals)?;
+            let fallback = parse_seq_depth(fallback_src, depth + 1, &mut f_locals)?;
             Ok(Stmt::Try { primary, fallback })
         }
         "noop" => {
@@ -410,8 +432,9 @@ pub(super) fn parse_step(step: &str, depth: usize) -> Result<Stmt, String> {
             } else {
                 (256usize, &head_words[..])
             };
-            let cond = parse_cond_expr(cond_words)?;
-            let body = parse_seq_depth(body_src, depth + 1)?;
+            let cond = parse_cond_expr_with_locals(cond_words, locals)?;
+            let mut body_locals = locals.clone();
+            let body = parse_seq_depth(body_src, depth + 1, &mut body_locals)?;
             Ok(Stmt::While { bound, cond, body })
         }
         "if" => {
@@ -424,8 +447,9 @@ pub(super) fn parse_step(step: &str, depth: usize) -> Result<Stmt, String> {
             let cond = if cond_src.contains('{') {
                 IfCond::Interpolated(cond_src.to_owned())
             } else {
-                IfCond::Compiled(parse_cond_expr(
+                IfCond::Compiled(parse_cond_expr_with_locals(
                     &cond_src.split_whitespace().collect::<Vec<_>>(),
+                    locals,
                 )?)
             };
             let rest = args[then_end..].trim();
@@ -460,9 +484,13 @@ pub(super) fn parse_step(step: &str, depth: usize) -> Result<Stmt, String> {
                     }
                 }
             }
-            let yes = parse_seq_depth(yes_src, depth + 1)?;
+            let mut yes_locals = locals.clone();
+            let yes = parse_seq_depth(yes_src, depth + 1, &mut yes_locals)?;
             let no = no_src
-                .map(|a| parse_seq_depth(a, depth + 1))
+                .map(|a| {
+                    let mut no_locals = locals.clone();
+                    parse_seq_depth(a, depth + 1, &mut no_locals)
+                })
                 .transpose()?;
             Ok(Stmt::If { cond, yes, no })
         }

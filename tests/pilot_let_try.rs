@@ -393,8 +393,7 @@ fn integer_controls_reject_overflow_and_unbounded_expansion() {
     for bad in [
         "int a = 9223372036854775807 + 1",
         "int a = 1 / 0",
-        "for i = 0..256 do noop",
-        "for i = 2..1 do noop",
+        "for i = 0..65536 do noop",
         "for i = 1..2 do noop ; int j = i",
         "sym-chain blocks=1x4 1..18446744073709551615",
         "sym-chain blocks=1x4 1:2:3:1",

@@ -4832,7 +4832,7 @@ Proof.
 Qed.
 
 (* ========================================================================= *)
-(* 30. Machine-Independent Work Accounting (`work-v8`, `src/work.rs`,        *)
+(* 30. Machine-Independent Work Accounting (`work-v9`, `src/work.rs`,        *)
 (*     `src/pilot/flight.rs::Profile::bill`): Streaming-Carry Conservation   *)
 (* ========================================================================= *)
 
@@ -4955,6 +4955,145 @@ Proof.
     destruct (bill_trace ((carry + w_bytes w) mod 64) ws1) as [t1 c1].
     destruct (bill_trace c1 ws2) as [t2 c2].
     rewrite IH. f_equal. lia.
+Qed.
+
+(* ========================================================================= *)
+(* 31. Conflict-Driven Learning & Trail-Clause Soundness Over Stateless RFS  *)
+(*     (`v39` Pilot `path_lit` / `last_child_lit` / `table.*` hooks)         *)
+(* ========================================================================= *)
+
+(* Decision trail `trail` satisfied by an assignment `rho`. *)
+Definition sat_trail (rho : Env) (trail : list Lit) : Prop :=
+  Forall (fun l => eval_lit rho l = true) trail.
+
+Lemma sat_trail_iff_unit_clauses : forall rho trail,
+  sat_trail rho trail <-> sat_cnf rho (map (fun l => [l]) trail).
+Proof.
+  intros rho trail.
+  unfold sat_trail, sat_cnf.
+  induction trail as [| l rest IH]; simpl; split; intro H.
+  - constructor.
+  - constructor.
+  - inversion H as [| ? ? Hl Hrest]; subst.
+    constructor.
+    + unfold sat_clause. apply Exists_cons_hd. exact Hl.
+    + apply (proj1 IH Hrest).
+  - inversion H as [| ? ? Hcl Hrest]; subst.
+    constructor.
+    + unfold sat_clause in Hcl.
+      inversion Hcl as [? ? Hl | ? ? Hnil]; subst; [exact Hl | inversion Hnil].
+    + apply (proj2 IH Hrest).
+Qed.
+
+Lemma not_sat_trail_implies_sat_neg_clause : forall rho trail,
+  ~ sat_trail rho trail ->
+  sat_clause rho (map neg_lit trail).
+Proof.
+  intros rho trail.
+  induction trail as [| l rest IH]; intro Hnot.
+  - exfalso. apply Hnot. constructor.
+  - simpl. destruct (eval_lit rho l) eqn:El.
+    + unfold sat_clause. apply Exists_cons_tl.
+      apply IH. intro Hrest. apply Hnot. constructor; [exact El | exact Hrest].
+    + unfold sat_clause. apply Exists_cons_hd.
+      rewrite eval_neg_lit, El. reflexivity.
+Qed.
+
+(* 31a. Trail-Conflict Clause Entailment Theorem:
+   Whenever a decision trail `trail` (exposed in Pilot via `path_lit(0..d-1)` and
+   `last_child_lit`) refutes `F`, every model of `F` satisfies the learned
+   conflict clause `map neg_lit trail`. *)
+Theorem trail_conflict_clause_entailed : forall F trail,
+  (forall rho, ~ sat_cnf rho (map (fun l => [l]) trail ++ F)) ->
+  forall rho, sat_cnf rho F -> sat_clause rho (map neg_lit trail).
+Proof.
+  intros F trail Hunsat rho HF.
+  apply not_sat_trail_implies_sat_neg_clause.
+  intro Htr.
+  apply (Hunsat rho).
+  unfold sat_cnf. apply Forall_app.
+  split; [apply (proj1 (sat_trail_iff_unit_clauses rho trail) Htr) | exact HF].
+Qed.
+
+(* 31b. Learned Trail-Conflict Clause Equisatisfiability & Model Equivalence:
+   Conjoining any trail-derived conflict clause `map neg_lit trail` to `F`
+   preserves the exact set of satisfying assignments of `F`. *)
+Theorem trail_learned_clause_equisat : forall F trail,
+  (forall rho, ~ sat_cnf rho (map (fun l => [l]) trail ++ F)) ->
+  (forall rho, sat_cnf rho (map neg_lit trail :: F) <-> sat_cnf rho F) /\
+  ((exists rho, sat_cnf rho (map neg_lit trail :: F)) <-> (exists rho, sat_cnf rho F)).
+Proof.
+  intros F trail Hunsat.
+  assert (Hiff : forall rho, sat_cnf rho (map neg_lit trail :: F) <-> sat_cnf rho F).
+  { intro rho. split; intro H.
+    - inversion H as [| ? ? _ HF]; subst. exact HF.
+    - constructor; [exact (trail_conflict_clause_entailed F trail Hunsat rho H) | exact H]. }
+  split; [exact Hiff |].
+  split; intros [rho H]; exists rho; [apply (proj1 (Hiff rho)) | apply (proj2 (Hiff rho))]; exact H.
+Qed.
+
+(* 31c. Sibling-Unit Implication Corollary for `after` Hooks:
+   When child branch `l_last` (`last_child_lit`) conflicts under parent path
+   `prefix` (`path_lit(0..path_depth-1)`), any model of `F` extending `prefix`
+   must satisfy `neg_lit l_last`. *)
+Theorem trail_conflict_forces_sibling_unit : forall F prefix l_last,
+  (forall rho, ~ sat_cnf rho (map (fun l => [l]) (prefix ++ [l_last]) ++ F)) ->
+  forall rho, sat_cnf rho F -> sat_trail rho prefix ->
+  eval_lit rho (neg_lit l_last) = true.
+Proof.
+  intros F prefix l_last Hunsat rho HF Hpre.
+  rewrite eval_neg_lit.
+  destruct (eval_lit rho l_last) eqn:El; [| reflexivity].
+  exfalso. apply (Hunsat rho).
+  unfold sat_cnf. apply Forall_app. split; [| exact HF].
+  apply (proj1 (sat_trail_iff_unit_clauses rho (prefix ++ [l_last]))).
+  unfold sat_trail. apply Forall_app. split; [exact Hpre | constructor; [exact El | constructor]].
+Qed.
+
+(* 31d. Conflict-Driven Refutation Tree Soundness Over Stateless Kernel:
+   A stateful Pilot strategy (VSIDS, phase-saving, Belief Propagation, UCB1)
+   may pick arbitrary branching literals `l` and interleave kernel-certified
+   learned conflict clauses `C` derived from trail refutations. Whenever the
+   resulting search tree closes every branch, the formula `F` under `trail`
+   is deterministically UNSAT. *)
+Inductive CDRefutes : list (list Lit) -> list Lit -> Prop :=
+| CD_Leaf : forall F trail,
+    (forall rho, ~ sat_cnf rho (map (fun l => [l]) trail ++ F)) ->
+    CDRefutes F trail
+| CD_Split : forall F trail l,
+    CDRefutes F (l :: trail) ->
+    CDRefutes F (neg_lit l :: trail) ->
+    CDRefutes F trail
+| CD_Learn : forall F trail conflict_trail,
+    CDRefutes F conflict_trail ->
+    CDRefutes (map neg_lit conflict_trail :: F) trail ->
+    CDRefutes F trail.
+
+Theorem conflict_driven_refutation_sound : forall F trail,
+  CDRefutes F trail ->
+  forall rho, sat_cnf rho F -> ~ sat_trail rho trail.
+Proof.
+  intros F trail Href.
+  induction Href as [F trail Hunsat | F trail l H1 IH1 H2 IH2 | F trail ctrail Hc IHc Hnext IHnext];
+    intros rho HF Htr.
+  - apply (Hunsat rho).
+    unfold sat_cnf. apply Forall_app.
+    split; [apply (proj1 (sat_trail_iff_unit_clauses rho trail) Htr) | exact HF].
+  - destruct (eval_lit rho l) eqn:El.
+    + apply (IH1 rho HF). constructor; [exact El | exact Htr].
+    + apply (IH2 rho HF). constructor; [rewrite eval_neg_lit, El; reflexivity | exact Htr].
+  - assert (Hcl : sat_clause rho (map neg_lit ctrail)).
+    { apply not_sat_trail_implies_sat_neg_clause. exact (IHc rho HF). }
+    apply (IHnext rho); [constructor; [exact Hcl | exact HF] | exact Htr].
+Qed.
+
+Theorem conflict_driven_root_unsat_sound : forall F,
+  CDRefutes F [] ->
+  forall rho, ~ sat_cnf rho F.
+Proof.
+  intros F Href rho HF.
+  apply (conflict_driven_refutation_sound F [] Href rho HF).
+  constructor.
 Qed.
 
 (* --- Native OCaml Extraction for Differential Fuzzing -------------------- *)
