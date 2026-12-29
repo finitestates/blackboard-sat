@@ -69,8 +69,8 @@ class CollectionTests(unittest.TestCase):
                                "--observe", path], capture_output=True, text=True)
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
-        self.assertEqual(trace["header"]["accounting_version"], "work-v11")
-        self.assertEqual(trace["header"]["solver_version"], "v41")
+        self.assertEqual(trace["header"]["accounting_version"], "work-v11-a")
+        self.assertEqual(trace["header"]["solver_version"], "v41-a")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
         self.assertEqual(len(leaves), 1)
@@ -80,7 +80,7 @@ class CollectionTests(unittest.TestCase):
         import analyze_observatory as analyzer
         _, path = self.trace()
         trace = analyzer.load_trace(path)
-        self.assertEqual(trace["header"]["accounting_version"], "work-v11")
+        self.assertEqual(trace["header"]["accounting_version"], "work-v11-a")
         self.assertEqual(analyzer.extract_clock_series(trace)[-1][0],
                          trace["footer"]["total_work"]["cost"])
         records = [json.loads(line) for line in path.read_text().splitlines()]
@@ -452,6 +452,56 @@ class PilotDiagnosticsTests(unittest.TestCase):
         self.assertEqual(log["registers"][0]["registers"]["search"], dict(x=1, y=0))
         self.assertTrue(log["audit_work"][0]["consistent"])
 
+    def test_v41a_pair_diversity(self):
+        import work_guard
+        work_guard.counterfactuals(BINARY)
+
+    def test_v41a_interrupt_discovery(self):
+        import work_guard
+        for op, cs in [('er', next(work_guard.paired_inputs())),
+                       ('eq', [[1, i] for i in range(2, 62)])]:
+            cmd = f'eval-seq if has @top-{op} then noop'
+            full = work_guard.run(BINARY, cs, cmd)
+            c = full['total_cost']
+            for limit in (1, c//2, c-1, c):
+                e = work_guard.run(BINARY, cs, f'cutoff-cost {limit}\n{cmd}')
+                self.assertEqual(e['verdict'] == 'CUTOFF', limit < c)
+                self.assertLessEqual(e['total_cost'], limit+128)
+                if limit < c:
+                    self.assertEqual(e['verdict'], 'CUTOFF')
+
+    def test_v41a_child_work(self):
+        log = self.fly('macro child = solve-leaf\n'
+                       'macro hook = set search.reads = last_child_work_literal_reads ; set search.ops = last_child_work_word_ops\n'
+                       'eval-seq split 1 recurse child after hook\nregisters\naudit-work')
+        reg = log['registers'][0]
+        raw = reg['last_child']['work']
+        self.assertGreater(raw['lit_r'], 0)
+        self.assertEqual(reg['registers']['search'], dict(reads=raw['lit_r'], ops=raw['wops']))
+        self.assertTrue(log['audit_work'][0]['consistent'])
+
+    def test_v41a_replay(self):
+        cmd = 'eval-seq int a = sum(t,0,1023) ; solve-leaf'
+        log = self.fly(f'{cmd}\ncutoff-cost 50\n{cmd}\ncheckpoint c\nresume c 100000')
+        full, cut = log['eval_seq']
+        resumed = log['resume'][0]
+        self.assertEqual(full['replay_cost'], 0)
+        self.assertEqual(resumed['logical_cost'], full['total_cost'])
+        self.assertEqual(resumed['replay_cost'], cut['total_cost'])
+        self.assertEqual(resumed['physical_total_cost'], full['total_cost'] + cut['total_cost'])
+
+    def test_v41a_replay_disk_lineage(self):
+        path = self.cnf.with_suffix('.checkpoint')
+        cmd = 'eval-seq int a = sum(t,0,1023) ; solve-leaf'
+        log = self.fly(f'{cmd}\ncutoff-cost 50\n{cmd}\nresume-latest 100\n'
+                       f'checkpoint x\nsave-checkpoint x {path}')
+        full, first = log['eval_seq']
+        second = log['resume'][0]
+        final = self.fly(f'load-checkpoint y {path}\nresume y 100000')['resume'][0]
+        self.assertEqual(final['total_work'], full['total_work'])
+        self.assertEqual(final['replay_cost'], first['total_cost'] + second['total_cost'])
+        self.assertEqual(final['physical_total_cost'], second['physical_total_cost'] + full['total_cost'])
+
     def test_v41_cutoff_and_projection(self):
         import work_guard
         from analyze_observatory import eval_cost
@@ -461,7 +511,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
                 c = full["total_cost"]
                 self.assertTrue(full["complete"])
                 self.assertEqual(c, eval_cost(full["total_work"], "MemCost"))
-                self.assertEqual(full["accounting_version"], "work-v11")
+                self.assertEqual(full["accounting_version"], "work-v11-a")
                 self.assertEqual(full["cost_model"], "MemCost")
                 if name == "factor":
                     self.assertEqual([r["verdict"] for r in full["branches"]], ["SAT", "SAT"])
@@ -1260,7 +1310,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         rows = self.fly("eval-seq if n + 1 > 2 then solve-leaf\ncutoff 1\naudit-work\naudit-work")
         first, second = rows["audit_work"]
         self.assertEqual(first, second)
-        self.assertEqual(first["accounting_version"], "work-v11")
+        self.assertEqual(first["accounting_version"], "work-v11-a")
         self.assertEqual(first["total_cost"], rows["eval_seq"][0]["total_cost"])
         for key in ("total", "operation", "macro", "policy", "depth"):
             self.assertEqual(first[key + "_delta"], 0)

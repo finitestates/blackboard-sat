@@ -372,6 +372,7 @@ pub(super) fn portfolio<W: Write>(
                 retained = Some((
                     key.clone(),
                     Arc::new(Checkpoint {
+                        replay: 0,
                         initial,
                         summary,
                         hash: formula_fingerprint(&frame.formula),

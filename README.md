@@ -1,11 +1,11 @@
-# `blackboard_sat` (v41)
+# `blackboard_sat` (v41-a)
 
-Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `MemCost` (`work-v11`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
+Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `MemCost` (`work-v11-a`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
 ## Quick Start & CLI Usage
 
 ```bash
-# Verify Rocq/Coq specification (257 Qed., 0 Admitted., 0 Axiom)
+# Verify Rocq/Coq specification (258 Qed., 0 Admitted., 0 Axiom)
 coqc spec/BlackboardSpec.v
 
 # Build and run the full Rust test suite
@@ -125,13 +125,13 @@ Solve_{L, S}(F):
 - **Regime III — Standalone Logical Compiler (`--compile`, `--compile-fast`, `--witness`, `--reconstruct`)**
   - Compiles any DIMACS CNF to a fixpoint and emits a densely compacted `1..=k` CNF paired with a self-contained `.undo` witness file (`WitnessFile`). `--reconstruct` lifts external solver models (SAT-Competition, MiniSat, or raw) back to verified original variables.
 - **Regime IV — Accounting & Observatory (`src/work.rs`, `src/observatory.rs`, `scripts/analyze_observatory.py`)**
-  - Orthogonal 11-counter `Work` vector (`work-v11`) collected locally per worker with zero hot-path atomics, supporting `Uniform`, `MemCost`, and `BusTraffic` cost models.
+  - Orthogonal 11-counter `Work` vector (`work-v11-a`) collected locally per worker with zero hot-path atomics, supporting `Uniform`, `MemCost`, and `BusTraffic` cost models.
   - Zero-dependency JSONL Observatory (`obs-v1`) keyed by pure-Rust SHA-256 `formula_fingerprint` and deterministic structural `node_path` IDs (`"0"`, `"0.b1"`, `"0.b1.c0"`), plus `--replay` / `--strict-replay` / `--counterfactual`.
 - **Interactive Pilot (`src/pilot.rs`, `src/pilot/program.rs`, `src/pilot/program/ast.rs`, `src/pilot/program/poly.rs`, `src/pilot/search.rs`, `src/pilot/selectors.rs`, `src/pilot/steps.rs`, `src/pilot/repl.rs`, `src/pilot_ops.rs`)**
   - Human and AI-driven mid-search workbench with compiled top-level statement AST, AND-component factoring (`factor recurse`), multi-literal cube partitions (`cubesplit @split:<rule>` & RUP-verified explicit covers), read-only `probe { ... }` sandboxes, candidate-model verification (`try-model`), search-wide `restart` & `portfolio --keep-tables`, cached occurrence lists & degree introspection, direct polynomial exits (`solve-2sat`, `solve-horn`), ER/BVA/ITE/bridge/resolution/HBR/RUP/symmetry operators, macros (`macro`, `repeat`, `if`, `while`, `for`, `let`, `try`, `set`/`get`, `scratch[]`/`table.NAME[]`, `after` hooks, `@top-*`, bitwise ops & `hash`), and `ready`-framed NDJSON (`--json`).
   - **Solo mode** (`--pilot-solo` or `solo on`) disables native scoring and fallback search. Use `eval-var` to inspect a decision or `eval-seq` to run a partial or complete policy. See [Solo flight](PILOT_MANUAL.md#solo-flight-in-v37-b) for branch accounting, explicit leaf solving and residuals.
 
-## How `MemCost` Billing Works (`work-v11`)
+## How `MemCost` Billing Works (`work-v11-a`)
 
 Every solver pass accumulates a raw `Work` vector locally (zero atomics on the hot path), which maps deterministically to `MemCost`:
 
@@ -140,7 +140,7 @@ cost = 8*clause_visits + 4*watch_visits + 2*literal_writes + 2*scc_vertices + 2*
       + literal_reads + binary_edges + trail_pushes + trail_pops + word_ops + bytes_copied/64
 ```
 
-See the [v41 accounting guide](WORK_V11.md) for the operation model, limitations and checks. [Pilot v41](PILOT_MANUAL.md#pilot-v41-and-work-v11) reports both the raw vector and the combined cost. The solver and policy draw from the same budget. Use `cutoff-cost N` in Solo.
+See the [v41-a accounting guide](WORK_V11.md) for the operation model, limitations and checks. [Pilot v41-a](PILOT_MANUAL.md#pilot-v41-a-and-work-v11-a) reports both the raw vector and the combined cost. The solver and policy draw from the same budget. Use `cutoff-cost N` in Solo.
 
 The Coq development covers carry conservation, admissibility at a budget boundary, checkpoint composition and erasure of instrumentation for cost-independent steps. Section 32g covers restart soundness under the stated transformation obligations. These proofs concern the specification. Rust instrumentation has separate tests.
 
@@ -159,11 +159,11 @@ For `p cnf 4 3` with clauses `1 2 0`, `2 3 0`, `3 4 0`, both `pass t0` and the [
 
 The other counters are zero. The byte term is rounded once for the aggregate. Direct instrumentation suppresses the generic fallback scan.
 
-`work-v11` retains the existing weights. It counts inspected input units including conflicting publications, actual compaction reads through early exits, output offsets, scratch writes, published binary reads and writes, graph construction, SCC preparation and model lifting. Each representative lookup and assignment test is a modeled word operation. Sorting, deduplication and the tautology check use a deterministic estimate of `k * (2 + ceil(log2(max(k,1))))` for a buffer of length `k`. Scratch sizes use logical widths. This is a machine-independent cost model, not a hardware instruction or allocator trace. Recompute totals before comparing runs across accounting versions.
+`work-v11-a` retains the existing weights. It counts inspected input units including conflicting publications, actual compaction reads through early exits, output offsets, scratch writes, published binary reads and writes, graph construction, SCC preparation and model lifting. Each representative lookup and assignment test is a modeled word operation. Sorting, deduplication and the tautology check use a deterministic estimate of `k * (2 + ceil(log2(max(k,1))))` for a buffer of length `k`. Scratch sizes use logical widths. This is a machine-independent cost model, not a hardware instruction or allocator trace. Recompute totals before comparing runs across accounting versions.
 
 ## Formal Verification (`spec/BlackboardSpec.v`)
 
-- `spec/BlackboardSpec.v` checked with `coqc`: **`257 Qed.`, `0 Admitted.`, `0 Axiom`** (Sections 1–32, covering Tier-0/1/2/3 entailment, BVE/BCE/Autarky equisatisfiability, DL v2, Monien–Speckenmeyer partitions, Depth-3 Triple Lookahead, Supercritical Wavefront Dilemmas Depths 4–6, Surviving-Wave 2-SAT / Renamable-Horn SAT Captures, BIG collapse bounds, Directed Percolation Energy, Parameter-Bounded Recursion Complexity, the Supercritical Ratchet Collapse Theorem, 2-Ply 4-Way / Asymmetric-3 Cube-Jumping Partitions, SAT-Seeking Lightning-Rod Sniper soundness, **Pilot policy-independent soundness ($\pi(F, H, B) \to A$) & extended partitions (`eqsplit`, `xorsplit`, `clausesplit`, `choicesplit` with ALO precondition)**, **programmable Tier-0 normalization & `big_acyclic` no-cycle/pure-literal-SAT theorems**, **verified `sym-break` orbit lex-leader prefix equisatisfiability & `mode=compact` equivalence**, **`work-v11` streaming-carry conservation & checkpoint billing invariance**, **Section 31 conflict-driven trail-clause entailment & refutation-tree UNSAT soundness**, and **Section 32 `v40` expressiveness primitives: disjoint AND-component factoring & UNSAT short-circuit, multi-literal cube-cover & RUP verifier soundness, read-only `probe` SAT/failed-literal soundness, `try-model` soundness, and `restart` soundness**).
+- `spec/BlackboardSpec.v` checked with `coqc`: **`258 Qed.`, `0 Admitted.`, `0 Axiom`** (Sections 1–32, covering Tier-0/1/2/3 entailment, BVE/BCE/Autarky equisatisfiability, DL v2, Monien–Speckenmeyer partitions, Depth-3 Triple Lookahead, Supercritical Wavefront Dilemmas Depths 4–6, Surviving-Wave 2-SAT / Renamable-Horn SAT Captures, BIG collapse bounds, Directed Percolation Energy, Parameter-Bounded Recursion Complexity, the Supercritical Ratchet Collapse Theorem, 2-Ply 4-Way / Asymmetric-3 Cube-Jumping Partitions, SAT-Seeking Lightning-Rod Sniper soundness, **Pilot policy-independent soundness ($\pi(F, H, B) \to A$) & extended partitions (`eqsplit`, `xorsplit`, `clausesplit`, `choicesplit` with ALO precondition)**, **programmable Tier-0 normalization & `big_acyclic` no-cycle/pure-literal-SAT theorems**, **verified `sym-break` orbit lex-leader prefix equisatisfiability & `mode=compact` equivalence**, **`work-v11-a` streaming-carry conservation & checkpoint billing invariance**, **Section 31 conflict-driven trail-clause entailment & refutation-tree UNSAT soundness**, and **Section 32 `v40` expressiveness primitives: disjoint AND-component factoring & UNSAT short-circuit, multi-literal cube-cover & RUP verifier soundness, read-only `probe` SAT/failed-literal soundness, `try-model` soundness, and `restart` soundness**).
 - Compare extracted oracle traces against Rust (`requires ocamlopt`):
   ```
   (cd spec && ocamlopt -o /tmp/bb_oracle blackboard_oracle.mli blackboard_oracle.ml oracle_driver.ml)
@@ -239,6 +239,10 @@ python3 scripts/work_guard.py target/release/blackboard_sat --calibrate
 Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_primitives.rs`, `pilot_solo.rs`, `pilot_flight.rs`, `pilot_adaptive.rs`, `pilot_has_and_splits.rs`, `pilot_fl_local.rs`, `pilot_let_try.rs`, `pilot_predicates.rs`, `pilot_selectors.rs`, `pilot_v37a.rs`, `pilot_v37b.rs`, `pilot_v37c.rs`, `pilot_v37d.rs`, `pilot_v37g.rs`, `pilot_v37h.rs`, `pilot_v37i.rs`, `pilot_v38.rs`, `pilot_v39.rs`, `pilot_v40.rs`, `reduction_and_soundness.rs`.
 
 ## Changelog
+
+### v41-a · Pair discovery and learning from child work
+
+The accounting family remains work-v11. Revision `work-v11-a` preserves all eleven dimensions and prices and changes the events charged during pair discovery. Compare measurements only within one exact revision. Pilot exposes per-child raw work and cumulative replay overhead. See the [example](PILOT_MANUAL.md#reading-child-work-and-replay-overhead) and the [paired calibration tests](scripts/work_guard.py).
 
 ### v41 · Metered execution and unified policy budgets
 

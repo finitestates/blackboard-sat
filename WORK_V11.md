@@ -1,6 +1,6 @@
-# Accounting in v41
+# Accounting in v41-a
 
-Use the [Pilot manual](PILOT_MANUAL.md#pilot-v41-and-work-v11) for commands, checkpoint compatibility and JSON examples. The [v10 archive](baselines/work-v10/README.md) preserves the old measurements. Compare completed runs with matching accounting version, projection and task.
+Use the [Pilot manual](PILOT_MANUAL.md#pilot-v41-a-and-work-v11-a) for commands, checkpoint compatibility and JSON examples. The [v10 archive](baselines/work-v10/README.md) preserves the old measurements. Compare completed runs with matching accounting version, projection and task.
 
 ## What a cost measures
 
@@ -24,11 +24,17 @@ Pilot uses MemCost. Retain partial lines across calls. A combined 64-byte copy c
 * The statement and search return gates include policy and solver work. Test equality, overshoot and the zero limit separately. Atomic calls can overshoot. The [manual](PILOT_MANUAL.md#interruptions-and-replay) describes the replay boundary.
 * The Rocq development states conditions on abstract commits and replay. It does not prove that the Rust implementation emits all events or that prices predict time.
 
+## Revision work-v11-a
+
+Use the complete revision string as the compatibility key. The analyzer also reads original work-v11 journals. The checkpoint layout changed to retain child work snapshots and discarded expenditure. The Rocq theorem `replay_conservation` splits the old bill at the saved prefix and charges the abandoned suffix with its original byte carry. The new suffix starts with the saved prefix carry.
+
+Pair discovery charges an ordered access as one word operation plus the bit length of the current collection size. This convention is independent of host tree layout. An ER record uses 40 logical bytes plus 16 per signed key and 24 per frequency update. Ranking uses an ordered key with descending weight, count and dominant frequency followed by ascending variable IDs. A ranked key and record cost 88 bytes together and emitting a record costs 48 bytes. EQ uses 24 bytes per distinct shared pair, 8 per count update, 48 per ranked entry and 24 per emitted record. The paired calibration holds clause volume constant and varies pair diversity and graph connectivity. These are logical payloads, excluding host allocation and deallocation.
+
 ## Review and tests
 
 Run `sh scripts/check_v41.sh` with Rust, Python 3, Coq and OCaml available. The deterministic checks fail on accounting drift or an inadmissible completion. The timing report is diagnostic. It compares the median of three runs per selector on one seeded random formula to the median across selectors. A tenfold deviation warrants investigation on representative inputs before changing any weights.
 
-In the initial release run, bridge and BVA returned about 51k and 47k cost/ms respectively. The low outlier was `@top-er` at about 9k cost/ms. Its nested ordered maps and ranking deserve further study. The pure Pilot all-false check agreed with the native count at 9.66 times the cost. This compares one task and includes interpreter work. The script samples selectors and split rules. It does not calibrate every native primitive.
+In the original v41 release run, bridge and BVA returned about 51k and 47k cost/ms respectively. The low outlier was `@top-er` at about 9k cost/ms. Its nested ordered maps and ranking deserve further study. The pure Pilot all-false check agreed with the native count at 9.66 times the cost. This compares one task and includes interpreter work. The script samples selectors and split rules. It does not calibrate every native primitive.
 
 The source inventory limits raw access counts by file, function and member. It includes existing hand-metered kernels, diagnostics and test code. It cannot detect a change in loop multiplicity at an existing site. Some formula storage remains crate-visible. Bulk rewrite charges and logical payload counts still abstract over allocator, sort and map internals. Ledger conservation alone cannot detect missing events.
 

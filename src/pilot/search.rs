@@ -159,6 +159,12 @@ impl Search {
         self.recent = (self.recent << 1) | u32::from(conflict);
         self.samples = (self.samples + 1).min(32);
     }
+    fn raw_work(&self) -> Work {
+        let mut w = self.score.opening;
+        w += self.score.downstream;
+        for d in self.depths.values() { w += d.profile.metered; }
+        w
+    }
     fn prior(&self, limits: FlightLimits, solver_limit: Option<u64>) -> History {
         let mut work = self.score.opening;
         work += self.score.downstream;
@@ -821,7 +827,7 @@ impl Search {
         Ok(run)
     }
 
-    fn rounding(&self) -> u64 {
+    pub(super) fn rounding(&self) -> u64 {
         ((self.score.opening.bytes_copied % 64 + self.score.downstream.bytes_copied % 64) % 64
             + self.carry)
             / 64
@@ -910,6 +916,7 @@ impl Search {
                 let size = child.as_ref().map_or(0, Formula::input_lits);
                 self.visits.push(Visit {
                     before: memory::Child {
+                        work: self.raw_work(),
                         solver_cost: self.score.cost(),
                         selector_cost: self.selector_cost,
                         leaf_cost: self.leaf_cost,
@@ -1126,6 +1133,7 @@ impl Search {
                         continue;
                     }
                     self.memory.child = memory::Child {
+                        work: self.raw_work().delta(&v.before.work),
                         decision,
                         solver_cost: self.score.cost().saturating_sub(v.before.solver_cost),
                         selector_cost: self.selector_cost.saturating_sub(v.before.selector_cost),

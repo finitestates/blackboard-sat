@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v41-work-v11";
+const VERSION: &str = "Pilot-v41-a-work-v11-a";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -226,6 +226,7 @@ impl Disk for memory::Decision {
 }
 fields!(
     memory::Child,
+    work,
     decision,
     solver_cost,
     selector_cost,
@@ -662,6 +663,7 @@ impl Checkpoint {
         self.cost.put(s);
         self.selectors.put(s);
         self.wall_ns.put(s);
+        self.replay.put(s);
         self.selector_ns.put(s);
         self.solver_budget.put(s);
         self.macros.put(s);
@@ -728,6 +730,7 @@ impl Checkpoint {
         let cost = u64::get(l)?;
         let selectors = u64::get(l)?;
         let wall_ns = u128::get(l)?;
+        let replay = u64::get(l)?;
         let selector_ns = u128::get(l)?;
         let solver_budget = Option::get(l)?;
         let macros: Macros = Disk::get(l)?;
@@ -785,7 +788,7 @@ impl Checkpoint {
             depth,
             cost,
             selectors,
-            wall_ns,
+            wall_ns, replay,
             selector_ns,
             solver_budget,
             config,

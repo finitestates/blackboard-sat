@@ -1,4 +1,4 @@
-//! Integration and regression tests for v40 / work-v11:
+//! Integration and regression tests for v40 / work-v11-a:
 //! 1. AND-component factoring (`factor recurse`, `components`, witness merge, UNSAT short-circuit, checkpoint parity)
 //! 2. Multi-literal cube partitions (`cubesplit @split:<rule>`, verified explicit & RUP covers, checkpoint parity)
 //! 3. Composable read-only `probe { ... }` blocks (zero-UP `assume`, lookahead, verified-model SAT shortcut, exploratory safety)
@@ -31,8 +31,8 @@ fn assert_audit_ok(log: &str) {
         .unwrap_or_else(|| panic!("audit_work missing in:\n{log}"));
     assert!(line.contains(r#""consistent":true"#), "audit failed: {line}");
     assert!(
-        line.contains(r#""accounting_version":"work-v11""#),
-        "expected work-v11 in audit: {line}"
+        line.contains(r#""accounting_version":"work-v11-a""#),
+        "expected work-v11-a in audit: {line}"
     );
     for delta in [
         r#""total_delta":0"#,

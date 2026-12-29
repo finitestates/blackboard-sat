@@ -28,6 +28,7 @@ pub(super) struct Memory {
 
 #[derive(Default, Clone)]
 pub(super) struct Child {
+    pub work: Work,
     pub decision: Decision,
     pub cost: u64,
     pub solver_cost: u64,
@@ -57,6 +58,17 @@ pub(super) fn feedback(x: &str) -> bool {
             | "last_child_splits"
             | "last_child_leaf_calls"
             | "last_child_nodes"
+            | "last_child_work_literal_reads"
+            | "last_child_work_literal_writes"
+            | "last_child_work_binary_edges"
+            | "last_child_work_watch_visits"
+            | "last_child_work_clause_visits"
+            | "last_child_work_scc_vertices"
+            | "last_child_work_scc_edges"
+            | "last_child_work_trail_pushes"
+            | "last_child_work_trail_pops"
+            | "last_child_work_word_ops"
+            | "last_child_work_bytes_copied"
             | "last_child_removed"
             | "last_child_conflict"
             | "last_split_imbalance"
@@ -306,6 +318,17 @@ impl Memory {
             "last_child_splits" => c.splits,
             "last_child_leaf_calls" => c.leaf_calls,
             "last_child_nodes" => c.nodes,
+            "last_child_work_literal_reads" => c.work.literal_reads,
+            "last_child_work_literal_writes" => c.work.literal_writes,
+            "last_child_work_binary_edges" => c.work.binary_edges,
+            "last_child_work_watch_visits" => c.work.watch_visits,
+            "last_child_work_clause_visits" => c.work.clause_visits,
+            "last_child_work_scc_vertices" => c.work.scc_vertices,
+            "last_child_work_scc_edges" => c.work.scc_edges,
+            "last_child_work_trail_pushes" => c.work.trail_pushes,
+            "last_child_work_trail_pops" => c.work.trail_pops,
+            "last_child_work_word_ops" => c.work.word_ops,
+            "last_child_work_bytes_copied" => c.work.bytes_copied,
             "last_child_removed" => c.removed,
             "last_child_conflict" => c.conflict as u64,
             "last_split_imbalance" => c.imbalance,
@@ -972,7 +995,8 @@ impl Decision {
 impl Child {
     pub fn json(&self) -> String {
         format!(
-            r#"{{"depth":{},"cost":{},"nodes":{},"removed":{},"conflict":{},"imbalance":{},"solver_cost":{},"selector_cost":{},"leaf_cost":{},"scc_cost":{},"equivs":{},"splits":{},"leaf_calls":{},"lit":{},"kind":{},"cube":{:?}}}"#,
+            r#"{{"work":{},"depth":{},"cost":{},"nodes":{},"removed":{},"conflict":{},"imbalance":{},"solver_cost":{},"selector_cost":{},"leaf_cost":{},"scc_cost":{},"equivs":{},"splits":{},"leaf_calls":{},"lit":{},"kind":{},"cube":{:?}}}"#,
+            self.work.to_json_object(),
             self.depth,
             self.cost,
             self.nodes,

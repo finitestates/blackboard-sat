@@ -958,6 +958,10 @@ impl ReplSession {
                 if eval {
                     let bprof = effective_profile_label(cur_frame, &cfg, false);
                     let frontier = saved.and_then(|cp| cp.frontier.as_deref().cloned());
+                    let replay = saved.map_or(0, |cp| {
+                        let retained = frontier.as_ref().map_or(0, |s| s.score.cost().saturating_add(s.selector_cost).saturating_add(s.rounding()));
+                        cp.replay.saturating_add(cp.cost.saturating_add(cp.selectors).saturating_sub(retained))
+                    });
                     let initial_selector_ns = frontier.as_ref().map_or(0,|s|s.selector_ns);
                     let run = match search::Search::evaluate(&result, cur_frame, &cfg, macros, lim, frontier, false) {
                         Ok(run) => run,
@@ -988,6 +992,7 @@ impl ReplSession {
                         let summary = run.frontier_summary(&cur_frame.formula);
                         diagnostics.push_str(&format!(r#","frontier":{}"#,summary.json()));
                         *pending = Some(Arc::new(Checkpoint {
+                            replay,
                             initial: saved.map(|cp| cp.initial.clone()).unwrap_or_default(),
                             summary,
                             hash: hash.clone(), depth: frame.depth, flags: frame.subtree_flags,
@@ -1004,6 +1009,7 @@ impl ReplSession {
                         let _=writeln!(out,"  {}", diagnostics.trim_start_matches(','));
                     }
                     stats.push_str(&diagnostics);
+                    let physical_total_cost = total_cost.saturating_add(replay);
                     stats.push_str(&format!(r#","cost_model":"MemCost","total_work":{}"#,total_work.to_json_object()));
                     let score = run.score;
                     stats.push_str(&format!(r#","selector_cost":{selector_cost},"by_depth":{telemetry},"policy_profile":{profile},"model_available":{}"#,witness.is_some()));
@@ -1030,12 +1036,12 @@ impl ReplSession {
                     let wall = wall_ns as f64 / 1_000_000.;
                     let command_wall_ms = command_wall_ns as f64 / 1_000_000.;
                     if cfg.json_mode {
-                        let _ = writeln!(out, r#"{{"event":"{event}","selector_ns":{selector_ns},"command_selector_ns":{command_selector_ns},"wall_ns":{wall_ns},"command_wall_ns":{command_wall_ns},"command_wall_ms":{command_wall_ms:.3},"total_cost":{total_cost},"expanded":{expanded},"exploratory":{exploratory},"steps":{},"profile":"{bprof}","verdict":"{verdict}","nodes":{nodes},"splits":{splits},"mem_cost":{cost},"solver_cost":{cost},{details},"wall_ms":{wall:.3}{extra}{stats}}}"#,
+                        let _ = writeln!(out, r#"{{"event":"{event}","selector_ns":{selector_ns},"command_selector_ns":{command_selector_ns},"wall_ns":{wall_ns},"command_wall_ns":{command_wall_ns},"command_wall_ms":{command_wall_ms:.3},"total_cost":{total_cost},"logical_cost":{total_cost},"replay_cost":{replay},"physical_total_cost":{physical_total_cost},"expanded":{expanded},"exploratory":{exploratory},"steps":{},"profile":"{bprof}","verdict":"{verdict}","nodes":{nodes},"splits":{splits},"mem_cost":{cost},"solver_cost":{cost},{details},"wall_ms":{wall:.3}{extra}{stats}}}"#,
                             json_str_slice(&step_labels));
                     } else {
                         let _ = writeln!(out, "eval-seq [{}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
                             step_labels.join(" ; "));
-                        let _ = writeln!(out, "  SelectorCost={selector_cost} TotalCost={total_cost} CommandWall={command_wall_ms:.3}ms SelectorNs={selector_ns} CommandSelectorNs={command_selector_ns} by_depth={telemetry} profile={profile}");
+                        let _ = writeln!(out, "  SelectorCost={selector_cost} TotalCost={total_cost} ReplayCost={replay} PhysicalTotalCost={physical_total_cost} CommandWall={command_wall_ms:.3}ms SelectorNs={selector_ns} CommandSelectorNs={command_selector_ns} by_depth={telemetry} profile={profile}");
                         let _ = writeln!(out, "  {}", score.leaf.summary());
                         if let Some(ref res) = score.residual {
                             let reason = score.stop_reason.unwrap_or("incomplete");

@@ -40,123 +40,172 @@ pub(super) struct WaveEntry {
 }
 
 pub(super) fn discover_pairs(f: &Formula, k: usize) -> (Vec<CoPair>, Vec<BridgePair>) {
-    pairs(f, k, true, true, &mut Work::default())
+    pairs(f, k, true, true, &mut Work::default(), DiscoveryLimit::default())
 }
+// Logical balanced-tree path, independent of host BTree node layout.
+fn tree_access(w: &mut Work, len: usize) {
+    w.word_ops += 1 + (usize::BITS - len.leading_zeros()) as u64;
+}
+
 fn pairs(
     f: &Formula,
     k: usize,
     co: bool,
     bridge: bool,
     cost: &mut Work,
+    cap: DiscoveryLimit,
 ) -> (Vec<CoPair>, Vec<BridgePair>) {
-    let mut pair_counts: BTreeMap<(usize, usize), (usize, usize)> = BTreeMap::new();
-    let mut lit_pair_counts: BTreeMap<(usize, usize), BTreeMap<(i32, i32), usize>> =
-        BTreeMap::new();
-    let mut bin_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); f.num_vars + 1];
-
+    use std::cmp::Reverse;
+    macro_rules! check {
+        () => {
+            if cap.reached(*cost) {
+                return (vec![], vec![]);
+            }
+        };
+    }
+    let mut counts = BTreeMap::new();
+    let mut adj = Vec::new();
+    if bridge {
+        for _ in 0..=f.num_vars {
+            cost.bytes_copied += 8;
+            cost.word_ops += 1;
+            check!();
+            adj.push(BTreeSet::new());
+        }
+    }
     for cid in 0..f.num_clauses() {
+        cost.clause_visits += 1;
+        check!();
         let cl = f.clause(cid);
         if bridge && cl.len() == 2 {
-            let v1 = lit_var(cl[0]);
-            let v2 = lit_var(cl[1]);
-            if v1 != v2 && v1 <= f.num_vars && v2 <= f.num_vars {
-                bin_adj[v1].insert(v2);
-                bin_adj[v2].insert(v1);
+            cost.literal_reads += 2;
+            let (u, v) = (lit_var(cl[0]), lit_var(cl[1]));
+            if u != v && u <= f.num_vars && v <= f.num_vars {
+                for (a, b) in [(u, v), (v, u)] {
+                    tree_access(cost, adj[a].len());
+                    if adj[a].insert(b) {
+                        cost.bytes_copied += 8;
+                    }
+                }
             }
         } else if co && (3..=6).contains(&cl.len()) {
-            let w = 60usize / (cl.len() - 1);
-            let mut lits: [i32; 6] = [0; 6];
-            let len = cl.len();
-            for i in 0..len {
-                lits[i] = lit_to_dimacs(cl[i]);
+            let w = 60 / (cl.len() - 1);
+            let mut lits = [0i32; 6];
+            cost.literal_reads += cl.len() as u64;
+            cost.bytes_copied += 4 * cl.len() as u64;
+            for (i, &l) in cl.iter().enumerate() {
+                lits[i] = lit_to_dimacs(l);
             }
-            lits[..len].sort_by_key(|x| x.unsigned_abs());
-            for i in 0..len {
-                for j in (i + 1)..len {
+            for i in 0..cl.len() {
+                for j in i + 1..cl.len() {
                     cost.word_ops += 5;
-                    cost.bytes_copied += 16;
-                    let u = lits[i].unsigned_abs() as usize;
-                    let v = lits[j].unsigned_abs() as usize;
-                    if u < v {
-                        let e = pair_counts.entry((u, v)).or_insert((0, 0));
-                        e.0 += 1;
-                        e.1 += w;
-                        *lit_pair_counts
-                            .entry((u, v))
-                            .or_default()
-                            .entry((lits[i], lits[j]))
-                            .or_insert(0) += 1;
+                    let (mut a, mut b) = (lits[i], lits[j]);
+                    if a.unsigned_abs() > b.unsigned_abs() {
+                        std::mem::swap(&mut a, &mut b);
                     }
+                    let key = (a.unsigned_abs() as usize, b.unsigned_abs() as usize);
+                    if key.0 == key.1 {
+                        continue;
+                    }
+                    tree_access(cost, counts.len());
+                    let (count, weight, signs) = counts.entry(key).or_insert_with(|| {
+                        cost.bytes_copied += 40;
+                        (0usize, 0usize, BTreeMap::new())
+                    });
+                    *count += 1;
+                    *weight += w;
+                    tree_access(cost, signs.len());
+                    *signs.entry((a, b)).or_insert_with(|| {
+                        cost.bytes_copied += 16;
+                        0usize
+                    }) += 1;
+                    cost.bytes_copied += 24;
+                    check!();
                 }
             }
         }
+        check!();
     }
-
-    let mut co_pairs: Vec<CoPair> = pair_counts
-        .into_iter()
-        .map(|((v1, v2), (count, weight))| {
-            let mut best_lp = (v1 as i32, v2 as i32);
-            let mut best_c = 0usize;
-            if let Some(m) = lit_pair_counts.get(&(v1, v2)) {
-                for (&lp, &c) in m {
-                    if c > best_c {
-                        best_c = c;
-                        best_lp = lp;
-                    }
-                }
+    let mut ranked = BTreeMap::new();
+    for ((v1, v2), (count, weight, signs)) in counts {
+        let mut best = (0, 0);
+        let mut dom_count = 0;
+        for (lp, c) in signs {
+            cost.word_ops += 2;
+            if c > dom_count {
+                best = lp;
+                dom_count = c;
             }
+        }
+        tree_access(cost, ranked.len());
+        cost.bytes_copied += 88;
+        ranked.insert(
+            (Reverse((weight, count, dom_count)), v1, v2),
             CoPair {
                 v1,
                 v2,
                 count,
                 weight,
-                dom_l1: best_lp.0,
-                dom_l2: best_lp.1,
-                dom_count: best_c,
-            }
-        })
-        .collect();
-    co_pairs.sort_by(|a, b| {
-        (b.weight, b.count, b.dom_count, a.v1, a.v2).cmp(&(
-            a.weight,
-            a.count,
-            a.dom_count,
-            b.v1,
-            b.v2,
-        ))
-    });
-    co_pairs.truncate(k);
-
-    // Non-adjacent binary-bridge pairs: share binary neighbors without being directly linked.
-    let mut shared: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    for w in 1..=f.num_vars {
-        let nbrs: Vec<usize> = bin_adj[w].iter().copied().collect();
-        if nbrs.len() > 64 {
+                dom_l1: best.0,
+                dom_l2: best.1,
+                dom_count,
+            },
+        );
+        check!();
+    }
+    let mut shared = BTreeMap::new();
+    for ns in adj.iter().skip(1) {
+        cost.word_ops += 1;
+        check!();
+        if ns.len() > 64 {
             continue;
         }
-        for i in 0..nbrs.len() {
-            for j in (i + 1)..nbrs.len() {
-                cost.word_ops += 3;
-                let u = nbrs[i];
-                let v = nbrs[j];
-                if !bin_adj[u].contains(&v) {
-                    *shared.entry((u, v)).or_insert(0) += 1;
+        for &u in ns {
+            tree_access(cost, ns.len());
+            cost.word_ops += 1;
+            for &v in ns.range((std::ops::Bound::Excluded(u), std::ops::Bound::Unbounded)) {
+                tree_access(cost, adj[u].len());
+                if !adj[u].contains(&v) {
+                    tree_access(cost, shared.len());
+                    *shared.entry((u, v)).or_insert_with(|| {
+                        cost.bytes_copied += 24;
+                        0usize
+                    }) += 1;
+                    cost.bytes_copied += 8;
                 }
+                check!();
             }
         }
     }
-    let mut bridge_pairs: Vec<BridgePair> = shared
-        .into_iter()
-        .map(|((v1, v2), shared_bins)| BridgePair {
-            v1,
-            v2,
-            shared_bins,
-        })
-        .collect();
-    bridge_pairs.sort_by(|a, b| (b.shared_bins, a.v1, a.v2).cmp(&(a.shared_bins, b.v1, b.v2)));
-    bridge_pairs.truncate(k);
-
-    (co_pairs, bridge_pairs)
+    let mut bridges = BTreeMap::new();
+    for ((v1, v2), shared_bins) in shared {
+        tree_access(cost, bridges.len());
+        cost.bytes_copied += 48;
+        bridges.insert(
+            (Reverse(shared_bins), v1, v2),
+            BridgePair {
+                v1,
+                v2,
+                shared_bins,
+            },
+        );
+        check!();
+    }
+    let mut a = vec![];
+    let mut b = vec![];
+    for x in ranked.into_values().take(k) {
+        cost.bytes_copied += 48;
+        cost.word_ops += 1;
+        check!();
+        a.push(x);
+    }
+    for x in bridges.into_values().take(k) {
+        cost.bytes_copied += 24;
+        cost.word_ops += 1;
+        check!();
+        b.push(x);
+    }
+    (a, b)
 }
 
 pub(super) fn discover_motifs(f: &Formula, k: usize) -> (Vec<PartialXor3>, usize, usize) {
@@ -1637,7 +1686,7 @@ pub(super) fn probe_selector(
         }
         return Ok(val);
     }
-    let mut base_w = transform_work(cur, None);
+    let mut base_w = if matches!(sel, "@top-er" | "@top-eq") { Work::default() } else { transform_work(cur, None) };
     let cap = DiscoveryLimit {
         remaining: cache
             .as_ref()
@@ -1692,7 +1741,7 @@ pub(super) fn probe_selector(
                 entries.get(idx).map(|e| SelectorValue::Var(e.var))
             }
             "@top-er" => {
-                let (co_pairs, _) = pairs(cur, rank, true, false, &mut base_w);
+                let (co_pairs, _) = pairs(cur, rank, true, false, &mut base_w, cap);
                 co_pairs.get(idx).map(|cp| SelectorValue::ErPair {
                     v1: cp.v1,
                     v2: cp.v2,
@@ -1701,7 +1750,7 @@ pub(super) fn probe_selector(
                 })
             }
             "@top-eq" => {
-                let (_, bridge_pairs) = pairs(cur, rank, false, true, &mut base_w);
+                let (_, bridge_pairs) = pairs(cur, rank, false, true, &mut base_w, cap);
                 bridge_pairs
                     .get(idx)
                     .map(|bp| SelectorValue::Lits(vec![bp.v1 as i64, bp.v2 as i64]))

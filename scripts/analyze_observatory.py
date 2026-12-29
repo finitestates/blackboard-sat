@@ -17,7 +17,7 @@ import json
 from typing import Any, Dict, List, Optional, Tuple
 
 
-JOURNAL_VERSIONS = ("work-v2", "work-v3", "work-v4", "work-v5", "work-v6", "work-v7", "work-v8", "work-v9", "work-v10", "work-v11")
+JOURNAL_VERSIONS = ("work-v2", "work-v3", "work-v4", "work-v5", "work-v6", "work-v7", "work-v8", "work-v9", "work-v10", "work-v11", "work-v11-a")
 WORK_KEYS = (
     "lit_r",
     "lit_w",
@@ -142,7 +142,7 @@ def load_trace(path: str) -> Dict[str, Any]:
                 if key in event:
                     vector = event[key]
                     if (any(vector.get(k) != running[k] for k in WORK_KEYS)
-                            or vector.get("cost", vector.get("ticks") if header["accounting_version"] != "work-v11" else None) != eval_cost(running, "MemCost")):
+                            or vector.get("cost", vector.get("ticks") if not header["accounting_version"].startswith("work-v11") else None) != eval_cost(running, "MemCost")):
                         raise SystemExit(f"Work mismatch in {path} at step {index} ({key})")
     return {"path": path, "header": header, "footer": footer, "events": events}
 

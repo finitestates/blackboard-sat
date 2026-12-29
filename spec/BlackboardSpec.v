@@ -4985,6 +4985,27 @@ Proof.
   destruct (bill_trace c ys) as [y d]. rewrite H. reflexivity.
 Qed.
 
+(* work-v11-a. A resumed command retains a prefix and discards the
+   interrupted suffix. Only the retained carry enters the logical bill.
+   Replay is the discarded incremental cost under its original carry. *)
+Theorem replay_conservation : forall xs abandoned resumed prior,
+  let '(prefix, carry) := bill_trace 0 xs in
+  let '(lost, _) := bill_trace carry abandoned in
+  let '(fresh, _) := bill_trace carry resumed in
+  prior + mem_cost (work_sum (xs ++ abandoned)) + fresh =
+  prior + lost + mem_cost (work_sum (xs ++ resumed)).
+Proof.
+  intros xs abandoned resumed prior.
+  pose proof (streaming_carry_checkpoint_invariant xs abandoned 0) as H.
+  pose proof (streaming_carry_checkpoint_invariant xs resumed 0) as G.
+  rewrite <- (streaming_carry_conservation (xs ++ abandoned)).
+  rewrite <- (streaming_carry_conservation (xs ++ resumed)).
+  destruct (bill_trace 0 xs) as [p c].
+  destruct (bill_trace c abandoned) as [a d].
+  destruct (bill_trace c resumed) as [b e].
+  rewrite H, G. simpl. lia.
+Qed.
+
 (* Cost-independent semantics only. Budget-sensitive policies can choose
    different actions under different models. *)
 Section MeterTransparency.

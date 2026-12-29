@@ -6,7 +6,7 @@
 //! - `node_path`: deterministic structural RFS tree path (`"0"`, `"0.b1"`, `"0.b1.c0"`, ...)
 //!   so single-threaded and multi-threaded traces align node-for-node.
 //! - `formula_hash`: canonical SHA-256 prefix of the node's `Formula` state.
-//! - `work` / `work_delta`: orthogonal machine-independent `Work` vector (`work-v11`).
+//! - `work` / `work_delta`: orthogonal machine-independent `Work` vector (`work-v11-a`).
 //!
 //! Non-deterministic hardware/wall-clock metrics (`wall_ms`, `peak_live_bytes`,
 //! `peak_os_threads`) are isolated inside `host_telemetry` on `run_footer` only.
@@ -20,7 +20,7 @@ use crate::lit::{lit_from_dimacs, lit_to_dimacs, Formula, Lit};
 use crate::work::{Work, ACCOUNTING_VERSION};
 
 pub const SCHEMA_VERSION: &str = "obs-v1";
-pub const SOLVER_VERSION: &str = "v41";
+pub const SOLVER_VERSION: &str = "v41-a";
 
 /// Granularity of JSONL observatory output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

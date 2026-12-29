@@ -25,6 +25,36 @@ def cases():
     yield 'sum',pairs,'eval-seq int a = sum(t,0,1023) ; solve-leaf'
     yield 'decay',pairs,'eval-seq set table.t[1023] = 10 ; decay table.t 1/2 ; solve-leaf'
 
+def paired_inputs():
+    """Hold active variables, unique clauses and literal volume fixed."""
+    for width in (16, 128):
+        rng = random.Random(41)
+        rows = set()
+        while len(rows) < 2000:
+            start = 1 + width * rng.randrange(128 // width)
+            rows.add(tuple(sorted(rng.sample(range(start, start + width), 3))))
+        yield sorted(rows)
+
+
+def counterfactuals(binary):
+    clustered, spread = paired_inputs()
+    for cs in (clustered, spread):
+        assert len(set(itertools.chain.from_iterable(cs))) == 128
+    def measure(cs, op):
+        return run(binary, cs, 'eval-seq if has @top-' + op + ' then noop')
+    low, high = [measure(cs, 'er') for cs in (clustered, spread)]
+    assert low['total_work']['lit_r'] == high['total_work']['lit_r'] == 6000
+    for key in ('bytes', 'wops'):
+        assert high['total_work'][key] > low['total_work'][key]
+    # Fixed binary edge count, different numbers of common neighbors.
+    cycle = [[v, v % 128 + 1] for v in range(1, 129)]
+    hubs = [[1 + i, j] for i in range(2) for j in range(3 + i*63, 66 + i*63)]
+    hubs.extend([[3,4],[66,67]])
+    assert len(hubs) == len(cycle)
+    sparse, dense = [measure(cs, 'eq') for cs in (cycle, hubs)]
+    assert dense['total_cost'] > sparse['total_cost']
+    return [e['total_cost'] for e in (low, high, sparse, dense)]
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('binary')
@@ -50,6 +80,7 @@ def main():
                 assert row['complete']==(c<=limit),(name,c,limit,row['verdict'],row[key])
                 assert not row['complete'] or row[key]<=limit
     if args.calibrate:
+        print('ER clustered/spread and EQ cycle/hubs', counterfactuals(args.binary))
         rng=random.Random(41)
         cs=[[x*rng.choice([-1,1]) for x in rng.sample(range(1,471),3)] for _ in range(2000)]
         ratios={}
