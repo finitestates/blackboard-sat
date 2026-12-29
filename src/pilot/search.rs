@@ -43,6 +43,7 @@ impl Trail {
 
 #[derive(Clone, Default)]
 struct AndGroup {
+    compact: bool,
     depth: usize,
     stack_base: usize,
     remaining: usize,
@@ -356,8 +357,9 @@ impl Search {
         self.policy_splits += 1;
         self.score.splits += 1;
         self.depths.entry(d).or_default().splits += 1;
-        if let SplitKind::Factor(ref comp_vars) = choice {
+        if let SplitKind::Factor(ref comp_vars, compact) = choice {
             self.and_stack.push(AndGroup {
+                compact,
                 depth: d,
                 stack_base: self.stack.len(),
                 remaining: comp_vars.len(),
@@ -468,9 +470,10 @@ impl Search {
             let completed = group.depth..cur_depth;
             cur_depth = group.depth;
             let comp_idx = group.cur_comp;
-            for &v in &group.comp_vars[comp_idx] {
-                if v < group.merged_model.len() && v < m.len() {
-                    group.merged_model[v] = m[v];
+            for (i, &v) in group.comp_vars[comp_idx].iter().enumerate() {
+                let src = if group.compact { i + 1 } else { v };
+                if v < group.merged_model.len() && src < m.len() {
+                    group.merged_model[v] = m[src];
                 }
             }
             // A component witness proves only the visits below its AND boundary.
@@ -536,6 +539,7 @@ impl Search {
             self.covered = 0.0;
             self.memory.path = Default::default();
             self.memory.trail = Default::default();
+            self.memory.frames.clear();
             self.memory.child = Default::default();
 
             let w = Work {
@@ -673,7 +677,7 @@ impl Search {
                     .stop(limit, self.score.ticks(), self.selector_ticks)
             })
             .unwrap_or("cutoff");
-        if cfg.solo && reason.ends_with("cutoff") {
+        if cfg.solo && (reason.ends_with("cutoff") || reason.ends_with("_fuel")) {
             // Samples are command output, not checkpoint state.
             let progress = std::mem::take(&mut self.progress);
             let mut saved = self.clone();
@@ -845,6 +849,17 @@ impl Search {
             let child = if edge.ready.is_some() {
                 edge.ready.take()
             } else {
+                let mut decision = edge.step.decision();
+                if let BranchStep::Component { index, .. } = edge.step {
+                    let group = self.and_stack.last().ok_or("Missing component group")?;
+                    if group.compact {
+                        decision.ids =
+                            Arc::new(group.comp_vars[index].iter().map(|&v| v as i64).collect());
+                    }
+                }
+                let mapped = decision.ids.len() as u64;
+                let width = decision.cube.len() as u64;
+                self.memory.frames.push(decision);
                 let child = match &edge.component {
                     Some(f) => Some((**f).clone()),
                     None => edge.step.apply(&edge.parent)?,
@@ -876,10 +891,17 @@ impl Search {
                 });
 
                 let before = self.score.ticks();
-                let cost = match &edge.component {
+                let mut cost = match &edge.component {
                     Some(f) => transform_work(f, Some(f)),
                     None => transform_work(&edge.parent, child.as_ref()),
                 };
+                cost.word_ops += width + mapped;
+                cost.bytes_copied += 8 * mapped;
+                cost.bytes_copied += 8 * width;
+                if matches!(edge.step, BranchStep::Prefix(..)) {
+                    cost.word_ops += 2 * width;
+                    cost.bytes_copied += 8 * width;
+                }
                 if d == 1 {
                     self.score.opening += cost;
                 } else {
@@ -1052,10 +1074,12 @@ impl Search {
                     let v = self.visits.pop().unwrap();
                     self.memory.path = v.path;
                     self.memory.trail = v.trail;
+                    let decision = self.memory.frames.pop().ok_or("Missing decision frame")?;
                     if self.score.open_branches != v.open {
                         continue;
                     }
                     self.memory.child = memory::Child {
+                        decision,
                         solver_ticks: self.score.ticks().saturating_sub(v.before.solver_ticks),
                         selector_ticks: self.selector_ticks.saturating_sub(v.before.selector_ticks),
                         leaf_ticks: self.leaf_ticks.saturating_sub(v.before.leaf_ticks),

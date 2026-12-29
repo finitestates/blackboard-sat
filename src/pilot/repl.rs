@@ -101,7 +101,7 @@ impl ReplSession {
                         &mut out,
                         true,
                         "help",
-                        "commands: inspect-learning, registers, diff-policy, trace-policy, compare-policy, compare-normalize, sample-total, sym-break, sym-chain, normalize, int, for (in seq), fallbacks, audit-work, portfolio, sweep-param, set-max-depth, cutoff-selector, cutoff-total, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME [after HOOK] inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: set-fuel, inspect-learning, registers, diff-policy, trace-policy, compare-policy, compare-normalize, sample-total, sym-break, sym-chain, normalize, int, for (in seq), fallbacks, audit-work, portfolio, sweep-param, set-max-depth, cutoff-selector, cutoff-total, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME [after HOOK] inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                 } else {
                     write_help(&mut out);
@@ -776,6 +776,19 @@ impl ReplSession {
                     emit_error(&mut out,cfg.json_mode,&cmd,&e);
                 }
             }
+            "set-fuel" => {
+                if rest=="default" {
+                    cfg.flight.control=FlightLimits::default().control;
+                    cfg.flight.compute=FlightLimits::default().compute;
+                } else if !rest.is_empty(){
+                    let ns:Vec<_>=rest.split_whitespace().map(|s|s.parse::<usize>().unwrap_or(0)).collect();
+                    if ns.len()!=2 || ns.iter().any(|n|!(1..=100_000_000).contains(n)){
+                        emit_error(&mut out,cfg.json_mode,&cmd,"Expected CONTROL COMPUTE limits in 1..100000000");break 'cmd;
+                    }
+                    cfg.flight.control=ns[0];cfg.flight.compute=ns[1];
+                }
+                emit_info(&mut out,cfg.json_mode,"set_fuel",&format!("{} {}",cfg.flight.control,cfg.flight.compute));
+            }
             "set-max-depth" | "cutoff-selector" | "cutoff-total" => {
                 let value = if cmd == "set-max-depth" {
                     if !rest.is_empty() {
@@ -890,6 +903,9 @@ impl ReplSession {
                     lim = cp.solver_budget.map(|v|v.max(cp.ticks).saturating_add(n));
                     resumed_cfg = cp.config.clone();
                     let limits = &mut resumed_cfg.flight;
+                    // Only an interrupted node is re-executed with the enlarged limits.
+                    limits.control=limits.control.max(cfg.flight.control);
+                    limits.compute=limits.compute.max(cfg.flight.compute);
                     limits.selector = limits.selector.map(|v|v.max(cp.selectors).saturating_add(n));
                     limits.total = limits.total.map(|v|v.max(cp.selectors.saturating_add(cp.ticks)).saturating_add(n));
                     saved = Some(cp.clone());
@@ -965,7 +981,7 @@ impl ReplSession {
                     *last_audit = Some(run.audit_json(total_ticks));
                     let mut diagnostics = run.cutoff_json(&cfg,lim);
                     diagnostics.push_str(&run.samples_json(cfg.flight.sample));
-                    if cfg.solo && run.score.stop_reason.is_some_and(|r|r.ends_with("cutoff")) {
+                    if cfg.solo && run.score.stop_reason.is_some_and(|r|r.ends_with("cutoff") || r.ends_with("_fuel")) {
                         let summary = run.frontier_summary(&cur_frame.formula);
                         diagnostics.push_str(&format!(r#","frontier":{}"#,summary.json()));
                         *pending = Some(Arc::new(Checkpoint {

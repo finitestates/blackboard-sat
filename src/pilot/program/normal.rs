@@ -456,10 +456,10 @@ impl Program {
                 after += work;
                 if !self.check_budget(ctx, &after) {
                     if !ctx.config.solo {
-                        return Err("Sequence exceeded 4096 instructions".into());
+                        return Err(format!("Sequence exceeded {} instructions",ctx.config.flight.control));
                     }
                     self.stopped = true;
-                    self.stop_reason = Some("fuel");
+                    self.stop_reason = Some("control_fuel");
                 }
                 return Ok(None);
             }

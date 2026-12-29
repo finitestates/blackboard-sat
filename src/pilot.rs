@@ -121,13 +121,15 @@ struct History {
 
 #[derive(Clone,Copy)]
 pub struct FlightLimits {
+    control: usize,
+    compute: usize,
     sample: Option<u64>,
     max_depth: usize,
     selector: Option<u64>,
     total: Option<u64>,
 }
 impl Default for FlightLimits {
-    fn default() -> Self { Self { sample: None, max_depth: 256, selector: None, total: None } }
+    fn default() -> Self { Self { control:4096,compute:262144,sample: None, max_depth: 256, selector: None, total: None } }
 }
 impl FlightLimits {
     fn stop(self, limit: Option<u64>, solver: u64, selectors: u64) -> Option<&'static str> {
@@ -672,7 +674,7 @@ impl Score {
 
     fn verdict(&self) -> &'static str {
         if self.stopped {
-            if matches!(self.stop_reason, Some("max_depth" | "fuel")) { "STOPPED" } else { "CUTOFF" }
+            if matches!(self.stop_reason, Some("max_depth" | "control_fuel" | "compute_fuel")) { "STOPPED" } else { "CUTOFF" }
         } else if self.sat { "SAT" }
         else if self.incomplete { "INCOMPLETE" }
         else if self.partial_cover { "PARTIAL" }

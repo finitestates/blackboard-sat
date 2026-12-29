@@ -70,7 +70,7 @@ class CollectionTests(unittest.TestCase):
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
         self.assertEqual(trace["header"]["accounting_version"], "work-v10")
-        self.assertEqual(trace["header"]["solver_version"], "v40")
+        self.assertEqual(trace["header"]["solver_version"], "v40-a")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
         self.assertEqual(len(leaves), 1)
@@ -319,6 +319,138 @@ class PilotDiagnosticsTests(unittest.TestCase):
         self.assertEqual([cover[k] for k in ("lit_r", "lit_w", "wops", "bytes")], [9, 2, 25, 44])
         self.assertEqual([r["solver_ticks"] for r in rows[4:]], [104, 33])
         self.assertTrue(all(a["consistent"] for a in log["audit_work"]))
+
+    def test_v40a_native_cover_and_disk_resume(self):
+        cp = self.cnf.with_suffix(".pilotcp")
+        for n in (64, 65, 80):
+            # Only the final literal can satisfy this wide clause.
+            self.cnf.write_text(f"p cnf {n} {n}\n" + " ".join(map(str, range(1, n+1))) +
+                                " 0\n" + "".join(f"-{i} 0\n" for i in range(1, n)))
+            for rule in ("sp-cube4 sp-tau4 beam2-tau4 up-big big-ms polar-heavy "
+                         "asymm-ms sym-ms vanilla-ms").split():
+                with self.subTest(n=n, rule=rule):
+                    policy = f"macro child = pass t0\neval-seq cubesplit @split:{rule} recurse child"
+                    log = self.fly(policy + "\nverify-model\naudit-work")
+                    self.assertEqual(log["eval_seq"][0]["verdict"], "SAT")
+                    self.assertEqual(log["verify_model"][0]["message"], "verified")
+                    self.assertTrue(log["audit_work"][0]["consistent"])
+            self.fly(f"cutoff-total 5000\n{policy}\ncheckpoint c\nsave-checkpoint c {cp}")
+            resumed = self.fly(f"load-checkpoint c {cp}\nresume c 1000000\nverify-model\naudit-work")
+            for key in ("verdict", "total_ticks", "policy_profile"):
+                self.assertEqual(resumed["resume"][0][key], log["eval_seq"][0][key])
+            self.assertTrue(resumed["audit_work"][0]["consistent"])
+
+    def test_v40a_full_decision_and_after(self):
+        self.hook_problem()
+        log = self.fly("macro kid = if path_cube_len(0) == 2 then { set search.p = path_cube_lit(0,1) ; "
+                       "set search.kind = path_kind(0) } ; solve-leaf\n"
+                       "macro h = if last_child_cube_len == 2 then { set search.l = last_child_cube_lit(1) ; "
+                       "set search.k = last_child_kind }\n"
+                       "eval-seq cubesplit 1 2 | 1 -2 | -1 recurse kid after h\nregisters\naudit-work")
+        self.assertEqual(log["eval_seq"][0]["verdict"], "UNSAT")
+        row = log["registers"][0]
+        self.assertEqual(row["registers"]["search"], dict(p=-2, kind=2, l=-2, k=2))
+        self.assertEqual(row["last_child"]["cube"], [-1])
+        self.assertTrue(log["audit_work"][0]["consistent"])
+
+    def test_v40a_compact_factor_lift(self):
+        self.cnf.write_text("p cnf 10 4\n1 3 0\n-1 3 0\n5 -7 0\n7 10 0\n")
+        policy = ("macro kid = set search.n = num_vars ; set search.orig = original_var(3) ; "
+                  "set search.local = local_var(7) ; set search.absent = local_var(1) ; solve-leaf\n"
+                  "eval-seq set search.k = component_count ; set search.max = largest_component_n ; "
+                  "set search.lits = largest_component_lits ; factor compact recurse kid")
+        log = self.fly(policy + "\nregisters\nverify-model\naudit-work")
+        self.assertEqual(log["registers"][0]["registers"]["search"],
+                         dict(n=3, orig=10, local=2, absent=0, k=2, max=3, lits=4))
+        self.assertEqual(log["verify_model"][0]["message"], "verified")
+        self.assertTrue(log["audit_work"][0]["consistent"])
+        cp = self.cnf.with_suffix(".pilotcp")
+        limit = log["eval_seq"][0]["total_ticks"] * 2 // 3
+        self.fly(f"cutoff-total {limit}\n{policy}\ncheckpoint c\nsave-checkpoint c {cp}")
+        restored = self.fly(f"load-checkpoint c {cp}\nresume c 100000\nverify-model")
+        self.assertEqual(restored["resume"][0]["total_ticks"], log["eval_seq"][0]["total_ticks"])
+
+    def test_v40a_fuel_limits(self):
+        cp = self.cnf.with_suffix(".pilotcp")
+        for limits, reason, code in [
+                ("1 1000", "control_fuel", "if n > 0 then { if n > 1 then solve-leaf }"),
+                ("5 3", "compute_fuel", "for i = 1..8 do set search.x = i ; solve-leaf")]:
+            log = self.fly(f"set-fuel {limits}\neval-seq {code}\ncheckpoint c\nsave-checkpoint c {cp}")
+            self.assertEqual(log["eval_seq"][0]["stop_reason"], reason)
+            log = self.fly(f"load-checkpoint c {cp}\nset-fuel default\nresume c 100000\naudit-work")
+            self.assertEqual(log["resume"][0]["verdict"], "SAT")
+            self.assertTrue(log["audit_work"][0]["consistent"])
+        self.assertTrue(self.pilot_errors("set-fuel 0 2"))
+        row = self.fly("set-fuel 42 53\neval-seq set search.c = remaining_control_fuel ; "
+                       "set search.f = remaining_compute_fuel ; solve-leaf\nregisters")
+        values = row["registers"][0]["registers"]["search"]
+        self.assertEqual(values["c"], 42)
+        self.assertTrue(0 < values["f"] < 53)
+
+    def test_v40a_active_aggregates(self):
+        self.cnf.write_text("p cnf 10 2\n1 3 0\n10 0\n")
+        log = self.fly("eval-seq for v = active do set table.a[v] = 0 - v ; decay table.a 1/2 ; "
+                       "set search.h = argmax_active(a) ; set search.l = argmin_active(a) ; "
+                       "set search.s = sum(a,1,10) ; solve-leaf\nregisters\naudit-work")
+        self.assertEqual(log["registers"][0]["registers"]["search"], dict(h=1, l=10, s=-6))
+        self.assertTrue(log["audit_work"][0]["consistent"])
+        self.assertTrue(self.pilot_errors("eval-seq set table.a[1] = 1 ; decay table.a 1/0"))
+
+    def test_v40a_candidate_against_full_scan(self):
+        clauses = [[1], [-2, 3], [-1, 2], [1, 1, -3], [2, -2], [-1, 3]]
+        self.cnf.write_text("p cnf 3 6\n" + "".join(" ".join(map(str, c)) + " 0\n" for c in clauses))
+        def bad(model):
+            return {i for i, c in enumerate(clauses)
+                    if not any((abs(x) in model) == (x > 0) for x in c)}
+        model = set()
+        prefix = "candidate-init scratch 1..num_vars"
+        for flip in (1, 2, 1, 3, 1, 2, 1, 3):
+            before = bad(model)
+            after = bad(model ^ {flip})
+            log = self.fly(f"eval-seq {prefix} ; set search.u = candidate_unsat ; "
+                           f"set search.m = candidate_make({flip}) ; set search.b = candidate_break({flip}) ; "
+                           f"candidate-flip {flip} ; set search.v = candidate_value({flip}) ; "
+                           "set search.a = candidate_unsat ; try candidate-verify else solve-leaf\n"
+                           "registers\nverify-model\naudit-work")
+            model ^= {flip}
+            self.assertEqual(log["registers"][0]["registers"]["search"],
+                             dict(u=len(before), m=len(before-after), b=len(after-before),
+                                  v=int(flip in model), a=len(after)))
+            self.assertTrue(log["audit_work"][0]["consistent"])
+            prefix += f" ; candidate-flip {flip}"
+        self.assertTrue(self.pilot_errors("eval-seq candidate-init scratch 1..num_vars ; "
+                                          "assume 1 ; candidate-flip 2"))
+
+    def test_v40a_manual_walk_and_units(self):
+        self.cnf.write_text("p cnf 2 2\n1 0\n-2 0\n")
+        log = self.fly("eval-seq set table.a[2] = 0 ; candidate-init table a 1..2 ; "
+                       "set search.cid = candidate_unsat_clause(0) ; candidate-flip 1 ; "
+                       "candidate-verify\nregisters\nverify-model")
+        self.assertEqual(log["registers"][0]["registers"]["search"]["cid"], -1)
+        manual = (Path(__file__).resolve().parents[1] / "PILOT_MANUAL.md").read_text()
+        macro = next(line for line in manual.splitlines() if line.startswith("macro walksat ="))
+        log = self.fly(macro + "\neval-seq walksat\nverify-model\naudit-work")
+        self.assertEqual(log["verify_model"][0]["message"], "verified")
+        self.assertTrue(log["audit_work"][0]["consistent"])
+
+    def test_v40a_single_literal_hook_decay(self):
+        self.hook_problem()
+        log = self.fly("macro kid = set search.x = path_cube_lit(0,0) ; solve-leaf\n"
+                       "macro h = decay table.a 1/2 ; set search.y = last_child_cube_lit(0) ; "
+                       "set search.z = get(table.a,1)\n"
+                       "eval-seq set table.a[1] = 16 ; split 1 recurse kid after h\nregisters\naudit-work")
+        row = log["registers"][0]
+        self.assertEqual(row["registers"]["search"], dict(x=-1, y=-1, z=4))
+        self.assertEqual(row["last_child"]["cube"], [-1])
+        self.assertTrue(log["audit_work"][0]["consistent"])
+
+    def test_v40a_probe_has_private_candidate(self):
+        log = self.fly("eval-seq candidate-init scratch 1..num_vars ; candidate-flip 1 ; "
+                       "probe { candidate-init scratch 1..num_vars ; candidate-flip 3 } ; "
+                       "set search.x = candidate_value(1) ; set search.y = candidate_value(3) ; "
+                       "solve-leaf\nregisters\naudit-work")
+        self.assertEqual(log["registers"][0]["registers"]["search"], dict(x=1, y=0))
+        self.assertTrue(log["audit_work"][0]["consistent"])
 
     def hook_problem(self):
         # All eight signed triples force UNSAT without root unit propagation.

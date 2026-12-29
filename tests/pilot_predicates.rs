@@ -364,7 +364,7 @@ fn false_while_conditions_cannot_refund_instruction_fuel() {
     let rows = events(&log, "eval_seq");
     assert!(rows[0].contains(r#""verdict":"SAT""#));
     assert!(rows[1].contains(r#""verdict":"STOPPED""#));
-    assert!(rows[1].contains(r#""stop_reason":"fuel""#));
+    assert!(rows[1].contains(r#""stop_reason":"control_fuel""#));
 }
 
 #[test]

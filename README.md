@@ -1,4 +1,4 @@
-# `blackboard_sat` (v40)
+# `blackboard_sat` (v40-a)
 
 Zero-dependency Rust SAT solver, stateless multi-core engine, and standalone algebraic logical compiler combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)** with a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict `O(T * (n + m + L))` linear space (`TrackingAlloc`), machine-independent `CacheTicks` (`work-v10`) accounting, an interactive **Pilot** strategy workbench (`--pilot` / `--pilot-solo`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
@@ -237,6 +237,12 @@ python3 scripts/test_eval_collection.py -v
 Integration test suites in `tests/`: `accounting.rs`, `leaf_v37e.rs`, `pilot_primitives.rs`, `pilot_solo.rs`, `pilot_flight.rs`, `pilot_adaptive.rs`, `pilot_has_and_splits.rs`, `pilot_fl_local.rs`, `pilot_let_try.rs`, `pilot_predicates.rs`, `pilot_selectors.rs`, `pilot_v37a.rs`, `pilot_v37b.rs`, `pilot_v37c.rs`, `pilot_v37d.rs`, `pilot_v37g.rs`, `pilot_v37h.rs`, `pilot_v37i.rs`, `pilot_v38.rs`, `pilot_v39.rs`, `pilot_v40.rs`, `reduction_and_soundness.rs`.
 
 ## Changelog
+
+### v40-a · Complete native cube partitions and Pilot search tools
+
+**Recheck prior UNSAT results from Pilot policies using native cube partitions wider than 64 children.** The old queue could omit a satisfying branch. Pilot now covers the entire partition and shares MS prefixes across queued siblings.
+
+The [Pilot v40-a guide](PILOT_MANUAL.md#pilot-v40-a) covers full decision feedback, compact component IDs and witness lifting, configurable fuel and resume, active-variable table operations and incremental candidate flips with full model verification. Accounting stays on `work-v10`. Rebaseline policies that inspect components or use the new operations. Resume older checkpoint files with their original binary.
 
 ### v40 · Expressiveness Completeness: AND-Factoring, Cube Partitions, Read-Only `probe { ... }`, `try-model`, Restarts & Poly Exits (`work-v10`, Coq Section 32)
 

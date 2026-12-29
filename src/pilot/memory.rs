@@ -11,16 +11,24 @@ pub(super) const MAX_TABLES: usize = 64;
 const MAX_HOOK_OPS: usize = 65_536;
 
 #[derive(Clone, Default)]
+pub(super) struct Decision {
+    pub kind: u8,
+    pub cube: TrailLits,
+    pub ids: TrailLits,
+}
+#[derive(Clone, Default)]
 pub(super) struct Memory {
     pub path: Bank,
     pub search: Bank,
     pub tables: Tables,
     pub trail: TrailLits,
     pub child: Child,
+    pub frames: Vec<Decision>,
 }
 
 #[derive(Default, Clone)]
 pub(super) struct Child {
+    pub decision: Decision,
     pub ticks: u64,
     pub solver_ticks: u64,
     pub selector_ticks: u64,
@@ -53,6 +61,8 @@ pub(super) fn feedback(x: &str) -> bool {
             | "last_child_conflict"
             | "last_split_imbalance"
             | "last_child_depth"
+            | "last_child_kind"
+            | "last_child_cube_len"
             | "last_child_lit"
             | "last_child_var"
             | "path_depth"
@@ -187,6 +197,32 @@ impl Memory {
         Ok(self.tables.get(name).map_or(0, |v| v.len() as i64))
     }
 
+    pub fn decay(
+        &mut self,
+        name: &str,
+        a: i64,
+        b: i64,
+        len: i64,
+        w: &mut Work,
+        hook: bool,
+    ) -> Result<(), String> {
+        if b == 0 {
+            return Err("Zero decay divisor".into());
+        }
+        for i in 0..len {
+            if hook && i > 0 {
+                trace::hook_start(*w)
+            }
+            let x = self
+                .table_get(name, i, w)?
+                .checked_mul(a)
+                .and_then(|v| v.checked_div(b))
+                .ok_or("Decay overflow")?;
+            w.word_ops += 5;
+            self.table_set(name, i, x, w, hook)?;
+        }
+        Ok(())
+    }
     pub fn table_set(
         &mut self,
         name: &str,
@@ -258,6 +294,8 @@ impl Memory {
             return Ok(Some(c.lit));
         }
         let n = match k {
+            "last_child_kind" => c.decision.kind as u64,
+            "last_child_cube_len" => c.decision.literals(&c.lit).len() as u64,
             "last_child_ticks" => c.ticks,
             "last_child_solver_ticks" => c.solver_ticks,
             "last_child_selector_ticks" => c.selector_ticks,
@@ -334,7 +372,13 @@ impl Memory {
         }
     }
 
-    fn assign_bank(&mut self, lhs: &str, v: i64, w: &mut Work, hook: bool) -> Result<String, String> {
+    fn assign_bank(
+        &mut self,
+        lhs: &str,
+        v: i64,
+        w: &mut Work,
+        hook: bool,
+    ) -> Result<String, String> {
         let (scope, name) = key(lhs)?;
         let bank = if scope == "path" {
             &mut self.path
@@ -397,6 +441,7 @@ enum HookCond {
 
 #[derive(Clone, Debug)]
 enum HookStmt {
+    Decay(String, String, String),
     Set(String),
     Int {
         name: String,
@@ -664,9 +709,18 @@ fn parse_hook_block(
         if *total_stmts > 64 {
             return Err("Hooks require 1..64 statements".into());
         }
-        if let Some(cond) = step.strip_prefix("if ") {
-            let (ts, te) = find_hook_word(cond, "then")?
-                .ok_or("Expected hook condition then set")?;
+        if let Some(args) = step.strip_prefix("decay table.") {
+            let (name, ratio) = args
+                .split_once(char::is_whitespace)
+                .ok_or("Expected decay table.NAME A/B")?;
+            table_name(name)?;
+            let (a, b) = ratio.split_once('/').ok_or("Expected A/B")?;
+            program::control::validate_hook_expr(a, locals)?;
+            program::control::validate_hook_expr(b, locals)?;
+            out.push(HookStmt::Decay(name.into(), a.into(), b.into()));
+        } else if let Some(cond) = step.strip_prefix("if ") {
+            let (ts, te) =
+                find_hook_word(cond, "then")?.ok_or("Expected hook condition then set")?;
             let test = cond[..ts].trim();
             let rest = cond[te..].trim();
             let parsed_cond = parse_hook_cond(test, locals)?;
@@ -781,6 +835,17 @@ fn exec_hook_stmts(
         trace::hook_start(*w);
         w.word_ops += 1;
         match stmt {
+            HookStmt::Decay(name, a, b) => {
+                let a = program::control::value(a, vars, mem, w)?;
+                let b = program::control::value(b, vars, mem, w)?;
+                let len = mem.table_len(name, w)?;
+                *ops += len as usize;
+                if *ops > MAX_HOOK_OPS {
+                    return Err("Hook decay exceeds operation limit".into());
+                }
+                mem.decay(name, a, b, len, w, true)?;
+                writes.push(format!("decay table.{name} {a}/{b}"));
+            }
             HookStmt::Set(assign) => {
                 writes.push(mem.assign(
                     assign,
@@ -881,14 +946,32 @@ pub(super) fn hook(mem: &mut Memory, body: &str, w: &mut Work) -> Result<Vec<Str
     let mut locked = BTreeSet::new();
     let mut writes = Vec::new();
     let mut ops = 0usize;
-    exec_hook_stmts(&stmts, mem, &mut vars, &mut locked, w, &mut writes, &mut ops)?;
+    exec_hook_stmts(
+        &stmts,
+        mem,
+        &mut vars,
+        &mut locked,
+        w,
+        &mut writes,
+        &mut ops,
+    )?;
     Ok(writes)
+}
+
+impl Decision {
+    pub fn literals<'a>(&'a self, trail_lit: &'a i64) -> &'a [i64] {
+        if self.kind == 1 {
+            std::slice::from_ref(trail_lit)
+        } else {
+            &self.cube
+        }
+    }
 }
 
 impl Child {
     pub fn json(&self) -> String {
         format!(
-            r#"{{"depth":{},"ticks":{},"nodes":{},"removed":{},"conflict":{},"imbalance":{},"solver_ticks":{},"selector_ticks":{},"leaf_ticks":{},"scc_ticks":{},"equivs":{},"splits":{},"leaf_calls":{},"lit":{}}}"#,
+            r#"{{"depth":{},"ticks":{},"nodes":{},"removed":{},"conflict":{},"imbalance":{},"solver_ticks":{},"selector_ticks":{},"leaf_ticks":{},"scc_ticks":{},"equivs":{},"splits":{},"leaf_calls":{},"lit":{},"kind":{},"cube":{:?}}}"#,
             self.depth,
             self.ticks,
             self.nodes,
@@ -902,7 +985,9 @@ impl Child {
             self.equivs,
             self.splits,
             self.leaf_calls,
-            self.lit
+            self.lit,
+            self.decision.kind,
+            self.decision.literals(&self.lit)
         )
     }
 }

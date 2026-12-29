@@ -564,7 +564,7 @@ fn work_v10_version_and_checkpoint_header() {
     assert!(!log.contains(r#""event":"error""#), "{log}");
     let bytes = std::fs::read(&path).unwrap();
     std::fs::remove_file(path).unwrap();
-    assert!(bytes.starts_with(b"Pilot-v40-work-v10\n"));
+    assert!(bytes.starts_with(b"Pilot-v40-a-work-v10\n"));
 }
 
 #[test]

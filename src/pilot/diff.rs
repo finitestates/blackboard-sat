@@ -374,7 +374,7 @@ pub(super) fn write_help<W: Write>(out: &mut W) {
          portfolio NAME P=1..5 budget=1000,5000   Restart a grid for each budget\n  \
          choicesplit @smallest-eo [order=natural|reverse|degree|least-constraining] recurse NAME (in eval-seq)\n  \
          sweep-param NAME P=1..10:1   Evaluate numeric macro arguments\n  \
-         cutoff-selector / cutoff-total TICKS|off, set-max-depth N\n  \
+         cutoff-selector / cutoff-total TICKS|off, set-max-depth N, set-fuel CONTROL COMPUTE\n  \
          checkpoints / checkpoint-info NAME / drop-checkpoint NAME\n  \
          save-checkpoint / load-checkpoint NAME FILE, resume-latest TICKS\n  \
          checkpoint NAME / resume NAME TICKS      Save or continue a Solo cutoff\n  \

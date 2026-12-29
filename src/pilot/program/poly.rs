@@ -12,7 +12,6 @@ pub(in crate::pilot) struct OccCache {
     pub bin_deg: Vec<u32>,
     pub is_2sat: bool,
     pub is_horn: bool,
-    pub components: Option<usize>,
 }
 
 impl OccCache {
@@ -63,18 +62,7 @@ impl OccCache {
             bin_deg,
             is_2sat,
             is_horn,
-            components: None,
         }
-    }
-
-    pub fn components(&mut self, f: &Formula, w: &mut Work) -> usize {
-        if let Some(c) = self.components {
-            w.word_ops += 1;
-            return c;
-        }
-        let c = crate::parallel::count_connected_components(f, w);
-        self.components = Some(c);
-        c
     }
 }
 

@@ -3,6 +3,7 @@ use super::*;
 use crate::pilot_ops::{check_clause_rup, RupStatus};
 mod ast;
 pub(super) mod control;
+mod extra;
 mod normal;
 pub(super) mod poly;
 pub(super) use normal::compare;
@@ -17,7 +18,8 @@ pub(super) enum SplitKind {
     Clause(Vec<Lit>),
     Choice(Vec<Lit>),
     Cubes(Vec<Vec<Lit>>),
-    Factor(Arc<Vec<(Arc<Formula>, Vec<usize>)>>),
+    Ms(Arc<Vec<Lit>>),
+    Factor(extra::Parts, bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +29,7 @@ pub(super) enum BranchStep {
     Xor { vars: Vec<usize>, odd: bool },
     Clause { lits: Vec<Lit>, add_clause: bool },
     Cube(Vec<Lit>),
+    Prefix(Arc<Vec<Lit>>, usize),
     Component { index: usize, total: usize },
 }
 
@@ -39,15 +42,22 @@ impl Default for BranchStep {
 impl SplitKind {
     pub(super) fn component(&self, step: &BranchStep) -> Option<Arc<Formula>> {
         match (self, step) {
-            (Self::Factor(parts), BranchStep::Component { index, .. }) => Some(parts[*index].0.clone()),
+            (Self::Factor(parts, _), BranchStep::Component { index, .. }) => {
+                Some(parts[*index].0.clone())
+            }
             _ => None,
         }
     }
     pub(super) fn children(&self) -> Vec<BranchStep> {
         match self {
             Self::Choice(g) => return g.iter().copied().map(BranchStep::Lit).collect(),
+            Self::Ms(clause) => {
+                return (0..clause.len())
+                    .map(|i| BranchStep::Prefix(clause.clone(), i))
+                    .collect()
+            }
             Self::Cubes(cs) => return cs.iter().cloned().map(BranchStep::Cube).collect(),
-            Self::Factor(comps) => {
+            Self::Factor(comps, _) => {
                 let total = comps.len();
                 return (0..total)
                     .map(|index| BranchStep::Component { index, total })
@@ -92,6 +102,35 @@ impl SplitKind {
 }
 
 impl BranchStep {
+    fn prefix(xs: &[Lit], i: usize) -> Vec<Lit> {
+        xs[..i]
+            .iter()
+            .copied()
+            .map(lit_neg)
+            .chain(std::iter::once(xs[i]))
+            .collect()
+    }
+    pub(super) fn decision(&self) -> memory::Decision {
+        use BranchStep::*;
+        let (kind, cube) = match self {
+            Lit(_) => (1, vec![]), // The trail already stores the literal.
+            Cube(xs) => (2, xs.clone()),
+            Prefix(xs, i) => (2, Self::prefix(xs, *i)),
+            Component { .. } => (3, vec![]),
+            Eq { .. } => (4, vec![]),
+            Xor { .. } => (5, vec![]),
+            Clause {
+                lits,
+                add_clause: false,
+            } => (6, lits.iter().copied().map(lit_neg).collect()),
+            Clause { .. } => (6, vec![]),
+        };
+        memory::Decision {
+            kind,
+            cube: Arc::new(cube.into_iter().map(|l| lit_to_dimacs(l) as i64).collect()),
+            ..Default::default()
+        }
+    }
     pub(super) fn label(&self) -> String {
         match self {
             Self::Lit(l) => format!("[{:+}]", lit_to_dimacs(*l)),
@@ -123,6 +162,7 @@ impl BranchStep {
                     format!("clause_neg{}", format_cube(&neg))
                 }
             }
+            Self::Prefix(xs, i) => format!("cube{}", format_cube(&Self::prefix(xs, *i))),
             Self::Cube(lits) => format!("cube{}", format_cube(lits)),
             Self::Component { index, total } => format!("comp({}/{})", index + 1, total),
         }
@@ -147,6 +187,7 @@ impl BranchStep {
                     Ok(restrict_formula_lits(parent, &neg))
                 }
             }
+            Self::Prefix(xs, i) => Ok(restrict_formula_lits(parent, &Self::prefix(xs, *i))),
             Self::Cube(lits) => Ok(restrict_formula_lits(parent, lits)),
             Self::Component { .. } => Err("Missing cached component".into()),
         }
@@ -168,6 +209,11 @@ impl BranchStep {
                     }
                 }
             }
+            Self::Prefix(xs, i) => {
+                for (j, &l) in xs[..=*i].iter().enumerate() {
+                    model[lit_var(l)] = u8::from(lit_is_neg(l) ^ (j == *i));
+                }
+            }
             Self::Cube(lits) => {
                 for &l in lits {
                     model[lit_var(l)] = u8::from(!lit_is_neg(l));
@@ -179,6 +225,9 @@ impl BranchStep {
     pub(super) fn decision_lit(&self) -> i64 {
         match self {
             Self::Lit(l) => lit_to_dimacs(*l) as i64,
+            Self::Prefix(xs, i) => {
+                lit_to_dimacs(if *i == 0 { xs[0] } else { lit_neg(xs[0]) }) as i64
+            }
             Self::Cube(lits) => lits.first().map_or(0, |&l| lit_to_dimacs(l) as i64),
             _ => 0,
         }
@@ -234,6 +283,10 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
                 | "solve-horn"
                 | "solve"
                 | "probe"
+                | "candidate-init"
+                | "candidate-verify"
+                | "candidate-flip"
+                | "decay"
                 | "try-model"
                 | "restart"
                 | "set"
@@ -334,6 +387,7 @@ fn clause_present(f: &Formula, target: &[Lit], w: &mut Work) -> bool {
 
 #[derive(Clone)]
 pub(super) struct Program {
+    extra: extra::Extra,
     pub memory: memory::Memory,
     pub after: Option<String>,
     pub limits: FlightLimits,
@@ -469,6 +523,7 @@ impl Program {
         prior: History,
     ) -> Result<Self, String> {
         let mut state = Self {
+            extra: Default::default(),
             memory: prior.memory.clone(),
             after: None,
             limits: config.flight,
@@ -495,8 +550,8 @@ impl Program {
             stopped: false,
             stop_reason: None,
             exploratory: false,
-            fuel: 4096,
-            compute_fuel: 262_144,
+            fuel: config.flight.control,
+            compute_fuel: config.flight.compute,
             selector_cache: SelectorCache {
                 owner: "root".into(),
                 ..Default::default()
@@ -550,6 +605,7 @@ impl Program {
         state.scratch.clear();
         state.active_cache = None;
         state.occ_cache = None;
+        state.extra = Default::default();
         state.loop_vars.clear();
         state.validated.clear();
         // A retained root/checkpoint needs the counters, never the scratch.
@@ -628,6 +684,8 @@ impl Program {
                         occ: Some(&mut self.occ_cache),
                         bindings: Some(&self.bindings),
                         scratch: Some(&mut self.scratch),
+                        extra: Some(&mut self.extra),
+                        fuel: (self.fuel, self.compute_fuel),
                     };
                     let v = control::value_in(
                         m,
@@ -882,10 +940,15 @@ impl Program {
             Some(f) => self.fuel = f,
             None if ctx.config.solo => {
                 self.stopped = true;
-                self.stop_reason = Some("fuel");
+                self.stop_reason = Some("control_fuel");
                 return Ok(None);
             }
-            None => return Err("Sequence exceeded 4096 instructions".into()),
+            None => {
+                return Err(format!(
+                    "Sequence exceeded {} instructions",
+                    ctx.config.flight.control
+                ))
+            }
         }
         Ok(Some(spent))
     }
@@ -906,10 +969,15 @@ impl Program {
             Some(f) => self.compute_fuel = f,
             None if ctx.config.solo => {
                 self.stopped = true;
-                self.stop_reason = Some("fuel");
+                self.stop_reason = Some("compute_fuel");
                 return Ok(None);
             }
-            None => return Err("Sequence exceeded 262144 compute instructions".into()),
+            None => {
+                return Err(format!(
+                    "Sequence exceeded {} compute instructions",
+                    ctx.config.flight.compute
+                ))
+            }
         }
         Ok(Some(spent))
     }
@@ -917,6 +985,7 @@ impl Program {
     fn is_compute_stmt(&self, stmt: &ast::Stmt) -> bool {
         match stmt {
             ast::Stmt::Int { .. }
+            | ast::Stmt::Extra(..)
             | ast::Stmt::Set { .. }
             | ast::Stmt::ClearScratch
             | ast::Stmt::Block(_)
@@ -1113,6 +1182,7 @@ impl Program {
         match stmt {
             ast::Stmt::Interpolated(_) | ast::Stmt::ParamCall(_) => unreachable!(),
             ast::Stmt::Block(stmts) => self.execute_stmts(ctx, stmts, depth)?,
+            ast::Stmt::Extra(op, args) => self.extra_op(ctx, op, args)?,
             ast::Stmt::ClearScratch => {
                 self.scratch.clear();
                 self.control_bill(ctx, "clear", 2, 0);
@@ -1160,6 +1230,8 @@ impl Program {
                         occ: Some(&mut self.occ_cache),
                         bindings: Some(&self.bindings),
                         scratch: Some(&mut self.scratch),
+                        extra: Some(&mut self.extra),
+                        fuel: (self.fuel, self.compute_fuel),
                     };
                     self.memory.assign(
                         args,
@@ -1232,9 +1304,7 @@ impl Program {
                 after += w;
                 let cost = after.cache_ticks() - spent.cache_ticks();
                 self.work += w;
-                self.selector_cache
-                    .profile
-                    .charge(op, &self.owner, cost);
+                self.selector_cache.profile.charge(op, &self.owner, cost);
                 self.expanded.push(op.into());
                 match res {
                     Err(reason) => {
@@ -1259,8 +1329,12 @@ impl Program {
                 if self.in_probe {
                     return Err("Nested probe { ... } blocks are not supported".into());
                 }
-                let saved_history = (self.scc_history.clone(), self.probes.clone(),
-                    self.graph_node, self.graph_ticks);
+                let saved_history = (
+                    self.scc_history.clone(),
+                    self.probes.clone(),
+                    self.graph_node,
+                    self.graph_ticks,
+                );
                 let saved_formula = self.formula.clone();
                 let saved_undo = std::mem::take(&mut self.undo);
                 let saved_model = self.model.take();
@@ -1269,6 +1343,7 @@ impl Program {
                 let saved_formula_gen = self.formula_gen;
                 let saved_active = self.active_cache.take();
                 let saved_occ = self.occ_cache.take();
+                let saved_extra = std::mem::take(&mut self.extra);
                 let saved_bindings = self.bindings.clone();
                 let saved_metrics = self.metrics.clone();
                 let saved_sel_values = std::mem::take(&mut self.selector_cache.values);
@@ -1292,6 +1367,7 @@ impl Program {
                 if self.stopped {
                     self.active_cache = saved_active;
                     self.occ_cache = saved_occ;
+                    self.extra = saved_extra;
                     self.selector_cache.values = saved_sel_values;
                     self.selector_cache.scratch = saved_sel_scratch;
                     self.validated = saved_validated;
@@ -1354,7 +1430,12 @@ impl Program {
                 }
 
                 // Always restore parent formula, bindings, metrics, and caches untouched.
-                (self.scc_history, self.probes, self.graph_node, self.graph_ticks) = saved_history;
+                (
+                    self.scc_history,
+                    self.probes,
+                    self.graph_node,
+                    self.graph_ticks,
+                ) = saved_history;
                 self.formula = saved_formula;
                 self.undo = saved_undo;
                 self.model = saved_model;
@@ -1363,6 +1444,7 @@ impl Program {
                 self.formula_gen = saved_formula_gen;
                 self.active_cache = saved_active;
                 self.occ_cache = saved_occ;
+                self.extra = saved_extra;
                 self.bindings = saved_bindings;
                 self.metrics = saved_metrics;
                 self.selector_cache.values = saved_sel_values;
@@ -1402,7 +1484,9 @@ impl Program {
                 if hi < lo {
                     return Err("Invalid empty range in try-model".into());
                 }
-                let len = hi.abs_diff(lo).checked_add(1)
+                let len = hi
+                    .abs_diff(lo)
+                    .checked_add(1)
                     .ok_or("try-model range exceeds maximum array length")?;
                 if len > memory::MAX_ARRAY_LEN as u64 {
                     return Err("try-model range exceeds maximum array length".into());
@@ -1498,12 +1582,18 @@ impl Program {
                     }
                     let start = Instant::now();
                     let mut w = Work::default();
-                    let comps_opt =
-                        crate::parallel::split_connected_components_orig(&self.formula, &mut w);
-                    if let Some(parts) = &comps_opt {
+                    let compact = spec.first_arg == "compact";
+                    let mut parts = self.extra.parts(&self.formula, &mut w);
+                    if !parts.is_empty() {
+                        if compact {
+                            parts = extra::compact(&parts, self.formula.num_vars, &mut w);
+                        }
                         // AND group model, copied variable IDs and pending component handles.
                         w.bytes_copied += self.formula.num_vars as u64 + 1;
-                        w.bytes_copied += parts.iter().map(|(_, vs)| 8 * vs.len() as u64 + 8).sum::<u64>();
+                        w.bytes_copied += parts
+                            .iter()
+                            .map(|(_, vs)| 8 * vs.len() as u64 + 8)
+                            .sum::<u64>();
                         w.word_ops += 2 * parts.len() as u64;
                     }
                     self.selector_cache.profile.bill(
@@ -1517,17 +1607,19 @@ impl Program {
                     if self.check_budget(ctx, &spent) {
                         return Ok(());
                     }
-                    let Some(comps) = comps_opt else {
+                    if parts.is_empty() {
                         return Err(StepError::Target(
                             "single_component",
                             "Formula has only one connected component".into(),
                         ));
                     };
-                    let parts = comps.into_iter().map(|(f, vars)| (Arc::new(f), vars)).collect();
-                    self.branch = Some(SplitKind::Factor(Arc::new(parts)));
+                    self.branch = Some(SplitKind::Factor(parts, compact));
                     self.recurse = Some(name.to_string());
                     self.after = after;
-                    let mut line = format!("factor recurse {name}");
+                    let mut line = format!(
+                        "factor {}recurse {name}",
+                        if compact { "compact " } else { "" }
+                    );
                     if let Some(h) = &self.after {
                         line.push_str(&format!(" after {h}"));
                     }
@@ -1587,16 +1679,21 @@ impl Program {
                 }
                 if op == "cubesplit" {
                     let trimmed = raw_args.trim();
-                    let (cubes, display_arg) = if let Some(rule_name) = trimmed
-                        .strip_prefix("@split:")
-                        .filter(|_| !trimmed.contains(char::is_whitespace) && !trimmed.contains('|'))
-                    {
+                    let (cubes, display_arg) = if let Some(rule_name) =
+                        trimmed.strip_prefix("@split:").filter(|_| {
+                            !trimmed.contains(char::is_whitespace) && !trimmed.contains('|')
+                        }) {
                         let start = Instant::now();
                         let rule = SplitRule::parse(rule_name)
                             .map_err(|e| format!("Unknown cubesplit rule '{trimmed}': {e}"))?;
-                        let w = crate::rfs::estimate_split_work(&self.formula, rule);
-                        let cubes: Vec<Vec<Lit>> =
-                            split_cubes(&self.formula, rule).take(64).collect();
+                        let mut w = crate::rfs::estimate_split_work(&self.formula, rule);
+                        let plan = split_cubes(&self.formula, rule).into_policy();
+                        let count = match &plan {
+                            Ok(cs) => cs.len(),
+                            Err(xs) => xs.len(),
+                        } as u64;
+                        w.word_ops += count;
+                        w.bytes_copied += 16 * count;
                         self.selector_cache.profile.bill(
                             trimmed,
                             &self.selector_cache.owner,
@@ -1608,13 +1705,19 @@ impl Program {
                         if self.check_budget(ctx, &spent) {
                             return Ok(());
                         }
-                        if cubes.is_empty() {
+                        if count == 0 {
                             return Err(StepError::Target(
                                 "no_cubes",
                                 format!("cubesplit {trimmed} produced no cubes"),
                             ));
                         }
-                        (cubes, trimmed.to_owned())
+                        (
+                            match plan {
+                                Ok(cs) => SplitKind::Cubes(cs),
+                                Err(xs) => SplitKind::Ms(Arc::new(xs)),
+                            },
+                            trimmed.to_owned(),
+                        )
                     } else {
                         let start = Instant::now();
                         let mut cubes: Vec<Vec<Lit>> = Vec::new();
@@ -1671,9 +1774,9 @@ impl Program {
                             })
                             .collect::<Vec<_>>()
                             .join(" | ");
-                        (cubes, disp)
+                        (SplitKind::Cubes(cubes), disp)
                     };
-                    self.branch = Some(SplitKind::Cubes(cubes));
+                    self.branch = Some(cubes);
                     self.recurse = Some(name.to_string());
                     self.after = after;
                     let mut line = format!("cubesplit {display_arg} recurse {name}");
@@ -1974,12 +2077,7 @@ impl Program {
                     }
                     self.execute_stmts(ctx, fallback, depth)?;
                 } else {
-                    self.control_bill(
-                        ctx,
-                        &format!("attempt:{scope}"),
-                        2,
-                        8 + scope.len() as u64,
-                    );
+                    self.control_bill(ctx, &format!("attempt:{scope}"), 2, 8 + scope.len() as u64);
                 }
             }
             ast::Stmt::Noop => {}
@@ -2362,7 +2460,8 @@ impl Program {
                             )
                         }
                     }
-                } else if op == "del-clause" && expanded.split_whitespace().next() == Some("--rup") {
+                } else if op == "del-clause" && expanded.split_whitespace().next() == Some("--rup")
+                {
                     let (_, cid_str) = parse_rup_flag(&expanded);
                     let cid = cid_str
                         .parse::<usize>()
@@ -2386,7 +2485,11 @@ impl Program {
                         ));
                     }
                     let w = rup.move_work(&self.formula, Some(&nf));
-                    SeqStepOutcome::Next(nf, w, format!("del-clause({cid}:{})", rup.status.as_str()))
+                    SeqStepOutcome::Next(
+                        nf,
+                        w,
+                        format!("del-clause({cid}:{})", rup.status.as_str()),
+                    )
                 } else {
                     apply_seq_step(
                         &self.formula,
@@ -2483,6 +2586,7 @@ impl Program {
                         self.formula = f;
                         if !unchanged {
                             self.formula_gen += 1;
+                            self.extra = Default::default();
                             self.active_cache = None;
                             self.occ_cache = None;
                             if !self.validated.is_empty() {
@@ -2677,6 +2781,19 @@ fn is_dsl_fn_name(name: &str) -> bool {
     matches!(
         name,
         "table_len"
+            | "path_cube_len"
+            | "path_cube_lit"
+            | "last_child_cube_lit"
+            | "path_kind"
+            | "original_var"
+            | "local_var"
+            | "candidate_value"
+            | "candidate_make"
+            | "candidate_break"
+            | "candidate_unsat_clause"
+            | "argmax_active"
+            | "argmin_active"
+            | "sum"
             | "path_lit"
             | "clause_len"
             | "clause_lit"
@@ -2708,6 +2825,12 @@ fn is_dsl_metric_expr(m: &str) -> bool {
         "num_vars"
             | "clause_count"
             | "unit_count"
+            | "remaining_control_fuel"
+            | "remaining_compute_fuel"
+            | "candidate_unsat"
+            | "component_count"
+            | "largest_component_n"
+            | "largest_component_lits"
             | "scratch_len"
             | "is_2sat"
             | "is_horn"
@@ -2870,8 +2993,7 @@ fn eval_metric_fields(
             ) {
                 if extended {
                     *bill += transform_work(f, None);
-                    bill.bytes_copied +=
-                        24 * (f.num_vars + 1) as u64 + 16 * f.num_clauses() as u64;
+                    bill.bytes_copied += 24 * (f.num_vars + 1) as u64 + 16 * f.num_clauses() as u64;
                     bill.word_ops += f.input_lits() as u64 + 4;
                 }
                 formula_metrics(f, ctx.config.fl_fss_reach, ctx.config.fl_fss_metric)
@@ -3108,7 +3230,8 @@ impl CondParser<'_> {
                 }
                 Number::Metric(full)
             }
-            name if (matches!(name, "scratch" | "path" | "search") || name.starts_with("table."))
+            name if (matches!(name, "scratch" | "path" | "search")
+                || name.starts_with("table."))
                 && self.peek() == Some("[") =>
             {
                 self.next();
@@ -3127,6 +3250,12 @@ impl CondParser<'_> {
             "num_vars"
             | "clause_count"
             | "unit_count"
+            | "remaining_control_fuel"
+            | "remaining_compute_fuel"
+            | "candidate_unsat"
+            | "component_count"
+            | "largest_component_n"
+            | "largest_component_lits"
             | "scratch_len"
             | "is_2sat"
             | "is_horn"

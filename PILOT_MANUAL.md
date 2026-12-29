@@ -1,6 +1,63 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v40)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v40-a)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
+
+## Pilot v40-a
+
+### Complete partitions and decision feedback
+
+`cubesplit @split:RULE recurse NAME` now queues the whole native partition. Earlier releases could stop at 64 children and report UNSAT when only a later child was satisfiable. Recheck old UNSAT results that relied on wide native partitions. An MS split shares one clause across queued siblings and expands each prefix on demand. Exploring every prefix can still take quadratic work in clause width.
+
+Use zero-based depth `d` from the root edge and zero-based offset `j`. Read `path_kind(d)`, `path_cube_len(d)` and `path_cube_lit(d,j)` inside a child. In an `after` hook the parent path has been restored. Use `last_child_kind`, `last_child_cube_len` and `last_child_cube_lit(j)` for the completed edge. JSON `registers` includes `last_child.kind` and `last_child.cube`. Invalid indices raise an error. Guard reads with a length test.
+
+| Kind | Decision | Signed DIMACS literals |
+| --- | --- | --- |
+| 0 | No completed child | Empty |
+| 1 | Literal or choice | One literal |
+| 2 | Cube, including MS | All assumptions in order |
+| 3 | Component | Empty |
+| 4, 5 | Equality, XOR | Empty |
+| 6 | Clause | Negated literals on the falsifying edge, empty on the added-clause edge |
+
+### Compact components
+
+`component_count` (alias `components`), `largest_component_n` and `largest_component_lits` share the decomposition with `factor`. The two maxima are independent. Units contribute to connectivity and size.
+
+```text
+macro part = solve-leaf
+eval-seq if component_count > 1 and largest_component_n <= 14 then factor compact recurse part else pass t0
+```
+
+`factor compact recurse NAME [after HOOK]` numbers each component from 1 in ascending parent ID order. Pilot lifts the witness back through each enclosing component. Ordinary `factor` retains parent IDs. Inside compact children use `original_var(v)` to index a shared table by root variable and `local_var(v)` to translate back. Both compose nested component maps. A positive ID absent from a compact map yields zero. The maps describe component renumbering only. Newly introduced auxiliary variables have no guaranteed root identity.
+
+### Fuel and resuming a Solo run
+
+`set-fuel` prints the current per-node control and compute allowances. `set-fuel CONTROL COMPUTE` accepts integers from 1 through 100000000. `set-fuel default` restores 4096 and 262144. Inspect `remaining_control_fuel` and `remaining_compute_fuel` before optional work. These instruction limits are independent of CacheTicks.
+
+```text
+set-fuel 5 3
+eval-seq for i = 1..8 do set search.x = i ; solve-leaf
+checkpoint low
+set-fuel default
+resume low 100000
+audit-work
+```
+
+Fuel exhaustion reports `STOPPED` with `control_fuel` or `compute_fuel`. Solo can save this point just like a tick cutoff. Resume uses the larger of the saved and current allowances for each pool. It re-executes the interrupted node from its input. Loop counters, scratch and candidate state inside an interrupted instruction are not serialized. Raise the exhausted limit before resuming. Checkpoint files require `Pilot-v40-a-work-v10`.
+
+### Active variables and table operations
+
+```text
+eval-seq for v = active do set table.score[v] = var_pos_deg(v) ; decay table.score 1/2 ; set search.best = argmax_active(score) ; set search.mass = sum(score,1,num_vars) ; pass t0
+```
+
+`for v = active do STEP` snapshots distinct active IDs in ascending order, including units. `argmax_active(name)` and `argmin_active(name)` scan those IDs, select the lowest ID on ties and return zero on an empty set. `sum(name,lo,hi)` includes both endpoints and inactive slots. These reductions take a bare table name and run in node programs. `decay table.name A/B` updates all allocated entries, including index zero, using checked signed multiplication followed by division toward zero. Overflow and division by zero are errors. Decay is also available in an `after` hook. Scans, arithmetic and writes consume work.
+
+### Incremental candidate models
+
+Initialize with `candidate-init scratch LO..HI` or `candidate-init table NAME LO..HI`. Supply exactly one value per variable in ID order. Positive is true. Pilot copies the values, indexes occurrences and counts satisfied literals. `candidate-flip v` updates affected clauses and leaves the source array alone. `candidate_value(v)` returns 0 or 1. `candidate_break(v)` counts clauses that would become unsatisfied and `candidate_make(v)` counts clauses that would become satisfied.
+
+`candidate_unsat` counts unsatisfied clauses and units. For `0 <= i < candidate_unsat`, `candidate_unsat_clause(i)` returns a clause ID or `-1-u` for unit index `u`. Decode a negative ID with `unit_lit(-1 - id)`. Order can change on each flip. A formula change invalidates the candidate. A probe has private state. Only `candidate-verify` performs the final full check and accepts a candidate as SAT. A failed check raises recoverable `unsat_model`. See the [bounded walk](#incremental-greedy-local-search) below.
 
 ## v40 · Expressiveness Completeness: AND-Factoring, Cube Partitions, Read-Only `probe { ... }`, `try-model`, Restarts & Poly Exits (`work-v10`)
 
@@ -50,7 +107,7 @@ audit-work
 
 ### Comparing work-v10 runs
 
-The counter weights are unchanged. Regenerate baselines collected with the earlier v40 preview. Its checkpoints lack the new replay state. The first line remains `Pilot-v40-work-v10` and the second line is `and-feedback-2`. Use the original binary to resume older snapshots.
+The counter weights are unchanged. Regenerate baselines collected with the earlier v40 preview. Its checkpoints lack the new replay state. The first line is `Pilot-v40-a-work-v10` and the second line is `and-feedback-2`. Use the original binary to resume older snapshots.
 
 | Operation | What the work counters include |
 |---|---|
@@ -66,10 +123,12 @@ The counter weights are unchanged. Regenerate baselines collected with the earli
 
 Section 32g of the Coq specification models decisions, root reset and transformations that preserve satisfiability and lift witnesses. The proof derives sound SAT and UNSAT conclusions at an empty trail. The Rust tests separately check that Pilot enforces those premises.
 
-### Example: Pure-Pilot WalkSAT With `try-model`, `hash`, Bitwise Ops & Occurrence Lists
+### Incremental greedy local search
+
+This bounded walk selects a variable in an unsatisfied clause by net improvement. Units have their own index space. A walk can cycle, so budget exhaustion gives no logical conclusion.
 
 ```text
-macro walksat = int seed = 42 ; for v = 1..num_vars do { int seed = hash(seed + v) ; set scratch[v] = seed & 1 } ; for step = 1..800 do { try try-model scratch 1..num_vars else { int cid = model_first_unsat ; int clen = clause_len(cid) ; int seed = hash(seed + step) ; int best_v = lit_var(clause_lit(cid, 0)) ; int best_brk = 1000000 ; for j = 0..clen - 1 do { int v = lit_var(clause_lit(cid, j)) ; int cur_lit = v ; if scratch[v] == 0 then int cur_lit = -v ; int brk = 0 ; for oi = 0..lit_occ_count(cur_lit) - 1 do { int oc = lit_occ_clause(cur_lit, oi) ; int sat_other = 0 ; for k = 0..clause_len(oc) - 1 do { int ol = clause_lit(oc, k) ; if ol != cur_lit then { int ov = lit_var(ol) ; if (ol > 0 and scratch[ov] == 1) or (ol < 0 and scratch[ov] == 0) then int sat_other = 1 } } ; if sat_other == 0 then int brk = brk + 1 } ; if brk < best_brk then { int best_brk = brk ; int best_v = v } } ; if best_brk > 0 and (seed & 3) == 0 then { int pick = (seed >> 2) % clen ; int best_v = lit_var(clause_lit(cid, pick)) } ; set scratch[best_v] = scratch[best_v] ^ 1 } }
+macro walksat = int seed = 42 ; for v = 1..num_vars do { int seed = hash(seed + v) ; set scratch[v] = seed & 1 } ; candidate-init scratch 1..num_vars ; for step = 1..800 do { if candidate_unsat == 0 then candidate-verify else { int cid = candidate_unsat_clause(0) ; int pick = 0 ; if cid < 0 then int pick = lit_var(unit_lit(-1 - cid)) else { int best = 9999999 ; for j = 0..clause_len(cid) - 1 do { int v = lit_var(clause_lit(cid,j)) ; int score = candidate_break(v) - candidate_make(v) ; if score <= best then { int best = score ; int pick = v } } } ; candidate-flip pick } } ; try candidate-verify else noop
 eval-seq walksat
 verify-model
 audit-work
@@ -92,7 +151,7 @@ audit-work
 - **Upgraded `after` hooks:** Now support `set table.NAME[EXPR] = VAL`, direct `table.NAME[EXPR]` / `path[EXPR]` / `search[EXPR]` reads, local `int NAME = EXPR`, `for VAR = LO..HI do { ... }` loops, and nested `if ... then ... else ...` arms (still strictly non-recursive, validated eagerly at split time, rejecting formula/`scratch`-only functions, and bounded by `MAX_HOOK_OPS = 65_536`).
 - **Budget-governed loops & mutable local `int` accumulators:**
   - `int NAME = EXPR` can rebind existing local integers (except active `for` loop variables, which are locked until loop exit) and is directly usable in `if` / `while` conditions alongside DSL calls (`var_active(v)`, `scratch[i]`, `table.act[v]`, `abs(x)`, `isqrt(x)`). Locals bound in both arms of an `if ... else ...` remain visible in subsequent guards, and helper macros inherit active caller `int` locals.
-  - `for VAR = LO..HI do ...` supports up to `65,536` iterations (empty ranges `HI < LO` execute `0` iterations cleanly). Pure compute instructions (`int`, `set`, `clear scratch`, `for`, `{ ... }`, and `if`/`noop` inside `for` loops) draw from a `262,144`-step compute fuel pool governed by tick budgets, while formula/control instructions and `while` retain the `4,096` control fuel cap.
+  - `for VAR = LO..HI do ...` supports up to `65,536` iterations (empty ranges `HI < LO` execute `0` iterations cleanly). Pure compute instructions (`int`, `set`, `clear scratch`, `for`, `{ ... }`, and `if`/`noop` inside `for` loops) draw from a `262,144`-step compute fuel pool governed by tick budgets, while formula/control instructions and `while` retain a default `4,096` control fuel cap.
 - **`work-v9` & Coq Section 31 (`240 Qed.`, `0 Admitted.`, `0 Axiom`):** Checkpoints use `Pilot-v39-work-v9`. Section 31 of `spec/BlackboardSpec.v` certifies trail-conflict clause entailment (`trail_conflict_clause_entailed`), learned-clause equisatisfiability (`trail_learned_clause_equisat`), sibling-unit implication (`trail_conflict_forces_sibling_unit`), and conflict-driven refutation-tree UNSAT soundness (`conflict_driven_root_unsat_sound`) for arbitrary stateful Pilot strategies over the stateless RFS kernel.
 
 ### Example: Pure-Pilot Belief Propagation Decimation (`BP-Decide`)
@@ -534,7 +593,7 @@ For a cheaper experiment, try `eval-seq normalize fixpoint compact` to omit grap
 
 A recipe cannot insert arbitrary facts, make assumptions, split, or call other reduction passes. Calling `scc` without a stable compact sweep, leaving pending facts at scope exit, and cyclic or oversized macro expansion are errors. Write `normalize fixpoint compact` when a single sweep could leave facts pending. Only a clean residual and its lift records can become the next formula. Terminal SAT models are reconstructed inside the scope before earlier Pilot transformations are lifted.
 
-Recipes use the normal nesting limit of 24 and share the node's 4096 instruction budget. Pilot checks the solver and combined budgets at primitive boundaries. A stopped recipe keeps the work already performed and discards its private partial state. A checkpoint replays the interrupted node from its input. A native `pass t0` is a single Pilot operation, so low cutoffs can yield different stopping points.
+Recipes use the normal nesting limit of 24 and share the node's configured control budget. Pilot checks the solver and combined budgets at primitive boundaries. A stopped recipe keeps the work already performed and discards its private partial state. A checkpoint replays the interrupted node from its input. A native `pass t0` is a single Pilot operation, so low cutoffs can yield different stopping points.
 
 ### Comparing work
 
@@ -560,7 +619,7 @@ audit-work
 
 This example needs variables 5 and 6. Use bare names inside integer expressions and `{expression}` to insert a decimal result in a target, selector rank, macro call, symmetry option or `if` condition. For example, `blocks={k+1}x{k}` with `k = 10` produces `blocks=11x10`. Arithmetic uses checked signed 64-bit operations, parentheses, unary minus and the usual precedence for `+ - * / %`. Division truncates toward zero. Overflow, undefined names and division by zero are program errors. Ordinary numeric policy comparisons still use the existing numeric evaluator.
 
-`for NAME = LOW..HIGH do STEP` evaluates both bounds once. Use an ascending inclusive range of 1 to 256 values and a fresh index name. The index goes out of scope after the loop. Put multiple steps in a macro. A split, solve, terminal outcome or budget stop ends iteration. Nested calls share the 4096-instruction fuel limit. A completed integer write inside a `try` primary commits that primary, just as a `let` write does.
+`for NAME = LOW..HIGH do STEP` evaluates both bounds once. Use an ascending inclusive range of up to 65,536 values and a fresh index name. The index goes out of scope after the loop. Put multiple steps in a macro. A split, solve, terminal outcome or budget stop ends iteration. Nested calls share the node’s configured fuel pools. A completed integer write inside a `try` primary commits that primary, just as a `let` write does.
 
 ### Compact symmetry chains
 
@@ -1672,7 +1731,7 @@ At each node the policy runs T0. A terminal reduction ends that subtree. Otherwi
 | `solve` | Hand the current formula to the configured native solver. |
 | `eval-var LITERAL` | Make one partition and use the native solver on its children, as in section 8. |
 
-These are final instructions. Put them after any repeat loop. Ordinary macro calls still expand in the current frame and have a 24-level nesting limit. Only `split ... recurse` starts a fresh program in a child. The child may run a different named macro. Its 4096-instruction allowance is fresh, while the work budget belongs to the entire evaluation. If a program ends without a decision, split or explicit solver instruction, native mode solves the residual and Solo leaves it open.
+These are final instructions. Put them after any repeat loop. Ordinary macro calls still expand in the current frame and have a 24-level nesting limit. A recursive branch starts a fresh program in a child. The child may run a different named macro. Its fuel allowances are fresh, while the work budget belongs to the entire evaluation. If a program ends without a decision, split or explicit solver instruction, native mode solves the residual and Solo leaves it open.
 
 The `depth` condition metric counts decisions from the original root, including the starting depth of a replayed frame. The following hybrid policy lets Pilot control the first six levels and delegates deeper nodes.
 

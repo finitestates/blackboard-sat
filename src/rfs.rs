@@ -6287,6 +6287,17 @@ pub fn preview_split_cubes(formula: &Formula, rule: SplitRule) -> Vec<Vec<Lit>> 
 #[derive(Clone)]
 pub(crate) struct SplitCubes(Option<SplitBranchCursor>);
 
+impl SplitCubes {
+    // An MS cursor encodes k cubes in k literals. Keep that representation
+    // across the Pilot queue instead of building k(k+1)/2 literal copies.
+    pub(crate) fn into_policy(self) -> Result<Vec<Vec<Lit>>, Vec<Lit>> {
+        match self.0 {
+            Some(SplitBranchCursor::MsClause { lits, .. }) => Err(lits),
+            _ => Ok(self.collect()),
+        }
+    }
+}
+
 impl Iterator for SplitCubes {
     type Item = Vec<Lit>;
     fn next(&mut self) -> Option<Self::Item> {

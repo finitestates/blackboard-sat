@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v40-work-v10";
+const VERSION: &str = "Pilot-v40-a-work-v10";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -97,6 +97,10 @@ impl Disk for BranchStep {
                 lits.put(s);
                 add_clause.put(s);
             }
+            Self::Prefix(_, i) => {
+                6u8.put(s);
+                i.put(s);
+            }
             Self::Cube(lits) => {
                 4u8.put(s);
                 lits.put(s);
@@ -124,6 +128,7 @@ impl Disk for BranchStep {
                 lits: Vec::get(l)?,
                 add_clause: bool::get(l)?,
             }),
+            6 => Ok(Self::Prefix(Default::default(), usize::get(l)?)),
             4 => Ok(Self::Cube(Vec::get(l)?)),
             5 => Ok(Self::Component {
                 index: usize::get(l)?,
@@ -205,8 +210,23 @@ fields!(
     work,
     legacy
 );
+impl Disk for memory::Decision {
+    fn put(&self, s: &mut String) {
+        self.kind.put(s);
+        self.cube.as_ref().put(s);
+        self.ids.as_ref().put(s)
+    }
+    fn get(l: &mut Lines<'_>) -> Result<Self> {
+        Ok(Self {
+            kind: u8::get(l)?,
+            cube: Arc::new(Vec::get(l)?),
+            ids: Arc::new(Vec::get(l)?),
+        })
+    }
+}
 fields!(
     memory::Child,
+    decision,
     solver_ticks,
     selector_ticks,
     leaf_ticks,
@@ -269,6 +289,7 @@ impl Disk for memory::Memory {
             vec.as_ref().put(s);
         }
         self.trail.put(s);
+        self.frames.put(s);
         self.child.put(s);
     }
     fn get(l: &mut Lines<'_>) -> Result<Self> {
@@ -295,11 +316,13 @@ impl Disk for memory::Memory {
             }
         }
         let trail = memory::TrailLits::get(l)?;
+        let frames = Vec::get(l)?;
         let child = memory::Child::get(l)?;
         Ok(Self {
             path,
             search,
             tables,
+            frames,
             trail,
             child,
         })
@@ -354,7 +377,15 @@ fields!(
     unknown,
     coverage
 );
-fields!(FlightLimits, sample, max_depth, selector, total);
+fields!(
+    FlightLimits,
+    control,
+    compute,
+    sample,
+    max_depth,
+    selector,
+    total
+);
 fields!(SubtreeFlags, has_xor, has_amo, low_structure);
 fields!(
     ResidualSummary,
@@ -401,6 +432,7 @@ fields!(
 );
 fields!(
     AndGroup,
+    compact,
     depth,
     stack_base,
     remaining,
@@ -486,6 +518,9 @@ impl Search {
         {
             return Err("Invalid frontier".into());
         }
+        if search.memory.frames.len() != search.visits.len() {
+            return Err("Inconsistent decision depth".into());
+        }
         let mut edges = Vec::new();
         for _ in 0..n {
             edges.push((usize::get(l)?, BranchStep::get(l)?, bool::get(l)?));
@@ -520,17 +555,40 @@ impl Search {
             }
             let split = p.branch.clone().ok_or("Missing checkpoint decision")?;
             let children = split.children();
+            if d == 1 {
+                if let Some(Branch {
+                    step: step @ BranchStep::Prefix(..),
+                    ..
+                }) = &mut search.branch
+                {
+                    let BranchStep::Prefix(_, index) = step else {
+                        unreachable!()
+                    };
+                    let Some(restored @ BranchStep::Prefix(..)) = children.get(*index) else {
+                        return Err("Invalid root cube index".into());
+                    };
+                    *step = restored.clone();
+                }
+            }
             let apply = |step: &BranchStep, f: &Formula| match split.component(step) {
                 Some(part) => Ok(Some((*part).clone())),
                 None => step.apply(f),
             };
             let formula = Arc::new(p.formula);
             let mut pending = children.iter().rev();
+            // Prefix payloads are rebuilt from the validated split, never from disk.
+            let mut checked = |saved: BranchStep| -> Result<BranchStep> {
+                let step = pending.next().ok_or("Missing branch")?;
+                match (step, &saved) {
+                    (BranchStep::Prefix(_, i), BranchStep::Prefix(_, j)) if i == j => (),
+                    _ if step == &saved => (),
+                    _ => return Err("Invalid pending branch".into()),
+                }
+                Ok(step.clone())
+            };
             while edges.peek().is_some_and(|e| e.0 == d) {
                 let (_, step, ready) = edges.next().unwrap();
-                if pending.next() != Some(&step) {
-                    return Err("Invalid pending branch".into());
-                }
+                let step = checked(step)?;
                 let ready = if ready {
                     Some(apply(&step, &formula)?.ok_or("Invalid pending restriction")?)
                 } else {
@@ -553,9 +611,7 @@ impl Search {
                 break;
             }
             let step = BranchStep::get(l)?;
-            if pending.next() != Some(&step) {
-                return Err("Invalid path decision".into());
-            }
+            let step = checked(step)?;
             trail_lits.push(step.decision_lit());
             let prior = History::get(l)?;
             if prior.carry >= 64 || prior.memory.trail.as_ref() != &trail_lits {
@@ -691,7 +747,11 @@ impl Checkpoint {
                 .transpose()?,
             ..Default::default()
         };
-        if config.flight.sample == Some(0) || !(1..=4096).contains(&config.flight.max_depth) {
+        if !(1..=100_000_000).contains(&config.flight.control)
+            || !(1..=100_000_000).contains(&config.flight.compute)
+            || config.flight.sample == Some(0)
+            || !(1..=4096).contains(&config.flight.max_depth)
+        {
             return Err("Invalid checkpoint guard".into());
         }
         let (root, frontier) = if bool::get(l)? {

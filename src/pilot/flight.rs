@@ -362,7 +362,7 @@ pub(super) fn portfolio<W: Write>(
         if details {
             extra.push_str(&run.samples_json(local.flight.sample));
         }
-        if cfg.solo && verdict == "CUTOFF" && (details || selected.is_some()) {
+        if cfg.solo && (verdict == "CUTOFF" || run.score.stop_reason.is_some_and(|r|r.ends_with("_fuel"))) && (details || selected.is_some()) {
             let summary = run.frontier_summary(&frame.formula);
             if details {
                 extra.push_str(&format!(r#","frontier":{}"#, summary.json()));
