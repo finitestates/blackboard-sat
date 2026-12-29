@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v38.1-work-v8";
+const VERSION: &str = "Pilot-v39-work-v9";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -205,9 +205,10 @@ fields!(
     conflict,
     nodes,
     imbalance,
-    depth
+    depth,
+    lit
 );
-fields!(Visit, before, path, ticks, nodes, open, models, removed, imbalance, after);
+fields!(Visit, before, path, trail, lit, ticks, nodes, open, models, removed, imbalance, after);
 impl Disk for memory::Bank {
     fn put(&self, s: &mut String) {
         self.as_ref().put(s)
@@ -228,7 +229,68 @@ impl Disk for memory::Bank {
         Ok(Arc::new(b))
     }
 }
-fields!(memory::Memory, path, search, child);
+impl Disk for memory::TrailLits {
+    fn put(&self, s: &mut String) {
+        self.as_ref().put(s)
+    }
+    fn get(l: &mut Lines<'_>) -> Result<Self> {
+        let n = usize::get(l)?;
+        if n > 4096 {
+            return Err("Invalid trail depth".into());
+        }
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(i64::get(l)?);
+        }
+        Ok(Arc::new(v))
+    }
+}
+impl Disk for memory::Memory {
+    fn put(&self, s: &mut String) {
+        self.path.put(s);
+        self.search.put(s);
+        self.tables.len().put(s);
+        for (name, vec) in &self.tables {
+            name.put(s);
+            vec.as_ref().put(s);
+        }
+        self.trail.put(s);
+        self.child.put(s);
+    }
+    fn get(l: &mut Lines<'_>) -> Result<Self> {
+        let path = memory::Bank::get(l)?;
+        let search = memory::Bank::get(l)?;
+        let n = usize::get(l)?;
+        if n > memory::MAX_TABLES {
+            return Err("Invalid table count".into());
+        }
+        let mut tables = BTreeMap::new();
+        for _ in 0..n {
+            let name = String::get(l)?;
+            memory::table_name(&name)?;
+            let len = usize::get(l)?;
+            if len > memory::MAX_ARRAY_LEN {
+                return Err("Invalid table length".into());
+            }
+            let mut v = Vec::with_capacity(len);
+            for _ in 0..len {
+                v.push(i64::get(l)?);
+            }
+            if tables.insert(name, Arc::new(v)).is_some() {
+                return Err("Duplicate table".into());
+            }
+        }
+        let trail = memory::TrailLits::get(l)?;
+        let child = memory::Child::get(l)?;
+        Ok(Self {
+            path,
+            search,
+            tables,
+            trail,
+            child,
+        })
+    }
+}
 fields!(adaptive::Sample, conflicts, forced, ticks, removed);
 impl Disk for adaptive::Window {
     fn put(&self, s: &mut String) {
@@ -416,9 +478,11 @@ impl Search {
             previous: None,
             undo: std::mem::take(&mut p.undo),
         });
+        let mut trail_lits: Vec<i64> = Vec::new();
         for d in 1..=depth {
+            let cur_trail: memory::TrailLits = Arc::new(trail_lits.clone());
             if let Some(v) = search.visits.get(d - 1) {
-                if v.path != p.memory.path || v.after != p.after {
+                if v.path != p.memory.path || v.after != p.after || v.trail != cur_trail {
                     return Err("Inconsistent saved hook or path state".into());
                 }
             }
@@ -438,6 +502,7 @@ impl Search {
                 };
                 search.stack.push(Edge {
                     path: p.memory.path.clone(),
+                    trail_lits: cur_trail.clone(),
                     after: p.after.clone(),
                     parent: formula.clone(),
                     trail: trail.clone(),
@@ -454,8 +519,9 @@ impl Search {
             if pending.next() != Some(&step) {
                 return Err("Invalid path decision".into());
             }
+            trail_lits.push(step.decision_lit());
             let prior = History::get(l)?;
-            if prior.carry >= 64 {
+            if prior.carry >= 64 || prior.memory.trail.as_ref() != &trail_lits {
                 return Err("Invalid accounting carry".into());
             }
             let child = PilotFrame {

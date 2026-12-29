@@ -1,6 +1,44 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v38.1)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v39)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
+
+## v39 · Full-DSL Message Passing & Conflict-Driven Learning Over Stateless RFS (`work-v9`)
+
+`v39` upgrades Pilot into a general, honestly metered strategy workbench where message-passing solvers (Belief Propagation / Survey Propagation), conflict-driven learners (VSIDS, phase-saving, trail-based learning), and true UCB1 bandits can be written directly in Pilot macros without touching the Rust kernel:
+
+- **$O(1)$ metered dense arrays (`scratch[]` & `table.NAME[]`):**
+  - **Node-local `scratch[EXPR]`:** Contiguous `Vec<i64>` reset at the start of every policy node (`set scratch[i] = val`, direct read `scratch[i]` or `get(scratch, i)`, `scratch_len`, `clear scratch`). Out-of-bounds reads past current length return `0`; writes grow linearly and bill the newly allocated words (`grow` word ops + `8 * grow` bytes) plus `O(1)` per element read/write (`2`–`3` word ops + `8` bytes). Capped at `1,048,576` elements.
+  - **Search-global `table.NAME[EXPR]`:** Persistent across backtracking and siblings within an evaluation and serialized in `Pilot-v39-work-v9` checkpoints (`set table.act[v] = val`, direct read `table.act[v]` or `get(table.act, v)`, `table_len(act)`). Direct bracket reads also work for `path[EXPR]` and `search[EXPR]`. Up to `64` distinct named tables per run, each up to `1,048,576` elements, backed by copy-on-write `Arc<Vec<i64>>` for fast in-place updates while keeping `History` snapshots isolated and billing deterministically independent of host refcounts. `registers` JSON omits `"tables"` when unused and reports `"tables":{"NAME":{"len":N}}` when non-empty.
+- **Factor-graph, binding, math & decision-trail introspection:**
+  - **Formula structure (node-only, rejected in `after` hooks):** `num_vars`, `clause_count`, `unit_count`, `clause_len(c)` (bills `1` `clause_visit`), `clause_lit(c, j)` (bills `1` `literal_read`), `unit_lit(i)` (bills `1` `literal_read`), and `var_active(v)` (populates a node-local bitmap once on first call, invalidated automatically whenever a pass mutates `F`, then $O(1)$ per lookup).
+  - **Bindings & integer math:** `var(binding)` / `lit(binding)` extract a single variable ID or signed DIMACS literal from a `let` binding; `lit_var(l)`, `lit_sign(l)` (`-1`/`0`/`+1`), `abs(x)`, and exact floor integer square root `isqrt(x)` (for true integer UCB1 exploration terms).
+  - **Decision-trail introspection (available in both nodes and `after` hooks):** `path_depth`, `path_lit(d)` (`0 <= d < path_depth`, signed DIMACS literal for `split`/`choicesplit` steps, `0` for non-literal splits), `last_child_lit`, and `last_child_var` (`last_child_lit` is also included in `last_child` JSON).
+- **Dynamic-length RUP clause learning & shared ranked selector cache:**
+  - `add-clause --rup-scratch LO..HI` and `add-clause --rup-table NAME LO..HI` read a variable-length slice of signed DIMACS literals (skipping `0` sentinels, up to 4,096 elements) and verify it with the kernel RUP checker. Rejected `--rup*` clauses honestly bill RUP verification work and return a recoverable `not_rup` target error for `try add-clause --rup-table conf 0..len - 1 else noop`.
+  - Ranked `@top-*` selectors (`@top-var`, `@top-jw`, `@top-bal-var`, `@top-big-var`, `@top-bve-var`, `@top-bve-shrink`, `@top-cut-var`, `@top-sim-eq`) share their discovered ranked list across `#1..#k` within a formula generation, so multi-candidate re-ranking (e.g., `TopK + VSIDS`) pays full discovery once and $O(1)$ cache hits for subsequent ranks.
+- **Upgraded `after` hooks:** Now support `set table.NAME[EXPR] = VAL`, direct `table.NAME[EXPR]` / `path[EXPR]` / `search[EXPR]` reads, local `int NAME = EXPR`, `for VAR = LO..HI do { ... }` loops, and nested `if ... then ... else ...` arms (still strictly non-recursive, validated eagerly at split time, rejecting formula/`scratch`-only functions, and bounded by `MAX_HOOK_OPS = 65_536`).
+- **Budget-governed loops & mutable local `int` accumulators:**
+  - `int NAME = EXPR` can rebind existing local integers (except active `for` loop variables, which are locked until loop exit) and is directly usable in `if` / `while` conditions alongside DSL calls (`var_active(v)`, `scratch[i]`, `table.act[v]`, `abs(x)`, `isqrt(x)`). Locals bound in both arms of an `if ... else ...` remain visible in subsequent guards, and helper macros inherit active caller `int` locals.
+  - `for VAR = LO..HI do ...` supports up to `65,536` iterations (empty ranges `HI < LO` execute `0` iterations cleanly). Pure compute instructions (`int`, `set`, `clear scratch`, `for`, `{ ... }`, and `if`/`noop` inside `for` loops) draw from a `262,144`-step compute fuel pool governed by tick budgets, while formula/control instructions and `while` retain the `4,096` control fuel cap.
+- **`work-v9` & Coq Section 31 (`240 Qed.`, `0 Admitted.`, `0 Axiom`):** Checkpoints use `Pilot-v39-work-v9`. Section 31 of `spec/BlackboardSpec.v` certifies trail-conflict clause entailment (`trail_conflict_clause_entailed`), learned-clause equisatisfiability (`trail_learned_clause_equisat`), sibling-unit implication (`trail_conflict_forces_sibling_unit`), and conflict-driven refutation-tree UNSAT soundness (`conflict_driven_root_unsat_sound`) for arbitrary stateful Pilot strategies over the stateless RFS kernel.
+
+### Example: Pure-Pilot Belief Propagation Decimation (`BP-Decide`)
+
+```text
+macro bp_decide = pass t0 ; if active-at-most 12 then solve-leaf else { clear scratch ; int nv = num_vars ; for iter = 1..2 do { for v = 1..nv do set scratch[nv + v] = 0 ; for c = 0..clause_count - 1 do { int k = clause_len(c) ; for j = 0..k - 1 do { int lj = clause_lit(c, j) ; int vj = lit_var(lj) ; int sj = lit_sign(lj) ; int pf = 1000 ; for r = 0..k - 1 do { if r != j then { int lr = clause_lit(c, r) ; int vr = lit_var(lr) ; int sr = lit_sign(lr) ; int pf = (pf * (1000 - sr * get(scratch, vr))) / 2000 } } ; set scratch[nv + vj] = get(scratch, nv + vj) + sj * pf } } ; for v = 1..nv do { if var_active(v) == 1 then { int raw = clamp(get(scratch, nv + v), -1000, 1000) ; set scratch[v] = clamp((get(scratch, v) + raw) / 2, -950, 950) } } } ; int best_v = 0 ; int best_mag = -1 ; int best_lit = 0 ; for v = 1..nv do { if var_active(v) == 1 then { int b = get(scratch, v) ; int mag = abs(b) ; if mag > best_mag then { int best_mag = mag ; int best_v = v ; if b < 0 then int best_lit = -v else int best_lit = v } } } ; split {best_lit} recurse bp_decide }
+eval-seq bp_decide
+audit-work
+```
+
+### Example: Pure-Pilot Conflict-Driven VSIDS + Phase Saving (`Pilot-VSIDS`)
+
+```text
+macro bump = if last_child_conflict == 1 then { set search.conflicts = get(search.conflicts) + 1 ; if last_child_var > 0 then { set table.act[last_child_var] = get(table.act, last_child_var) + 200 ; set table.phase[last_child_var] = -lit_sign(last_child_lit) } ; for d = 0..path_depth - 1 do { int tv = lit_var(path_lit(d)) ; if tv > 0 then set table.act[tv] = get(table.act, tv) + 100 } ; if get(search.conflicts) % 4 == 0 then { for v = 1..table_len(act) - 1 do { set table.act[v] = (get(table.act, v) * 3) / 4 } } } else { if last_child_var > 0 then set table.phase[last_child_var] = lit_sign(last_child_lit) }
+macro vsids = pass t0 ; if active-at-most 12 then solve-leaf else { int nv = num_vars ; int best_v = 0 ; int best_score = -1 ; for v = 1..nv do { if var_active(v) == 1 then { int sc = get(table.act, v) ; if sc > best_score then { int best_score = sc ; int best_v = v } } } ; int ph = get(table.phase, best_v) ; if ph < 0 then int best_lit = -best_v else int best_lit = best_v ; split {best_lit} recurse vsids after bump }
+eval-seq vsids
+registers
+audit-work
+```
 
 ## v38.1 · Uncapped Metered Registers, Rich Hooks, `else try`, Symbolic Params & `sym-break auto`
 
@@ -1119,7 +1157,7 @@ resume restored 100000000
 
 Saving replaces the target file. Loading creates or replaces a named snapshot. Dropping a name leaves its file and any pending cutoff intact. Each resume increases every enabled saved tick cap by the supplied amount, measured from the greater of the cap and actual spend. With a single exhausted cap this grants the requested additional work even after an overshoot. Live session settings stay unchanged.
 
-The `.pilotcp` format (`Pilot-v38.1-work-v8`, ASCII header line followed by binary-framed payload/checksum) stores the macros, Solo settings, counters, timing, history, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
+The `.pilotcp` format (`Pilot-v39-work-v9`, ASCII header line followed by binary-framed payload/checksum) stores the macros, Solo settings, counters, timing, history, tables, trail, witness and pending decisions. Loading checks version, checksum, formula fingerprint, frame depth and subtree flags, then rebuilds the active path to recover formulas and undo records. Completed subtrees are skipped. Load only trusted checkpoints, since loading executes saved policy steps. Files are limited to 64 MiB. A checksum detects damage and does not authenticate a file.
 
 ### Interpret resumed timing
 

@@ -7,6 +7,7 @@ pub(super) struct Scratch {
     pub cone: Option<Arc<Cone>>,
     pub cut: Option<(Vec<usize>, usize, usize)>,
     pub groups: Option<Arc<Groups>>,
+    pub ranked: BTreeMap<String, Arc<Vec<SelectorValue>>>,
 }
 pub(super) struct Groups {
     pub degree: Vec<usize>,

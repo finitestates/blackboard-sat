@@ -1,5 +1,6 @@
 //! Session-local Pilot programs. Expansion and evaluation use the same scratch frame.
 use super::*;
+use crate::pilot_ops::{check_clause_rup, RupStatus};
 mod ast;
 pub(super) mod control;
 mod normal;
@@ -147,6 +148,13 @@ impl BranchStep {
             }
         }
     }
+
+    pub(super) fn decision_lit(&self) -> i64 {
+        match self {
+            Self::Lit(l) => lit_to_dimacs(*l) as i64,
+            _ => 0,
+        }
+    }
 }
 
 pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> {
@@ -164,6 +172,7 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
             "repeat"
                 | "int"
                 | "for"
+                | "clear"
                 | "normalize"
                 | "compact"
                 | "scc"
@@ -212,7 +221,7 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
 }
 
 #[derive(Clone)]
-struct Binding {
+pub(in crate::pilot) struct Binding {
     value: Option<SelectorValue>,
     eo: bool,
     formula_gen: u64,
@@ -315,6 +324,7 @@ pub(super) struct Program {
     pub stop_reason: Option<&'static str>,
     pub exploratory: bool,
     fuel: usize,
+    compute_fuel: usize,
     pub selector_cache: SelectorCache,
     pub owner: String,
     pub metrics: BTreeMap<String, f64>,
@@ -322,6 +332,9 @@ pub(super) struct Program {
     binding_writes: u64,
     formula_gen: u64,
     integers: BTreeMap<String, i64>,
+    pub(super) scratch: Vec<i64>,
+    pub(super) active_cache: Option<Vec<bool>>,
+    pub(super) loop_vars: BTreeSet<String>,
     validated: BTreeMap<String, bool>,
 }
 
@@ -336,20 +349,25 @@ struct Context<'a> {
     frame: &'a PilotFrame,
     config: &'a PilotConfig,
     macros: &'a Macros,
-    compiled: std::cell::RefCell<BTreeMap<String, Arc<Vec<ast::Stmt>>>>,
+    compiled: std::cell::RefCell<BTreeMap<(String, Vec<String>), Arc<Vec<ast::Stmt>>>>,
     limit: Option<u64>,
 }
 
 impl Context<'_> {
-    fn macro_ast(&self, name: &str) -> Result<Option<Arc<Vec<ast::Stmt>>>, String> {
-        if let Some(hit) = self.compiled.borrow().get(name) {
+    fn macro_ast(
+        &self,
+        name: &str,
+        locals: &BTreeSet<String>,
+    ) -> Result<Option<Arc<Vec<ast::Stmt>>>, String> {
+        let key = (name.to_owned(), locals.iter().cloned().collect::<Vec<_>>());
+        if let Some(hit) = self.compiled.borrow().get(&key) {
             return Ok(Some(hit.clone()));
         }
         let Some(body) = self.macros.get(name) else {
             return Ok(None);
         };
-        let parsed = Arc::new(ast::parse_seq(body)?);
-        self.compiled.borrow_mut().insert(name.into(), parsed.clone());
+        let parsed = Arc::new(ast::parse_seq_with_locals(body, locals)?);
+        self.compiled.borrow_mut().insert(key, parsed.clone());
         Ok(Some(parsed))
     }
 }
@@ -437,6 +455,7 @@ impl Program {
             stop_reason: None,
             exploratory: false,
             fuel: 4096,
+            compute_fuel: 262_144,
             selector_cache: SelectorCache {
                 owner: "root".into(),
                 ..Default::default()
@@ -447,6 +466,9 @@ impl Program {
             binding_writes: 0,
             formula_gen: 0,
             integers: Default::default(),
+            scratch: Vec::new(),
+            active_cache: None,
+            loop_vars: BTreeSet::new(),
             validated: Default::default(),
         };
         state.selector_cache.profile.carry = prior.carry;
@@ -482,6 +504,9 @@ impl Program {
         state.execute(&ctx, text, 0)?;
         trace::end(&state);
         state.integers.clear();
+        state.scratch.clear();
+        state.active_cache = None;
+        state.loop_vars.clear();
         state.validated.clear();
         // A retained root/checkpoint needs the counters, never the scratch.
         state.selector_cache.scratch = Default::default();
@@ -491,151 +516,23 @@ impl Program {
     }
 
     fn metric(&self, ctx: &Context, metric: &str, bill: &mut Work, extended: bool) -> f64 {
-        if let Some(key) = metric.strip_prefix("misses:") {
-            return self.count(ctx, key, bill) as f64;
-        }
-        if let Some(owner) = metric.strip_prefix("fallback_rate:") {
-            let tries = self.count(ctx, &format!("attempt:{owner}"), bill);
-            let hits = self.count(ctx, &format!("recovered:{owner}"), bill);
-            bill.word_ops += 3;
-            return hits as f64 * 100. / tries.max(1) as f64;
-        }
-        if matches!(metric, "big_dual" | "big_acyclic") {
-            return normal::operand(
-                metric,
-                &self.formula,
-                &self.metrics,
-                &self.scc_history,
-                bill,
-            );
-        }
-        if normal::known(metric) {
-            return normal::read(metric, &self.metrics, &self.scc_history, bill);
-        }
-        if metric.starts_with("recent_probe_") {
-            return self.probes.metric(metric, bill);
-        }
-        if let Some(v) = self.metrics.get(metric) {
-            return *v;
-        }
-        if metric.starts_with("probe_") || metric.starts_with("cone_") || metric.starts_with("cut_")
-        {
-            return 0.0;
-        }
-        let mut work = ctx.prior.work;
-        work += self.work;
-        let selectors = ctx.prior.selectors.saturating_add(self.selector_ticks);
-        let total = work.cache_ticks().saturating_add(selectors);
-        match metric {
-            "remaining_solver_ticks" | "remaining_selector_ticks" | "remaining_total_ticks" => {
-                let (limit, used) = match metric {
-                    "remaining_solver_ticks" => (ctx.limit, work.cache_ticks()),
-                    "remaining_selector_ticks" => (ctx.config.flight.selector, selectors),
-                    _ => (ctx.config.flight.total, total),
-                };
-                // The numeric operand is already charged. Charge subtraction separately.
-                bill.word_ops += 1;
-                limit.map_or(u64::MAX, |cap| cap.saturating_sub(used)) as f64
-            }
-            "selector_fraction" => selectors as f64 / total.max(1) as f64,
-            "selector_ticks" => selectors as f64,
-            "solver_ticks" => work.cache_ticks() as f64,
-            "total_ticks" => total as f64,
-            "policy_nodes" => ctx.prior.nodes as f64,
-            "recent_conflict_rate" => {
-                ctx.prior.bits.count_ones() as f64 / ctx.prior.samples.max(1) as f64
-            }
-            "recent_samples" => ctx.prior.samples as f64,
-            "depth" => ctx.frame.depth as f64,
-            _ => {
-                let f = &self.formula;
-                // Constant-time properties do not construct a FormulaSnap.
-                if metric == "m" {
-                    return (f.num_clauses() + f.unit_lits.len()) as f64;
-                }
-                if metric == "lits" {
-                    return f.input_lits() as f64;
-                }
-                if metric == "avg_len" {
-                    let clauses = f.num_clauses() + f.unit_lits.len();
-                    bill.word_ops += 2;
-                    return if clauses > 0 {
-                        f.input_lits() as f64 / clauses as f64
-                    } else {
-                        0.0
-                    };
-                }
-                if metric == "n" {
-                    return active_count(f, None, bill) as f64;
-                }
-                if matches!(metric, "m2" | "m3" | "m4" | "max_len") {
-                    // Clause-header-only scans (parity with normalization `m2`).
-                    let count = f.num_clauses();
-                    let mut acc = 0usize;
-                    if metric == "max_len" && !f.unit_lits.is_empty() {
-                        acc = 1;
-                        bill.word_ops += 1;
-                    }
-                    for cid in 0..count {
-                        bill.clause_visits += 1;
-                        let len = f.clause(cid).len();
-                        match metric {
-                            "m2" if len == 2 => {
-                                acc += 1;
-                                bill.word_ops += 1;
-                            }
-                            "m3" if len >= 3 => {
-                                acc += 1;
-                                bill.word_ops += 1;
-                            }
-                            "m4" if len >= 4 => {
-                                acc += 1;
-                                bill.word_ops += 1;
-                            }
-                            "max_len" => {
-                                bill.word_ops += 1;
-                                if len > acc {
-                                    acc = len;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    return acc as f64;
-                }
-                if extended {
-                    *bill += transform_work(f, None);
-                    bill.bytes_copied += (f.num_vars + 1) as u64;
-                    bill.word_ops += (f.num_vars + f.num_clauses() + 1) as u64;
-                }
-                let (_, density, a2, deficit, open, effective) = if matches!(
-                    metric,
-                    "m2_eff" | "fl_gate" | "fss_deficit" | "a2" | "a_tot"
-                ) {
-                    if extended {
-                        *bill += transform_work(f, None);
-                        bill.bytes_copied +=
-                            24 * (f.num_vars + 1) as u64 + 16 * f.num_clauses() as u64;
-                        bill.word_ops += f.input_lits() as u64 + 4;
-                    }
-                    formula_metrics(f, ctx.config.fl_fss_reach, ctx.config.fl_fss_metric)
-                } else {
-                    (FormulaSnap::of(f), 0., 0., 0., false, 0.)
-                };
-                match metric {
-                    "a_tot" => density,
-                    "a2" => a2,
-                    "fss_deficit" => deficit,
-                    "m2_eff" => effective,
-                    "fl_gate" => u8::from(open) as f64,
-                    _ => unreachable!("validated metric"),
-                }
-            }
-        }
+        eval_metric_fields(
+            ctx,
+            &self.formula,
+            &self.metrics,
+            &self.scc_history,
+            &self.probes,
+            &self.selector_cache.profile.rows,
+            self.work,
+            self.selector_ticks,
+            metric,
+            bill,
+            extended,
+        )
     }
 
     fn numeric(
-        &self,
+        &mut self,
         ctx: &Context,
         x: &Number,
         w: &mut Work,
@@ -647,6 +544,59 @@ impl Program {
         match x {
             Number::Value(v) => Ok(*v),
             Number::Metric(m) => {
+                if let Some(&v) = self.integers.get(m) {
+                    w.word_ops += 1;
+                    w.bytes_copied += 8;
+                    if v.unsigned_abs() > 1u64 << 53 {
+                        return Err("Integer outside exact guard range".into());
+                    }
+                    return Ok(v as f64);
+                }
+                if is_dsl_metric_expr(m) {
+                    let formula = &self.formula;
+                    let metrics = &self.metrics;
+                    let scc_history = &self.scc_history;
+                    let probes = &self.probes;
+                    let rows = &self.selector_cache.profile.rows;
+                    let work = self.work;
+                    let selector_ticks = self.selector_ticks;
+                    let graph_node = self.graph_node;
+                    let graph_ticks = self.graph_ticks;
+                    let mut metric_fn = |word: &str, mw: &mut Work| -> Result<i64, String> {
+                        eval_exact_int_metric(
+                            ctx,
+                            formula,
+                            metrics,
+                            scc_history,
+                            probes,
+                            rows,
+                            work,
+                            selector_ticks,
+                            graph_node,
+                            graph_ticks,
+                            word,
+                            mw,
+                        )
+                    };
+                    let mut env = control::EvalEnv {
+                        formula: Some(formula),
+                        active: Some(&mut self.active_cache),
+                        bindings: Some(&self.bindings),
+                        scratch: Some(&mut self.scratch),
+                    };
+                    let v = control::value_in(
+                        m,
+                        &self.integers,
+                        &self.memory,
+                        &mut env,
+                        w,
+                        &mut metric_fn,
+                    )?;
+                    if v.unsigned_abs() > 1u64 << 53 {
+                        return Err("Integer outside exact guard range".into());
+                    }
+                    return Ok(v as f64);
+                }
                 if let Some(v) = self.memory.numeric(m, w)? {
                     return Ok(v);
                 }
@@ -691,7 +641,7 @@ impl Program {
     fn eval_cond(&mut self, ctx: &Context, spent: &Work, expr: &CondExpr) -> Result<bool, String> {
         match expr {
             CondExpr::Compare { lhs, op, rhs } => {
-                // work-v7: apply uniform physical-cost billing to all comparisons
+                // work-v9: apply uniform physical-cost billing to all comparisons
                 // (operand word_ops, comparison word_op, and full metric scan work).
                 let extended = true;
                 let mut w = Work::default();
@@ -867,6 +817,42 @@ impl Program {
         Ok(Some(spent))
     }
 
+    fn begin_compute_instruction(&mut self, ctx: &Context) -> Result<Option<Work>, String> {
+        let mut spent = ctx.prior.work;
+        spent += self.work;
+        if let Some(reason) = ctx.config.flight.stop(
+            ctx.limit,
+            spent.cache_ticks(),
+            ctx.prior.selectors.saturating_add(self.selector_ticks),
+        ) {
+            self.stopped = true;
+            self.stop_reason = Some(reason);
+            return Ok(None);
+        }
+        match self.compute_fuel.checked_sub(1) {
+            Some(f) => self.compute_fuel = f,
+            None if ctx.config.solo => {
+                self.stopped = true;
+                self.stop_reason = Some("fuel");
+                return Ok(None);
+            }
+            None => return Err("Sequence exceeded 262144 compute instructions".into()),
+        }
+        Ok(Some(spent))
+    }
+
+    fn is_compute_stmt(&self, stmt: &ast::Stmt) -> bool {
+        match stmt {
+            ast::Stmt::Int { .. }
+            | ast::Stmt::Set { .. }
+            | ast::Stmt::ClearScratch
+            | ast::Stmt::Block(_)
+            | ast::Stmt::For { .. } => true,
+            ast::Stmt::If { .. } | ast::Stmt::Noop => !self.loop_vars.is_empty(),
+            _ => false,
+        }
+    }
+
     fn read_binding(
         &mut self,
         ctx: &Context,
@@ -955,7 +941,8 @@ impl Program {
         if depth > 24 {
             return Err("Macro recursion or nesting exceeds 24 levels".into());
         }
-        let stmts = ast::parse_seq(text)?;
+        let caller_locals: BTreeSet<String> = self.integers.keys().cloned().collect();
+        let stmts = ast::parse_seq_with_locals(text, &caller_locals)?;
         self.execute_stmts(ctx, &stmts, depth)
     }
 
@@ -981,7 +968,12 @@ impl Program {
             if self.finish.is_some() {
                 return Err("A solve instruction must be last".into());
             }
-            let Some(spent) = self.begin_instruction(ctx)? else {
+            let spent = if self.is_compute_stmt(stmt) {
+                self.begin_compute_instruction(ctx)?
+            } else {
+                self.begin_instruction(ctx)?
+            };
+            let Some(spent) = spent else {
                 break;
             };
             self.execute_stmt(ctx, stmt, spent, depth)?;
@@ -1001,12 +993,14 @@ impl Program {
             if self.stopped {
                 return Ok(());
             }
-            let concrete = ast::parse_step(&expanded, depth)?;
+            let mut runtime_locals: BTreeSet<String> = self.integers.keys().cloned().collect();
+            let concrete = ast::parse_step(&expanded, depth, &mut runtime_locals)?;
             return self.execute_stmt(ctx, &concrete, spent, depth);
         }
         if let ast::Stmt::CallOrPrimitive { raw, .. } = stmt {
             if !raw.contains('(') {
-                if let Some(body_ast) = ctx.macro_ast(raw)? {
+                let caller_locals: BTreeSet<String> = self.integers.keys().cloned().collect();
+                if let Some(body_ast) = ctx.macro_ast(raw, &caller_locals)? {
                     *self
                         .selector_cache
                         .profile
@@ -1043,27 +1037,53 @@ impl Program {
         match stmt {
             ast::Stmt::Interpolated(_) | ast::Stmt::ParamCall(_) => unreachable!(),
             ast::Stmt::Block(stmts) => self.execute_stmts(ctx, stmts, depth)?,
+            ast::Stmt::ClearScratch => {
+                self.scratch.clear();
+                self.control_bill(ctx, "clear", 2, 0);
+            }
             ast::Stmt::Set { args } => {
                 let mut w = Work::default();
-                let mut memory = self.memory.clone();
-                let update =
-                    memory.assign(args, &self.integers, &mut w, false, &mut |word, w| {
-                        let mut parser = CondParser {
-                            tokens: vec![word.to_string()],
-                            pos: 0,
-                        };
-                        let operand = parser.number(0, 0)?;
-                        let value = self.numeric(ctx, &operand, w, true)?;
-                        w.word_ops += 4;
-                        if !value.is_finite()
-                            || value.fract() != 0.
-                            || value.abs() >= 9007199254740992.
-                        {
-                            return Err(format!("Metric {word} is not an exact safe integer"));
-                        }
-                        Ok(value as i64)
-                    })?;
-                self.memory = memory;
+                let update = {
+                    let formula = &self.formula;
+                    let metrics = &self.metrics;
+                    let scc_history = &self.scc_history;
+                    let probes = &self.probes;
+                    let rows = &self.selector_cache.profile.rows;
+                    let work = self.work;
+                    let selector_ticks = self.selector_ticks;
+                    let graph_node = self.graph_node;
+                    let graph_ticks = self.graph_ticks;
+                    let mut metric_fn = |word: &str, mw: &mut Work| -> Result<i64, String> {
+                        eval_exact_int_metric(
+                            ctx,
+                            formula,
+                            metrics,
+                            scc_history,
+                            probes,
+                            rows,
+                            work,
+                            selector_ticks,
+                            graph_node,
+                            graph_ticks,
+                            word,
+                            mw,
+                        )
+                    };
+                    let mut env = control::EvalEnv {
+                        formula: Some(formula),
+                        active: Some(&mut self.active_cache),
+                        bindings: Some(&self.bindings),
+                        scratch: Some(&mut self.scratch),
+                    };
+                    self.memory.assign(
+                        args,
+                        &self.integers,
+                        &mut w,
+                        false,
+                        &mut env,
+                        &mut metric_fn,
+                    )?
+                };
                 self.selector_cache.profile.bill(
                     "set",
                     &self.selector_cache.owner,
@@ -1497,7 +1517,12 @@ impl Program {
                         if self.stopped {
                             return Ok(());
                         }
-                        let c = parse_cond_expr(&expanded.split_whitespace().collect::<Vec<_>>())?;
+                        let runtime_locals: BTreeSet<String> =
+                            self.integers.keys().cloned().collect();
+                        let c = parse_cond_expr_with_locals(
+                            &expanded.split_whitespace().collect::<Vec<_>>(),
+                            &runtime_locals,
+                        )?;
                         self.eval_cond(ctx, &spent, &c)?
                     }
                 };
@@ -1514,10 +1539,17 @@ impl Program {
                 let start = Instant::now();
                 self.discovery_limit(ctx, spent.cache_ticks());
                 // A recipe names macros and instructions, never literal handles.
+                let is_rup_slice = op == "add-clause"
+                    && matches!(
+                        args.split_whitespace().next(),
+                        Some("--rup-scratch" | "--rup-table")
+                    );
                 let bound_args = if op == "normalize" {
                     if args.contains('@') {
                         return Err("Selectors cannot name normalization steps".into());
                     }
+                    args.clone()
+                } else if is_rup_slice {
                     args.clone()
                 } else {
                     self.resolve_bindings(ctx, &spent, op, args)?
@@ -1619,9 +1651,14 @@ impl Program {
                     self.steps.push(line);
                     return Ok(());
                 }
+                let is_rup_add = op == "add-clause"
+                    && matches!(
+                        expanded.split_whitespace().next(),
+                        Some("--rup" | "--rup-scratch" | "--rup-table")
+                    );
                 self.exploratory |= matches!(op.as_str(), "assume" | "subst")
-                    || (matches!(op.as_str(), "add-clause" | "del-clause")
-                        && expanded.split_whitespace().next() != Some("--rup"));
+                    || (op == "del-clause" && expanded.split_whitespace().next() != Some("--rup"))
+                    || (op == "add-clause" && !is_rup_add);
                 let mut probe = None;
                 let mut cached = None;
                 let mut local = None;
@@ -1666,6 +1703,158 @@ impl Program {
                                 .profile
                                 .charge("sym-break", &self.owner, cost);
                             return Err(msg);
+                        }
+                    }
+                } else if is_rup_add {
+                    let lits = if let Some(rest) = expanded.strip_prefix("--rup-scratch") {
+                        let range = rest.trim();
+                        let (lo_s, hi_s) = range
+                            .split_once("..")
+                            .ok_or("Expected add-clause --rup-scratch LO..HI")?;
+                        let lo = self.integer(ctx, lo_s)?;
+                        if self.stopped {
+                            return Ok(());
+                        }
+                        let hi = self.integer(ctx, hi_s)?;
+                        if self.stopped {
+                            return Ok(());
+                        }
+                        if hi < lo {
+                            return Err(StepError::Target(
+                                "empty_clause",
+                                "Empty clause slice".into(),
+                            ));
+                        }
+                        if hi.abs_diff(lo) >= 4096 {
+                            return Err("Clause slice exceeds 4096 literals".into());
+                        }
+                        let mut w = Work::default();
+                        let mut out = Vec::new();
+                        for idx in lo..=hi {
+                            let d = memory::scratch_get(&self.scratch, idx, &mut w)?;
+                            if d != 0 {
+                                let v = d.unsigned_abs() as usize;
+                                if v == 0 || v > self.formula.num_vars {
+                                    self.bill_work(ctx, "add-clause:slice", w);
+                                    return Err(format!(
+                                        "Literal var {v} out of range 1..={}",
+                                        self.formula.num_vars
+                                    )
+                                    .into());
+                                }
+                                out.push(lit_from_dimacs(d as i32));
+                            }
+                        }
+                        self.bill_work(ctx, "add-clause:slice", w);
+                        if self.stopped {
+                            return Ok(());
+                        }
+                        if out.is_empty() {
+                            return Err(StepError::Target(
+                                "empty_clause",
+                                "Empty clause slice".into(),
+                            ));
+                        }
+                        out
+                    } else if let Some(rest) = expanded.strip_prefix("--rup-table") {
+                        let rest = rest.trim();
+                        let (tname, range) = rest
+                            .split_once(char::is_whitespace)
+                            .ok_or("Expected add-clause --rup-table NAME LO..HI")?;
+                        memory::table_name(tname)?;
+                        let (lo_s, hi_s) = range
+                            .trim()
+                            .split_once("..")
+                            .ok_or("Expected add-clause --rup-table NAME LO..HI")?;
+                        let lo = self.integer(ctx, lo_s)?;
+                        if self.stopped {
+                            return Ok(());
+                        }
+                        let hi = self.integer(ctx, hi_s)?;
+                        if self.stopped {
+                            return Ok(());
+                        }
+                        if hi < lo {
+                            return Err(StepError::Target(
+                                "empty_clause",
+                                "Empty clause slice".into(),
+                            ));
+                        }
+                        if hi.abs_diff(lo) >= 4096 {
+                            return Err("Clause slice exceeds 4096 literals".into());
+                        }
+                        let mut w = Work::default();
+                        let mut out = Vec::new();
+                        for idx in lo..=hi {
+                            let d = self.memory.table_get(tname, idx, &mut w)?;
+                            if d != 0 {
+                                let v = d.unsigned_abs() as usize;
+                                if v == 0 || v > self.formula.num_vars {
+                                    self.bill_work(ctx, "add-clause:slice", w);
+                                    return Err(format!(
+                                        "Literal var {v} out of range 1..={}",
+                                        self.formula.num_vars
+                                    )
+                                    .into());
+                                }
+                                out.push(lit_from_dimacs(d as i32));
+                            }
+                        }
+                        self.bill_work(ctx, "add-clause:slice", w);
+                        if self.stopped {
+                            return Ok(());
+                        }
+                        if out.is_empty() {
+                            return Err(StepError::Target(
+                                "empty_clause",
+                                "Empty clause slice".into(),
+                            ));
+                        }
+                        out
+                    } else {
+                        let (_, lit_str) = parse_rup_flag(&expanded);
+                        parse_lits_in_range(lit_str, self.formula.num_vars)?
+                    };
+                    let rup = check_clause_rup(&self.formula, &lits);
+                    if !rup.is_rup() {
+                        let rup_work = rup.move_work(&self.formula, None);
+                        let mut after = spent;
+                        after += rup_work;
+                        let cost = after.cache_ticks() - spent.cache_ticks();
+                        self.work += rup_work;
+                        self.selector_cache
+                            .profile
+                            .charge("add-clause", &self.owner, cost);
+                        return Err(StepError::Target(
+                            "not_rup",
+                            format!(
+                                "Clause refused under --rup: probe returned {} (not RUP)",
+                                rup.probe_status
+                            ),
+                        ));
+                    }
+                    let nf_opt = if rup.status == RupStatus::Tautology {
+                        Some(self.formula.clone())
+                    } else {
+                        add_clause_to_formula(&self.formula, &lits)
+                    };
+                    match nf_opt {
+                        None => SeqStepOutcome::Terminal(
+                            "UNSAT",
+                            rup.move_work(&self.formula, None),
+                            format!("add-clause:{}:unsat", rup.status.as_str()),
+                        ),
+                        Some(nf) => {
+                            let w = rup.move_work(&self.formula, Some(&nf));
+                            SeqStepOutcome::Next(
+                                nf,
+                                w,
+                                format!(
+                                    "add-clause{}({})",
+                                    format_cube(&lits),
+                                    rup.status.as_str()
+                                ),
+                            )
                         }
                     }
                 } else {
@@ -1764,6 +1953,7 @@ impl Program {
                         self.formula = f;
                         if !unchanged {
                             self.formula_gen += 1;
+                            self.active_cache = None;
                             if !self.validated.is_empty() {
                                 let n = self.validated.len() as u64;
                                 self.validated.clear();
@@ -1876,7 +2066,7 @@ fn tokenize_cond(words: &[&str]) -> Vec<String> {
                 cur = &cur[1..];
                 continue;
             }
-            if let Some(idx) = cur.find(|c| c == '(' || c == ')') {
+            if let Some(idx) = cur.find(|c| matches!(c, '(' | ')' | '[' | ']')) {
                 if idx > 0 {
                     out.push(cur[..idx].into());
                 }
@@ -1891,12 +2081,316 @@ fn tokenize_cond(words: &[&str]) -> Vec<String> {
     out
 }
 
-struct CondParser {
-    tokens: Vec<String>,
-    pos: usize,
+fn is_known_metric(metric: &str) -> bool {
+    normal::known(metric)
+        || matches!(
+            metric,
+            "big_dual"
+                | "big_acyclic"
+                | "recent_probe_calls"
+                | "recent_probe_ticks"
+                | "recent_probe_forced"
+                | "recent_probe_conflicts"
+                | "recent_probe_lits_removed"
+                | "probe_candidates"
+                | "probe_polarities"
+                | "probe_forced"
+                | "probe_conflicts"
+                | "probe_bins"
+                | "probe_ticks"
+                | "probe_lits_removed"
+                | "probe_equivs"
+                | "probe_selected"
+                | "probe_transient_bins"
+                | "probe_published_bins"
+                | "cone_vars"
+                | "cone_clauses"
+                | "cone_fraction"
+                | "cut_components"
+                | "cut_largest_component"
+                | "remaining_solver_ticks"
+                | "remaining_selector_ticks"
+                | "remaining_total_ticks"
+                | "selector_fraction"
+                | "selector_ticks"
+                | "solver_ticks"
+                | "total_ticks"
+                | "policy_nodes"
+                | "recent_conflict_rate"
+                | "recent_samples"
+                | "depth"
+                | "n"
+                | "m"
+                | "m2"
+                | "m3"
+                | "m4"
+                | "lits"
+                | "max_len"
+                | "avg_len"
+                | "a_tot"
+                | "a2"
+                | "fss_deficit"
+                | "m2_eff"
+                | "fl_gate"
+        )
 }
 
-impl CondParser {
+fn is_dsl_fn_name(name: &str) -> bool {
+    matches!(
+        name,
+        "table_len"
+            | "path_lit"
+            | "clause_len"
+            | "clause_lit"
+            | "unit_lit"
+            | "var_active"
+            | "var"
+            | "lit"
+            | "lit_var"
+            | "lit_sign"
+            | "abs"
+            | "isqrt"
+            | "min"
+            | "max"
+            | "clamp"
+    )
+}
+
+fn is_dsl_metric_expr(m: &str) -> bool {
+    if matches!(m, "num_vars" | "clause_count" | "unit_count" | "scratch_len") {
+        return true;
+    }
+    if m.contains('[') {
+        return true;
+    }
+    if let Some((head, _)) = m.split_once('(') {
+        return head == "get" || is_dsl_fn_name(head);
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_metric_fields(
+    ctx: &Context,
+    formula: &Formula,
+    metrics: &BTreeMap<String, f64>,
+    scc_history: &adaptive::Window,
+    probes: &adaptive::Window,
+    rows: &BTreeMap<String, flight::Counter>,
+    prog_work: Work,
+    prog_selector_ticks: u64,
+    metric: &str,
+    bill: &mut Work,
+    extended: bool,
+) -> f64 {
+    let count_key = |key: &str, w: &mut Work| -> u64 {
+        w.word_ops += 3;
+        w.bytes_copied += 16 + key.len() as u64;
+        let now = rows.get(key).map_or(0, |row| {
+            if key.starts_with('@') {
+                row.misses
+            } else {
+                row.calls
+            }
+        });
+        now.saturating_add(ctx.prior.counts.get(key).copied().unwrap_or(0))
+    };
+    if let Some(key) = metric.strip_prefix("misses:") {
+        return count_key(key, bill) as f64;
+    }
+    if let Some(owner) = metric.strip_prefix("fallback_rate:") {
+        let tries = count_key(&format!("attempt:{owner}"), bill);
+        let hits = count_key(&format!("recovered:{owner}"), bill);
+        bill.word_ops += 3;
+        return hits as f64 * 100. / tries.max(1) as f64;
+    }
+    if matches!(metric, "big_dual" | "big_acyclic") {
+        return normal::operand(metric, formula, metrics, scc_history, bill);
+    }
+    if normal::known(metric) {
+        return normal::read(metric, metrics, scc_history, bill);
+    }
+    if metric.starts_with("recent_probe_") {
+        return probes.metric(metric, bill);
+    }
+    if let Some(v) = metrics.get(metric) {
+        return *v;
+    }
+    if metric.starts_with("probe_") || metric.starts_with("cone_") || metric.starts_with("cut_") {
+        return 0.0;
+    }
+    let mut work = ctx.prior.work;
+    work += prog_work;
+    let selectors = ctx.prior.selectors.saturating_add(prog_selector_ticks);
+    let total = work.cache_ticks().saturating_add(selectors);
+    match metric {
+        "remaining_solver_ticks" | "remaining_selector_ticks" | "remaining_total_ticks" => {
+            let (limit, used) = match metric {
+                "remaining_solver_ticks" => (ctx.limit, work.cache_ticks()),
+                "remaining_selector_ticks" => (ctx.config.flight.selector, selectors),
+                _ => (ctx.config.flight.total, total),
+            };
+            // The numeric operand is already charged. Charge subtraction separately.
+            bill.word_ops += 1;
+            limit.map_or(u64::MAX, |cap| cap.saturating_sub(used)) as f64
+        }
+        "selector_fraction" => selectors as f64 / total.max(1) as f64,
+        "selector_ticks" => selectors as f64,
+        "solver_ticks" => work.cache_ticks() as f64,
+        "total_ticks" => total as f64,
+        "policy_nodes" => ctx.prior.nodes as f64,
+        "recent_conflict_rate" => {
+            ctx.prior.bits.count_ones() as f64 / ctx.prior.samples.max(1) as f64
+        }
+        "recent_samples" => ctx.prior.samples as f64,
+        "depth" => ctx.frame.depth as f64,
+        _ => {
+            let f = formula;
+            // Constant-time properties do not construct a FormulaSnap.
+            if metric == "m" {
+                return (f.num_clauses() + f.unit_lits.len()) as f64;
+            }
+            if metric == "lits" {
+                return f.input_lits() as f64;
+            }
+            if metric == "avg_len" {
+                let clauses = f.num_clauses() + f.unit_lits.len();
+                bill.word_ops += 2;
+                return if clauses > 0 {
+                    f.input_lits() as f64 / clauses as f64
+                } else {
+                    0.0
+                };
+            }
+            if metric == "n" {
+                return active_count(f, None, bill) as f64;
+            }
+            if matches!(metric, "m2" | "m3" | "m4" | "max_len") {
+                // Clause-header-only scans (parity with normalization `m2`).
+                let count = f.num_clauses();
+                let mut acc = 0usize;
+                if metric == "max_len" && !f.unit_lits.is_empty() {
+                    acc = 1;
+                    bill.word_ops += 1;
+                }
+                for cid in 0..count {
+                    bill.clause_visits += 1;
+                    let len = f.clause(cid).len();
+                    match metric {
+                        "m2" if len == 2 => {
+                            acc += 1;
+                            bill.word_ops += 1;
+                        }
+                        "m3" if len >= 3 => {
+                            acc += 1;
+                            bill.word_ops += 1;
+                        }
+                        "m4" if len >= 4 => {
+                            acc += 1;
+                            bill.word_ops += 1;
+                        }
+                        "max_len" => {
+                            bill.word_ops += 1;
+                            if len > acc {
+                                acc = len;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return acc as f64;
+            }
+            if extended {
+                *bill += transform_work(f, None);
+                bill.bytes_copied += (f.num_vars + 1) as u64;
+                bill.word_ops += (f.num_vars + f.num_clauses() + 1) as u64;
+            }
+            let (_, density, a2, deficit, open, effective) = if matches!(
+                metric,
+                "m2_eff" | "fl_gate" | "fss_deficit" | "a2" | "a_tot"
+            ) {
+                if extended {
+                    *bill += transform_work(f, None);
+                    bill.bytes_copied +=
+                        24 * (f.num_vars + 1) as u64 + 16 * f.num_clauses() as u64;
+                    bill.word_ops += f.input_lits() as u64 + 4;
+                }
+                formula_metrics(f, ctx.config.fl_fss_reach, ctx.config.fl_fss_metric)
+            } else {
+                (FormulaSnap::of(f), 0., 0., 0., false, 0.)
+            };
+            match metric {
+                "a_tot" => density,
+                "a2" => a2,
+                "fss_deficit" => deficit,
+                "m2_eff" => effective,
+                "fl_gate" => u8::from(open) as f64,
+                _ => unreachable!("validated metric"),
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_exact_int_metric(
+    ctx: &Context,
+    formula: &Formula,
+    metrics: &BTreeMap<String, f64>,
+    scc_history: &adaptive::Window,
+    probes: &adaptive::Window,
+    rows: &BTreeMap<String, flight::Counter>,
+    prog_work: Work,
+    prog_selector_ticks: u64,
+    graph_node: u64,
+    graph_ticks: u64,
+    word: &str,
+    w: &mut Work,
+) -> Result<i64, String> {
+    let base = word.split('(').next().unwrap_or(word);
+    if !is_known_metric(word) && !(word.starts_with("recent_scc_") && normal::known(base)) {
+        return Err(format!("Unknown Pilot metric '{word}'"));
+    }
+    normal::require(word, metrics)?;
+    let value = if word == "nodes_since_scc" {
+        w.word_ops += 1;
+        ctx.prior.nodes.saturating_sub(graph_node) as f64
+    } else if word == "ticks_since_scc" {
+        let mut work = ctx.prior.work;
+        work += prog_work;
+        w.word_ops += 3;
+        work.cache_ticks()
+            .saturating_add(ctx.prior.selectors)
+            .saturating_add(prog_selector_ticks)
+            .saturating_sub(graph_ticks) as f64
+    } else {
+        eval_metric_fields(
+            ctx,
+            formula,
+            metrics,
+            scc_history,
+            probes,
+            rows,
+            prog_work,
+            prog_selector_ticks,
+            word,
+            w,
+            true,
+        )
+    };
+    w.word_ops += 4;
+    if !value.is_finite() || value.fract() != 0. || value.abs() >= 9007199254740992. {
+        return Err(format!("Metric {word} is not an exact safe integer"));
+    }
+    Ok(value as i64)
+}
+
+struct CondParser<'a> {
+    tokens: Vec<String>,
+    pos: usize,
+    locals: &'a BTreeSet<String>,
+}
+
+impl CondParser<'_> {
     fn peek(&self) -> Option<&str> {
         self.tokens.get(self.pos).map(String::as_str)
     }
@@ -1905,6 +2399,52 @@ impl CondParser {
         let tok = self.tokens.get(self.pos).map(String::as_str)?;
         self.pos += 1;
         Some(tok)
+    }
+
+    fn parse_call_args(&mut self, missing_err: &str) -> Result<String, String> {
+        let mut inner = String::new();
+        let mut level = 0usize;
+        loop {
+            let part = self.next().ok_or(missing_err)?;
+            match part {
+                "(" => level += 1,
+                ")" if level == 0 => break,
+                ")" => level -= 1,
+                _ => (),
+            }
+            if !inner.is_empty()
+                && !inner.ends_with('(')
+                && !inner.ends_with('[')
+                && !matches!(part, "(" | ")" | "[" | "]" | ",")
+            {
+                inner.push(' ');
+            }
+            inner.push_str(part);
+        }
+        Ok(inner)
+    }
+
+    fn parse_bracket_args(&mut self, missing_err: &str) -> Result<String, String> {
+        let mut inner = String::new();
+        let mut level = 0usize;
+        loop {
+            let part = self.next().ok_or(missing_err)?;
+            match part {
+                "[" => level += 1,
+                "]" if level == 0 => break,
+                "]" => level -= 1,
+                _ => (),
+            }
+            if !inner.is_empty()
+                && !inner.ends_with('(')
+                && !inner.ends_with('[')
+                && !matches!(part, "(" | ")" | "[" | "]" | ",")
+            {
+                inner.push(' ');
+            }
+            inner.push_str(part);
+        }
+        Ok(inner)
     }
 
     fn parse_or(&mut self, depth: usize) -> Result<CondExpr, String> {
@@ -1986,30 +2526,33 @@ impl CondParser {
                 if self.next() != Some("(") {
                     return Err("Expected get(scope.name)".into());
                 }
-                let mut key = String::new();
-                let mut level = 0;
-                loop {
-                    let part = self.next().ok_or("Missing register parenthesis")?;
-                    match part {
-                        "(" => level += 1,
-                        ")" if level == 0 => break,
-                        ")" => level -= 1,
-                        _ => (),
-                    }
-                    if key.ends_with(|c: char| c.is_ascii_alphanumeric())
-                        && part.starts_with(|c: char| c.is_ascii_alphanumeric())
-                    {
-                        key.push(' ')
-                    }
-                    key.push_str(part);
-                }
+                let key = self.parse_call_args("Missing register parenthesis")?;
                 let full = format!("get({key})");
                 if key.contains(',') {
-                    control::validate_expr(&full)?;
+                    control::validate_expr(&full, self.locals, &mut is_known_metric)?;
                 } else {
                     memory::key(&key)?;
                 }
                 Number::Metric(full)
+            }
+            name if (matches!(name, "scratch" | "path" | "search") || name.starts_with("table."))
+                && self.peek() == Some("[") =>
+            {
+                self.next();
+                let inner = self.parse_bracket_args("Missing ']' in array index")?;
+                let full = format!("{name}[{inner}]");
+                control::validate_expr(&full, self.locals, &mut is_known_metric)?;
+                Number::Metric(full)
+            }
+            name if is_dsl_fn_name(name) && self.peek() == Some("(") => {
+                self.next();
+                let inner = self.parse_call_args("Missing ')' in function call")?;
+                let full = format!("{name}({inner})");
+                control::validate_expr(&full, self.locals, &mut is_known_metric)?;
+                Number::Metric(full)
+            }
+            "num_vars" | "clause_count" | "unit_count" | "scratch_len" => {
+                Number::Metric(metric)
             }
             name if memory::feedback(name) => Number::Metric(name.into()),
             "misses" | "fallback_rate" => {
@@ -2048,62 +2591,10 @@ impl CondParser {
                         return Err("Invalid threshold".into());
                     }
                     Number::Value(v)
-                } else {
-                    if !normal::known(&metric)
-                        && !matches!(
-                            metric.as_str(),
-                            "big_dual"
-                                | "big_acyclic"
-                                | "recent_probe_calls"
-                                | "recent_probe_ticks"
-                                | "recent_probe_forced"
-                                | "recent_probe_conflicts"
-                                | "recent_probe_lits_removed"
-                                | "probe_candidates"
-                                | "probe_polarities"
-                                | "probe_forced"
-                                | "probe_conflicts"
-                                | "probe_bins"
-                                | "probe_ticks"
-                                | "probe_lits_removed"
-                                | "probe_equivs"
-                                | "probe_selected"
-                                | "probe_transient_bins"
-                                | "probe_published_bins"
-                                | "cone_vars"
-                                | "cone_clauses"
-                                | "cone_fraction"
-                                | "cut_components"
-                                | "cut_largest_component"
-                                | "remaining_solver_ticks"
-                                | "remaining_selector_ticks"
-                                | "remaining_total_ticks"
-                                | "selector_fraction"
-                                | "selector_ticks"
-                                | "solver_ticks"
-                                | "total_ticks"
-                                | "policy_nodes"
-                                | "recent_conflict_rate"
-                                | "recent_samples"
-                                | "depth"
-                                | "n"
-                                | "m"
-                                | "m2"
-                                | "m3"
-                                | "m4"
-                                | "lits"
-                                | "max_len"
-                                | "avg_len"
-                                | "a_tot"
-                                | "a2"
-                                | "fss_deficit"
-                                | "m2_eff"
-                                | "fl_gate"
-                        )
-                    {
-                        return Err(format!("Unknown Pilot metric '{metric}'"));
-                    }
+                } else if self.locals.contains(&metric) || is_known_metric(&metric) {
                     Number::Metric(metric)
+                } else {
+                    return Err(format!("Unknown Pilot metric '{metric}'"));
                 }
             }
         };
@@ -2197,6 +2688,13 @@ impl CondParser {
 }
 
 fn parse_cond_expr(words: &[&str]) -> Result<CondExpr, String> {
+    parse_cond_expr_with_locals(words, &BTreeSet::new())
+}
+
+fn parse_cond_expr_with_locals(
+    words: &[&str],
+    locals: &BTreeSet<String>,
+) -> Result<CondExpr, String> {
     let tokens = tokenize_cond(words);
     if tokens.len() > 512 {
         return Err("Condition exceeds 512 tokens".into());
@@ -2204,7 +2702,11 @@ fn parse_cond_expr(words: &[&str]) -> Result<CondExpr, String> {
     if tokens.is_empty() {
         return Err("Expected condition before 'then'".into());
     }
-    let mut parser = CondParser { tokens, pos: 0 };
+    let mut parser = CondParser {
+        tokens,
+        pos: 0,
+        locals,
+    };
     let expr = parser.parse_or(0)?;
     if let Some(extra) = parser.peek() {
         return Err(format!("Unexpected token '{extra}' in condition"));

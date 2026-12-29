@@ -191,5 +191,5 @@ fn solo_limits_stop_before_the_next_restriction() {
     assert!(log.contains(r#""verdict":"CUTOFF""#), "{log}");
     assert!(log.contains(r#""stop_reason":"cutoff""#));
     assert!(log.contains(r#""open_branches":2"#));
-    assert!(log.contains(r#""accounting_version":"work-v8""#));
+    assert!(log.contains(r#""accounting_version":"work-v9""#));
 }
