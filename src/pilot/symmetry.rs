@@ -302,22 +302,88 @@ fn discover_symmetry(
             }
         };
 
-    // Pass 1: direct 2-variable transpositions (u:v).
+    // Build compact per-variable incidence lists so direct 2-variable transpositions
+    // can be checked in O(deg(u) log deg(u)) without starving Pass 2/3 block checks.
+    let n = f.num_vars;
+    let mut occ: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    let mut unit_mask = vec![0u8; n + 1];
+    w.bytes_copied += (24 + 1) * (n + 1) as u64;
+    for id in 0..f.num_clauses() {
+        let row = f.clause(id);
+        for &l in row {
+            occ[lit_var(l)].push(id);
+            w.word_ops += 1;
+        }
+    }
+    for &u in &f.unit_lits {
+        unit_mask[lit_var(u)] |= if lit_is_neg(u) { 2 } else { 1 };
+        w.word_ops += 1;
+    }
+
+    let local_transposition_ok = |u: usize, v: usize, w: &mut Work| -> bool {
+        if unit_mask[u] != unit_mask[v] || occ[u].len() != occ[v].len() {
+            w.word_ops += 2;
+            return false;
+        }
+        let mut orig_local: Vec<Vec<Lit>> = Vec::with_capacity(occ[u].len() + occ[v].len());
+        let mut img_local: Vec<Vec<Lit>> = Vec::with_capacity(occ[u].len() + occ[v].len());
+        let mut touched = occ[u].clone();
+        touched.extend_from_slice(&occ[v]);
+        touched.sort_unstable();
+        touched.dedup();
+        w.word_ops += touched.len() as u64 * 2;
+        for id in touched {
+            let row = f.clause(id);
+            w.clause_visits += 1;
+            let mut a = row.to_vec();
+            let mut b = Vec::with_capacity(row.len());
+            for &l in row {
+                let lv = lit_var(l);
+                b.push(if lv == u {
+                    lit_pos(v) | (l & 1)
+                } else if lv == v {
+                    lit_pos(u) | (l & 1)
+                } else {
+                    l
+                });
+            }
+            w.literal_reads += row.len() as u64;
+            w.literal_writes += 2 * row.len() as u64;
+            sort(&mut a, 4, literal, w);
+            sort(&mut b, 4, literal, w);
+            orig_local.push(a);
+            img_local.push(b);
+        }
+        sort(&mut orig_local, 24, |a, b, w| clause(a, b, w), w);
+        sort(&mut img_local, 24, |a, b, w| clause(a, b, w), w);
+        for (a, b) in orig_local.iter().zip(&img_local) {
+            if !clause(a, b, w).is_eq() {
+                return false;
+            }
+        }
+        true
+    };
+
+    // Pass 1: direct 2-variable transpositions (u:v), pre-filtered locally in O(deg).
+    let mut direct_probes = 0usize;
+    let direct_cap = limit;
     for g in &groups {
         for i in 0..g.len().min(6) {
             for j in (i + 1)..g.len().min(6) {
-                if checks >= limit {
+                if checks >= limit || direct_probes >= direct_cap {
                     break;
                 }
-                if let Some(found) = test_cand(vec![(g[i], g[j])], &mut checks, w) {
-                    return Ok((found, original));
+                direct_probes += 1;
+                if local_transposition_ok(g[i], g[j], w) {
+                    if let Some(found) = test_cand(vec![(g[i], g[j])], &mut checks, w) {
+                        return Ok((found, original));
+                    }
                 }
             }
         }
     }
 
     // Pass 2: uniform-stride block involutions (e.g. PHP pigeon/hole swaps, graph-coloring color swaps).
-    let n = f.num_vars;
     let mut seed_pairs = Vec::new();
     for g in &groups {
         for j in 1..g.len().min(4) {

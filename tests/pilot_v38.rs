@@ -333,6 +333,14 @@ fn v38_1_multi_set_or_hooks_and_else_try_chains() {
     assert!(hlog.contains(r#""pulls":2"#), "{hlog}");
     assert!(hlog.contains(r#""_18":14"#), "{hlog}");
     assert!(hlog.contains(r#""hook_overhead_ticks":"#), "{hlog}");
+    let il_line = hlog
+        .lines()
+        .find(|l| l.contains(r#""event":"inspect_learning""#))
+        .unwrap();
+    assert!(
+        field_u64(il_line, "hook_ticks") >= field_u64(il_line, "hook_overhead_ticks"),
+        "{il_line}"
+    );
     assert_audit_ok(&hlog);
 }
 
@@ -394,6 +402,50 @@ fn v38_1_auto_symmetry_discovery_and_top_sym_selector() {
     assert!(!alog.contains(r#""event":"error""#), "{alog}");
     assert!(alog.contains(r#""no_symmetry":1"#), "{alog}");
     assert_audit_ok(&alog);
+
+    // 14-bucket 3-color Schur(3,14): Pass 1 has 42 direct pairs > default limit=32,
+    // so Pass 1 local pre-filtering must not starve Pass 2's strided color swap.
+    let mut schur = String::new();
+    let mut cls = Vec::new();
+    for i in 1..=14 {
+        let base = (i - 1) * 3;
+        cls.push(format!("{} {} {} 0\n", base + 1, base + 2, base + 3));
+        cls.push(format!("-{} -{} 0\n", base + 1, base + 2));
+        cls.push(format!("-{} -{} 0\n", base + 1, base + 3));
+        cls.push(format!("-{} -{} 0\n", base + 2, base + 3));
+    }
+    for a in 1..=14 {
+        for b in a..=14 {
+            if a + b <= 14 {
+                for c in 1..=3 {
+                    if a == b {
+                        cls.push(format!("-{} -{} 0\n", (a - 1) * 3 + c, (a + b - 1) * 3 + c));
+                    } else {
+                        cls.push(format!(
+                            "-{} -{} -{} 0\n",
+                            (a - 1) * 3 + c,
+                            (b - 1) * 3 + c,
+                            (a + b - 1) * 3 + c
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    schur.push_str(&format!("p cnf 42 {}\n", cls.len()));
+    for cl in cls {
+        schur.push_str(&cl);
+    }
+    let slog = run_log(
+        &schur,
+        "eval-seq try sym-break mode=compact limit=8 auto else noop ; noop\nfallbacks\naudit-work\n",
+    );
+    assert!(!slog.contains(r#""event":"error""#), "{slog}");
+    assert!(
+        !slog.contains(r#""no_symmetry":"#),
+        "expected strided 3-color symmetry discovery on Schur(3,14): {slog}"
+    );
+    assert_audit_ok(&slog);
 }
 
 
