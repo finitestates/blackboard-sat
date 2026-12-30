@@ -22,39 +22,98 @@ fn run(script: &str) -> String {
     String::from_utf8(output).unwrap()
 }
 
+// Register names and values are simple JSON strings and signed integers.
+fn search_bank(log: &str) -> std::collections::BTreeMap<String, i64> {
+    let line = log
+        .lines()
+        .filter(|l| l.contains(r#""event":"registers""#))
+        .last()
+        .expect("registers event");
+    let (_, tail) = line.split_once(r#""search":{"#).expect("search bank");
+    let (entries, _) = tail.split_once('}').expect("search bank end");
+    if entries.is_empty() {
+        return Default::default();
+    }
+    entries
+        .split(',')
+        .map(|entry| {
+            let (key, value) = entry.split_once(':').expect("register entry");
+            (
+                key.trim_matches('"').to_owned(),
+                value.parse::<i64>().expect("integer register"),
+            )
+        })
+        .collect()
+}
+
+fn assert_shared(source: &str, expected: (i64, i64)) {
+    let publish = "set search.out = scratch[0] ; set search.visits = scratch[1] ; set search.done = get(search.done) + 1";
+    let init = "set search.out = -999 ; set search.visits = -999 ; set search.done = 0 ; set search.bad = 0";
+    for probe in [false, true] {
+        let body = if probe {
+            format!("probe {{ set scratch[0] = -999 ; set scratch[1] = 0 ; {source} }}")
+        } else {
+            format!("set scratch[0] = -999 ; set scratch[1] = 0 ; {source}")
+        };
+        let log = run(&format!(
+            "eval-seq {init} ; {body} ; {publish}\nregisters\nquit\n"
+        ));
+        assert!(!log.contains(r#""event":"error""#), "{source}: {log}");
+        let bank = search_bank(&log);
+        assert_eq!(
+            bank.get("out").copied(),
+            Some(expected.0),
+            "{source}: {log}"
+        );
+        assert_eq!(
+            bank.get("visits").copied(),
+            Some(expected.1),
+            "{source}: {log}"
+        );
+        assert_eq!(bank.get("done"), Some(&1), "{source}: {log}");
+    }
+    let log = run(&format!("macro h = {{ set scratch[0] = -999 ; set scratch[1] = 0 ; {source} ; if scratch[0] != {} or scratch[1] != {} then set search.bad = get(search.bad) + 1 ; {publish} }}\nmacro child = solve-leaf\neval-seq {init} ; split 1 recurse child after h\nregisters\nquit\n", expected.0, expected.1));
+    assert!(!log.contains(r#""event":"error""#), "{source}: {log}");
+    let bank = search_bank(&log);
+    assert_eq!(
+        bank.get("out").copied(),
+        Some(expected.0),
+        "{source}: {log}"
+    );
+    assert_eq!(
+        bank.get("visits").copied(),
+        Some(expected.1),
+        "{source}: {log}"
+    );
+    assert_eq!(bank.get("done"), Some(&2), "{source}: {log}");
+    assert_eq!(bank.get("bad"), Some(&0), "{source}: {log}");
+}
+
 #[test]
 fn shared_control_fixtures() {
     let fixtures = [
-        ("int i = 0 ; while i < 300 do set i = i + 1 ; set scratch[0] = i", 300),
-        ("int k = 3 ; repeat k do set k = k - 1 ; set scratch[0] = k", 0),
-        ("int x = 1 ; { int x = x + 1 ; set scratch[0] = x } ; set scratch[0] = scratch[0] + x", 3),
-        ("int s = 0 ; for i = 1..5 do { if i == 2 then continue ; if i == 4 then break ; set s = s + i } ; set scratch[0] = s", 4),
-        ("int i = 0 ; loop { set i = i + 1 ; if i == 3 then break } ; set scratch[0] = i", 3),
-        ("if 0 == 1 then noop else if 1 == 1 then set scratch[0] = 7 else set scratch[0] = 9", 7),
+        ("int i = 0 ; while i < 300 do set i = i + 1 ; set scratch[0] = i", (300, 0)),
+        ("int k = 3 ; int visits = 0 ; repeat k do { set k = k - 1 ; set visits = visits + 1 } ; set scratch[0] = k ; set scratch[1] = visits", (0, 3)),
+        ("int x = 1 ; { int x = x + 1 ; set scratch[0] = x } ; set scratch[0] = scratch[0] + x", (3, 0)),
+        ("int s = 0 ; for i = 1..5 do { if i == 2 then continue ; if i == 4 then break ; set s = s + i } ; set scratch[0] = s", (4, 0)),
+        ("int i = 0 ; loop { set i = i + 1 ; if i == 3 then break } ; set scratch[0] = i", (3, 0)),
+        ("if 0 == 1 then noop else if 1 == 1 then set scratch[0] = 7 else set scratch[0] = 9", (7, 0)),
     ];
     for (source, expected) in fixtures {
-        for probe in [false, true] {
-            let body = if probe {
-                format!("probe {{ {source} }}")
-            } else {
-                source.to_owned()
-            };
-            let log = run(&format!(
-                "eval-seq {body} ; set search.out = scratch[0]\nregisters\nquit\n"
-            ));
-            assert!(!log.contains(r#""event":"error""#), "{source}: {log}");
-            assert!(
-                log.contains(&format!(r#""out":{expected}"#)) || expected == 0,
-                "{source}: {log}"
-            );
-        }
-        let log = run(&format!("macro h = {{ {source} ; set search.out = scratch[0] }}\nmacro child = solve-leaf\neval-seq split 1 recurse child after h\nregisters\nquit\n"));
-        assert!(!log.contains(r#""event":"error""#), "{source}: {log}");
-        assert!(
-            log.contains(&format!(r#""out":{expected}"#)) || expected == 0,
-            "{source}: {log}"
-        );
+        assert_shared(source, expected);
     }
+}
+
+#[test]
+fn shared_fixture_mutations_are_detected() {
+    for source in [
+        "set scratch[0] = 10 ; set scratch[1] = 3",
+        "set scratch[1] = 3",
+    ] {
+        assert!(std::panic::catch_unwind(|| assert_shared(source, (0, 3))).is_err());
+    }
+    let log = run("macro child = solve-leaf\neval-seq set search.done = 0 ; split 1 recurse child\nregisters\nquit\n");
+    assert_ne!(search_bank(&log).get("done"), Some(&2));
 }
 
 #[test]
