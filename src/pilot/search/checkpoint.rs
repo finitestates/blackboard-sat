@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v42-work-v12-a";
+const VERSION: &str = "Pilot-v43-fuel-v1";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -178,22 +178,7 @@ macro_rules! fields {
         }
     }}
 }
-fields!(
-    Work,
-    literal_reads,
-    literal_writes,
-    binary_edges,
-    watch_visits,
-    clause_scans,
-    clause_jumps,
-    map_probes,
-    scc_vertices,
-    scc_edges,
-    trail_pushes,
-    trail_pops,
-    word_ops,
-    bytes_copied
-);
+fields!(Work, ticks);
 fields!(
     crate::rfs::LeafStats,
     calls,
@@ -362,7 +347,6 @@ fields!(
     counts,
     limits,
     solver_limit,
-    carry,
     probes,
     work,
     selectors,
@@ -409,7 +393,6 @@ fields!(
     flight::Profile,
     control_used,
     compute_used,
-    carry,
     metered,
     billed,
     rows,
@@ -480,7 +463,6 @@ fields!(
     depths,
     branch,
     probes,
-    carry,
     recent,
     samples
 );
@@ -519,7 +501,6 @@ impl Search {
             || n > 1_000_000
             || search.native_calls != 0
             || search.samples > 32
-            || search.carry >= 64
         {
             return Err("Invalid frontier".into());
         }
@@ -619,8 +600,8 @@ impl Search {
             let step = checked(step)?;
             trail_lits.push(step.decision_lit());
             let prior = History::get(l)?;
-            if prior.carry >= 64 || prior.memory.trail.as_ref() != &trail_lits {
-                return Err("Invalid accounting carry".into());
+            if prior.memory.trail.as_ref() != &trail_lits {
+                return Err("Invalid checkpoint trail".into());
             }
             let child = PilotFrame {
                 formula: apply(&step, &formula)?.ok_or("Invalid decision")?,

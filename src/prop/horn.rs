@@ -104,24 +104,23 @@ impl HornExit {
         cnf_lit_slab: &[Lit],
         cnf_offs: &[u32],
     ) -> PropResult {
-        self.work.word_ops += 1;
         let num_clauses = cnf_offs.len().saturating_sub(1);
+        self.work.tick(1 + num_clauses as u64);
         let mut is_horn = true;
         let mut is_dual_horn = true;
         let mut ren_violations = 0usize;
         let mut active_3plus = 0usize;
 
         for cid in 0..num_clauses {
-            self.work.clause_scans += 1;
             let s = cnf_offs[cid] as usize;
             let e = cnf_offs[cid + 1] as usize;
+            self.work.tick((e - s) as u64);
             let mut pos_cnt = 0usize;
             let mut neg_cnt = 0usize;
             let mut ren_pos_cnt = 0usize;
             let mut unass = 0usize;
             let mut sat = false;
             for &l in &cnf_lit_slab[s..e] {
-                self.work.literal_reads += 1;
                 let ev = trail.eval(l);
                 if ev > 0 {
                     sat = true;
@@ -262,8 +261,7 @@ impl HornExit {
         self.to.push(to);
         self.next.push(self.head[fi]);
         self.head[fi] = idx;
-        self.work.binary_edges += 1;
-        self.work.bytes_copied += 8;
+        self.work.tick(1);
     }
 
     /// Adds implication `a -> b` and its contrapositive `~b -> ~a`.
@@ -291,21 +289,21 @@ impl HornExit {
         let base_nodes = (self.num_vars + 1) * 2;
         self.ensure_node_capacity(base_nodes);
         self.head[..base_nodes].fill(u32::MAX);
-        self.work.bytes_copied += (base_nodes * 4) as u64;
         self.to.clear();
         self.next.clear();
 
         let mut next_var = self.num_vars + 1;
         let num_clauses = cnf_offs.len().saturating_sub(1);
 
+        let mut scanned = 0u64;
         for cid in 0..num_clauses {
-            self.work.clause_scans += 1;
+            scanned += 1;
             let s = cnf_offs[cid] as usize;
             let e = cnf_offs[cid + 1] as usize;
             self.cl_buf.clear();
             let mut sat = false;
             for &l in &cnf_lit_slab[s..e] {
-                self.work.literal_reads += 1;
+                scanned += 1;
                 let ev = trail.eval(l);
                 if ev > 0 {
                     sat = true;
@@ -336,7 +334,6 @@ impl HornExit {
                 let old_nodes = next_var * 2;
                 self.ensure_node_capacity(needed_nodes);
                 self.head[old_nodes..needed_nodes].fill(u32::MAX);
-                self.work.bytes_copied += ((needed_nodes - old_nodes) * 4) as u64;
 
                 let mut prev = self.cl_buf[0];
                 for i in 1..(k - 1) {
@@ -352,17 +349,18 @@ impl HornExit {
                 self.add_amo_pair(prev, last);
             }
         }
+        self.work.tick(scanned);
 
         let total_nodes = next_var * 2;
         self.index[..total_nodes].fill(0);
         self.comp[..total_nodes].fill(u32::MAX);
         self.on_stack[..total_nodes].fill(0);
-        self.work.bytes_copied += (total_nodes * 9) as u64;
         self.stack.clear();
         self.dfs.clear();
 
         let mut timer = 0u32;
         let mut comp_cnt = 0u32;
+        let mut dfs_steps = 0u64;
 
         for start in 2..total_nodes {
             if self.index[start] != 0 {
@@ -372,7 +370,7 @@ impl HornExit {
                 continue;
             }
             timer += 1;
-            self.work.scc_vertices += 1;
+            dfs_steps += 1;
             self.index[start] = timer;
             self.low[start] = timer;
             self.on_stack[start] = 1;
@@ -382,13 +380,13 @@ impl HornExit {
             while let Some((u, edge)) = self.dfs.pop() {
                 let ui = u as usize;
                 if edge != u32::MAX {
-                    self.work.scc_edges += 1;
+                    dfs_steps += 1;
                     self.dfs.push((u, self.next[edge as usize]));
                     let w = self.to[edge as usize];
                     let wi = w as usize;
                     if self.index[wi] == 0 {
                         timer += 1;
-                        self.work.scc_vertices += 1;
+                        dfs_steps += 1;
                         self.index[wi] = timer;
                         self.low[wi] = timer;
                         self.on_stack[wi] = 1;
@@ -419,9 +417,10 @@ impl HornExit {
                 }
             }
         }
+        self.work.tick(dfs_steps);
 
         // Check 2-SAT consistency across all original + auxiliary variables.
-        self.work.word_ops += next_var.saturating_sub(1) as u64;
+        self.work.tick(next_var.saturating_sub(1) as u64);
         for v in 1..next_var {
             let p = v << 1;
             let n = p | 1;
@@ -461,8 +460,7 @@ fn solve_renamed_horn_inner(
     work: &mut Work,
 ) -> Option<Vec<u8>> {
     let mut model = vec![0u8; num_vars + 1];
-    work.bytes_copied += (num_vars + 1) as u64;
-    work.word_ops += num_vars as u64;
+    work.tick(num_vars as u64);
     for v in 1..=num_vars {
         if trail.vals[v] != 0 {
             model[v] = if trail.vals[v] > 0 { 1 } else { 0 };
@@ -474,14 +472,15 @@ fn solve_renamed_horn_inner(
     let num_clauses = cnf_offs.len().saturating_sub(1);
     loop {
         let mut changed = false;
+        let mut round_ticks = 0u64;
         for cid in 0..num_clauses {
-            work.clause_scans += 1;
+            round_ticks += 1;
             let s = cnf_offs[cid] as usize;
             let e = cnf_offs[cid + 1] as usize;
             let mut sat = false;
             let mut head_var = 0usize;
             for &l in &cnf_lit_slab[s..e] {
-                work.literal_reads += 1;
+                round_ticks += 1;
                 let v = lit_var(l);
                 let val = model[v] != 0;
                 let is_neg = lit_is_neg(l);
@@ -497,13 +496,14 @@ fn solve_renamed_horn_inner(
             }
             if !sat {
                 if head_var == 0 {
+                    work.tick(round_ticks);
                     return None; // Provably UNSAT under this valid Horn renaming!
                 }
                 model[head_var] = 1 - flip[head_var];
-                work.trail_pushes += 1;
                 changed = true;
             }
         }
+        work.tick(round_ticks);
         if !changed {
             return Some(model);
         }
@@ -522,20 +522,18 @@ pub fn compute_best_renaming(formula: &Formula) -> Vec<u8> {
 fn compute_best_renaming_metered(formula: &Formula, work: &mut Work) -> Vec<u8> {
     let n = formula.num_vars;
     let m = formula.num_clauses();
-    work.word_ops += 1;
+    work.tick(1);
     if n == 0 || m == 0 {
         return vec![0u8; n + 1];
     }
 
     let mut pos_occ: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
     let mut neg_occ: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
+    work.tick(m as u64 + formula.input_lits() as u64);
     for cid in 0..m {
         let cl = formula.clause(cid);
-        work.clause_scans += 1;
-        work.literal_reads += cl.len() as u64;
         for &l in cl {
             let v = lit_var(l);
-            work.bytes_copied += 4;
             if lit_is_neg(l) {
                 neg_occ[v].push(cid as u32);
             } else {
@@ -545,7 +543,7 @@ fn compute_best_renaming_metered(formula: &Formula, work: &mut Work) -> Vec<u8> 
     }
 
     let mut majority_init = vec![0u8; n + 1];
-    work.word_ops += n as u64;
+    work.tick(n as u64);
     for v in 1..=n {
         if pos_occ[v].len() > neg_occ[v].len() {
             majority_init[v] = 1;
@@ -559,10 +557,9 @@ fn compute_best_renaming_metered(formula: &Formula, work: &mut Work) -> Vec<u8> 
 
     for mut flip in starts {
         let mut viol = 0usize;
+        work.tick(m as u64 + formula.input_lits() as u64);
         for cid in 0..m {
             let cl = formula.clause(cid);
-            work.clause_scans += 1;
-            work.literal_reads += cl.len() as u64;
             let mut cnt = 0u32;
             for &l in cl {
                 if lit_is_neg(l) == (flip[lit_var(l)] != 0) {
@@ -587,7 +584,7 @@ fn compute_best_renaming_metered(formula: &Formula, work: &mut Work) -> Vec<u8> 
                 } else {
                     (&neg_occ[v], &pos_occ[v])
                 };
-                work.word_ops += (cur_pos_list.len() + cur_neg_list.len()) as u64;
+                work.tick((cur_pos_list.len() + cur_neg_list.len()) as u64);
                 let mut delta: isize = 0;
                 for &cid in cur_pos_list {
                     if cl_pos[cid as usize] == 2 {
@@ -601,7 +598,6 @@ fn compute_best_renaming_metered(formula: &Formula, work: &mut Work) -> Vec<u8> 
                 }
                 if delta < 0 {
                     flip[v] ^= 1;
-                    work.word_ops += (cur_pos_list.len() + cur_neg_list.len()) as u64;
                     for &cid in cur_pos_list {
                         cl_pos[cid as usize] -= 1;
                     }

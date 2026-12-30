@@ -58,12 +58,10 @@ fn find_binary_with(
     target: Lit,
     work: &mut crate::work::Work,
 ) -> Option<usize> {
+    work.tick(live.len() as u64);
     for &cid in live {
         let cl = f.clause(cid);
-        work.word_ops += 1;
         if cl.len() == 2 {
-            work.clause_jumps += 1;
-            work.literal_reads += 2;
             let other = if lit_var(cl[0]) == v { cl[1] } else { cl[0] };
             if other == target {
                 return Some(cid);
@@ -82,12 +80,10 @@ fn find_ternary_with(
     y: Lit,
     work: &mut crate::work::Work,
 ) -> Option<usize> {
+    work.tick(live.len() as u64);
     for &cid in live {
         let cl = f.clause(cid);
-        work.word_ops += 1;
         if cl.len() == 3 {
-            work.clause_jumps += 1;
-            work.literal_reads += 3;
             if let Some((a, b)) = other_lits_2(cl, v) {
                 if (a == x && b == y) || (a == y && b == x) {
                     return Some(cid);
@@ -111,15 +107,15 @@ pub fn detect_gate(
     neg_live: &[usize],
     work: &mut crate::work::Work,
 ) -> Option<DetectedGate> {
-    work.word_ops += 1;
+    work.tick(1);
     if pos_live.is_empty() || neg_live.is_empty() {
         return None;
     }
 
+    work.tick((pos_live.len() + neg_live.len()) as u64);
     let mut pos_bins = 0usize;
     let mut pos_terns = 0usize;
     for &cid in pos_live {
-        work.word_ops += 1;
         match f.clause(cid).len() {
             2 => pos_bins += 1,
             3 => pos_terns += 1,
@@ -129,7 +125,6 @@ pub fn detect_gate(
     let mut neg_bins = 0usize;
     let mut neg_terns = 0usize;
     for &cid in neg_live {
-        work.word_ops += 1;
         match f.clause(cid).len() {
             2 => neg_bins += 1,
             3 => neg_terns += 1,
@@ -149,18 +144,16 @@ pub fn detect_gate(
             continue;
         }
         for &long_cid in long_side {
-            work.word_ops += 1;
             let cl = f.clause(long_cid);
             if cl.len() < 3 || cl.len() > 9 || cl.len() - 1 > bin_cnt {
                 continue;
             }
-            work.clause_jumps += 1;
+            work.tick(cl.len() as u64);
             let mut inputs = [0u32; 8];
             let mut bin_cids = [0usize; 8];
             let mut n_inp = 0usize;
             let mut ok = true;
             for &l in cl {
-                work.literal_reads += 1;
                 if lit_var(l) == v {
                     continue;
                 }
@@ -176,7 +169,7 @@ pub fn detect_gate(
             }
             if ok && n_inp == cl.len() - 1 {
                 let inp_slice = &mut inputs[..n_inp];
-                work.sort_work(n_inp, 4);
+                work.tick(n_inp as u64);
                 inp_slice.sort_unstable();
                 let unique = inp_slice.windows(2).all(|w| w[0] != w[1]);
                 if unique {
@@ -207,13 +200,11 @@ pub fn detect_gate(
     //    defines `v <-> (a == b)`.
     if pos_terns >= 2 && neg_terns >= 2 {
         for &c1 in pos_live {
-            work.word_ops += 1;
             let cl = f.clause(c1);
             if cl.len() != 3 {
                 continue;
             }
-            work.clause_jumps += 1;
-            work.literal_reads += 3;
+            work.tick(3);
             let Some((a, b)) = other_lits_2(cl, v) else {
                 continue;
             };
@@ -247,13 +238,11 @@ pub fn detect_gate(
     if pos_terns >= 2 && neg_terns >= 2 {
         for i in 0..pos_live.len() {
             let c1 = pos_live[i];
-            work.word_ops += 1;
             let cl1 = f.clause(c1);
             if cl1.len() != 3 {
                 continue;
             }
-            work.clause_jumps += 1;
-            work.literal_reads += 3;
+            work.tick(3);
             let Some((p1, p2)) = other_lits_2(cl1, v) else {
                 continue;
             };
@@ -262,13 +251,11 @@ pub fn detect_gate(
                 let t = lit_neg(neg_t);
                 for j in (i + 1)..pos_live.len() {
                     let c2 = pos_live[j];
-                    work.word_ops += 1;
                     let cl2 = f.clause(c2);
                     if cl2.len() != 3 {
                         continue;
                     }
-                    work.clause_jumps += 1;
-                    work.literal_reads += 3;
+                    work.tick(3);
                     let Some((q1, q2)) = other_lits_2(cl2, v) else {
                         continue;
                     };
@@ -326,7 +313,7 @@ pub fn gate_structural_hash(
 ) -> Result<usize, ()> {
     let n = f.num_vars;
     let m = f.num_clauses();
-    work.word_ops += 1;
+    work.tick(1);
     if m < 4 || m > 65_536 {
         return Ok(0);
     }
@@ -336,35 +323,31 @@ pub fn gate_structural_hash(
         scratch.pos_occ[v].clear();
         scratch.neg_occ[v].clear();
     }
+    work.tick(m as u64 + f.input_lits() as u64);
     for cid in 0..m {
-        work.clause_scans += 1;
         let cl = f.clause(cid);
-        work.literal_reads += cl.len() as u64;
         for &l in cl {
-            work.word_ops += 1;
             let v = lit_var(l);
             if lit_is_neg(l) {
                 scratch.neg_occ[v].push(cid);
             } else {
                 scratch.pos_occ[v].push(cid);
             }
-            work.bytes_copied += 8;
         }
     }
 
     let mut table: HashMap<GateKey, Lit> = HashMap::new();
     let mut merged = 0usize;
 
+    work.tick(n as u64);
     for v in 1..=n {
-        work.word_ops += 1;
         let pos = &scratch.pos_occ[v];
         let neg = &scratch.neg_occ[v];
         if pos.is_empty() || neg.is_empty() || pos.len() > 24 || neg.len() > 24 {
             continue;
         }
         if let Some(gate) = detect_gate(v, f, pos, neg, work) {
-            work.word_ops += 4;
-            work.hash_probe(1);
+            work.tick(1);
             if let Some(&prev_out) = table.get(&gate.key) {
                 if lit_var(prev_out) != lit_var(gate.out_lit) {
                     match bb.publish_equiv(prev_out, gate.out_lit) {
@@ -374,8 +357,6 @@ pub fn gate_structural_hash(
                     }
                 }
             } else {
-                work.bytes_copied += 32;
-                work.hash_probe(1);
                 table.insert(gate.key, gate.out_lit);
             }
         }

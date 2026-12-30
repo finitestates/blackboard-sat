@@ -74,13 +74,13 @@ impl VivifyScratch {
         }
         self.vals[lit_var(l)] = if lit_is_neg(l) { -1 } else { 1 };
         self.trail.push(l);
-        self.work.trail_pushes += 1;
+        self.work.tick(1);
         true
     }
 
     #[inline]
     fn backtrack(&mut self) {
-        self.work.trail_pops += self.trail.len() as u64;
+        self.work.tick(self.trail.len() as u64);
         for &l in &self.trail {
             self.vals[lit_var(l)] = 0;
         }
@@ -96,8 +96,8 @@ impl VivifyScratch {
 
             // 1. Direct binary implications `p -> q` (skipping `skip_cid` and deleted clauses).
             let b_len = self.bin_adj[p as usize].len();
+            self.work.tick(b_len as u64);
             for i in 0..b_len {
-                self.work.binary_edges += 1;
                 let (q, bcid) = self.bin_adj[p as usize][i];
                 if bcid == skip_cid || self.deleted[bcid] {
                     continue;
@@ -112,7 +112,7 @@ impl VivifyScratch {
             let fi = falsified as usize;
             let mut i = 0usize;
             while i < self.watches[fi].len() {
-                self.work.watch_visits += 1;
+                self.work.tick(1);
                 let (cid, blocker) = self.watches[fi][i];
                 if cid == skip_cid || self.deleted[cid] {
                     i += 1;
@@ -127,7 +127,6 @@ impl VivifyScratch {
                     continue;
                 }
 
-                self.work.clause_jumps += 1;
                 let cl: &[Lit] = if self.mod_idx[cid] != u32::MAX {
                     &self.mod_clauses[self.mod_idx[cid] as usize]
                 } else {
@@ -150,13 +149,15 @@ impl VivifyScratch {
                 }
 
                 let mut replacement = 0u32;
+                let mut scanned = 0u64;
                 for &r in cl {
-                    self.work.literal_reads += 1;
+                    scanned += 1;
                     if r != other_w && r != falsified && self.eval(r) >= 0 {
                         replacement = r;
                         break;
                     }
                 }
+                self.work.tick(scanned);
                 if replacement != 0 {
                     if self.w0[cid] == falsified {
                         self.w0[cid] = replacement;
@@ -252,7 +253,7 @@ pub fn vivify_clauses(
 ) -> VivifyResult {
     let n = f.num_vars;
     let m = f.num_clauses();
-    scratch.work.word_ops += 1;
+    scratch.work.tick(1);
     if m < 2 {
         return VivifyResult {
             at_deleted: 0,
@@ -264,7 +265,7 @@ pub fn vivify_clauses(
     }
 
     let mut target_cnt = 0usize;
-    scratch.work.word_ops += m as u64;
+    scratch.work.tick(m as u64);
     for cid in 0..m {
         let len = f.clause(cid).len();
         if (3..=MAX_VIVIFY_LEN).contains(&len) {
@@ -300,9 +301,8 @@ pub fn vivify_clauses(
     scratch.mod_idx[..m].fill(u32::MAX);
     scratch.mod_clauses.clear();
 
+    scratch.work.tick(m as u64);
     for cid in 0..m {
-        scratch.work.clause_scans += 1;
-        scratch.work.literal_reads += 2;
         let cl = f.clause(cid);
         if cl.len() == 2 {
             let (a, b) = (cl[0], cl[1]);
@@ -332,13 +332,12 @@ pub fn vivify_clauses(
         if scratch.deleted[cid] {
             continue;
         }
-        scratch.work.word_ops += 1;
         let orig_len = f.clause(cid).len();
         if !(3..=MAX_VIVIFY_LEN).contains(&orig_len) {
             continue;
         }
 
-        scratch.work.clause_scans += 1;
+        scratch.work.tick(orig_len as u64);
         let cl = f.clause(cid);
         let bin_touch = if orig_len == 3 {
             (scratch.has_bin[lit_var(cl[0])] as u8)

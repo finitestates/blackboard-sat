@@ -14,17 +14,13 @@ impl Extra {
     // One open streamed body per residual. A fresh position zero starts
     // another visit. A gap cannot silently reuse a previous sequential read.
     pub(super) fn literal_access(&mut self, cid: i64, pos: i64, linear: bool, w: &mut Work) {
-        if linear && pos == 0 {
-            w.clause_scans += 1;
-        } else if !linear || self.cursor != Some((cid, pos)) {
-            w.clause_jumps += 1;
-        }
+        w.tick(1);
         self.cursor = linear.then_some((cid, pos + 1));
     }
 
     pub fn parts(&mut self, f: &Formula, w: &mut Work) -> Parts {
         if let Some(parts) = &self.parts {
-            w.word_ops += 1;
+            w.tick(1);
             return parts.clone();
         }
         let parts: Parts = Arc::new(
@@ -39,8 +35,8 @@ impl Extra {
             self.largest = (usize::from(n > 0), n, f.input_lits());
         } else {
             self.largest.0 = parts.len();
+            w.tick(parts.len() as u64);
             for (sub, vs) in parts.iter() {
-                w.word_ops += 2;
                 self.largest.1 = self.largest.1.max(vs.len());
                 self.largest.2 = self.largest.2.max(sub.input_lits());
             }
@@ -50,7 +46,7 @@ impl Extra {
     }
     pub fn summary(&mut self, key: &str, f: &Formula, w: &mut Work) -> i64 {
         self.parts(f, w);
-        w.word_ops += 1;
+        w.tick(1);
         (match key {
             "largest_component_n" => self.largest.1,
             "largest_component_lits" => self.largest.2,
@@ -58,14 +54,13 @@ impl Extra {
         }) as i64
     }
     pub fn active(&mut self, f: &Formula, w: &mut Work) -> Arc<Vec<i64>> {
-        w.word_ops += 1;
+        w.tick(1);
         if let Some(v) = &self.active {
             return v.clone();
         }
         let mut seen = vec![false; f.num_vars + 1];
-        w.bytes_copied += seen.len() as u64;
         crate::lit::MeteredFormula::new(f, w).mark_active(&mut seen);
-        w.word_ops += seen.len() as u64;
+        w.tick(seen.len() as u64);
         self.bitmap = Arc::new(seen);
         let ids: Vec<_> = self
             .bitmap
@@ -74,7 +69,6 @@ impl Extra {
             .enumerate()
             .filter_map(|(i, v)| v.then_some(i as i64))
             .collect();
-        w.bytes_copied += 8 * ids.len() as u64;
         let ids = Arc::new(ids);
         self.active = Some(ids.clone());
         ids
@@ -82,7 +76,7 @@ impl Extra {
 }
 pub(super) fn compact(parts: &Parts, n: usize, w: &mut Work) -> Parts {
     let mut map = vec![0; n + 1];
-    w.bytes_copied += 8 * (n + 1) as u64;
+    w.tick((n + 1) as u64);
     Arc::new(
         parts
             .iter()
@@ -90,17 +84,12 @@ pub(super) fn compact(parts: &Parts, n: usize, w: &mut Work) -> Parts {
                 for (i, &v) in ids.iter().enumerate() {
                     map[v] = i + 1;
                 }
-                w.bytes_copied += 16 * ids.len() as u64 + source.payload_bytes();
-                w.word_ops += ids.len() as u64;
                 let mut f = (**source).clone();
                 f.num_vars = ids.len();
+                w.tick((ids.len() + f.lit_slab.len() + f.unit_lits.len()) as u64);
                 for l in f.lit_slab.iter_mut().chain(&mut f.unit_lits) {
                     let x = lit_pos(map[lit_var(*l)]);
                     *l = if lit_is_neg(*l) { lit_neg(x) } else { x };
-                    w.word_ops += 4;
-                    w.literal_reads += 1;
-                    w.literal_writes += 1;
-                    w.bytes_copied += 4;
                 }
                 (Arc::new(f), ids.clone())
             })
@@ -120,11 +109,9 @@ pub(super) struct Candidate {
     clauses: usize,
 }
 impl Candidate {
-    fn add_bad(&mut self, c: usize, w: &mut Work) {
+    fn add_bad(&mut self, c: usize) {
         self.position[c] = self.bad.len();
         self.bad.push(c);
-        w.bytes_copied += 16;
-        w.word_ops += 2;
     }
     pub fn new(f: &Formula, model: Vec<u8>, w: &mut Work) -> Self {
         let n = model.len();
@@ -137,35 +124,28 @@ impl Candidate {
             position: vec![0; m],
             clauses: f.num_clauses(),
         };
-        w.bytes_copied += (8 * n + 16 * m) as u64;
+        w.tick((n + m + f.input_lits()).max(1) as u64);
         for c in 0..m {
             let clause = if c < state.clauses {
                 f.clause(c)
             } else {
                 std::slice::from_ref(&f.unit_lits[c - state.clauses])
             };
-            w.clause_scans += 1;
             for &l in clause {
                 let v = lit_var(l);
                 let list = &mut state.occ[v];
                 if list.last().is_none_or(|&(id, _)| id != c) {
                     list.push((c, 0));
-                    w.bytes_copied += 9;
                 }
                 let mask = &mut list.last_mut().unwrap().1;
                 let bit = 1 << u8::from(!lit_is_neg(l));
-                w.literal_reads += 1;
-                w.word_ops += 8;
                 if *mask & bit == 0 && bit == 1 << state.model[v] {
                     state.count[c] += 1;
-                    w.bytes_copied += 8;
                 }
                 *mask |= bit;
-                w.bytes_copied += 1;
             }
-            w.word_ops += 1;
             if state.count[c] == 0 {
-                state.add_bad(c, w)
+                state.add_bad(c)
             }
         }
         state
@@ -177,7 +157,7 @@ impl Candidate {
         Ok(v as usize)
     }
     pub fn query(&self, key: &str, i: i64, w: &mut Work) -> Result<i64, String> {
-        w.word_ops += 3;
+        w.tick(1);
         if key == "candidate_unsat" {
             return Ok(self.bad.len() as i64);
         }
@@ -196,10 +176,9 @@ impl Candidate {
         if key == "candidate_value" {
             return Ok(self.model[v] as i64);
         }
+        w.tick(self.occ[v].len() as u64);
         let mut score = 0;
         for &(c, mask) in &self.occ[v] {
-            w.watch_visits += 1;
-            w.word_ops += 5;
             if mask == 3 {
                 continue;
             }
@@ -215,16 +194,12 @@ impl Candidate {
     pub fn flip(&mut self, i: i64, w: &mut Work) -> Result<(), String> {
         let v = self.check(i)?;
         self.model[v] ^= 1;
-        w.word_ops += 3;
-        w.bytes_copied += 1;
+        w.tick(1 + self.occ[v].len() as u64);
         for j in 0..self.occ[v].len() {
             let (c, mask) = self.occ[v][j];
-            w.watch_visits += 1;
-            w.word_ops += 5;
             if mask == 3 {
                 continue;
             }
-            w.bytes_copied += 8;
             if mask == 1 << self.model[v] {
                 self.count[c] += 1;
                 if self.count[c] == 1 {
@@ -232,14 +207,12 @@ impl Candidate {
                     self.bad.swap_remove(k);
                     if k < self.bad.len() {
                         self.position[self.bad[k]] = k;
-                        w.bytes_copied += 16;
                     }
-                    w.word_ops += 3;
                 }
             } else {
                 self.count[c] -= 1;
                 if self.count[c] == 0 {
-                    self.add_bad(c, w)
+                    self.add_bad(c)
                 }
             }
         }
@@ -285,15 +258,13 @@ impl Program {
                     return Err("Expected one candidate entry per variable".into());
                 }
                 let mut model = vec![0];
-                w.bytes_copied += 1;
+                w.tick((hi - lo + 1) as u64);
                 for i in lo..=hi {
                     let x = match source {
                         Some(t) => self.memory.table_get(t, i, &mut w)?,
                         None => memory::scratch_get(&self.scratch, i, &mut w)?,
                     };
                     model.push(u8::from(x > 0));
-                    w.bytes_copied += 1;
-                    w.word_ops += 2;
                 }
                 self.extra.candidate = Some(Candidate::new(&self.formula, model, &mut w));
             }
@@ -318,7 +289,7 @@ impl Program {
                     .as_ref()
                     .ok_or("Run candidate-init first")?;
                 if crate::lit::MeteredFormula::new(&self.formula, &mut w).verify(&c.model) {
-                    w.bytes_copied += c.model.len() as u64;
+                    w.tick(c.model.len() as u64);
                     self.model = Some(c.model.clone());
                     self.terminal = Some("SAT");
                     self.steps.push("candidate-verify:sat".into());

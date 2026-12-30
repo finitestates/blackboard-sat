@@ -206,7 +206,7 @@ pub struct RfsStats {
     pub peak_queue_len: usize,
     /// Aggregated pass counters across all descendant (`depth > 0`) reductions.
     pub tree_reduce: ReduceStats,
-    /// Total machine-independent computational work vector (`work-v12-a`).
+    /// Total deterministic work counter (`fuel-v1`).
     pub work: Work,
 }
 
@@ -257,7 +257,7 @@ impl RfsStats {
             self.space_closed,
             self.peak_os_threads.max(1),
             self.peak_queue_len,
-            self.work.mem_cost(),
+            self.work.cost(),
             self.tree_reduce.rounds,
             self.tree_reduce.t0_runs,
             self.tree_reduce.t3_fl_units,
@@ -438,7 +438,7 @@ impl GraphScratch {
     fn has_multiple_components(&mut self, formula: &Formula, w: &mut Work) -> bool {
         let n = formula.num_vars;
         let m = formula.num_clauses();
-        w.word_ops += 2;
+        w.tick(1);
         if n == 0 || m <= 1 {
             return false;
         }
@@ -447,53 +447,41 @@ impl GraphScratch {
             self.uf_parent[v] = v;
             self.used[v] = false;
         }
-        w.bytes_copied += (n + 1) as u64 * 9;
-        w.word_ops += (n + 1) as u64;
+        w.tick((n + 1 + m + formula.lit_slab.len()) as u64);
 
         #[inline]
-        fn find(parent: &mut [usize], mut x: usize, w: &mut Work) -> usize {
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
             while parent[x] != x {
                 parent[x] = parent[parent[x]];
-                w.bytes_copied += 8;
                 x = parent[x];
-                w.word_ops += 2;
             }
-            w.word_ops += 1;
             x
         }
 
         for cid in 0..m {
-            w.clause_scans += 1;
             let cl = formula.clause(cid);
             if cl.is_empty() {
                 continue;
             }
             let v0 = lit_var(cl[0]);
-            w.literal_reads += 1;
             self.used[v0] = true;
-            w.bytes_copied += 1;
-            let r0 = find(&mut self.uf_parent, v0, w);
+            let r0 = find(&mut self.uf_parent, v0);
             for &l in &cl[1..] {
                 let v = lit_var(l);
-                w.literal_reads += 1;
                 self.used[v] = true;
-                w.bytes_copied += 1;
-                let rv = find(&mut self.uf_parent, v, w);
+                let rv = find(&mut self.uf_parent, v);
                 if r0 != rv {
                     self.uf_parent[rv] = r0;
-                    w.bytes_copied += 8;
-                    w.word_ops += 1;
                 }
             }
         }
 
         let mut first_root: Option<usize> = None;
         for v in 1..=n {
-            w.word_ops += 1;
             if !self.used[v] {
                 continue;
             }
-            let r = find(&mut self.uf_parent, v, w);
+            let r = find(&mut self.uf_parent, v);
             match first_root {
                 None => first_root = Some(r),
                 Some(fr) if fr != r => return true,
@@ -603,7 +591,7 @@ fn partition_leaf_vars_greedy(
             let mut completed = 0u32;
             let mut touched = 0u32;
             stats.partition_checks += cl_masks.len() as u64;
-            stats.work.bytes_copied += (cl_masks.len() as u64).saturating_mul(8);
+            stats.work.tick(cl_masks.len() as u64);
             for &(cm, w) in &cl_masks {
                 if (cm & bit) != 0 {
                     if (cm & !cand_mask) == 0 {
@@ -665,15 +653,14 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
 
     let n = formula.num_vars;
     let mut deg = vec![0u32; n + 1];
+    stats.work.tick((formula.unit_lits.len() + formula.num_clauses() + formula.lit_slab.len()) as u64);
     for &u in &formula.unit_lits {
-        stats.work.literal_reads += 1;
         let v = lit_var(u);
         if v <= n {
             deg[v] = deg[v].saturating_add(1);
         }
     }
     for cid in 0..formula.num_clauses() {
-        stats.work.clause_scans += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             stats.legacy = estimate_leaf_work(formula, formula.active_vars());
@@ -681,7 +668,6 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
         }
         let w = if cl.len() == 2 { 2u32 } else { 1u32 };
         for &l in cl {
-            stats.work.literal_reads += 1;
             let v = lit_var(l);
             if v <= n {
                 deg[v] = deg[v].saturating_add(w);
@@ -727,8 +713,8 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
             (1u128 << (1usize << k)) - 1
         };
 
+        stats.work.tick(formula.unit_lits.len() as u64);
         for &u in &formula.unit_lits {
-            stats.work.literal_reads += 1;
             let idx = var_to_local[lit_var(u)] as usize;
             let m = if lit_is_neg(u) { !MASK128[idx] } else { MASK128[idx] };
             stats.intersections += 1;
@@ -740,10 +726,10 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
         }
 
         for cid in 0..formula.num_clauses() {
-            stats.work.clause_scans += 1;
+            let cl = formula.clause(cid);
+            stats.work.tick(1 + cl.len() as u64);
             let mut cmask = 0u128;
-            for &l in formula.clause(cid) {
-                stats.work.literal_reads += 1;
+            for &l in cl {
                 let idx = var_to_local[lit_var(l)] as usize;
                 stats.mask_unions += 1;
                 cmask |= if lit_is_neg(l) { !MASK128[idx] } else { MASK128[idx] };
@@ -768,7 +754,7 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
     for (ai, &(_, v)) in active.iter().enumerate() {
         var_to_local[v] = ai as u8;
     }
-    stats.work.literal_reads += formula.lit_slab.len() as u64;
+    stats.work.tick(formula.lit_slab.len() as u64);
     partition_leaf_vars_greedy(formula, &active, &var_to_local, &mut local_to_var, stats);
     for idx in 0..k {
         var_to_local[local_to_var[idx]] = idx as u8;
@@ -784,8 +770,8 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
         };
         let mut base_inner: u128 = u128::MAX;
 
+        stats.work.tick((formula.unit_lits.len() + formula.lit_slab.len()) as u64);
         for &u in &formula.unit_lits {
-            stats.work.literal_reads += 1;
             let idx = var_to_local[lit_var(u)] as usize;
             if idx < 7 {
                 stats.intersections += 1;
@@ -823,7 +809,6 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
             let mut inner_mask = 0u128;
 
             for &l in formula.clause(cid) {
-                stats.work.literal_reads += 1;
                 let idx = var_to_local[lit_var(l)] as usize;
                 if idx < 7 {
                     has_inner = true;
@@ -916,8 +901,8 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
     let mut base_mid: u128 = u128::MAX;
     let mut base_inner: u128 = u128::MAX;
 
+    stats.work.tick((formula.unit_lits.len() + formula.lit_slab.len()) as u64);
     for &u in &formula.unit_lits {
-        stats.work.literal_reads += 1;
         let idx = var_to_local[lit_var(u)] as usize;
         if idx < 7 {
             stats.intersections += 1;
@@ -987,7 +972,6 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
         let mut inner_mask = 0u128;
 
         for &l in formula.clause(cid) {
-            stats.work.literal_reads += 1;
             let idx = var_to_local[lit_var(l)] as usize;
             if idx < 7 {
                 has_inner = true;
@@ -1158,25 +1142,19 @@ fn compact_active_vars(
     }
     scratch.ensure_vars(n);
     scratch.used[..=n].fill(false);
-    w.bytes_copied += (n + 1) as u64;
+    w.tick((n + 1 + formula.unit_lits.len() + formula.lit_slab.len()) as u64);
     let mut active_cnt = 0usize;
     for &u in &formula.unit_lits {
-        w.literal_reads += 1;
-        w.word_ops += 2;
         let v = lit_var(u);
         if v <= n && !scratch.used[v] {
             scratch.used[v] = true;
-            w.bytes_copied += 1;
             active_cnt += 1;
         }
     }
     for &l in &formula.lit_slab {
-        w.literal_reads += 1;
-        w.word_ops += 2;
         let v = lit_var(l);
         if v <= n && !scratch.used[v] {
             scratch.used[v] = true;
-            w.bytes_copied += 1;
             active_cnt += 1;
         }
     }
@@ -1187,12 +1165,10 @@ fn compact_active_vars(
     let mut local_to_global = Vec::with_capacity(active_cnt + 1);
     local_to_global.push(0);
     for v in 1..=n {
-        w.word_ops += 1;
         if scratch.used[v] {
             let lv = local_to_global.len();
             local_to_global.push(v);
             scratch.global_to_local[v] = lv;
-            w.bytes_copied += 16;
         }
     }
 
@@ -1215,23 +1191,17 @@ fn compact_active_vars(
         unit_lits,
         unsat_on_load: formula.unsat_on_load,
     };
-    w.literal_reads += formula.input_lits() as u64;
-    w.literal_writes += compact.input_lits() as u64;
-    w.bytes_copied += compact.payload_bytes();
+    w.tick((n + formula.input_lits() + compact.input_lits()) as u64);
     Some((compact, local_to_global))
 }
 
 /// Pure O(L) formula restriction `F[lits = true]` reusing `scratch.vals` and `scratch.tmp_clause`.
-/// One input scan plus the logical payload of the materialized child.
+/// One input scan plus the materialized child size.
 /// An immediate conflict still incurs the input scan.
 pub(crate) fn transform_work(parent: &Formula, child: Option<&Formula>) -> Work {
-    Work {
-        clause_scans: (parent.num_clauses() + parent.unit_lits.len()) as u64,
-        literal_reads: parent.input_lits() as u64,
-        literal_writes: child.map_or(0, |f| f.input_lits() as u64),
-        bytes_copied: child.map_or(0, Formula::payload_bytes),
-        ..Work::default()
-    }
+    let input = (parent.num_clauses() + parent.unit_lits.len() + parent.input_lits()) as u64;
+    let output = child.map_or(0, |f| f.input_lits() as u64);
+    Work::new(input.saturating_add(output).max(1))
 }
 
 fn compact_metered(
@@ -1537,7 +1507,7 @@ fn pick_split_vanilla_ms(formula: &Formula,scratch:&mut SplitScratch) -> Option<
         }
     }
     let cid = best_cid?;
-    scratch.work.clause_jumps += 1; scratch.work.literal_reads += formula.clause(cid).len() as u64;
+    scratch.work.tick(1 + formula.clause(cid).len() as u64);
     Some(emit_ms_plan(formula.clause(cid)))
 }
 
@@ -1565,10 +1535,9 @@ fn pick_split_ms_weighted(
     scratch.ensure_vars(n);
     let num_lits = (n + 1) * 2;
     scratch.lit_deg[..num_lits].fill(0);
+    scratch.work.tick((m + formula.lit_slab.len()) as u64);
     let mut min_len = usize::MAX;
     for cid in 0..m {
-        scratch.work.word_ops += 1;
-        scratch.work.clause_scans += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             continue;
@@ -1582,7 +1551,6 @@ fn pick_split_ms_weighted(
             _ => 1,
         };
         for &l in cl {
-            scratch.work.word_ops += 1; scratch.work.literal_reads += 1;
             scratch.lit_deg[l as usize] = scratch.lit_deg[l as usize].saturating_add(w);
         }
     }
@@ -1593,13 +1561,12 @@ fn pick_split_ms_weighted(
     let mut best_cid = 0usize;
     let mut best_score = 0u64;
     let mut best_flip2 = false;
+    scratch.work.tick(m as u64);
     for cid in 0..m {
-        scratch.work.word_ops += 1;
         let cl = formula.clause(cid);
         if cl.len() != min_len {
             continue;
         }
-        scratch.work.clause_scans += 1;
         if use_asymm_2cl && min_len == 2 {
             // Exact asymmetric MS two-branch perturbation product (`BlackboardSpec.v` Sec 17d):
             // Branch 1 `[a]` falsifies `~a`; Branch 2 `[~a, b]` falsifies both `a` and `~b`.
@@ -1617,7 +1584,6 @@ fn pick_split_ms_weighted(
         } else {
             let mut score = 0u64;
             for &l in cl {
-                scratch.work.word_ops += 1; scratch.work.literal_reads += 1;
                 let p = scratch.lit_deg[l as usize] as u64 + 1;
                 let q = scratch.lit_deg[lit_neg(l) as usize] as u64 + 1;
                 score += p * q;
@@ -1674,14 +1640,12 @@ fn pick_split_big_ms(
     scratch.lit_deg[..num_lits].fill(0);
     scratch.long_deg[..num_lits].fill(0);
     for l in 2..num_lits {
-        scratch.work.word_ops += 1;
         scratch.big_adj[l].clear();
     }
+    scratch.work.tick((num_lits + m + formula.lit_slab.len()) as u64);
 
     let mut min_len = usize::MAX;
     for cid in 0..m {
-        scratch.work.word_ops += 1;
-        scratch.work.clause_scans += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             continue;
@@ -1698,7 +1662,6 @@ fn pick_split_big_ms(
         } else {
             let w: u32 = if cl.len() == 3 { 4 } else { 1 };
             for &l in cl {
-                scratch.work.word_ops += 1; scratch.work.literal_reads += 1;
                 scratch.lit_deg[l as usize] = scratch.lit_deg[l as usize].saturating_add(w);
                 scratch.long_deg[l as usize] = scratch.long_deg[l as usize].saturating_add(w);
             }
@@ -1714,10 +1677,10 @@ fn pick_split_big_ms(
     // splitting on `[v] / [~v]` guarantees Step 4 AND-factoring fires on BOTH children!
     if n >= 9 {
         scratch.art.compute_cut_balance(formula, &mut scratch.work);
+        scratch.work.tick(n as u64);
         let mut best_cut_v = 0usize;
         let mut best_cut_key = (0u32, 0u32);
         for v in 1..=n {
-            scratch.work.word_ops += 1;
             let ms = scratch.art.min_side(v);
             if ms >= 4 {
                 let lp = lit_pos(v);
@@ -1752,11 +1715,10 @@ fn pick_split_big_ms(
         // Falsifying `a` in a 3-clause `(a, b, c)` creates the new binary `(b \/ c)`, whose
         // percolation impact scales with how strongly `~b` and `~c` already couple into F.
         scratch.long_deg[..num_lits].fill(0);
+        scratch.work.tick((m + formula.lit_slab.len()) as u64);
         for cid in 0..m {
-            scratch.work.word_ops += 1;
             let cl = formula.clause(cid);
             if cl.len() == 3 {
-                scratch.work.clause_scans += 1;
                 let (a, b, c) = (cl[0], cl[1], cl[2]);
                 let da = scratch.lit_deg[lit_neg(a) as usize];
                 let db = scratch.lit_deg[lit_neg(b) as usize];
@@ -1766,7 +1728,6 @@ fn pick_split_big_ms(
                 scratch.long_deg[c as usize] = scratch.long_deg[c as usize].saturating_add(da + db + 4);
             } else if cl.len() >= 4 {
                 for &l in cl {
-                    scratch.work.word_ops += 1; scratch.work.literal_reads += 1;
                     scratch.long_deg[l as usize] = scratch.long_deg[l as usize].saturating_add(1);
                 }
             }
@@ -1785,14 +1746,14 @@ fn pick_split_big_ms(
             scratch.bfs_q.push(start);
             let mut head = 0usize;
             let mut total = 0u64;
+            let mut edge_steps = 0u64;
             while head < scratch.bfs_q.len() {
-                scratch.work.word_ops += 1;
                 let u = scratch.bfs_q[head];
                 head += 1;
                 total += scratch.long_deg[lit_neg(u) as usize] as u64 + 1;
                 let alen = scratch.big_adj[u as usize].len();
+                edge_steps += alen as u64;
                 for j in 0..alen {
-                    scratch.work.word_ops += 1; scratch.work.binary_edges += 1;
                     let w = scratch.big_adj[u as usize][j];
                     let wi = w as usize;
                     if scratch.vis[wi] != ep {
@@ -1801,6 +1762,7 @@ fn pick_split_big_ms(
                     }
                 }
             }
+            scratch.work.tick(head as u64 + edge_steps);
             total
         }
 
@@ -1809,8 +1771,8 @@ fn pick_split_big_ms(
         let mut best_sum = 0u64;
         let mut best_first_lit: Lit = 0;
 
+        scratch.work.tick(n as u64);
         for v in 1..=n {
-            scratch.work.word_ops += 1;
             let lp = lit_pos(v);
             let ln = lit_neg(lp);
             if scratch.lit_deg[lp as usize] == 0 && scratch.lit_deg[ln as usize] == 0 {
@@ -1851,13 +1813,12 @@ fn pick_split_big_ms(
         let mut best_perm = [0u32; 3];
         let mut best_score = 0u128;
         let mut found = false;
+        scratch.work.tick(m as u64);
         for cid in 0..m {
-            scratch.work.word_ops += 1;
             let cl = formula.clause(cid);
             if cl.len() != 3 {
                 continue;
             }
-            scratch.work.clause_scans += 1;
             let (l0, l1, l2) = (cl[0], cl[1], cl[2]);
             let perms: [[Lit; 3]; 6] = [
                 [l0, l1, l2],
@@ -1868,7 +1829,6 @@ fn pick_split_big_ms(
                 [l2, l1, l0],
             ];
             for p in perms {
-                scratch.work.word_ops += 1;
                 let p1 = scratch.long_deg[lit_neg(p[0]) as usize] as u128 + 1;
                 let p2 = scratch.long_deg[p[0] as usize] as u128
                     + scratch.long_deg[lit_neg(p[1]) as usize] as u128
@@ -1913,26 +1873,24 @@ fn eval_up_readonly(formula: &Formula, start: Lit, scratch: &mut SplitScratch) -
     let v0 = lit_var(start);
     let s0 = if lit_is_neg(start) { -1i8 } else { 1i8 };
     scratch.up_val[v0] = s0;
-    scratch.work.trail_pushes += 1;
     scratch.up_trail.push(start);
 
     let mut head = 0usize;
+    let mut prop_steps = 1u64;
     'prop: while head < scratch.up_trail.len() {
-        scratch.work.word_ops += 1;
         let u = scratch.up_trail[head];
         head += 1;
 
         // 1) Binary implication closure edges `u -> w`
         let blen = scratch.big_adj[u as usize].len();
+        prop_steps += blen as u64;
         for j in 0..blen {
-            scratch.work.word_ops += 1; scratch.work.binary_edges += 1;
             let w = scratch.big_adj[u as usize][j];
             let wv = lit_var(w);
             let ws = if lit_is_neg(w) { -1i8 } else { 1i8 };
             let cur = scratch.up_val[wv];
             if cur == 0 {
                 scratch.up_val[wv] = ws;
-                scratch.work.trail_pushes += 1;
                 scratch.up_trail.push(w);
             } else if cur != ws {
                 res.conflict = true;
@@ -1943,17 +1901,16 @@ fn eval_up_readonly(formula: &Formula, start: Lit, scratch: &mut SplitScratch) -
         // 2) Long clauses (`len >= 3`) containing `~u`
         let neg_u = lit_neg(u) as usize;
         let olen = scratch.occ3[neg_u].len();
+        prop_steps += olen as u64;
         for j in 0..olen {
-            scratch.work.word_ops += 1;
             let cid = scratch.occ3[neg_u][j] as usize;
-            scratch.work.clause_jumps += 1;
             let cl = formula.clause(cid);
+            prop_steps += cl.len() as u64;
             let mut sat = false;
             let mut unass = 0u32;
             let mut r0: Lit = 0;
             let mut r1: Lit = 0;
             for &l in cl {
-                scratch.work.word_ops += 1; scratch.work.literal_reads += 1;
                 let lv = lit_var(l);
                 let ls = if lit_is_neg(l) { -1i8 } else { 1i8 };
                 let cur = scratch.up_val[lv];
@@ -1984,7 +1941,6 @@ fn eval_up_readonly(formula: &Formula, start: Lit, scratch: &mut SplitScratch) -
                     let rv = lit_var(r0);
                     let rs = if lit_is_neg(r0) { -1i8 } else { 1i8 };
                     scratch.up_val[rv] = rs;
-                    scratch.work.trail_pushes += 1;
                     scratch.up_trail.push(r0);
                 }
                 2 => {
@@ -2005,8 +1961,8 @@ fn eval_up_readonly(formula: &Formula, start: Lit, scratch: &mut SplitScratch) -
     }
 
     res.units = scratch.up_trail.len() as u64;
+    scratch.work.tick(prop_steps + res.units);
     for &l in &scratch.up_trail {
-        scratch.work.word_ops += 1; scratch.work.trail_pops += 1;
         scratch.up_val[lit_var(l)] = 0;
     }
     res
@@ -2035,14 +1991,12 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
     scratch.lit_deg[..num_lits].fill(0);
     scratch.long_deg[..num_lits].fill(0);
     for l in 2..num_lits {
-        scratch.work.word_ops += 1;
         scratch.big_adj[l].clear();
     }
+    scratch.work.tick((num_lits + m + formula.lit_slab.len()) as u64);
 
     let mut min_len = usize::MAX;
     for cid in 0..m {
-        scratch.work.word_ops += 1;
-        scratch.work.clause_scans += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             continue;
@@ -2059,7 +2013,6 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
         } else {
             let w: u32 = if cl.len() == 3 { 4 } else { 1 };
             for &l in cl {
-                scratch.work.word_ops += 1; scratch.work.literal_reads += 1;
                 scratch.lit_deg[l as usize] = scratch.lit_deg[l as usize].saturating_add(w);
             }
         }
@@ -2071,10 +2024,10 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
     // 1-Separator Tarjan articulation-vertex priority (identical to BigMs).
     if n >= 9 {
         scratch.art.compute_cut_balance(formula, &mut scratch.work);
+        scratch.work.tick(n as u64);
         let mut best_cut_v = 0usize;
         let mut best_cut_key = (0u32, 0u32);
         for v in 1..=n {
-            scratch.work.word_ops += 1;
             let ms = scratch.art.min_side(v);
             if ms >= 4 {
                 let lp = lit_pos(v);
@@ -2110,12 +2063,12 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
 
     let mut active_vars = 0usize;
     for v in 1..=n {
-        scratch.work.word_ops += 1;
         let lp = lit_pos(v);
         if scratch.lit_deg[lp as usize] > 0 || scratch.lit_deg[lit_neg(lp) as usize] > 0 {
             active_vars += 1;
         }
     }
+    scratch.work.tick(n as u64);
 
     // Precompute `big_reach[l] = |BIG(l)|` for BIG-welding transitive gain on new binaries.
     if scratch.big_reach.len() < num_lits {
@@ -2123,8 +2076,8 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
     }
     scratch.big_reach[..num_lits].fill(1);
     if min_len == 2 {
+        let mut bfs_steps = num_lits as u64;
         for l in 2..num_lits {
-            scratch.work.word_ops += 1;
             if scratch.big_adj[l].is_empty() {
                 continue;
             }
@@ -2134,12 +2087,11 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
             scratch.bfs_q.push(l as Lit);
             let mut head = 0usize;
             while head < scratch.bfs_q.len() {
-                scratch.work.word_ops += 1;
                 let u = scratch.bfs_q[head];
                 head += 1;
                 let alen = scratch.big_adj[u as usize].len();
+                bfs_steps += 1 + alen as u64;
                 for j in 0..alen {
-                    scratch.work.word_ops += 1; scratch.work.binary_edges += 1;
                     let w = scratch.big_adj[u as usize][j];
                     let wi = w as usize;
                     if scratch.vis[wi] != ep {
@@ -2150,14 +2102,14 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
             }
             scratch.big_reach[l] = scratch.bfs_q.len() as u32;
         }
+        scratch.work.tick(bfs_steps);
     }
 
     // Static O(L) 2-hop percolation weights for top-32 candidate pre-filtering.
+    scratch.work.tick((m + formula.lit_slab.len()) as u64);
     for cid in 0..m {
-        scratch.work.word_ops += 1;
         let cl = formula.clause(cid);
         if cl.len() == 3 {
-            scratch.work.clause_scans += 1;
             let (a, b, c) = (cl[0], cl[1], cl[2]);
             let da = scratch.lit_deg[lit_neg(a) as usize];
             let db = scratch.lit_deg[lit_neg(b) as usize];
@@ -2167,7 +2119,6 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
             scratch.long_deg[c as usize] = scratch.long_deg[c as usize].saturating_add(da + db + 4);
         } else if cl.len() >= 4 {
             for &l in cl {
-                scratch.work.word_ops += 1; scratch.work.literal_reads += 1;
                 scratch.long_deg[l as usize] = scratch.long_deg[l as usize].saturating_add(1);
             }
         }
@@ -2184,14 +2135,14 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
         scratch.bfs_q.push(start);
         let mut head = 0usize;
         let mut total = 0u64;
+        let mut edge_steps = 0u64;
         while head < scratch.bfs_q.len() {
-            scratch.work.word_ops += 1;
             let u = scratch.bfs_q[head];
             head += 1;
             total = total.saturating_add(scratch.long_deg[lit_neg(u) as usize] as u64 + 1);
             let alen = scratch.big_adj[u as usize].len();
+            edge_steps += alen as u64;
             for j in 0..alen {
-                scratch.work.word_ops += 1; scratch.work.binary_edges += 1;
                 let w = scratch.big_adj[u as usize][j];
                 let wi = w as usize;
                 if scratch.vis[wi] != ep {
@@ -2200,12 +2151,13 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
                 }
             }
         }
+        scratch.work.tick(head as u64 + edge_steps);
         total
     }
 
     scratch.cands.clear();
+    scratch.work.tick(n as u64);
     for v in 1..=n {
-        scratch.work.word_ops += 1;
         let lp = lit_pos(v);
         let ln = lit_neg(lp);
         if scratch.lit_deg[lp as usize] == 0 && scratch.lit_deg[ln as usize] == 0 {
@@ -2226,17 +2178,14 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
         scratch.occ3.resize_with(num_lits, Vec::new);
     }
     for l in 2..num_lits {
-        scratch.work.word_ops += 1;
         scratch.occ3[l].clear();
     }
+    scratch.work.tick((num_lits + m + formula.lit_slab.len()) as u64);
     for cid in 0..m {
-        scratch.work.word_ops += 1;
         let cl = formula.clause(cid);
         if cl.len() >= 3 {
-            scratch.work.clause_scans += 1;
             let c32 = cid as u32;
             for &l in cl {
-                scratch.work.word_ops += 1; scratch.work.literal_reads += 1;
                 scratch.occ3[l as usize].push(c32);
             }
         }
@@ -2251,7 +2200,6 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
     let mut best_first_lit: Lit = 0;
 
     for idx in 0..k_lim {
-        scratch.work.word_ops += 1;
         let v = scratch.cands[idx].1;
         let lp = lit_pos(v);
         let ln = lit_neg(lp);
@@ -2321,10 +2269,10 @@ fn try_articulation_cut_split(formula: &Formula, scratch: &mut SplitScratch) -> 
         return None;
     }
     scratch.art.compute_cut_balance(formula, &mut scratch.work);
+    scratch.work.tick(n as u64);
     let mut best_cut_v = 0usize;
     let mut best_cut_key = (0u32, 0u32);
     for v in 1..=n {
-        scratch.work.word_ops += 1;
         let ms = scratch.art.min_side(v);
         if ms >= 4 {
             let lp = lit_pos(v);
@@ -2378,7 +2326,6 @@ fn prep_percolation_scratch(
         scratch.occ3.resize_with(num_lits, Vec::new);
     }
     for l in 2..num_lits {
-        scratch.work.word_ops += 1;
         scratch.big_adj[l].clear();
         scratch.occ3[l].clear();
     }
@@ -2390,12 +2337,11 @@ fn prep_percolation_scratch(
         scratch.up_val.resize(n + 1, 0);
     }
     scratch.up_val[..=n].fill(0);
+    scratch.work.tick((num_lits + m + formula.lit_slab.len()) as u64);
 
     let mut min_len = usize::MAX;
     let mut m2 = 0usize;
     for cid in 0..m {
-        scratch.work.word_ops += 1;
-        scratch.work.clause_scans += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             continue;
@@ -2418,7 +2364,6 @@ fn prep_percolation_scratch(
             let c32 = cid as u32;
             let w: u32 = if cl.len() == 3 { 4 } else { 1 };
             for &l in cl {
-                scratch.work.word_ops += 1; scratch.work.literal_reads += 1;
                 scratch.lit_deg[l as usize] = scratch.lit_deg[l as usize].saturating_add(w);
                 scratch.long_deg[l as usize] = scratch.long_deg[l as usize].saturating_add(w);
                 scratch.occ3[l as usize].push(c32);
@@ -2431,13 +2376,13 @@ fn prep_percolation_scratch(
 
     let mut active_vars = 0usize;
     for v in 1..=n {
-        scratch.work.word_ops += 1;
         let lp = lit_pos(v);
         let ln = lit_neg(lp);
         if scratch.lit_deg[lp as usize] > 0 || scratch.lit_deg[ln as usize] > 0 {
             active_vars += 1;
         }
     }
+    scratch.work.tick(n as u64);
 
     // Precompute 8-word bitset BIG transitive closure (`reach_bits`) when `m2 > 0 && num_lits <= 512`.
     let use_bits = m2 > 0 && num_lits <= 512;
@@ -2446,8 +2391,8 @@ fn prep_percolation_scratch(
         if scratch.reach_bits.len() < num_lits {
             scratch.reach_bits.resize(num_lits, [0u64; 8]);
         }
+        let mut bfs_steps = num_lits as u64;
         for l in 2..num_lits {
-            scratch.work.word_ops += 1;
             let mut bits = [0u64; 8];
             bits[l >> 6] |= 1u64 << (l & 63);
             if !scratch.big_adj[l].is_empty() {
@@ -2457,12 +2402,11 @@ fn prep_percolation_scratch(
                 scratch.bfs_q.push(l as Lit);
                 let mut head = 0usize;
                 while head < scratch.bfs_q.len() {
-                    scratch.work.word_ops += 1;
                     let u = scratch.bfs_q[head];
                     head += 1;
                     let alen = scratch.big_adj[u as usize].len();
+                    bfs_steps += 1 + alen as u64;
                     for j in 0..alen {
-                        scratch.work.word_ops += 1; scratch.work.binary_edges += 1;
                         let w = scratch.big_adj[u as usize][j];
                         let wi = w as usize;
                         if scratch.vis[wi] != ep {
@@ -2475,6 +2419,7 @@ fn prep_percolation_scratch(
             }
             scratch.reach_bits[l] = bits;
         }
+        scratch.work.tick(bfs_steps);
     }
 
     Some((min_len, active_vars, m2, use_bits, words))
@@ -2483,12 +2428,12 @@ fn prep_percolation_scratch(
 /// Exact 2-branch Newton Kullmann effective reduction: solves `e^{-a y} + e^{-b y} = 1`
 /// and returns `ln(2) / y` (higher = smaller asymptotic branching tree).
 #[inline]
-fn kullmann_eff_red(scratch:&mut SplitScratch, a: f64, b: f64) -> f64 {
+fn kullmann_eff_red(scratch: &mut SplitScratch, a: f64, b: f64) -> f64 {
     let da = a.max(0.05);
     let db = b.max(0.05);
     let mut y = std::f64::consts::LN_2 * 2.0 / (da + db);
+    scratch.work.tick(1);
     for _ in 0..5 {
-        scratch.work.word_ops += 1;
         let ea = (-da * y).exp();
         let eb = (-db * y).exp();
         let g = ea + eb - 1.0;
@@ -2505,14 +2450,14 @@ fn kullmann_eff_red(scratch:&mut SplitScratch, a: f64, b: f64) -> f64 {
 /// across the 4 depth-2 grandchildren `[x, y_0], [x, ~y_0], [~x, y_1], [~x, ~y_1]`
 /// and returns `2 * ln(2) / y` (exact per-ply effective reduction rate).
 #[inline]
-fn kullmann_eff_red4(scratch:&mut SplitScratch, d0: f64, d1: f64, d2: f64, d3: f64) -> f64 {
+fn kullmann_eff_red4(scratch: &mut SplitScratch, d0: f64, d1: f64, d2: f64, d3: f64) -> f64 {
     let a = d0.max(0.05);
     let b = d1.max(0.05);
     let c = d2.max(0.05);
     let d = d3.max(0.05);
     let mut y = 2.0 * std::f64::consts::LN_2 * 4.0 / (a + b + c + d);
+    scratch.work.tick(1);
     for _ in 0..6 {
-        scratch.work.word_ops += 1;
         let ea = (-a * y).exp();
         let eb = (-b * y).exp();
         let ec = (-c * y).exp();
@@ -2541,19 +2486,18 @@ fn fill_big_reach(
     }
     scratch.big_reach[..num_lits].fill(1);
     if use_bits {
+        scratch.work.tick((num_lits * words.max(1)) as u64);
         for l in 2..num_lits {
-            scratch.work.word_ops += 1;
             let mut cnt = 0u32;
             let bits = scratch.reach_bits[l];
             for k in 0..words {
-                scratch.work.word_ops += 1;
                 cnt += bits[k].count_ones();
             }
             scratch.big_reach[l] = cnt.max(1);
         }
     } else if m2 > 0 {
+        let mut bfs_steps = num_lits as u64;
         for l in 2..num_lits {
-            scratch.work.word_ops += 1;
             if scratch.big_adj[l].is_empty() {
                 continue;
             }
@@ -2563,12 +2507,11 @@ fn fill_big_reach(
             scratch.bfs_q.push(l as Lit);
             let mut head = 0usize;
             while head < scratch.bfs_q.len() {
-                scratch.work.word_ops += 1;
                 let u = scratch.bfs_q[head];
                 head += 1;
                 let alen = scratch.big_adj[u as usize].len();
+                bfs_steps += 1 + alen as u64;
                 for j in 0..alen {
-                    scratch.work.word_ops += 1; scratch.work.binary_edges += 1;
                     let w = scratch.big_adj[u as usize][j];
                     let wi = w as usize;
                     if scratch.vis[wi] != ep {
@@ -2579,6 +2522,7 @@ fn fill_big_reach(
             }
             scratch.big_reach[l] = scratch.bfs_q.len() as u32;
         }
+        scratch.work.tick(bfs_steps);
     }
 }
 
@@ -2689,27 +2633,25 @@ fn eval_up_dilemma2(
         return (res, ep);
     }
     scratch.up_val[v0] = s0;
-    scratch.work.trail_pushes += 1;
     scratch.up_trail.push(start);
 
     let mut head = base_trail_len;
+    let mut prop_steps = 1u64;
     'prop: while head < scratch.up_trail.len() {
-        scratch.work.word_ops += 1;
         let u = scratch.up_trail[head];
         head += 1;
         let u_idx = u as usize;
         let neg_u = lit_neg(u) as usize;
 
         let blen = scratch.big_adj[u_idx].len();
+        prop_steps += blen as u64;
         for j in 0..blen {
-            scratch.work.word_ops += 1; scratch.work.binary_edges += 1;
             let w = scratch.big_adj[u_idx][j];
             let wv = lit_var(w);
             let ws = if lit_is_neg(w) { -1i8 } else { 1i8 };
             let cur = scratch.up_val[wv];
             if cur == 0 {
                 scratch.up_val[wv] = ws;
-                scratch.work.trail_pushes += 1;
                 scratch.up_trail.push(w);
             } else if cur != ws {
                 res.conflict = true;
@@ -2719,15 +2661,14 @@ fn eval_up_dilemma2(
 
         if use_ply1_bins {
             let dlen = scratch.ply1_bin_adj[u_idx].len();
+            prop_steps += dlen as u64;
             for j in 0..dlen {
-                scratch.work.word_ops += 1; scratch.work.binary_edges += 1;
                 let w = scratch.ply1_bin_adj[u_idx][j];
                 let wv = lit_var(w);
                 let ws = if lit_is_neg(w) { -1i8 } else { 1i8 };
                 let cur = scratch.up_val[wv];
                 if cur == 0 {
                     scratch.up_val[wv] = ws;
-                    scratch.work.trail_pushes += 1;
                     scratch.up_trail.push(w);
                 } else if cur != ws {
                     res.conflict = true;
@@ -2737,17 +2678,16 @@ fn eval_up_dilemma2(
         }
 
         let olen = scratch.occ3[neg_u].len();
+        prop_steps += olen as u64;
         for j in 0..olen {
-            scratch.work.word_ops += 1;
             let cid = scratch.occ3[neg_u][j] as usize;
-            scratch.work.clause_jumps += 1;
             let cl = formula.clause(cid);
+            prop_steps += cl.len() as u64;
             let mut sat = false;
             let mut unass = 0u32;
             let mut r0: Lit = 0;
             let mut r1: Lit = 0;
             for &l in cl {
-                scratch.work.word_ops += 1; scratch.work.literal_reads += 1;
                 let lv = lit_var(l);
                 let ls = if lit_is_neg(l) { -1i8 } else { 1i8 };
                 let cur = scratch.up_val[lv];
@@ -2778,7 +2718,6 @@ fn eval_up_dilemma2(
                     let rv = lit_var(r0);
                     let rs = if lit_is_neg(r0) { -1i8 } else { 1i8 };
                     scratch.up_val[rv] = rs;
-                    scratch.work.trail_pushes += 1;
                     scratch.up_trail.push(r0);
                 }
                 2 => {
@@ -2826,6 +2765,7 @@ fn eval_up_dilemma2(
                         }
 
                         if use_bits {
+                            prop_steps += words as u64;
                             let r0_bits = scratch.reach_bits[r0 as usize];
                             let r1_bits = scratch.reach_bits[r1 as usize];
                             let nr1 = lit_neg(r1) as usize;
@@ -2833,10 +2773,8 @@ fn eval_up_dilemma2(
                                 res.els_collapses += 1;
                             }
                             for k in 0..words {
-                                scratch.work.word_ops += 1;
                                 let mut common = r0_bits[k] & r1_bits[k];
                                 while common != 0 {
-                                    scratch.work.word_ops += 1;
                                     let bit = common.trailing_zeros() as usize;
                                     common &= common - 1;
                                     let w = ((k << 6) | bit) as Lit;
@@ -2848,7 +2786,6 @@ fn eval_up_dilemma2(
                                     let cur = scratch.up_val[wv];
                                     if cur == 0 {
                                         scratch.up_val[wv] = ws;
-                                        scratch.work.trail_pushes += 1;
                                         scratch.up_trail.push(w);
                                     } else if cur != ws {
                                         res.conflict = true;
@@ -2865,9 +2802,9 @@ fn eval_up_dilemma2(
     }
 
     res.units = scratch.up_trail.len().saturating_sub(base_trail_len);
+    scratch.work.tick(prop_steps + res.units as u64);
     if !record_ply1 {
         for &l in &scratch.up_trail[base_trail_len..] {
-            scratch.work.word_ops += 1; scratch.work.trail_pops += 1;
             scratch.up_val[lit_var(l)] = 0;
         }
         scratch.up_trail.truncate(base_trail_len);
@@ -2893,11 +2830,10 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
     fill_big_reach(scratch, num_lits, m2, use_bits, words);
 
     scratch.long_deg[..num_lits].fill(0);
+    scratch.work.tick((m + formula.lit_slab.len()) as u64);
     for cid in 0..m {
-        scratch.work.word_ops += 1;
         let cl = formula.clause(cid);
         if cl.len() == 3 {
-            scratch.work.clause_scans += 1;
             let (a, b, c) = (cl[0], cl[1], cl[2]);
             let da = scratch.lit_deg[lit_neg(a) as usize];
             let db = scratch.lit_deg[lit_neg(b) as usize];
@@ -2907,15 +2843,14 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
             scratch.long_deg[c as usize] = scratch.long_deg[c as usize].saturating_add(da + db + 4);
         } else if cl.len() >= 4 {
             for &l in cl {
-                scratch.work.word_ops += 1; scratch.work.literal_reads += 1;
                 scratch.long_deg[l as usize] = scratch.long_deg[l as usize].saturating_add(1);
             }
         }
     }
 
     scratch.cands.clear();
+    scratch.work.tick(n as u64);
     for v in 1..=n {
-        scratch.work.word_ops += 1;
         let lp = lit_pos(v);
         let ln = lit_neg(lp);
         if scratch.lit_deg[lp as usize] == 0 && scratch.lit_deg[ln as usize] == 0 {
@@ -2931,14 +2866,14 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
             sc.bfs_q.push(start);
             let mut head = 0usize;
             let mut total = 0u64;
+            let mut edge_steps = 0u64;
             while head < sc.bfs_q.len() {
-                sc.work.word_ops += 1;
                 let u = sc.bfs_q[head];
                 head += 1;
                 total = total.saturating_add(sc.long_deg[lit_neg(u) as usize] as u64 + 1);
                 let alen = sc.big_adj[u as usize].len();
+                edge_steps += alen as u64;
                 for j in 0..alen {
-                    sc.work.word_ops += 1; sc.work.binary_edges += 1;
                     let w = sc.big_adj[u as usize][j];
                     let wi = w as usize;
                     if sc.vis[wi] != ep {
@@ -2947,6 +2882,7 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
                     }
                 }
             }
+            sc.work.tick(head as u64 + edge_steps);
             total
         };
         let wp = pre_w(lp, scratch);
@@ -2982,7 +2918,6 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
     }
 
     for idx in 0..k_lim {
-        scratch.work.word_ops += 1;
         let v = scratch.cands[idx].1;
         let lp = lit_pos(v);
         let ln = lit_neg(lp);
@@ -3032,7 +2967,6 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
 
         let mut beam_vars = [0usize; 8];
         for i in 0..beam_k {
-            scratch.work.word_ops += 1;
             beam_vars[i] = scratch.beam_cands[i].1;
         }
 
@@ -3041,7 +2975,6 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
         let mut b2_best_first = best_first_lit;
 
         for bi in 0..beam_k {
-            scratch.work.word_ops += 1;
             let v = beam_vars[bi];
             let lp = lit_pos(v);
             let ln = lit_neg(lp);
@@ -3050,7 +2983,6 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
             let mut side_leaves = [[0.05f64; 2]; 2];
 
             for (si, &start_lit) in [lp, ln].iter().enumerate() {
-                scratch.work.word_ops += 1;
                 scratch.ply1_touched.clear();
                 scratch.ply1_nuc_vars.clear();
                 let (r1, ep1) =
@@ -3067,7 +2999,6 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
 
                     scratch.ply1_cands.clear();
                     for &nv in &scratch.ply1_nuc_vars {
-                        scratch.work.word_ops += 1;
                         if scratch.up_val[nv] == 0 {
                             let nlp = lit_pos(nv);
                             let nln = lit_neg(nlp);
@@ -3078,7 +3009,6 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
                         }
                     }
                     for ci in 0..k_lim.min(8) {
-                        scratch.work.word_ops += 1;
                         let hv = scratch.cands[ci].1;
                         if scratch.up_val[hv] == 0 && scratch.ply1_nuc_deg[hv] == 0 {
                             let hlp = lit_pos(hv);
@@ -3092,7 +3022,6 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
                     let inner_k = scratch.ply1_cands.len().min(8);
                     let mut inner_vars = [0usize; 8];
                     for ii in 0..inner_k {
-                        scratch.work.word_ops += 1;
                         inner_vars[ii] = scratch.ply1_cands[ii].1;
                     }
 
@@ -3101,7 +3030,6 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
                     let mut best_pair = [d1, d1];
 
                     for ii in 0..inner_k {
-                        scratch.work.word_ops += 1;
                         let w = inner_vars[ii];
                         let wp = lit_pos(w);
                         let wn = lit_neg(wp);
@@ -3115,7 +3043,7 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
                         let s2n = score_side_up(r2n, ply1_n).min(1e7);
                         let d2p = to_tau_dim(s2p);
                         let d2n = to_tau_dim(s2n);
-                        let eff = kullmann_eff_red(scratch,d1 + d2p, d1 + d2n);
+                        let eff = kullmann_eff_red(scratch, d1 + d2p, d1 + d2n);
                         if eff > best_ply2 {
                             best_ply2 = eff;
                             best_pair = [d1 + d2p, d1 + d2n];
@@ -3125,24 +3053,25 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
                     side_sc[si] = best_ply2.max(d1);
                 }
 
+                scratch.work.tick(
+                    (scratch.up_trail.len() + scratch.ply1_touched.len() + scratch.ply1_nuc_vars.len()) as u64,
+                );
                 for &l in &scratch.up_trail {
-                    scratch.work.word_ops += 1; scratch.work.trail_pops += 1;
                     scratch.up_val[lit_var(l)] = 0;
                 }
                 scratch.up_trail.clear();
                 for &tl in &scratch.ply1_touched {
-                    scratch.work.word_ops += 1;
                     scratch.ply1_bin_adj[tl as usize].clear();
                 }
                 scratch.ply1_touched.clear();
                 for &nv in &scratch.ply1_nuc_vars {
-                    scratch.work.word_ops += 1;
                     scratch.ply1_nuc_deg[nv] = 0;
                 }
                 scratch.ply1_nuc_vars.clear();
             }
 
-            let total_sc = kullmann_eff_red4(scratch,
+            let total_sc = kullmann_eff_red4(
+                scratch,
                 side_leaves[0][0],
                 side_leaves[0][1],
                 side_leaves[1][0],
@@ -3207,9 +3136,13 @@ fn run_survey_prop(formula: &Formula, scratch: &mut SplitScratch, iters: usize, 
     }
     scratch.sp_w[..num_lits].fill(1.0);
     scratch.sp_chi[..num_lits].fill(0.0);
+    scratch.work.tick(
+        ((iters + 2) as u64)
+            .saturating_mul((m + total_lits + formula.unit_lits.len()) as u64)
+            .saturating_add(num_lits as u64),
+    );
 
     for &u in &formula.unit_lits {
-        scratch.work.word_ops += 1; scratch.work.literal_reads += 1;
         if (u as usize) < num_lits {
             scratch.sp_w[u as usize] = 1e-6;
         }
@@ -3217,8 +3150,6 @@ fn run_survey_prop(formula: &Formula, scratch: &mut SplitScratch, iters: usize, 
 
     // Deterministic symmetry-breaking positive initialization (`eta = 0` is a trivial fixed point).
     for cid in 0..m {
-        scratch.work.word_ops += 1;
-        scratch.work.clause_scans += 1;
         let s = formula.clause_offs[cid] as usize;
         let e = formula.clause_offs[cid + 1] as usize;
         let len = e.saturating_sub(s);
@@ -3233,28 +3164,22 @@ fn run_survey_prop(formula: &Formula, scratch: &mut SplitScratch, iters: usize, 
             0.05
         };
         for p in s..e {
-            scratch.work.word_ops += 1;
             let jit = (((p.wrapping_mul(2654435761)) & 15) as f64) * 0.005;
             let eta0 = (base_eta + jit).min(0.95);
             scratch.sp_edge_u[p] = eta0;
-            scratch.work.literal_reads += 1;
             let l = formula.lit_slab[p] as usize;
             scratch.sp_w[l] = (scratch.sp_w[l] * (1.0 - eta0)).max(1e-8);
         }
     }
 
     for _iter in 0..iters {
-        scratch.work.word_ops += 1;
         scratch.sp_w_next[..num_lits].fill(1.0);
         for &u in &formula.unit_lits {
-            scratch.work.word_ops += 1; scratch.work.literal_reads += 1;
             if (u as usize) < num_lits {
                 scratch.sp_w_next[u as usize] = 1e-6;
             }
         }
         for cid in 0..m {
-            scratch.work.word_ops += 1;
-            scratch.work.clause_scans += 1;
             let s = formula.clause_offs[cid] as usize;
             let e = formula.clause_offs[cid + 1] as usize;
             let len = e.saturating_sub(s);
@@ -3265,9 +3190,7 @@ fn run_survey_prop(formula: &Formula, scratch: &mut SplitScratch, iters: usize, 
                 scratch.sp_q_buf.resize(len, 0.25);
             }
             for k in 0..len {
-                scratch.work.word_ops += 1;
                 let p = s + k;
-                scratch.work.literal_reads += 1;
                 let l = formula.lit_slab[p];
                 let eta_old = scratch.sp_edge_u[p].min(0.999);
                 let pi_self = (scratch.sp_w[l as usize] / (1.0 - eta_old)).min(1.0);
@@ -3284,9 +3207,7 @@ fn run_survey_prop(formula: &Formula, scratch: &mut SplitScratch, iters: usize, 
                 let d1 = (damp * scratch.sp_edge_u[s + 1] + (1.0 - damp) * u1).min(0.999);
                 scratch.sp_edge_u[s] = d0;
                 scratch.sp_edge_u[s + 1] = d1;
-                scratch.work.literal_reads += 1;
                 let l0 = formula.lit_slab[s] as usize;
-                scratch.work.literal_reads += 1;
                 let l1 = formula.lit_slab[s + 1] as usize;
                 scratch.sp_w_next[l0] = (scratch.sp_w_next[l0] * (1.0 - d0)).max(1e-8);
                 scratch.sp_w_next[l1] = (scratch.sp_w_next[l1] * (1.0 - d1)).max(1e-8);
@@ -3296,11 +3217,9 @@ fn run_survey_prop(formula: &Formula, scratch: &mut SplitScratch, iters: usize, 
                 let q2 = scratch.sp_q_buf[2];
                 let u_arr = [q1 * q2, q0 * q2, q0 * q1];
                 for k in 0..3 {
-                    scratch.work.word_ops += 1;
                     let p = s + k;
                     let d = (damp * scratch.sp_edge_u[p] + (1.0 - damp) * u_arr[k]).min(0.999);
                     scratch.sp_edge_u[p] = d;
-                    scratch.work.literal_reads += 1;
                     let l = formula.lit_slab[p] as usize;
                     scratch.sp_w_next[l] = (scratch.sp_w_next[l] * (1.0 - d)).max(1e-8);
                 }
@@ -3311,23 +3230,19 @@ fn run_survey_prop(formula: &Formula, scratch: &mut SplitScratch, iters: usize, 
                 }
                 let mut acc = 1.0;
                 for k in 0..len {
-                    scratch.work.word_ops += 1;
                     scratch.sp_prefix[k] = acc;
                     acc *= scratch.sp_q_buf[k];
                 }
                 acc = 1.0;
                 for k in (0..len).rev() {
-                    scratch.work.word_ops += 1;
                     scratch.sp_suffix[k] = acc;
                     acc *= scratch.sp_q_buf[k];
                 }
                 for k in 0..len {
-                    scratch.work.word_ops += 1;
                     let p = s + k;
                     let u_new = scratch.sp_prefix[k] * scratch.sp_suffix[k];
                     let d = (damp * scratch.sp_edge_u[p] + (1.0 - damp) * u_new).min(0.999);
                     scratch.sp_edge_u[p] = d;
-                    scratch.work.literal_reads += 1;
                     let l = formula.lit_slab[p] as usize;
                     scratch.sp_w_next[l] = (scratch.sp_w_next[l] * (1.0 - d)).max(1e-8);
                 }
@@ -3337,7 +3252,6 @@ fn run_survey_prop(formula: &Formula, scratch: &mut SplitScratch, iters: usize, 
     }
 
     for l in 2..num_lits {
-        scratch.work.word_ops += 1;
         let pi_l = scratch.sp_w[l];
         let pi_opp = scratch.sp_w[lit_neg(l as Lit) as usize];
         scratch.sp_pi[l] = pi_l;
@@ -3348,10 +3262,8 @@ fn run_survey_prop(formula: &Formula, scratch: &mut SplitScratch, iters: usize, 
     std::mem::swap(&mut scratch.sp_w, &mut scratch.sp_w_next);
 
     for cid in 0..m {
-        scratch.work.word_ops += 1;
         let cl = formula.clause(cid);
         if cl.len() == 2 {
-            scratch.work.clause_scans += 1;
             let (a, b) = (cl[0], cl[1]);
             scratch.sp_chi[a as usize] += 3.0 * (1.0 + scratch.sp_w[lit_neg(b) as usize]);
             scratch.sp_chi[b as usize] += 3.0 * (1.0 + scratch.sp_w[lit_neg(a) as usize]);
@@ -3423,27 +3335,25 @@ fn eval_sp_up_beam(
         return (res, ep);
     }
     scratch.up_val[v0] = s0;
-    scratch.work.trail_pushes += 1;
     scratch.up_trail.push(start);
 
     let mut head = base_trail_len;
+    let mut prop_steps = 1u64;
     'prop: while head < scratch.up_trail.len() {
-        scratch.work.word_ops += 1;
         let u = scratch.up_trail[head];
         head += 1;
         let u_idx = u as usize;
         let neg_u = lit_neg(u) as usize;
 
         let blen = scratch.big_adj[u_idx].len();
+        prop_steps += blen as u64;
         for j in 0..blen {
-            scratch.work.word_ops += 1; scratch.work.binary_edges += 1;
             let w = scratch.big_adj[u_idx][j];
             let wv = lit_var(w);
             let ws = if lit_is_neg(w) { -1i8 } else { 1i8 };
             let cur = scratch.up_val[wv];
             if cur == 0 {
                 scratch.up_val[wv] = ws;
-                scratch.work.trail_pushes += 1;
                 scratch.up_trail.push(w);
             } else if cur != ws {
                 res.conflict = true;
@@ -3453,15 +3363,14 @@ fn eval_sp_up_beam(
 
         if use_ply1_bins {
             let dlen = scratch.ply1_bin_adj[u_idx].len();
+            prop_steps += dlen as u64;
             for j in 0..dlen {
-                scratch.work.word_ops += 1; scratch.work.binary_edges += 1;
                 let w = scratch.ply1_bin_adj[u_idx][j];
                 let wv = lit_var(w);
                 let ws = if lit_is_neg(w) { -1i8 } else { 1i8 };
                 let cur = scratch.up_val[wv];
                 if cur == 0 {
                     scratch.up_val[wv] = ws;
-                    scratch.work.trail_pushes += 1;
                     scratch.up_trail.push(w);
                 } else if cur != ws {
                     res.conflict = true;
@@ -3471,17 +3380,16 @@ fn eval_sp_up_beam(
         }
 
         let olen = scratch.occ3[neg_u].len();
+        prop_steps += olen as u64;
         for j in 0..olen {
-            scratch.work.word_ops += 1;
             let cid = scratch.occ3[neg_u][j] as usize;
-            scratch.work.clause_jumps += 1;
             let cl = formula.clause(cid);
+            prop_steps += cl.len() as u64;
             let mut sat = false;
             let mut unass = 0u32;
             let mut r0: Lit = 0;
             let mut r1: Lit = 0;
             for &l in cl {
-                scratch.work.word_ops += 1; scratch.work.literal_reads += 1;
                 let lv = lit_var(l);
                 let ls = if lit_is_neg(l) { -1i8 } else { 1i8 };
                 let cur = scratch.up_val[lv];
@@ -3512,7 +3420,6 @@ fn eval_sp_up_beam(
                     let rv = lit_var(r0);
                     let rs = if lit_is_neg(r0) { -1i8 } else { 1i8 };
                     scratch.up_val[rv] = rs;
-                    scratch.work.trail_pushes += 1;
                     scratch.up_trail.push(r0);
                 }
                 2 => {
@@ -3572,6 +3479,7 @@ fn eval_sp_up_beam(
                             scratch.ply1_nuc_deg[v1] = scratch.ply1_nuc_deg[v1].saturating_add(1);
                         }
                         if use_bits {
+                            prop_steps += words as u64;
                             let r0_bits = scratch.reach_bits[r0 as usize];
                             let r1_bits = scratch.reach_bits[r1 as usize];
                             let nr1 = lit_neg(r1) as usize;
@@ -3579,10 +3487,8 @@ fn eval_sp_up_beam(
                                 res.els_collapses += 1;
                             }
                             for k in 0..words {
-                                scratch.work.word_ops += 1;
                                 let mut common = r0_bits[k] & r1_bits[k];
                                 while common != 0 {
-                                    scratch.work.word_ops += 1;
                                     let bit = common.trailing_zeros() as usize;
                                     common &= common - 1;
                                     let w = ((k << 6) | bit) as Lit;
@@ -3594,7 +3500,6 @@ fn eval_sp_up_beam(
                                     let cur = scratch.up_val[wv];
                                     if cur == 0 {
                                         scratch.up_val[wv] = ws;
-                                        scratch.work.trail_pushes += 1;
                                         scratch.up_trail.push(w);
                                     } else if cur != ws {
                                         res.conflict = true;
@@ -3628,9 +3533,9 @@ fn eval_sp_up_beam(
     }
 
     res.units = scratch.up_trail.len().saturating_sub(base_trail_len);
+    scratch.work.tick(prop_steps + res.units as u64);
     if !record_ply1 {
         for &l in &scratch.up_trail[base_trail_len..] {
-            scratch.work.word_ops += 1; scratch.work.trail_pops += 1;
             scratch.up_val[lit_var(l)] = 0;
         }
         scratch.up_trail.truncate(base_trail_len);
@@ -3660,8 +3565,8 @@ fn pick_split_sp_beam(
     run_survey_prop(formula, scratch, 6, 0.4);
 
     scratch.cands.clear();
+    scratch.work.tick(n as u64);
     for v in 1..=n {
-        scratch.work.word_ops += 1;
         let lp = lit_pos(v);
         let ln = lit_neg(lp);
         if scratch.lit_deg[lp as usize] == 0 && scratch.lit_deg[ln as usize] == 0 {
@@ -3709,7 +3614,6 @@ fn pick_split_sp_beam(
     scratch.beam_cands.clear();
 
     for idx in 0..k_lim {
-        scratch.work.word_ops += 1;
         let v = scratch.cands[idx].1;
         let lp = lit_pos(v);
         let ln = lit_neg(lp);
@@ -3759,7 +3663,6 @@ fn pick_split_sp_beam(
 
         let mut beam_vars = [0usize; 8];
         for i in 0..beam_k {
-            scratch.work.word_ops += 1;
             beam_vars[i] = scratch.beam_cands[i].1;
         }
 
@@ -3771,7 +3674,6 @@ fn pick_split_sp_beam(
         let mut b2_best_s1 = [0.0f64; 2];
 
         for bi in 0..beam_k {
-            scratch.work.word_ops += 1;
             let v = beam_vars[bi];
             let lp = lit_pos(v);
             let ln = lit_neg(lp);
@@ -3785,7 +3687,6 @@ fn pick_split_sp_beam(
             let mut side_s1 = [0.0f64; 2];
 
             for (si, &start_lit) in [lp, ln].iter().enumerate() {
-                scratch.work.word_ops += 1;
                 scratch.ply1_touched.clear();
                 scratch.ply1_nuc_vars.clear();
                 let (r1, ep1) =
@@ -3804,7 +3705,6 @@ fn pick_split_sp_beam(
 
                     scratch.ply1_cands.clear();
                     for &nv in &scratch.ply1_nuc_vars {
-                        scratch.work.word_ops += 1;
                         if scratch.up_val[nv] == 0 {
                             let nlp = lit_pos(nv);
                             let nln = lit_neg(nlp);
@@ -3815,7 +3715,6 @@ fn pick_split_sp_beam(
                         }
                     }
                     for ci in 0..k_lim.min(8) {
-                        scratch.work.word_ops += 1;
                         let hv = scratch.cands[ci].1;
                         if scratch.up_val[hv] == 0 && scratch.ply1_nuc_deg[hv] == 0 {
                             let hlp = lit_pos(hv);
@@ -3829,7 +3728,6 @@ fn pick_split_sp_beam(
                     let inner_k = scratch.ply1_cands.len().min(8);
                     let mut inner_vars = [0usize; 8];
                     for ii in 0..inner_k {
-                        scratch.work.word_ops += 1;
                         inner_vars[ii] = scratch.ply1_cands[ii].1;
                     }
 
@@ -3839,7 +3737,6 @@ fn pick_split_sp_beam(
                     let mut best_y: Lit = 0;
 
                     for ii in 0..inner_k {
-                        scratch.work.word_ops += 1;
                         let w = inner_vars[ii];
                         let wp = lit_pos(w);
                         let wn = lit_neg(wp);
@@ -3855,7 +3752,7 @@ fn pick_split_sp_beam(
                         let s2n = score_side(r2n, ply1_n) * (1.0 + 0.25 * w_contra);
                         let d2p = if r2p.conflict { 100.0 } else { to_tau_dim(s2p) };
                         let d2n = if r2n.conflict { 100.0 } else { to_tau_dim(s2n) };
-                        let eff = kullmann_eff_red(scratch,d1 + d2p, d1 + d2n);
+                        let eff = kullmann_eff_red(scratch, d1 + d2p, d1 + d2n);
                         if eff > best_ply2 {
                             best_ply2 = eff;
                             best_pair = [d1 + d2p, d1 + d2n];
@@ -3880,24 +3777,25 @@ fn pick_split_sp_beam(
                     side_sc[si] = best_ply2.max(d1);
                 }
 
+                scratch.work.tick(
+                    (scratch.up_trail.len() + scratch.ply1_touched.len() + scratch.ply1_nuc_vars.len()) as u64,
+                );
                 for &l in &scratch.up_trail {
-                    scratch.work.word_ops += 1; scratch.work.trail_pops += 1;
                     scratch.up_val[lit_var(l)] = 0;
                 }
                 scratch.up_trail.clear();
                 for &tl in &scratch.ply1_touched {
-                    scratch.work.word_ops += 1;
                     scratch.ply1_bin_adj[tl as usize].clear();
                 }
                 scratch.ply1_touched.clear();
                 for &nv in &scratch.ply1_nuc_vars {
-                    scratch.work.word_ops += 1;
                     scratch.ply1_nuc_deg[nv] = 0;
                 }
                 scratch.ply1_nuc_vars.clear();
             }
 
-            let total_sc = kullmann_eff_red4(scratch,
+            let total_sc = kullmann_eff_red4(
+                scratch,
                 side_leaves[0][0],
                 side_leaves[0][1],
                 side_leaves[1][0],
@@ -3970,17 +3868,16 @@ fn pick_split_sp_beam(
 }
 
 /// Worst-case upper bound assuming no pre-sieving or early exit.
-/// Retained solely for diagnostic `legacy_cost`; `work.mem_cost()` uses `measured_leaf`.
+/// Retained solely for diagnostic `legacy_cost`; `work.cost()` uses `measured_leaf`.
 #[inline]
 fn estimate_leaf_work(f: &Formula, k: usize) -> Work {
     let k = k.min(MAX_LEAF_LIMIT);
     let inner_words = if k <= 7 { 1u64 } else { 1u64 << (k - 7) };
-    Work {
-        clause_scans: f.num_clauses() as u64,
-        literal_reads: f.input_lits() as u64,
-        word_ops: inner_words.saturating_mul((f.num_clauses() as u64).max(1)),
-        ..Work::default()
-    }
+    Work::new(
+        (f.num_clauses() as u64)
+            .saturating_add(f.input_lits() as u64)
+            .saturating_add(inner_words.saturating_mul((f.num_clauses() as u64).max(1))),
+    )
 }
 
 fn collect_plan_cubes_for_obs(plan: &SplitPlan) -> Vec<Vec<i32>> {
@@ -4084,7 +3981,7 @@ fn solve_rfs_node(
     obs: Option<&Arc<Observatory>>,
     node_path: &str,
 ) -> (SolveOutcome, Option<ReduceStats>) {
-    if cfg.max_mem_cost.is_some_and(|lim| stats.work.mem_cost() >= lim) {
+    if cfg.max_mem_cost.is_some_and(|lim| stats.work.cost() >= lim) {
         return (SolveOutcome::Interrupted, None);
     }
     stats.nodes += 1;
@@ -4234,7 +4131,7 @@ fn solve_rfs_node(
             if depth > 0 {
                 stats.tree_reduce.merge_counts(&rs);
             }
-            if cfg.max_mem_cost.is_some_and(|lim| stats.work.mem_cost() >= lim) {
+            if cfg.max_mem_cost.is_some_and(|lim| stats.work.cost() >= lim) {
                 if let Some(o) = obs {
                     o.emit_node_exit(node_path, depth, "interrupted", "cost_cutoff", &stats.work, FormulaSnap::of(&rf));
                 }
@@ -4332,7 +4229,7 @@ fn solve_rfs_node(
             let mut combined = vec![0u8; work_num_vars + 1];
             let mut prod_open = 1.0_f64;
             for (ci, (sub_f, local_to_global)) in components.into_iter().enumerate() {
-                if cfg.max_mem_cost.is_some_and(|lim| stats.work.mem_cost() >= lim) {
+                if cfg.max_mem_cost.is_some_and(|lim| stats.work.cost() >= lim) {
                     stats.space_closed += weight * (1.0 - prod_open);
                     if let Some(o) = obs {
                         o.emit_node_exit(node_path, depth, "interrupted", "cost_cutoff", &stats.work, cur_snap.unwrap());
@@ -4342,7 +4239,7 @@ fn solve_rfs_node(
                 let mut comp_stats = RfsStats::default();
                 let mut comp_cfg = cfg;
                 if let Some(lim) = cfg.max_mem_cost {
-                    comp_cfg.max_mem_cost = Some(lim.saturating_sub(stats.work.mem_cost()));
+                    comp_cfg.max_mem_cost = Some(lim.saturating_sub(stats.work.cost()));
                 }
                 let child_path = if obs.is_some() {
                     format!("{node_path}.c{ci}")
@@ -5622,7 +5519,7 @@ fn solve_rfs_parallel_inner(
                     if let Some(o) = obs {
                         o.emit_rod(&root_rod_mode.label(), true, rod_model.is_some(), visits, rod_fl, rod_work);
                     }
-                    let rod_cost = rod_work.mem_cost();
+                    let rod_cost = rod_work.cost();
                     let mut rod_stats = RfsStats::default();
                     rod_stats.work = rod_work;
                     pool_ref.merge_worker_stats(&rod_stats);
@@ -6487,12 +6384,13 @@ impl Iterator for SplitCubes {
 impl ExactSizeIterator for SplitCubes {}
 
 pub(crate) fn split_cubes(formula: &Formula, rule: SplitRule) -> SplitCubes {
-    metered_split(formula,rule).settle(&mut Work::default())
+    metered_split(formula, rule, &mut Work::default())
 }
-pub(crate) fn metered_split(formula:&Formula,rule:SplitRule)->crate::work::Metered<SplitCubes>{
+pub(crate) fn metered_split(formula: &Formula, rule: SplitRule, work: &mut Work) -> SplitCubes {
     let mut scratch = SplitScratch::new(if rule == SplitRule::VanillaMs { 0 } else { formula.num_vars });
-    let plan=rule.pick(formula,&mut scratch);
-    crate::work::Metered::new(SplitCubes(plan.map(SplitPlan::into_cursor)),scratch.work)
+    let plan = rule.pick(formula, &mut scratch);
+    *work += scratch.work;
+    SplitCubes(plan.map(SplitPlan::into_cursor))
 }
 
 /// Restrict `formula` by assigning `lits` true (for `--pilot`); returns `None` on immediate UNSAT.
@@ -7015,7 +6913,8 @@ meter:&mut Work) -> Result<Option<(Formula, usize, usize)>, String> {
     }
     let pv = lit_pos(v);
     let nv = lit_neg(pv);
-    for &u in &formula.unit_lits { meter.word_ops+=1;
+    meter.tick((formula.unit_lits.len() + formula.num_clauses()) as u64);
+    for &u in &formula.unit_lits {
         if lit_var(u) == v {
             return Err(format!("Variable {v} is already a unit literal"));
         }
@@ -7025,7 +6924,7 @@ meter:&mut Work) -> Result<Option<(Formula, usize, usize)>, String> {
     let mut neg_cids = Vec::new();
     let mut other_cids = Vec::new();
 
-    for cid in 0..formula.num_clauses() { meter.word_ops+=1;
+    for cid in 0..formula.num_clauses() {
         let cl = formula.clause(cid);
         let has_p = cl.contains(&pv);
         let has_n = cl.contains(&nv);
@@ -7055,7 +6954,7 @@ meter:&mut Work) -> Result<Option<(Formula, usize, usize)>, String> {
             true
         }
     };
-    for &u in &formula.unit_lits { meter.word_ops+=1;
+    for &u in &formula.unit_lits {
         if !push_unit(u) {
             return Ok(None);
         }
@@ -7064,42 +6963,44 @@ meter:&mut Work) -> Result<Option<(Formula, usize, usize)>, String> {
     let mut lit_slab: Vec<Lit> = Vec::with_capacity(formula.lit_slab.len());
     let mut clause_offs: Vec<u32> = Vec::with_capacity(other_cids.len() + 64);
     clause_offs.push(0);
-    for &cid in &other_cids { meter.word_ops+=1;
+    for &cid in &other_cids {
         lit_slab.extend_from_slice(formula.clause(cid));
         clause_offs.push(lit_slab.len() as u32);
     }
+    meter.tick(other_cids.len() as u64);
 
     let mut added = 0usize;
     let mut res: Vec<Lit> = Vec::new();
-    for &pc in &pos_cids { meter.word_ops+=1;
+    for &pc in &pos_cids {
         let pcl = formula.clause(pc);
-        for &nc in &neg_cids { meter.word_ops+=1;
+        for &nc in &neg_cids {
             let ncl = formula.clause(nc);
+            meter.tick((pcl.len() + ncl.len()) as u64);
             res.clear();
             let mut taut = false;
-            for &l in pcl {meter.literal_reads+=1; meter.word_ops+=1;
+            for &l in pcl {
                 if l == pv {
                     continue;
                 }
-                if res.iter().any(|x|{meter.word_ops+=1;*x==lit_neg(l)}) {
+                if res.iter().any(|x| *x == lit_neg(l)) {
                     taut = true;
                     break;
                 }
-                if !res.iter().any(|x|{meter.word_ops+=1;*x==l}) {
-                    meter.literal_writes+=1;res.push(l);
+                if !res.iter().any(|x| *x == l) {
+                    res.push(l);
                 }
             }
             if !taut {
-                for &l in ncl {meter.literal_reads+=1; meter.word_ops+=1;
+                for &l in ncl {
                     if l == nv {
                         continue;
                     }
-                    if res.iter().any(|x|{meter.word_ops+=1;*x==lit_neg(l)}) {
+                    if res.iter().any(|x| *x == lit_neg(l)) {
                         taut = true;
                         break;
                     }
-                    if !res.iter().any(|x|{meter.word_ops+=1;*x==l}) {
-                        meter.literal_writes+=1;res.push(l);
+                    if !res.iter().any(|x| *x == l) {
+                        res.push(l);
                     }
                 }
             }
@@ -7335,7 +7236,7 @@ fn run_rod(
         if *strike_fl >= strike_cap
             || *strike_nodes >= strike_node_cap
             || *fl_used >= fl_budget
-            || limit.is_some_and(|lim| total_work.mem_cost() >= lim)
+            || limit.is_some_and(|lim| total_work.cost() >= lim)
             || depth > 40
             || ext_stop.is_some_and(|s| s.load(Ordering::Relaxed))
         {
@@ -7380,7 +7281,7 @@ fn run_rod(
             return None;
         }
 
-        if limit.is_some_and(|lim| total_work.mem_cost() >= lim) { return None; }
+        if limit.is_some_and(|lim| total_work.cost() >= lim) { return None; }
         // Step 2: Check FSS percolation cliff; fire FL if deficit <= reach (or n <= 88).
         let n_act = f1.active_vars();
         let m2 = (0..f1.num_clauses())
@@ -7431,7 +7332,7 @@ fn run_rod(
         if *strike_fl >= strike_cap
             || *strike_nodes >= strike_node_cap
             || *fl_used >= fl_budget
-            || limit.is_some_and(|lim| total_work.mem_cost() >= lim)
+            || limit.is_some_and(|lim| total_work.cost() >= lim)
             || ext_stop.is_some_and(|s| s.load(Ordering::Relaxed))
         {
             return None;
@@ -7473,7 +7374,7 @@ fn run_rod(
             if *strike_fl >= strike_cap
                 || *strike_nodes >= strike_node_cap
                 || *fl_used >= fl_budget
-            || limit.is_some_and(|lim| total_work.mem_cost() >= lim)
+            || limit.is_some_and(|lim| total_work.cost() >= lim)
                 || ext_stop.is_some_and(|s| s.load(Ordering::Relaxed))
             {
                 break;
@@ -7518,7 +7419,7 @@ fn run_rod(
     let mut si = 0usize;
     let mut root_unsat = false;
     while fl_used < fl_budget
-        && !limit.is_some_and(|lim| total_work.mem_cost() >= lim)
+        && !limit.is_some_and(|lim| total_work.cost() >= lim)
         && !root_unsat
         && !ext_stop.is_some_and(|s| s.load(Ordering::Relaxed))
     {
@@ -7589,7 +7490,7 @@ pub fn solve_rfs_parallel_obs_with_rod(
         if let Some(o) = obs {
             o.emit_rod(&rod_mode.label(), false, rod_model.is_some(), visits, rod_fl, rod_work);
         }
-        let rod_cost = rod_work.mem_cost();
+        let rod_cost = rod_work.cost();
         if let Some(model) = rod_model {
             let mut rs = RfsStats::default();
             rs.work = rod_work;

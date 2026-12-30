@@ -200,8 +200,7 @@ pub(super) fn grid<'a>(
     for arg in args {
         let (k, s) = arg.split_once('=').ok_or("Expected PARAM=VALUES")?;
         let vals = values(s)?;
-        work.word_ops += 2 * vals.len() as u64;
-        work.bytes_copied += vals.iter().map(|v| 24 + v.len() as u64).sum::<u64>();
+        work.tick(vals.len().max(1) as u64);
         if !params.contains(&k) || grid.insert(k, vals).is_some() {
             return Err(format!("Unknown or repeated parameter {k}"));
         }
@@ -217,21 +216,19 @@ pub(super) fn grid<'a>(
         let mut next = vec![];
         for prefix in calls {
             for val in vals {
-                work.word_ops += 2;
-                work.bytes_copied += 24 + 16 * (prefix.len() + 1) as u64;
                 let mut c = prefix.clone();
                 c.push(val.as_str());
                 next.push(c);
             }
         }
+        work.tick(next.len() as u64);
         calls = next;
     }
     let mut names = Vec::with_capacity(calls.len());
     for args in calls {
         let call = format!("{}({})", name, args.join(","));
-        work.word_ops += 1;
-        work.bytes_copied += 24 + call.len() as u64;
         names.push(call);
     }
+    work.tick(names.len() as u64);
     Ok(names)
 }

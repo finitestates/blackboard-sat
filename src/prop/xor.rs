@@ -45,7 +45,7 @@ pub const DEFAULT_MAX_XOR_RREF_BYTES: usize = 16 * 1024 * 1024;
 impl WatchedXor {
     pub fn from_formula(f: &Formula) -> Self {
         let mut work = Work::default();
-        work.word_ops += 1;
+        work.tick(1);
         let num_vars = f.num_vars;
         let num_clauses = f.num_clauses();
         let mut clause_covered = vec![false; num_clauses];
@@ -56,12 +56,11 @@ impl WatchedXor {
         let mut groups3: BTreeMap<[u32; 3], Vec<(usize, u8)>> = BTreeMap::new();
         let mut groups4: BTreeMap<[u32; 4], Vec<(usize, u8)>> = BTreeMap::new();
 
+        work.tick(num_clauses as u64);
         for cid in 0..num_clauses {
             let cl = f.clause(cid);
-            work.word_ops += 1;
             if !matches!(cl.len(), 3 | 4) { continue; }
-            work.clause_scans += 1;
-            work.literal_reads += cl.len() as u64;
+            work.tick(cl.len() as u64);
             if cl.len() == 3 {
                 let mut vs = [lit_var(cl[0]) as u32, lit_var(cl[1]) as u32, lit_var(cl[2]) as u32];
                 vs.sort_unstable();
@@ -75,8 +74,6 @@ impl WatchedXor {
                             mask |= 1 << pos;
                         }
                     }
-                    work.tree_access(groups3.len());
-                    work.bytes_copied += 16;
                     groups3.entry(vs).or_default().push((cid, mask));
                 }
             } else if cl.len() == 4 {
@@ -96,8 +93,6 @@ impl WatchedXor {
                             mask |= 1 << pos;
                         }
                     }
-                    work.tree_access(groups4.len());
-                    work.bytes_copied += 16;
                     groups4.entry(vs).or_default().push((cid, mask));
                 }
             }
@@ -111,7 +106,7 @@ impl WatchedXor {
         // Thus if all 4 even-parity masks are present, valid assignments have parity 1 (`rhs = 1`);
         // if all 4 odd-parity masks are present, valid assignments have parity 0 (`rhs = 0`).
         for (vs, entries) in groups3 {
-            work.word_ops += entries.len() as u64 + 2;
+            work.tick(entries.len() as u64);
             let mut even_bits = 0u8;
             let mut odd_bits = 0u8;
             for &(_, m) in &entries {
@@ -126,8 +121,6 @@ impl WatchedXor {
                 watches[vs[0] as usize].push(rid);
                 watches[vs[1] as usize].push(rid);
                 rows.push(XorRow { vars: vs.to_vec(), rhs: 1 });
-                work.bytes_copied += 24;
-                work.word_ops += entries.len() as u64;
                 for &(cid, m) in &entries {
                     if (m.count_ones() & 1) == 0 {
                         clause_covered[cid] = true;
@@ -139,8 +132,6 @@ impl WatchedXor {
                 watches[vs[0] as usize].push(rid);
                 watches[vs[1] as usize].push(rid);
                 rows.push(XorRow { vars: vs.to_vec(), rhs: 0 });
-                work.bytes_copied += 24;
-                work.word_ops += entries.len() as u64;
                 for &(cid, m) in &entries {
                     if (m.count_ones() & 1) == 1 {
                         clause_covered[cid] = true;
@@ -150,7 +141,7 @@ impl WatchedXor {
         }
 
         for (vs, entries) in groups4 {
-            work.word_ops += entries.len() as u64 + 2;
+            work.tick(entries.len() as u64);
             let mut even_bits = 0u16;
             let mut odd_bits = 0u16;
             for &(_, m) in &entries {
@@ -165,8 +156,6 @@ impl WatchedXor {
                 watches[vs[0] as usize].push(rid);
                 watches[vs[1] as usize].push(rid);
                 rows.push(XorRow { vars: vs.to_vec(), rhs: 1 });
-                work.bytes_copied += 28;
-                work.word_ops += entries.len() as u64;
                 for &(cid, m) in &entries {
                     if (m.count_ones() & 1) == 0 {
                         clause_covered[cid] = true;
@@ -178,8 +167,6 @@ impl WatchedXor {
                 watches[vs[0] as usize].push(rid);
                 watches[vs[1] as usize].push(rid);
                 rows.push(XorRow { vars: vs.to_vec(), rhs: 0 });
-                work.bytes_copied += 28;
-                work.word_ops += entries.len() as u64;
                 for &(cid, m) in &entries {
                     if (m.count_ones() & 1) == 1 {
                         clause_covered[cid] = true;
@@ -235,7 +222,7 @@ impl WatchedXor {
         let rid = self.rows.len() as u32;
         self.watches[vars[0] as usize].push(rid);
         self.watches[vars[1] as usize].push(rid);
-        self.work.bytes_copied += (vars.len() * 4 + 8) as u64;
+        self.work.tick(vars.len() as u64);
         self.rows.push(XorRow { vars, rhs: cut.rhs & 1 });
     }
 
@@ -263,7 +250,7 @@ impl WatchedXor {
             while i < wlen {
                 let rid = self.watches[assigned_var as usize][i];
                 i += 1;
-                self.work.watch_visits += 1;
+                self.work.tick(1);
                 let row = &mut self.rows[rid as usize];
                 if row.vars.len() < 2 {
                     self.watches[assigned_var as usize][j] = rid;
@@ -275,8 +262,9 @@ impl WatchedXor {
                 }
                 // Try to find an unassigned replacement variable in `row.vars[2..]`.
                 let mut found = false;
+                let mut scanned = 0u64;
                 for k in 2..row.vars.len() {
-                    self.work.literal_reads += 1;
+                    scanned += 1;
                     let cand = row.vars[k];
                     if trail.vals[cand as usize] == 0 {
                         row.vars.swap(1, k);
@@ -285,6 +273,7 @@ impl WatchedXor {
                         break;
                     }
                 }
+                self.work.tick(scanned);
                 if found {
                     continue;
                 }
@@ -296,9 +285,8 @@ impl WatchedXor {
                 let other = row.vars[0] as usize;
                 let mut parity = row.rhs;
                 let mut dep = 0u128;
+                self.work.tick(row.vars.len().saturating_sub(1) as u64);
                 for &v in &row.vars[1..] {
-                    self.work.literal_reads += 1;
-                    self.work.word_ops += 1;
                     let vu = v as usize;
                     if trail.vals[vu] > 0 {
                         parity ^= 1;
@@ -309,7 +297,7 @@ impl WatchedXor {
                 if trail.vals[other] == 0 {
                     let forced = if parity != 0 { lit_pos(other) } else { lit_neg(lit_pos(other)) };
                     self.propagations += 1;
-                    self.work.trail_pushes += 1;
+                    self.work.tick(1);
                     if trail
                         .enqueue_with_dep(forced, crate::trail::Reason::XorRow(rid), dep)
                         .is_err()
@@ -356,7 +344,7 @@ impl WatchedXor {
         cnf_offs: &[u32],
         bb: &GlobalBlackboard,
     ) -> PropResult {
-        self.work.word_ops += 1;
+        self.work.tick(1);
         if self.rows.is_empty() {
             return PropResult::NoChange;
         }
@@ -365,10 +353,9 @@ impl WatchedXor {
         // Collect active unassigned variables appearing in XOR rows.
         let mut var_to_col: Vec<u32> = vec![u32::MAX; self.num_vars + 1];
         let mut col_to_var: Vec<usize> = Vec::new();
-        self.work.bytes_copied += ((self.num_vars + 1) * 4) as u64;
 
         for row in &self.rows {
-            self.work.word_ops += row.vars.len() as u64;
+            self.work.tick(row.vars.len() as u64);
             for &v in &row.vars {
                 let vu = v as usize;
                 if trail.vals[vu] == 0 && var_to_col[vu] == u32::MAX {
@@ -402,8 +389,7 @@ impl WatchedXor {
         let mut work = vec![0u64; words];
         let mut wops: u64 = 0;
         for row in &self.rows {
-            self.work.word_ops += words as u64;
-            self.work.literal_reads += row.vars.len() as u64;
+            self.work.tick(words as u64 + row.vars.len() as u64);
             for w in &mut work {
                 *w = 0;
             }
@@ -433,7 +419,7 @@ impl WatchedXor {
                 let Some(c) = lead else {
                     if rhs != 0 {
                         self.rref_word_ops += wops;
-                        self.work.word_ops += wops;
+                        self.work.tick(wops);
                         return PropResult::Conflict;
                     }
                     break;
@@ -448,7 +434,7 @@ impl WatchedXor {
                 } else {
                     // Eliminate any higher pivot columns `q > c` already present in `work`
                     // so `piv_row[c]` has zero other pivot bits (true RREF).
-                    self.work.word_ops += ncols as u64;
+                    self.work.tick(ncols as u64);
                     for q in (c + 1)..ncols {
                         if has_piv[q] && ((work[q >> 6] >> (q & 63)) & 1) != 0 {
                             let pq = &piv_row[q];
@@ -472,11 +458,10 @@ impl WatchedXor {
                     allocated_pivot_bytes = allocated_pivot_bytes.saturating_add(row_bytes);
                     if allocated_pivot_bytes > self.max_rref_bytes {
                         self.rref_word_ops += wops;
-                        self.work.word_ops += wops;
+                        self.work.tick(wops);
                         self.gauss_budget_skips += 1;
                         return PropResult::NoChange;
                     }
-                    self.work.bytes_copied += row_bytes as u64;
                     piv_row[c] = work.clone();
                     piv_rhs[c] = rhs;
                     has_piv[c] = true;
@@ -486,19 +471,18 @@ impl WatchedXor {
         }
 
         self.rref_word_ops += wops;
-        self.work.word_ops += wops;
+        self.work.tick(wops);
         // Extract forced units (weight-1), level-0 equivalences (weight-2), and weight-3 XOR cuts.
         let at_root = trail.decision_level() == 0;
         let start_len = trail.len();
+        self.work.tick(ncols as u64);
         for c in 0..ncols {
-            self.work.word_ops += 1;
             if !has_piv[c] {
                 continue;
             }
             let mut pop = 0usize;
             let mut cols = [0usize; 3];
             for wi in 0..words {
-                self.work.word_ops += 1;
                 let mut w = piv_row[c][wi];
                 while w != 0 {
                     if pop < 3 {
@@ -520,7 +504,7 @@ impl WatchedXor {
                 if at_root && bb.publish_unit(forced) == crate::blackboard::PublishRes::GlobalUnsat {
                     return PropResult::Conflict;
                 }
-                self.work.trail_pushes += 1;
+                self.work.tick(1);
                 if trail.enqueue(forced).is_err() {
                     return PropResult::Conflict;
                 }
@@ -538,7 +522,7 @@ impl WatchedXor {
                 vars[1] = col_to_var[cols[1]] as u32;
                 vars[2] = col_to_var[cols[2]] as u32;
                 let cut = XorCut::canonical(vars, 3, piv_rhs[c]);
-                self.work.word_ops += self.rows.len() as u64;
+                self.work.tick(self.rows.len() as u64);
                 let already_in_rows = self.rows.iter().any(|r| {
                     if r.vars.len() != 3 || r.rhs != cut.rhs {
                         return false;
@@ -562,17 +546,17 @@ impl WatchedXor {
         // Check if EVERY unsatisfied CNF clause is covered by our XOR system -> immediate SAT!
         let num_clauses = cnf_offs.len().saturating_sub(1);
         let mut all_covered = true;
+        let mut scanned = 0u64;
         for cid in 0..num_clauses {
-            self.work.word_ops += 1;
+            scanned += 1;
             if self.clause_covered[cid] {
                 continue;
             }
-            self.work.clause_scans += 1;
             let s = cnf_offs[cid] as usize;
             let e = cnf_offs[cid + 1] as usize;
             let mut sat = false;
             for &l in &cnf_lit_slab[s..e] {
-                self.work.literal_reads += 1;
+                scanned += 1;
                 if trail.eval(l) > 0 {
                     sat = true;
                     break;
@@ -583,11 +567,11 @@ impl WatchedXor {
                 break;
             }
         }
+        self.work.tick(scanned);
 
         if all_covered {
             let mut model = trail.extract_model();
-            self.work.bytes_copied += (self.num_vars + 1) as u64;
-            self.work.word_ops += ncols as u64;
+            self.work.tick(ncols as u64);
             // Free variables default to 0; pivot variables take `piv_rhs[c]` (since RREF has no other pivot bits).
             for c in 0..ncols {
                 if has_piv[c] {

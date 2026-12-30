@@ -19,7 +19,6 @@ struct Node {
 #[derive(Default)]
 struct Log {
     learning: Option<Learning>,
-    hook_carry: u64,
     hook_previous: u64,
     returning: usize,
     path: Vec<String>,
@@ -89,7 +88,7 @@ pub(super) fn begin(node: u64, depth: usize, formula: &Formula, work: &Work, sel
                 input: formula_fingerprint(formula),
                 prior: *work,
                 depth,
-                before: work.mem_cost().saturating_add(selectors),
+                before: work.cost().saturating_add(selectors),
                 ..Default::default()
             });
         }
@@ -105,7 +104,7 @@ pub(super) fn end(p: &program::Program) {
         let n = l.nodes.last_mut().unwrap();
         let mut after = n.prior;
         after += p.work;
-        n.direct = after.mem_cost() - n.prior.mem_cost() + p.selector_cost;
+        n.direct = after.cost() - n.prior.cost() + p.selector_cost;
         n.state = format!(
             r#"{{"registers":{},"child":{},"graph_node":{},"graph_cost":{},"history":[{}]}}"#,
             p.memory.json(),
@@ -544,7 +543,7 @@ pub(super) fn diff(
             l.equivs,
             l.conflicts,
             r.leaf_calls,
-            r.score.leaf.work.mem_cost(),
+            r.score.leaf.work.cost(),
             r.audit_json(total)
         )
     };
@@ -618,11 +617,10 @@ pub(super) fn decision(mem: &memory::Memory, d: usize) {
         l.strategies.entry(arm).or_default().decisions += 1;
     })
 }
-pub(super) fn returned(depth: usize, c: &memory::Child, carry: u64) {
+pub(super) fn returned(depth: usize, c: &memory::Child) {
     LOG.with(|cell| {
         let mut slot = cell.borrow_mut();
         let Some(log) = slot.as_mut() else { return };
-        log.hook_carry = carry;
         log.hook_previous = 0;
         log.returning = depth;
         let Some(l) = log.learning.as_mut() else {
@@ -641,24 +639,20 @@ pub(super) fn returned(depth: usize, c: &memory::Child, carry: u64) {
         l.nested[depth - 1] += c.cost;
     })
 }
-// Measure a single instruction with the incoming streaming carry. Skipped
-// instructions and fixed dispatch stay in the unassigned hook overhead.
-pub(super) fn hook_start(mut work: Work) {
+pub(super) fn hook_start(work: Work) {
     LOG.with(|cell| {
         if let Some(log) = cell.borrow_mut().as_mut() {
-            work.bytes_copied += log.hook_carry;
-            log.hook_previous = work.mem_cost();
+            log.hook_previous = work.cost();
         }
     })
 }
-pub(super) fn write(key: &str, old: i64, v: i64, hook: bool, mut work: Work) {
+pub(super) fn write(key: &str, old: i64, v: i64, hook: bool, work: Work) {
     LOG.with(|cell| {
         let mut slot = cell.borrow_mut();
         let Some(log) = slot.as_mut() else { return };
         let depth = if hook { log.returning } else { log.depth };
         let cost = if hook {
-            work.bytes_copied += log.hook_carry;
-            let now = work.mem_cost();
+            let now = work.cost();
             let delta = now.saturating_sub(log.hook_previous);
             log.hook_previous = now;
             delta

@@ -256,7 +256,7 @@ impl ReplSession {
                 let (sn0, _, a2_0, _, _, _) =
                     formula_metrics(f, cfg.fl_fss_reach, cfg.fl_fss_metric);
                 let (status, maybe_rf, work) = run_t0_probe(f, &lits);
-                let cost = work.mem_cost();
+                let cost = work.cost();
                 match maybe_rf {
                     Some(rf) => {
                         let (sn1, _, a2_1, def1, fl_open, _) =
@@ -706,7 +706,7 @@ impl ReplSession {
                     };
                     let before = analyze_components(f);
                     let (status, maybe_rf, work) = run_t0_probe(f, &lits);
-                let cost = work.mem_cost();
+                let cost = work.cost();
                     match maybe_rf {
                         None => {
                             if cfg.json_mode {

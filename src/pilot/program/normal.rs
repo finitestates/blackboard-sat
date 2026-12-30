@@ -131,7 +131,7 @@ impl Runner<'_> {
     fn charge(&mut self, label: &str, owner: &str, w: Work) {
         let mut sum = self.spent;
         sum += w;
-        let cost = sum.mem_cost();
+        let cost = sum.cost();
         self.profile.charge(label, owner, cost - self.cost);
         self.cost = cost;
         self.stopped = self
@@ -216,8 +216,22 @@ impl Runner<'_> {
                 let before = ctx.epoch();
                 let (u, e) = ctx.publications();
                 let old = ctx.residual().input_lits();
-                let prev = ctx.normal_work();
                 let prior_cost = self.cost;
+                let scc_ran = match op {
+                    Op::Scc(mode) => {
+                        let cur = ctx.residual();
+                        let all_bin = *mode != SccMode::Solve
+                            || self
+                                .metrics
+                                .get("residual_all_binary")
+                                .map(|v| *v == 1.)
+                                .unwrap_or_else(|| {
+                                    (0..cur.num_clauses()).all(|i| cur.clause(i).len() == 2)
+                                });
+                        all_bin && (0..cur.num_clauses()).any(|i| cur.clause(i).len() == 2)
+                    }
+                    _ => false,
+                };
                 let (label, result) = match op {
                     Op::Compact(resolve) => (
                         if *resolve { "compact" } else { "compact:plain" },
@@ -246,7 +260,6 @@ impl Runner<'_> {
                 };
                 self.charge(label, owner, ctx.normal_work());
                 let (nu, ne) = ctx.publications();
-                let delta = ctx.normal_work().delta(&prev);
                 let cost = self.cost - prior_cost;
                 let step = match op {
                     Op::Scc(SccMode::Equiv) => "scc equiv",
@@ -269,14 +282,12 @@ impl Runner<'_> {
                 if label == "scc" {
                     add("scc_calls", 1);
                     add("scc_cost", cost);
-                    add("scc_vertices", delta.scc_vertices);
-                    add("scc_edges", delta.scc_edges);
                     add("scc_equivs", equivs as u64);
                     add("scc_units", units as u64);
                     let (key, code) = match result {
                         Tier0Step::Sat(_) => ("models", 2),
                         Tier0Step::Unsat => ("conflicts", 1),
-                        _ if delta.scc_vertices == 0 => ("skipped", 3),
+                        _ if !scc_ran => ("skipped", 3),
                         _ if equivs + units == 0 => ("idle", 4),
                         _ => ("productive", 5),
                     };
@@ -291,15 +302,14 @@ impl Runner<'_> {
                             removed: equivs as u64,
                             cost: cost,
                         });
-                        w.word_ops += 1;
+                        w.tick(1);
                         if code != 3 {
                             *self.graph_node = self.node;
                             *self.graph_cost = self
                                 .cost
                                 .saturating_add(self.prior)
                                 .saturating_add(*self.selectors);
-                            w.word_ops += 2;
-                            w.bytes_copied += 16;
+                            w.tick(1);
                         }
                         let before = *self.selectors;
                         self.bill("scc-history", owner, w);
@@ -328,13 +338,11 @@ impl Runner<'_> {
                         ("last_scc_cost", cost),
                         ("last_scc_equivs", equivs as u64),
                         ("last_scc_units", units as u64),
-                        ("last_scc_vertices", delta.scc_vertices),
-                        ("last_scc_edges", delta.scc_edges),
                         (
                             "last_scc_productive",
                             u64::from(
                                 matches!(result, Tier0Step::Continue)
-                                    && delta.scc_vertices > 0
+                                    && scc_ran
                                     && equivs + units > 0,
                             ),
                         ),
@@ -416,7 +424,7 @@ impl Program {
             limit: ctx.limit,
             stopped: false,
             clean: false,
-            cost: spent.mem_cost(),
+            cost: spent.cost(),
         };
         let mut started = false;
         let (outcome, work) = normalize_with(&self.formula, |session| {
@@ -426,7 +434,7 @@ impl Program {
                 runner.node,
                 runner.depth,
                 "init",
-                runner.cost - spent.mem_cost(),
+                runner.cost - spent.cost(),
                 || "normalize".into(),
             );
             let result = runner.run(session, &op, &self.owner)?;
@@ -444,7 +452,7 @@ impl Program {
                 runner.node,
                 runner.depth,
                 "init",
-                runner.cost - spent.mem_cost(),
+                runner.cost - spent.cost(),
                 || "terminal UNSAT".into(),
             );
         }
@@ -509,13 +517,10 @@ mod tests {
             let mut w = Work::default();
             assert_eq!(active_at_most(&f, k, &mut w), f.active_vars() <= k);
             if k == 0 {
-                assert_eq!(w.literal_reads, 1);
-                assert_eq!(w.bytes_copied, 52);
-                assert!(w.word_ops >= 6);
+                assert!(w.cost() > 1);
             }
             if k >= 50 {
-                assert_eq!(w.literal_reads, 0);
-                assert_eq!(w.bytes_copied, 0);
+                assert_eq!(w.cost(), 1);
             }
         }
     }
@@ -543,7 +548,7 @@ mod tests {
                     cost,
                     (i + 1 - n..=i).filter(|v| v % 2 == 1).sum::<u64>() as f64
                 );
-                assert_eq!(w.word_ops, 2 + 6 * n);
+                assert_eq!(w.cost(), 1 + n);
             }
         }
     }
@@ -565,7 +570,7 @@ mod tests {
                 .filter(|(k, _)| !k.starts_with("macro:"))
                 .map(|(_, v)| v.cost)
                 .sum::<u64>(),
-            native.work.mem_cost()
+            native.work.cost()
         );
     }
 
@@ -594,11 +599,11 @@ mod tests {
         let f = "p cnf 3 2\n1 2 0\n1 -2 0\n";
         let p = run(f, "normalize fixpoint compact plain").unwrap();
         assert!(p.terminal.is_none());
-        assert_eq!(p.work.scc_vertices, 0);
+        assert!(!p.selector_cache.profile.rows.contains_key("scc"));
         assert_eq!(p.formula.num_clauses(), 2);
         let full = run(f, "normalize fixpoint compact").unwrap();
         assert_eq!(full.terminal, Some("SAT"));
-        assert_eq!(full.work.scc_vertices, 0);
+        assert!(!full.selector_cache.profile.rows.contains_key("scc"));
     }
     #[test]
     fn invalid_recipes_cannot_expose_a_dirty_board() {
@@ -652,8 +657,6 @@ pub(super) fn known(x: &str) -> bool {
         "last_scc_cost"
             | "last_scc_equivs"
             | "last_scc_units"
-            | "last_scc_vertices"
-            | "last_scc_edges"
             | "last_scc_productive"
             | "last_compact_cost"
             | "last_compact_removed"
@@ -687,8 +690,6 @@ pub(super) fn known(x: &str) -> bool {
             | "scc_units"
             | "scc_equivs"
             | "scc_cost"
-            | "scc_vertices"
-            | "scc_edges"
             | "recent_scc_calls"
             | "recent_scc_cost"
             | "recent_scc_units"
@@ -700,15 +701,15 @@ pub(super) fn read(x: &str, m: &BTreeMap<String, f64>, h: &adaptive::Window, w: 
     if let Some((name, k)) = suffix(x) {
         let len = h.0.len();
         let n = len.min(k);
-        w.word_ops += 2;
         if matches!(name, "recent_scc_calls" | "recent_scc_attempts") {
+            w.tick(1);
             return n as f64;
         }
+        w.tick(1 + n as u64);
         // Cursor is zero before the first wrap, otherwise points to oldest.
         let mut sum = 0.;
         for i in 0..n {
             let sample = &h.0[(h.1 + len - 1 - i) % len];
-            w.word_ops += 6;
             let code = sample.conflicts;
             sum += match name {
                 "recent_scc_equivs" => sample.removed,
@@ -735,7 +736,7 @@ pub(super) fn read(x: &str, m: &BTreeMap<String, f64>, h: &adaptive::Window, w: 
     let key = match x {
         "recent_scc_calls" | "recent_scc_attempts" => "recent_probe_calls",
         "recent_scc_graphs" | "recent_scc_graph_cost" => {
-            w.word_ops += 2 * h.0.len() as u64;
+            w.tick(1 + h.0.len() as u64);
             return h
                 .0
                 .iter()
@@ -764,7 +765,7 @@ pub(super) fn read(x: &str, m: &BTreeMap<String, f64>, h: &adaptive::Window, w: 
                 "recent_scc_idle" => 4,
                 _ => 5,
             };
-            w.word_ops += h.0.len() as u64;
+            w.tick(1 + h.0.len() as u64);
             return h.0.iter().filter(|s| s.conflicts == code).count() as f64;
         }
         _ => return m.get(x).copied().unwrap_or(0.),
@@ -796,25 +797,19 @@ pub(super) fn operand(
     let mut bins = 0;
     let mut dual = 0;
     let mut flags = if graph {
-        w.bytes_copied += f.num_vars as u64 + 1;
+        w.tick((f.num_vars + 1) as u64);
         vec![0u8; f.num_vars + 1]
     } else {
         vec![]
     };
     for i in 0..count {
-        w.word_ops += 1;
         let c = f.clause(i);
         if c.len() != 2 {
             continue;
         }
         bins += 1;
-        w.word_ops += 1;
         if graph {
-            w.clause_scans += 1;
             for &l in c {
-                w.literal_reads += 1;
-                w.word_ops += 4;
-                w.bytes_copied += 1;
                 let slot = &mut flags[lit_var(l)];
                 let before = *slot;
                 *slot |= 1 << (l & 1);
@@ -822,6 +817,7 @@ pub(super) fn operand(
                     // A directed cycle needs an incoming and outgoing edge at
                     // every participating literal, hence both signs of its variable.
                     if x == "big_acyclic" {
+                        w.tick(i as u64 + 1);
                         return 0.;
                     }
                     dual += 1;
@@ -829,6 +825,7 @@ pub(super) fn operand(
             }
         }
     }
+    w.tick(count.max(1) as u64);
     match x {
         "big_acyclic" => 1.,
         "big_dual" => dual as f64,
@@ -885,11 +882,11 @@ pub(in crate::pilot) fn compare(
                 .map(|(k, v)| format!(r#""{k}":{v}"#))
                 .collect::<Vec<_>>()
                 .join(",");
-            rows.push(format!(r#"{{"name":"{name}","verdict":"{verdict}","units":{},"equivs":{},"residual":{residual},"metrics":{{{metrics}}},"cost":{},"work":{}}}"#,sum("units"),sum("equivs"),p.work.mem_cost(),p.work.to_json_object()))
+            rows.push(format!(r#"{{"name":"{name}","verdict":"{verdict}","units":{},"equivs":{},"residual":{residual},"metrics":{{{metrics}}},"cost":{},"work":{}}}"#,sum("units"),sum("equivs"),p.work.cost(),p.work.to_json_object()))
         } else {
             rows.push(format!(
                 "{name} {verdict}  {} cost  {} units  {} equivalences  residual {residual}",
-                p.work.mem_cost(),
+                p.work.cost(),
                 sum("units"),
                 sum("equivs")
             ))
@@ -931,7 +928,9 @@ fn validate(expr: &CondExpr) -> Result<(), String> {
 }
 impl Runner<'_> {
     fn number(&self, f: &Formula, n: &Number, w: &mut Work) -> Result<f64, String> {
-        if matches!(n, Number::Binary(..)) { w.word_ops += 1; }
+        if matches!(n, Number::Binary(..)) {
+            w.tick(1);
+        }
         match n {
             Number::Value(v) => Ok(*v),
             Number::Metric(x) => {
@@ -940,11 +939,11 @@ impl Runner<'_> {
                 }
                 require(x, self.metrics)?;
                 if x == "nodes_since_scc" {
-                    w.word_ops += 1;
+                    w.tick(1);
                     return Ok(self.node.saturating_sub(*self.graph_node) as f64);
                 }
                 if x == "cost_since_scc" {
-                    w.word_ops += 3;
+                    w.tick(1);
                     return Ok(self
                         .cost
                         .saturating_add(self.prior)
@@ -987,7 +986,7 @@ impl Runner<'_> {
                     self.depth,
                     "guard",
                     *self.selectors - before,
-                    || format!("active-at-most {k} = {ok} reads={}", w.literal_reads),
+                    || format!("active-at-most {k} = {ok} ticks={}", w.ticks),
                 );
                 ok
             }
@@ -1023,10 +1022,7 @@ impl Runner<'_> {
                 }
             }
             CondExpr::Compare { lhs, op, rhs } => {
-                let mut w = Work {
-                    word_ops: 1,
-                    ..Default::default()
-                };
+                let mut w = Work::new(1);
                 let a = self.number(ctx.residual(), lhs, &mut w)?;
                 let b = self.number(ctx.residual(), rhs, &mut w)?;
                 let before = *self.selectors;

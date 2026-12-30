@@ -146,7 +146,7 @@ pub(super) fn finish_fl_local(
 ) -> Result<(SeqStepOutcome, FlLocalStats), String> {
     if bb.epoch() == 0 {
         stats.unchanged = true;
-        work.bytes_copied += cur.payload_bytes();
+        work.tick((cur.input_lits() + cur.num_clauses()).max(1) as u64);
         return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
     }
     let mut published = Vec::new();
@@ -208,7 +208,7 @@ pub(super) fn run_fl_local(
     if n == 0 || m < 2 {
         let lbl = format!("fl-local:{}(h={},c=0)", spec.mode.as_str(), spec.hops);
         stats.unchanged = true;
-        work.bytes_copied += cur.payload_bytes();
+        work.tick((cur.input_lits() + cur.num_clauses()).max(1) as u64);
         return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
     }
 
@@ -220,7 +220,7 @@ pub(super) fn run_fl_local(
         }
     }
 
-    work.bytes_copied += (n + 1) as u64;
+    work.tick((n + 1 + cur.unit_lits.len()) as u64);
     match spec.mode {
         FlLocalMode::Cands => {
             let (var_dist, _, bin_deg) = flight::neighborhood(cur, spec, &mut work);
@@ -250,7 +250,7 @@ pub(super) fn run_fl_local(
             let lbl = format!("fl-local:cands(h={},c={})", spec.hops, cands.len());
             if cands.is_empty() {
                 stats.unchanged = true;
-                work.bytes_copied += cur.payload_bytes();
+                work.tick((cur.input_lits() + cur.num_clauses()).max(1) as u64);
                 return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
             }
 
@@ -285,8 +285,7 @@ pub(super) fn run_fl_local(
             };
             let (orig_in_cone, cone_clauses) = (&cone.vars, cone.clauses);
             let (var_dist, clause_in_cone) = (&cone.dist, &cone.selected);
-            work.bytes_copied += 8 * (n + 1) as u64 + 12 * (cone.size + 1) as u64;
-            work.word_ops += (n + m + cone.size) as u64;
+            work.tick((n + m + cone.size + 1) as u64);
             let mut orig_to_local = vec![0usize; n + 1];
             let mut local_to_orig = vec![0usize];
             for v in 1..=n {
@@ -303,19 +302,17 @@ pub(super) fn run_fl_local(
             let mut clause_offs: Vec<u32> = Vec::with_capacity(cone_clauses + 1);
             clause_offs.push(0);
             let mut local_bin_deg = vec![0u32; k + 1];
+            let mut cone_scan = 0u64;
             for cid in 0..m {
                 if !clause_in_cone[cid] {
                     continue;
                 }
-                // Separate the remapping scan from compact payload storage
-                // and from the two FL setup scans over the finished cone.
-                work.clause_scans += 1;
+                cone_scan += 1;
                 let cl = cur.clause(cid);
                 if cl.len() < 2 {
                     continue;
                 }
-                work.literal_reads += cl.len() as u64;
-                work.literal_writes += cl.len() as u64;
+                cone_scan += cl.len() as u64;
                 for &l in cl {
                     let lv = orig_to_local[lit_var(l)];
                     let ll = if lit_is_neg(l) {
@@ -333,6 +330,7 @@ pub(super) fn run_fl_local(
                 }
                 clause_offs.push(lit_slab.len() as u32);
             }
+            work.tick(cone_scan);
 
             let f_cone = Formula {
                 num_vars: k,
@@ -341,7 +339,7 @@ pub(super) fn run_fl_local(
                 unit_lits: Vec::new(),
                 unsat_on_load: false,
             };
-            work.bytes_copied += f_cone.payload_bytes();
+            work.tick((f_cone.input_lits() + f_cone.num_clauses()).max(1) as u64);
 
             let mut local_cands: Vec<usize> = Vec::new();
             for lv in 1..=k {
@@ -371,7 +369,7 @@ pub(super) fn run_fl_local(
             );
             if k == 0 || f_cone.num_clauses() < 2 || local_cands.is_empty() {
                 stats.unchanged = true;
-                work.bytes_copied += cur.payload_bytes();
+                work.tick((cur.input_lits() + cur.num_clauses()).max(1) as u64);
                 return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
             }
 
@@ -397,7 +395,7 @@ pub(super) fn run_fl_local(
             }
             if bb_cone.epoch() == 0 {
                 stats.unchanged = true;
-                work.bytes_copied += cur.payload_bytes();
+                work.tick((cur.input_lits() + cur.num_clauses()).max(1) as u64);
                 return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
             }
 
@@ -405,9 +403,8 @@ pub(super) fn run_fl_local(
             let mut u_cur = 0usize;
             let mut units_buf = Vec::new();
             bb_cone.read_units_since(&mut u_cur, &mut units_buf);
+            work.tick(units_buf.len() as u64);
             for &lu in &units_buf {
-                work.literal_writes += 1;
-                work.bytes_copied += 4;
                 if bb_main.publish_unit(remap_local_lit(lu, &local_to_orig))
                     == PublishRes::GlobalUnsat
                 {
@@ -420,9 +417,8 @@ pub(super) fn run_fl_local(
             let mut e_cur = 0usize;
             let mut equivs_buf = Vec::new();
             bb_cone.read_equivs_since(&mut e_cur, &mut equivs_buf);
+            work.tick(equivs_buf.len() as u64);
             for &(la, lb) in &equivs_buf {
-                work.literal_writes += 2;
-                work.bytes_copied += 8;
                 if bb_main.publish_equiv(
                     remap_local_lit(la, &local_to_orig),
                     remap_local_lit(lb, &local_to_orig),
@@ -437,9 +433,8 @@ pub(super) fn run_fl_local(
             let mut b_cur = 0usize;
             let mut bins_buf = Vec::new();
             bb_cone.read_bins_since(&mut b_cur, &mut bins_buf);
+            work.tick(bins_buf.len() as u64);
             for &(la, lb) in &bins_buf {
-                work.literal_writes += 2;
-                work.bytes_copied += 8;
                 if bb_main.publish_bin(
                     remap_local_lit(la, &local_to_orig),
                     remap_local_lit(lb, &local_to_orig),

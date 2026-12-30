@@ -280,7 +280,7 @@ impl ReplSession {
                         arr.push_str(&format!(
                             "{{\"step\":{},\"depth\":{},\"label\":\"{}\",\"hash\":\"{}\",\"n\":{},\"m\":{},\"m2\":{},\"fl_gate\":\"{}\",\"cum_cost\":{},\"siblings\":{}}}",
                             i, fr.depth, json_escape(&fr.label), &h[..12],
-                            m.n, m.m, m.m2, gate, fr.work.mem_cost(), fr.siblings.len()
+                            m.n, m.m, m.m2, gate, fr.work.cost(), fr.siblings.len()
                         ));
                     }
                     arr.push(']');
@@ -295,7 +295,7 @@ impl ReplSession {
                         let _ = writeln!(
                             out,
                             "  {marker} step {:2} | d={:2} | {:24} | hash={} | n={:4} m={:5} m2={:4} fl={:<6} | cost={:9} | sib={}",
-                            i, fr.depth, fr.label, &h[..12], m.n, m.m, m.m2, gate, fr.work.mem_cost(), fr.siblings.len()
+                            i, fr.depth, fr.label, &h[..12], m.n, m.m, m.m2, gate, fr.work.cost(), fr.siblings.len()
                         );
                     }
                 }
@@ -949,7 +949,7 @@ impl ReplSession {
                     let metrics=result.metrics.iter().map(|(k,v)|format!(r#""{k}":{v}"#)).collect::<Vec<_>>().join(",");
                     if cfg.json_mode {
                         let _ = writeln!(out, r#"{{"event":"expand_seq","expanded":{expanded},"steps":{},"outcome":"{outcome}","selector_ns":{selector_ns},"selector_cost":{selector_cost},"exploratory":{exploratory},"move_cost":{},"metrics":{{{metrics}}},"policy_profile":{}}}"#,
-                            json_str_slice(&step_labels), acc_work.mem_cost(), result.selector_cache.profile.json());
+                            json_str_slice(&step_labels), acc_work.cost(), result.selector_cache.profile.json());
                     } else {
                         let _ = writeln!(out, "expand-seq [{}] -> {outcome} {{{metrics}}}", result.expanded.join(" ; "));
                     }
@@ -959,7 +959,7 @@ impl ReplSession {
                     let bprof = effective_profile_label(cur_frame, &cfg, false);
                     let frontier = saved.and_then(|cp| cp.frontier.as_deref().cloned());
                     let replay = saved.map_or(0, |cp| {
-                        let retained = frontier.as_ref().map_or(0, |s| s.score.cost().saturating_add(s.selector_cost).saturating_add(s.rounding()));
+                        let retained = frontier.as_ref().map_or(0, |s| s.score.cost().saturating_add(s.selector_cost));
                         cp.replay.saturating_add(cp.cost.saturating_add(cp.selectors).saturating_sub(retained))
                     });
                     let initial_selector_ns = frontier.as_ref().map_or(0,|s|s.selector_ns);
@@ -1067,11 +1067,11 @@ impl ReplSession {
                             out,
                             "{{\"event\":\"seq\",\"steps\":{},\"outcome\":\"{v}\",\"cost\":{},\"cum_cost\":{}}}",
                             json_str_slice(&step_labels),
-                            acc_work.mem_cost(),
-                            total_work.mem_cost()
+                            acc_work.cost(),
+                            total_work.cost()
                         );
                     } else {
-                        let _ = writeln!(out, "seq [{}] -> {v}! (cost={})", step_labels.join(" ; "), acc_work.mem_cost());
+                        let _ = writeln!(out, "seq [{}] -> {v}! (cost={})", step_labels.join(" ; "), acc_work.cost());
                     }
                     stack.push(PilotFrame {
                         formula: cur_f,
@@ -1088,11 +1088,11 @@ impl ReplSession {
                             out,
                             "{{\"event\":\"seq\",\"steps\":{},\"cost\":{},\"cum_cost\":{}}}",
                             json_str_slice(&step_labels),
-                            acc_work.mem_cost(),
-                            total_work.mem_cost()
+                            acc_work.cost(),
+                            total_work.cost()
                         );
                     } else {
-                        let _ = writeln!(out, "seq [{}] | cost={}", step_labels.join(" ; "), acc_work.mem_cost());
+                        let _ = writeln!(out, "seq [{}] | cost={}", step_labels.join(" ; "), acc_work.cost());
                     }
                     stack.push(PilotFrame {
                         formula: cur_f,
@@ -1219,7 +1219,7 @@ impl ReplSession {
                 let acfg = make_rfs_cfg(cur_frame, &cfg, false, lim);
                 let (out_res, stats, _) = solve_rfs_parallel_obs(f, acfg, 1, None);
                 let wall = t0.elapsed().as_secs_f64() * 1000.0;
-                let tk = stats.work.mem_cost();
+                let tk = stats.work.cost();
                 let verdict = match out_res {
                     SolveOutcome::Sat(_) => "SAT",
                     SolveOutcome::Unsat => "UNSAT",

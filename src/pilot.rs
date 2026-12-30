@@ -110,7 +110,6 @@ struct History {
     counts: BTreeMap<String, u64>,
     limits: FlightLimits,
     solver_limit: Option<u64>,
-    carry: u64,
     probes: adaptive::Window,
     work: Work,
     selectors: u64,
@@ -674,7 +673,7 @@ impl Score {
     fn cost(&self) -> u64 {
         let mut total = self.opening;
         total += self.downstream;
-        total.mem_cost()
+        total.cost()
     }
 
     fn verdict(&self) -> &'static str {
@@ -687,8 +686,7 @@ impl Score {
     }
 
     fn details(&self) -> String {
-        let mv = self.opening.mem_cost();
-        // Assign the final partial cache-line carry to the downstream cost.
+        let mv = self.opening.cost();
         let down = self.cost().saturating_sub(mv);
         let logical = if self.sat { "SAT" }
             else if self.stopped || self.partial_cover || self.incomplete { "UNKNOWN" }

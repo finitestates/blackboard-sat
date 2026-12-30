@@ -60,7 +60,9 @@ pub(super) fn extract_work_delta_cost(line: &str) -> u64 {
     let Some(pos) = line.find("\"work_delta\":") else { return 0; };
     let rest = &line[pos..];
     let end = rest.find('}').unwrap_or(rest.len());
-    extract_json_u64(&rest[..end], "cost").unwrap_or(0)
+    extract_json_u64(&rest[..end], "ticks")
+        .or_else(|| extract_json_u64(&rest[..end], "cost"))
+        .unwrap_or(0)
 }
 
 #[derive(Default)]
@@ -289,7 +291,7 @@ pub(super) fn explain_move_run(
             }
             _ => unreachable!(),
         };
-        let opening_cost = opening.mem_cost();
+        let opening_cost = opening.cost();
         if let Some(op_name) = label_op {
             if opening_cost > 0 {
                 let e = pass_cost.entry(op_name.to_string()).or_default();
@@ -329,7 +331,7 @@ pub(super) fn explain_move_run(
             nodes: stats.nodes,
             splits: stats.splits,
             opening_cost,
-            total_cost: tot.mem_cost(),
+            total_cost: tot.cost(),
             pass_cost,
             decisive,
             branches: Vec::new(),
@@ -338,7 +340,8 @@ pub(super) fn explain_move_run(
 
     let (opening_init, branch_items): (Work, Vec<(String, Option<Formula>)>) = match mv {
         ExplainMove::Split(rule) => {
-            let mut split_bill=Work::default();let plan=metered_split(f, *rule).settle(&mut split_bill);
+            let mut split_bill = Work::default();
+            let plan = metered_split(f, *rule, &mut split_bill);
             if plan.len() == 0 {
                 return Err(format!("No split plan for rule '{}'", rule.name()));
             }
@@ -397,7 +400,7 @@ pub(super) fn explain_move_run(
     let mut stopped = false;
     let mut branches = Vec::with_capacity(branch_items.len());
 
-    let init_tk = opening.mem_cost();
+    let init_tk = opening.cost();
     if init_tk > 0 {
         let e = pass_cost.entry("move:split".to_string()).or_default();
         e.0 += 1;
@@ -407,13 +410,13 @@ pub(super) fn explain_move_run(
     for (blabel, child_opt) in branch_items {
         let mut cur_tot = opening;
         cur_tot += downstream;
-        let before = cur_tot.mem_cost();
+        let before = cur_tot.cost();
         if lim.is_some_and(|l| before >= l) {
             stopped = true;
             break;
         }
         let rw = transform_work(f, child_opt.as_ref());
-        let rw_tk = rw.mem_cost();
+        let rw_tk = rw.cost();
         if rw_tk > 0 {
             let e = pass_cost.entry("move:restrict".to_string()).or_default();
             e.0 += 1;
@@ -432,7 +435,7 @@ pub(super) fn explain_move_run(
                 if let Some(l) = lim {
                     let mut now_tot = opening;
                     now_tot += downstream;
-                    bcfg.max_mem_cost = Some(l.saturating_sub(now_tot.mem_cost()));
+                    bcfg.max_mem_cost = Some(l.saturating_sub(now_tot.cost()));
                 }
                 let (out, stats) = solve_with_explain_obs(&bf, bcfg, &mut pass_cost, &mut decisive, Some(&mut b_dec));
                 nodes += stats.nodes;
@@ -448,7 +451,7 @@ pub(super) fn explain_move_run(
         };
         let mut after_tot = opening;
         after_tot += downstream;
-        let b_cost = after_tot.mem_cost().saturating_sub(before);
+        let b_cost = after_tot.cost().saturating_sub(before);
         branches.push(ExplainBranch {
             label: blabel,
             verdict: b_verdict,
@@ -470,8 +473,8 @@ pub(super) fn explain_move_run(
         profile: eff_prof,
         nodes,
         splits,
-        opening_cost: opening.mem_cost(),
-        total_cost: total.mem_cost(),
+        opening_cost: opening.cost(),
+        total_cost: total.cost(),
         pass_cost,
         decisive,
         branches,

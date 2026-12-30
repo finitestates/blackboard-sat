@@ -58,19 +58,8 @@ pub(super) fn feedback(x: &str) -> bool {
             | "last_child_splits"
             | "last_child_leaf_calls"
             | "last_child_nodes"
-            | "last_child_work_literal_reads"
-            | "last_child_work_literal_writes"
-            | "last_child_work_binary_edges"
-            | "last_child_work_watch_visits"
-            | "last_child_work_clause_scans"
-            | "last_child_work_clause_jumps"
-            | "last_child_work_map_probes"
-            | "last_child_work_scc_vertices"
-            | "last_child_work_scc_edges"
-            | "last_child_work_trail_pushes"
-            | "last_child_work_trail_pops"
-            | "last_child_work_word_ops"
-            | "last_child_work_bytes_copied"
+            | "last_child_ticks"
+            | "last_child_work"
             | "last_child_removed"
             | "last_child_conflict"
             | "last_split_imbalance"
@@ -84,7 +73,7 @@ pub(super) fn feedback(x: &str) -> bool {
 }
 
 pub(super) fn indexed(scope: &str, index: i64, w: &mut Work) -> Result<String, String> {
-    w.word_ops += 1;
+    w.tick(1);
     if index < 0 {
         return Err("Register index must be non-negative".into());
     }
@@ -102,7 +91,7 @@ pub(super) fn scratch_get(scratch: &[i64], index: i64, w: &mut Work) -> Result<i
     if index < 0 || index as usize >= MAX_ARRAY_LEN {
         return Err(format!("scratch index out of range 0..{}", MAX_ARRAY_LEN));
     }
-    w.word_ops += 1;
+    w.tick(1);
     Ok(scratch.get(index as usize).copied().unwrap_or(0))
 }
 
@@ -118,12 +107,10 @@ pub(super) fn scratch_set(
     let idx = index as usize;
     if idx >= scratch.len() {
         let grow = (idx + 1 - scratch.len()) as u64;
-        w.word_ops += grow;
-        w.bytes_copied += 8 * grow;
+        w.tick(grow);
         scratch.resize(idx + 1, 0);
     }
-    w.word_ops += 1;
-    w.bytes_copied += 8;
+    w.tick(1);
     let old = scratch[idx];
     scratch[idx] = val;
     Ok(format!("scratch[{idx}] {old} -> {val}"))
@@ -180,7 +167,7 @@ impl Memory {
         } else {
             &self.search
         };
-        w.word_ops += 1;
+        w.tick(1);
         Ok(bank.get(name).copied().unwrap_or(0))
     }
 
@@ -189,7 +176,7 @@ impl Memory {
         if index < 0 || index as usize >= MAX_ARRAY_LEN {
             return Err(format!("table index out of range 0..{}", MAX_ARRAY_LEN));
         }
-        w.word_ops += 1;
+        w.tick(1);
         Ok(self
             .tables
             .get(name)
@@ -199,7 +186,7 @@ impl Memory {
 
     pub fn table_len(&self, name: &str, w: &mut Work) -> Result<i64, String> {
         table_name(name)?;
-        w.word_ops += 1;
+        w.tick(1);
         Ok(self.tables.get(name).map_or(0, |v| v.len() as i64))
     }
 
@@ -225,7 +212,6 @@ impl Memory {
                 .checked_mul(a)
                 .and_then(|v| v.checked_div(b))
                 .ok_or("Decay overflow")?;
-            w.word_ops += 3;
             self.table_set(name, i, x, w, hook)?;
         }
         Ok(())
@@ -255,12 +241,10 @@ impl Memory {
         let vec = Arc::make_mut(arc);
         if idx >= vec.len() {
             let grow = (idx + 1 - vec.len()) as u64;
-            w.word_ops += grow;
-            w.bytes_copied += 8 * grow;
+            w.tick(grow);
             vec.resize(idx + 1, 0);
         }
-        w.word_ops += 1;
-        w.bytes_copied += 8;
+        w.tick(1);
         let old = vec[idx];
         vec[idx] = val;
         trace::write(&format!("table.{name}"), old, val, hook, *w);
@@ -268,8 +252,7 @@ impl Memory {
     }
 
     pub fn trail_lit(&self, index: i64, w: &mut Work) -> Result<i64, String> {
-        w.word_ops += 2;
-        w.bytes_copied += 8;
+        w.tick(1);
         if index < 0 || index as usize >= self.trail.len() {
             return Err("Trail depth out of range".into());
         }
@@ -296,7 +279,7 @@ impl Memory {
         }
         let c = &self.child;
         if k == "last_child_lit" {
-            w.word_ops += 1;
+            w.tick(1);
             return Ok(Some(c.lit));
         }
         let n = match k {
@@ -311,19 +294,7 @@ impl Memory {
             "last_child_splits" => c.splits,
             "last_child_leaf_calls" => c.leaf_calls,
             "last_child_nodes" => c.nodes,
-            "last_child_work_literal_reads" => c.work.literal_reads,
-            "last_child_work_literal_writes" => c.work.literal_writes,
-            "last_child_work_binary_edges" => c.work.binary_edges,
-            "last_child_work_watch_visits" => c.work.watch_visits,
-            "last_child_work_clause_scans" => c.work.clause_scans,
-            "last_child_work_clause_jumps" => c.work.clause_jumps,
-            "last_child_work_map_probes" => c.work.map_probes,
-            "last_child_work_scc_vertices" => c.work.scc_vertices,
-            "last_child_work_scc_edges" => c.work.scc_edges,
-            "last_child_work_trail_pushes" => c.work.trail_pushes,
-            "last_child_work_trail_pops" => c.work.trail_pops,
-            "last_child_work_word_ops" => c.work.word_ops,
-            "last_child_work_bytes_copied" => c.work.bytes_copied,
+            "last_child_ticks" | "last_child_work" => c.work.ticks,
             "last_child_removed" => c.removed,
             "last_child_conflict" => c.conflict as u64,
             "last_split_imbalance" => c.imbalance,
@@ -332,7 +303,7 @@ impl Memory {
             "path_depth" => self.trail.len() as u64,
             _ => return Ok(None),
         };
-        w.word_ops += 1;
+        w.tick(1);
         Ok(Some(
             i64::try_from(n).map_err(|_| "Feedback outside signed integer range")?,
         ))
@@ -406,7 +377,7 @@ impl Memory {
         let old = bank.get(name).copied();
         // A named register is a native scalar, independent of its spelling
         // and the interpreter’s snapshot representation.
-        w.word_ops += 1;
+        w.tick(1);
         let mut next = (**bank).clone();
         next.insert(name.to_owned(), v);
         *bank = Arc::new(next);
@@ -669,7 +640,7 @@ fn eval_hook_cond(
         HookCond::Cmp(op, a, b) => {
             let a = program::control::value(a, vars, mem, w)?;
             let b = program::control::value(b, vars, mem, w)?;
-            w.word_ops += 1;
+            w.tick(1);
             Ok(match *op {
                 "==" => a == b,
                 "!=" => a != b,
@@ -683,14 +654,14 @@ fn eval_hook_cond(
             if !eval_hook_cond(lhs, vars, mem, w)? {
                 return Ok(false);
             }
-            w.word_ops += 1;
+            w.tick(1);
             eval_hook_cond(rhs, vars, mem, w)
         }
         HookCond::Or(lhs, rhs) => {
             if eval_hook_cond(lhs, vars, mem, w)? {
                 return Ok(true);
             }
-            w.word_ops += 1;
+            w.tick(1);
             eval_hook_cond(rhs, vars, mem, w)
         }
     }
@@ -897,7 +868,7 @@ fn exec_hook_stmts(
                     let prev = vars.get(var).copied();
                     locked.insert(var.clone());
                     for i in lo..=hi {
-                        w.word_ops += 1; // loop iteration
+                        w.tick(1); // loop iteration
                         vars.insert(var.clone(), i);
                         let res = exec_hook_stmts(body, mem, vars, locked, w, writes, ops);
                         if res.is_err() {

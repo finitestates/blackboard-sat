@@ -148,7 +148,6 @@ pub(super) struct Search {
     graph_cost: u64,
     scc_history: adaptive::Window,
     probes: adaptive::Window,
-    carry: u64,
     recent: u32,
     samples: u32,
     pub paused: Option<Box<Search>>,
@@ -173,7 +172,6 @@ impl Search {
             counts: self.counts.clone(),
             limits,
             solver_limit,
-            carry: self.carry,
             work,
             selectors: self.selector_cost,
             nodes: self.policy_nodes,
@@ -294,7 +292,6 @@ impl Search {
         self.score.nodes += 1;
         r.nodes += 1;
         r.removed += p.removed;
-        self.carry = p.selector_cache.profile.carry;
         self.graph_node = p.graph_node;
         self.graph_cost = p.graph_cost;
         self.scc_history = p.scc_history.clone();
@@ -479,20 +476,14 @@ impl Search {
             }
             let depth = self.depths.get_mut(&group.depth).unwrap();
             let row = &mut depth.profile;
-            row.carry = self.carry;
             let n = group.comp_vars[comp_idx].len() as u64;
             row.bill(
                 "factor:merge",
                 &depth.owner,
-                Work {
-                    word_ops: 2 * n + 1,
-                    bytes_copied: n,
-                    ..Default::default()
-                },
+                Work::new(n + 1),
                 &mut self.selector_cost,
                 false,
             );
-            self.carry = row.carry;
             trace::attribute(group.depth, row.last_cost);
             let comp_floor = group.stack_base + group.remaining - 1;
             self.stack.truncate(comp_floor);
@@ -539,15 +530,9 @@ impl Search {
             self.memory.frames.clear();
             self.memory.child = Default::default();
 
-            let w = Work {
-                word_ops: 16 + discarded,
-                bytes_copied: 64,
-                ..Default::default()
-            };
+            let w = Work::new(1 + discarded);
             let profile = &mut self.depths.entry(0).or_default().profile;
-            profile.carry = self.carry;
             profile.bill("restart", "restart", w, &mut self.selector_cost, false);
-            self.carry = profile.carry;
             self.last = "restart".into();
             self.last_cost = profile.last_cost;
             self.last_depth = 0;
@@ -555,7 +540,7 @@ impl Search {
             if let Some(reason) = cfg.flight.stop(
                 limit,
                 self.score.cost(),
-                self.selector_cost + self.rounding(),
+                self.selector_cost,
             ) {
                 self.score.stopped = true;
                 self.incomplete(&frame.formula, reason, frame.depth, 1);
@@ -615,7 +600,7 @@ impl Search {
             if let Some(reason) = cfg.flight.stop(
                 limit,
                 self.score.cost(),
-                self.selector_cost + self.rounding(),
+                self.selector_cost,
             ) {
                 self.score.stopped = true;
                 self.incomplete(&new_root.formula, reason, frame.depth, 1);
@@ -675,7 +660,7 @@ impl Search {
                 cfg.flight.stop(
                     limit,
                     self.score.cost(),
-                    self.selector_cost + self.rounding(),
+                    self.selector_cost,
                 )
             })
             .unwrap_or("cutoff");
@@ -791,23 +776,6 @@ impl Search {
         }
         run.drive(frame, cfg, macros, &root.source, limit)?;
         run.commit_outcome(cfg, limit);
-        // The two reporting categories can jointly complete one more line.
-        let residual = run.rounding();
-        if residual != 0 {
-            let owner = run
-                .depths
-                .get(&0)
-                .map(|d| d.owner.clone())
-                .unwrap_or_default();
-            let profile = &mut run.depths.entry(0).or_default().profile;
-            profile.charge("stream-carry", &owner, residual);
-            trace::attribute(0, residual);
-            trace::record(0, frame.depth, "stream", residual, || {
-                "shared byte carry".into()
-            });
-            profile.billed += residual;
-            run.selector_cost += residual;
-        }
         if let Some(interval) = cfg.flight.sample {
             run.sample(interval, true);
             if let Some(saved) = &mut run.paused {
@@ -827,11 +795,6 @@ impl Search {
         Ok(run)
     }
 
-    pub(super) fn rounding(&self) -> u64 {
-        ((self.score.opening.bytes_copied % 64 + self.score.downstream.bytes_copied % 64) % 64
-            + self.carry)
-            / 64
-    }
     // Every candidate outcome, including final AND merges and hook returns,
     // passes here before it can become a published result.
     fn commit_outcome(&mut self, cfg: &PilotConfig, limit: Option<u64>) -> bool {
@@ -839,7 +802,7 @@ impl Search {
             if let Some(reason) = cfg.flight.stop(
                 limit,
                 self.score.cost(),
-                self.selector_cost + self.rounding(),
+                self.selector_cost,
             ) {
                 self.score.stopped = true;
                 self.score.stop_reason = Some(reason);
@@ -871,7 +834,7 @@ impl Search {
                 .stop(
                     limit,
                     self.score.cost(),
-                    self.selector_cost + self.rounding(),
+                    self.selector_cost,
                 )
                 .is_some()
             {
@@ -945,13 +908,7 @@ impl Search {
                     Some(f) => transform_work(f, Some(f)),
                     None => transform_work(&edge.parent, child.as_ref()),
                 };
-                cost.word_ops += width + mapped;
-                cost.bytes_copied += 8 * mapped;
-                cost.bytes_copied += 8 * width;
-                if matches!(edge.step, BranchStep::Prefix(..)) {
-                    cost.word_ops += 2 * width;
-                    cost.bytes_copied += 8 * width;
-                }
+                cost.tick(width + mapped);
                 if d == 1 {
                     self.score.opening += cost;
                 } else {
@@ -999,7 +956,7 @@ impl Search {
                     .stop(
                         limit,
                         self.score.cost(),
-                        self.selector_cost + self.rounding(),
+                        self.selector_cost,
                     )
                     .is_some()
                 {
@@ -1133,7 +1090,7 @@ impl Search {
                         continue;
                     }
                     self.memory.child = memory::Child {
-                        work: self.raw_work().delta(&v.before.work),
+                        work: self.raw_work().delta(v.before.work),
                         decision,
                         solver_cost: self.score.cost().saturating_sub(v.before.solver_cost),
                         selector_cost: self.selector_cost.saturating_sub(v.before.selector_cost),
@@ -1151,14 +1108,10 @@ impl Search {
                         removed: v.removed,
                         imbalance: v.imbalance,
                     };
-                    trace::returned(depth, &self.memory.child, self.carry);
+                    trace::returned(depth, &self.memory.child);
                     if let Some(name) = v.after {
                         let start = Instant::now();
-                        let mut w = Work {
-                            word_ops: 8,
-                            bytes_copied: 48,
-                            ..Default::default()
-                        };
+                        let mut w = Work::new(1);
                         let body = macros.get(&name).ok_or("Missing hook")?;
                         let writes = memory::hook(&mut self.memory, body, &mut w)?;
                         let profile = &mut self
@@ -1166,10 +1119,8 @@ impl Search {
                             .get_mut(&depth)
                             .ok_or("Invalid hook depth")?
                             .profile;
-                        profile.carry = self.carry;
                         profile.bill("after", &name, w, &mut self.selector_cost, false);
                         *profile.invocations.entry(name.clone()).or_default() += 1;
-                        self.carry = profile.carry;
                         self.last = "after".into();
                         self.last_cost = profile.last_cost;
                         self.last_depth = depth;

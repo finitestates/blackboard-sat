@@ -1930,7 +1930,7 @@ fn test_articulation_scratch_cut_balance() {
     let mut art = ArticulationScratch::new(16);
     let mut art_work = blackboard_sat::work::Work::default();
     let ms = art.compute_cut_balance(&f_root, &mut art_work);
-    assert!(art_work.clause_scans > 0 && art_work.scc_vertices > 0 && art_work.scc_edges > 0);
+    assert!(art_work.ticks > 0);
     assert_eq!(ms[1], 4, "DFS root cut-vertex 1 must have min_side=4, got {:?}", ms);
     for v in 2..=9 {
         assert_eq!(ms[v], 0, "Non-cut var {v} must have min_side=0, got {:?}", ms);
@@ -2968,10 +2968,9 @@ fn test_v32_reduce_stop_reasons_and_terminal_sizes() {
 fn test_v33_work_accounting_nonzero_and_cost_models() {
     use blackboard_sat::reduce::LadderSpec;
     use blackboard_sat::rfs::{solve_rfs, RfsConfig, SplitRule};
-    use blackboard_sat::work::CostModel;
 
     // Build a non-trivial UNSAT random 3-SAT instance (PHP(5,4) style or dense 3-SAT)
-    // so probing, reduction, and splitting all execute and populate the Work vector.
+    // so probing, reduction, and splitting all execute and populate the Work counter.
     let mut seed: u64 = 0x517C_C1B7_2722_0A95u64;
     let mut next_u64 = || {
         seed ^= seed << 13;
@@ -3000,36 +2999,19 @@ fn test_v33_work_accounting_nonzero_and_cost_models() {
         trace_depth: None,
         ladder: Some(LadderSpec::parse("t0,fl1,vivify").unwrap()),
         split_rule: SplitRule::SpCube4,
-            fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+        fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
         ..RfsConfig::default()
-        };
+    };
     let (_out, rfs_stats, rstats) = solve_rfs(&f, cfg);
 
     assert!(
         !rfs_stats.work.is_zero(),
-        "Expected non-zero Work vector after RFS solve"
+        "Expected non-zero Work after RFS solve"
     );
+    assert!(rfs_stats.work.cost() > 0 && rstats.work.cost() > 0);
     assert!(
-        rfs_stats.work.literal_reads > 0 || rfs_stats.work.clause_scans > 0,
-        "Expected literal_reads or clause_scans > 0, got {:?}",
-        rfs_stats.work
-    );
-    assert!(
-        rfs_stats.work.trail_pushes > 0 || rstats.work.trail_pushes > 0,
-        "Expected trail_pushes > 0 during propagation/probing"
-    );
-
-    let u = rfs_stats.work.weighted_cost(CostModel::Uniform);
-    let c = rfs_stats.work.weighted_cost(CostModel::MemCost);
-    let mt = rfs_stats.work.weighted_cost(CostModel::BusTraffic);
-    assert!(u > 0 && c > 0 && mt > 0, "All 3 abstract cost models must be > 0");
-    assert!(
-        c >= u,
-        "MemCost ({c}) should be >= Uniform ({u}) due to clause/watch weights"
-    );
-    assert!(
-        rfs_stats.work.format_compact().contains("cost="),
-        "format_compact should include cost="
+        rfs_stats.work.format_compact().contains("ticks="),
+        "format_compact should include ticks="
     );
 }
 
@@ -4033,8 +4015,8 @@ p cnf 6 12
     let (_, s1, _) = solve_rfs_parallel_obs(&f, cfg, 1, None);
     let (_, s2, _) = solve_rfs_parallel_obs(&f, cfg, 1, None);
     let (_, s3, _) = solve_rfs_parallel_obs(&f, cfg, 1, None);
-    assert_eq!(s1.work.mem_cost(), s2.work.mem_cost());
-    assert_eq!(s2.work.mem_cost(), s3.work.mem_cost());
+    assert_eq!(s1.work.cost(), s2.work.cost());
+    assert_eq!(s2.work.cost(), s3.work.cost());
 }
 
 #[test]

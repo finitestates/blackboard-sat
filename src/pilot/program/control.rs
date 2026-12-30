@@ -96,12 +96,12 @@ impl Expr<'_, '_> {
             .formula
             .ok_or("var_active requires an active formula")?;
         if v <= 0 || v as usize > f.num_vars {
-            self.work.word_ops += 2;
+            self.work.tick(1);
             return Ok(0);
         }
         let summary = self.env.extra.as_deref_mut().ok_or("No active formula")?;
         summary.active(f, &mut self.work);
-        self.work.word_ops += 2;
+        self.work.tick(1);
         Ok(i64::from(summary.bitmap[v as usize]))
     }
 
@@ -119,7 +119,7 @@ impl Expr<'_, '_> {
         let b = bindings
             .get(name)
             .ok_or_else(|| format!("Unknown binding '{name}'"))?;
-        self.work.word_ops += u64::from(!signed);
+        self.work.tick(1);
         let lit = match &b.value {
             Some(SelectorValue::Var(v)) => *v as i64,
             Some(SelectorValue::Lit(l)) => *l,
@@ -164,7 +164,7 @@ impl Expr<'_, '_> {
         let b = bindings
             .get(name)
             .ok_or_else(|| format!("Unknown binding '{name}'"))?;
-        self.work.word_ops += 1;
+        self.work.tick(1);
         let len = match &b.value {
             None => 0,
             Some(SelectorValue::Var(_) | SelectorValue::Lit(_)) => 1,
@@ -188,7 +188,7 @@ impl Expr<'_, '_> {
         let b = bindings
             .get(name)
             .ok_or_else(|| format!("Unknown binding '{name}'"))?;
-        self.work.word_ops += 1;
+        self.work.tick(1);
         let ops = b
             .value
             .as_ref()
@@ -223,7 +223,7 @@ impl Expr<'_, '_> {
             if self.validate_only {
                 0
             } else {
-                self.work.word_ops += 1;
+                self.work.tick(1);
                 v.checked_neg().ok_or("Integer overflow")?
             }
         } else {
@@ -238,7 +238,7 @@ impl Expr<'_, '_> {
                 if self.hook_mode {
                     return Err("Fuel is node-only".into());
                 }
-                self.work.word_ops += 1;
+                self.work.tick(1);
                 (if word == "remaining_control_fuel" {
                     self.env.fuel.0
                 } else {
@@ -310,8 +310,7 @@ impl Expr<'_, '_> {
                 if self.validate_only {
                     0
                 } else {
-                    self.work.word_ops += 2;
-                    self.work.bytes_copied += 8;
+                    self.work.tick(1);
                     match word {
                         "original_var" | "local_var" => {
                             if i <= 0 {
@@ -324,15 +323,13 @@ impl Expr<'_, '_> {
                             } else {
                                 frames.next()
                             } {
-                                self.work.word_ops += 1;
+                                self.work.tick(1);
                                 if f.ids.is_empty() {
                                     continue;
                                 }
-                                self.work.bytes_copied += 8;
                                 if word == "original_var" {
                                     v = f.ids.get(v as usize - 1).copied().unwrap_or(0);
                                 } else {
-                                    self.work.word_ops += 1 + f.ids.len().ilog2() as u64;
                                     v = f.ids.binary_search(&v).map_or(0, |i| i as i64 + 1);
                                 }
                                 if v == 0 {
@@ -397,14 +394,14 @@ impl Expr<'_, '_> {
                     for i in lo..=hi {
                         let gate = self.env.bulk.as_deref_mut().ok_or("sum requires a node")?;
                         if gate.fuel == 0
-                            || gate.remaining.is_some_and(|cap| self.work.mem_cost() > cap)
+                            || gate.remaining.is_some_and(|cap| self.work.cost() > cap)
                         {
                             gate.interrupted = Some(self.work);
                             return Err("Interrupted array reduction".into());
                         }
                         gate.fuel -= 1;
                         let x = self.memory.table_get(&name, i, &mut self.work)?;
-                        self.work.word_ops += 3;
+                        self.work.tick(1);
                         total = total.checked_add(x).ok_or("Array sum overflow")?;
                     }
                     total
@@ -423,14 +420,14 @@ impl Expr<'_, '_> {
                             .as_deref_mut()
                             .ok_or("active reduction requires a node")?;
                         if gate.fuel == 0
-                            || gate.remaining.is_some_and(|cap| self.work.mem_cost() > cap)
+                            || gate.remaining.is_some_and(|cap| self.work.cost() > cap)
                         {
                             gate.interrupted = Some(self.work);
                             return Err("Interrupted array reduction".into());
                         }
                         gate.fuel -= 1;
                         let x = self.memory.table_get(&name, v, &mut self.work)?;
-                        self.work.word_ops += 3;
+                        self.work.tick(1);
                         if best == 0
                             || if word == "argmax_active" {
                                 x > score
@@ -592,7 +589,6 @@ impl Expr<'_, '_> {
                     let linear = self.env.ranges.is_some_and(|ids| ids.contains(arg));
                     let extra = self.env.extra.as_deref_mut().ok_or("Missing node")?;
                     extra.literal_access(cid, pos, linear, &mut self.work);
-                    self.work.literal_reads += 1;
                     lit_to_dimacs(cl[pos as usize]) as i64
                 }
             } else if word == "unit_lit" && self.tail.starts_with('(') {
@@ -609,7 +605,7 @@ impl Expr<'_, '_> {
                     if idx < 0 || idx as usize >= f.unit_lits.len() {
                         return Err("Unit literal index out of range".into());
                     }
-                    self.work.literal_reads += 1;
+                    self.work.tick(1);
                     lit_to_dimacs(f.unit_lits[idx as usize]) as i64
                 }
             } else if word == "var_active" && self.tail.starts_with('(') {
@@ -635,7 +631,7 @@ impl Expr<'_, '_> {
                         .ok_or_else(|| format!("{word} requires a formula"))?
                         .num_vars;
                     if v <= 0 || v as usize > num_vars {
-                        self.work.word_ops += 2;
+                        self.work.tick(1);
                         0
                     } else {
                         let occ = self.ensure_occ()?;
@@ -644,7 +640,7 @@ impl Expr<'_, '_> {
                             "var_neg_deg" => occ.neg_occ[v as usize].len() as i64,
                             _ => occ.bin_deg[v as usize] as i64,
                         };
-                        self.work.word_ops += 2;
+                        self.work.tick(1);
                         val
                     }
                 }
@@ -667,7 +663,7 @@ impl Expr<'_, '_> {
                         .num_vars;
                     let v = l.unsigned_abs() as usize;
                     if v == 0 || v > num_vars {
-                        self.work.word_ops += 2;
+                        self.work.tick(1);
                         0
                     } else {
                         let occ = self.ensure_occ()?;
@@ -676,7 +672,7 @@ impl Expr<'_, '_> {
                         } else {
                             occ.neg_occ[v].len()
                         } as i64;
-                        self.work.word_ops += 2;
+                        self.work.tick(1);
                         count
                     }
                 }
@@ -713,8 +709,7 @@ impl Expr<'_, '_> {
                         return Err("Occurrence index out of range".into());
                     }
                     let cid = slice[idx as usize] as i64;
-                    self.work.word_ops += 3;
-                    self.work.bytes_copied += 4;
+                    self.work.tick(1);
                     cid
                 }
             } else if word == "binding_len" && self.tail.starts_with('(') {
@@ -743,21 +738,12 @@ impl Expr<'_, '_> {
                 if self.validate_only {
                     0
                 } else {
+                    self.work.tick(1);
                     match word {
-                        "lit_var" | "abs" => {
-                            self.work.word_ops += 1;
-                            a.checked_abs().ok_or("Integer overflow")?
-                        }
-                        "lit_sign" => {
-                            self.work.word_ops += 1;
-                            a.signum()
-                        }
-                        "hash" => {
-                            self.work.word_ops += 10; // add, four shifts in the mixer/output, three XORs, two multiplies
-                            splitmix64_hash(a)
-                        }
+                        "lit_var" | "abs" => a.checked_abs().ok_or("Integer overflow")?,
+                        "lit_sign" => a.signum(),
+                        "hash" => splitmix64_hash(a),
                         _ => {
-                            self.work.word_ops += 8;
                             if a < 0 {
                                 return Err("isqrt requires a non-negative integer".into());
                             }
@@ -770,14 +756,13 @@ impl Expr<'_, '_> {
                 let a = self.parse(0, depth + 1)?;
                 self.consume(',')?;
                 let b = self.parse(0, depth + 1)?;
-                self.work.word_ops += 1;
+                self.work.tick(1);
                 let result = match word {
                     "min" => a.min(b),
                     "max" => a.max(b),
                     _ => {
                         self.consume(',')?;
                         let c = self.parse(0, depth + 1)?;
-                        self.work.word_ops += 2;
                         if !self.validate_only && b > c {
                             return Err("Invalid clamp bounds".into());
                         }
@@ -793,7 +778,7 @@ impl Expr<'_, '_> {
             } else if word.starts_with("recent_scc_") && self.tail.starts_with('(') {
                 let (window, rest) = self.tail[1..].split_once(')').ok_or("Missing SCC window")?;
                 self.tail = rest;
-                self.work.word_ops += 1;
+                self.work.tick(1);
                 let k = window
                     .trim()
                     .parse::<usize>()
@@ -822,15 +807,10 @@ impl Expr<'_, '_> {
                         *slot = Some(built);
                     }
                     let occ = slot.as_mut().unwrap();
+                    self.work.tick(1);
                     let val = match word {
-                        "is_2sat" => {
-                            self.work.word_ops += 1;
-                            i64::from(occ.is_2sat)
-                        }
-                        "is_horn" => {
-                            self.work.word_ops += 1;
-                            i64::from(occ.is_horn)
-                        }
+                        "is_2sat" => i64::from(occ.is_2sat),
+                        "is_horn" => i64::from(occ.is_horn),
                         _ => unreachable!(),
                     };
                     val
@@ -846,7 +826,7 @@ impl Expr<'_, '_> {
                         .env
                         .formula
                         .ok_or_else(|| format!("{word} requires a formula"))?;
-                    self.work.word_ops += 1;
+                    self.work.tick(1);
                     match word {
                         "num_vars" => f.num_vars as i64,
                         "clause_count" => f.num_clauses() as i64,
@@ -865,7 +845,7 @@ impl Expr<'_, '_> {
                         .scratch
                         .as_deref()
                         .ok_or("scratch array is unavailable here")?;
-                    self.work.word_ops += 1;
+                    self.work.tick(1);
                     buf.len() as i64
                 }
             } else if let Some(v) = self.memory.read(word, &mut self.work)? {
@@ -908,7 +888,7 @@ impl Expr<'_, '_> {
             }
             self.tail = &self.tail[width..];
             let y = self.parse(p + 1, depth + 1)?;
-            self.work.word_ops += 1;
+            self.work.tick(1);
             if self.validate_only {
                 x = 0;
             } else {
@@ -1057,15 +1037,11 @@ pub(super) struct Bulk {
 }
 
 impl Program {
-    pub(super) fn control_bill(&mut self, ctx: &Context, label: &str, ops: u64, bytes: u64) {
+    pub(super) fn control_bill(&mut self, ctx: &Context, label: &str, ticks: u64) {
         self.selector_cache.profile.bill(
             label,
             &self.selector_cache.owner,
-            Work {
-                word_ops: ops,
-                bytes_copied: bytes,
-                ..Default::default()
-            },
+            Work::new(ticks),
             &mut self.selector_cost,
             false,
         );
@@ -1088,10 +1064,9 @@ impl Program {
     }
 
     pub(super) fn validate(&mut self, key: &str, w: &mut Work) -> Result<bool, String> {
-        w.word_ops += 1;
+        w.tick(1);
         let cached = self.validated.get(key).copied();
         let alive = if let Some(value) = cached {
-            w.bytes_copied += 1;
             value
         } else {
             let targets = if let Some(b) = self.bindings.get(key) {
@@ -1102,11 +1077,9 @@ impl Program {
                 })?])
             };
             let value = targets.is_some_and(|ls| {
-                w.bytes_copied += 8 * ls.len() as u64;
+                w.tick(ls.len() as u64);
                 live(&self.formula, &ls, w)
             });
-            w.word_ops += 1;
-            w.bytes_copied += 1;
             self.validated.insert(key.into(), value);
             value
         };
@@ -1202,7 +1175,7 @@ impl Program {
         }
         // Registers and constant aliases have no storage cost. Preserve
         // statement counts in the profile and fuel even for zero-cost moves.
-        self.control_bill(ctx, "int", 0, 0);
+        self.control_bill(ctx, "int", 0);
         if !self.stopped {
             self.integers.insert(name.into(), x);
             self.binding_writes += 1;
@@ -1249,7 +1222,7 @@ impl Program {
         self.extra.cursor = None;
         self.loop_vars.insert(name.to_owned());
         for i in iter {
-            self.control_bill(ctx, "for", 1, 0);
+            self.control_bill(ctx, "for", 1);
             if self.stopped {
                 break;
             }
@@ -1346,12 +1319,7 @@ impl Program {
         if k <= leave || k - leave > rows {
             return Err("Invalid chain dimensions or leave count".into());
         }
-        self.control_bill(
-            ctx,
-            "sym-chain",
-            8 + (5 + k.ilog2() as u64) * k as u64,
-            16 * k as u64,
-        );
+        self.control_bill(ctx, "sym-chain", 1 + k as u64);
         for i in 0..k - leave {
             let base = i * stride;
             let mut j = i + 1;
@@ -1370,12 +1338,7 @@ impl Program {
                 for v in &ids[j..end] {
                     step.push_str(&format!(":{}", base + v));
                 }
-                self.control_bill(
-                    ctx,
-                    "sym-chain",
-                    10 + 3 * (end - j) as u64,
-                    0,
-                );
+                self.control_bill(ctx, "sym-chain", 1 + (end - j) as u64);
                 if self.stopped {
                     return Ok(());
                 }

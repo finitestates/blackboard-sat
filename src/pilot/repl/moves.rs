@@ -80,7 +80,8 @@ impl ReplSession {
                         break 'cmd;
                     }
                     ExplainMove::Split(rule) => {
-                        let mut split_bill=Work::default();let plan=metered_split(f, rule).settle(&mut split_bill);
+                        let mut split_bill = Work::default();
+                        let plan = metered_split(f, rule, &mut split_bill);
                         if plan.len() == 0 {
                             emit_error(&mut out, cfg.json_mode, "apply", &format!("No split plan for '{}'", rule.name()));
                             break 'cmd;
@@ -419,8 +420,8 @@ impl ReplSession {
                     SeqStepOutcome::Next(nf, w, lbl) => (w, lbl, None, Some(nf)),
                 };
                 work += step_work;
-                let cost = step_work.mem_cost();
-                let cum = work.mem_cost();
+                let cost = step_work.cost();
+                let cum = work.cost();
                 if let Some(st) = terminal_status {
                     stack.push(PilotFrame {
                         formula: f.clone(),
@@ -500,8 +501,8 @@ impl ReplSession {
                 let (outcome, rstats) = reduce_with_config(f, &bb, rcfg);
                 let mut work = cur_frame.work;
                 work += rstats.work;
-                let cum = work.mem_cost();
-                let cost = cum.saturating_sub(cur_frame.work.mem_cost());
+                let cum = work.cost();
+                let cost = cum.saturating_sub(cur_frame.work.cost());
                 // Retain the input as an inspectable, undoable terminal checkpoint.
                 if !matches!(outcome, ReduceOutcome::Reduced(..)) {
                     let result = if matches!(outcome, ReduceOutcome::Unsat) { "UNSAT" } else { "SAT" };
@@ -639,7 +640,8 @@ impl ReplSession {
                     }
                 };
                 let f = &stack.last().unwrap().formula;
-                let mut split_bill=Work::default();let cubes=metered_split(f, rule).settle(&mut split_bill);
+                let mut split_bill = Work::default();
+                let cubes = metered_split(f, rule, &mut split_bill);
                 if idx >= cubes.len() {
                     emit_error(&mut out, cfg.json_mode, "split",
                         &format!("Branch index {idx} out of range (rule produced {} cubes)", cubes.len()));

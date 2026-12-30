@@ -33,26 +33,20 @@ pub struct WatchedAmo {
 impl WatchedAmo {
     pub fn from_formula(f: &Formula) -> Self {
         let mut work = Work::default();
-        work.word_ops += 1;
+        work.tick(1 + f.num_clauses() as u64);
         let num_lits = (f.num_vars + 1) * 2;
         let mut neg_adj: Vec<Vec<Lit>> = vec![Vec::new(); num_lits];
         let mut neg_edges: HashSet<(Lit, Lit)> = HashSet::new();
 
         for cid in 0..f.num_clauses() {
             let cl = f.clause(cid);
-            work.word_ops += 1;
             if cl.len() == 2 {
-                work.clause_scans += 1;
-                work.literal_reads += 2;
+                work.tick(2);
                 let x = lit_neg(cl[0]);
                 let y = lit_neg(cl[1]);
                 if x != y {
                     let key = if x < y { (x, y) } else { (y, x) };
-                    work.word_ops += 2;
-                    work.hash_probe(1);
                     if neg_edges.insert(key) {
-                        work.binary_edges += 1;
-                        work.bytes_copied += 8;
                         neg_adj[x as usize].push(y);
                         neg_adj[y as usize].push(x);
                     }
@@ -60,11 +54,10 @@ impl WatchedAmo {
             }
         }
 
-        work.word_ops += num_lits.saturating_sub(2) as u64;
         let mut order: Vec<Lit> = (2..num_lits as Lit)
             .filter(|&l| neg_adj[l as usize].len() >= 2)
             .collect();
-        work.sort_work(order.len(), 4);
+        work.tick(order.len() as u64);
         order.sort_unstable_by(|&a, &b| neg_adj[b as usize].len().cmp(&neg_adj[a as usize].len()));
 
         let mut primary_clique = vec![u32::MAX; num_lits];
@@ -72,26 +65,24 @@ impl WatchedAmo {
         let mut lit_to_cliques: Vec<Vec<u32>> = vec![Vec::new(); num_lits];
 
         for seed in order {
-            work.word_ops += 1;
             if primary_clique[seed as usize] != u32::MAX {
                 continue;
             }
             let mut clique = vec![seed];
-            work.binary_edges += neg_adj[seed as usize].len() as u64;
+            work.tick(neg_adj[seed as usize].len() as u64);
             let mut cands: Vec<Lit> = neg_adj[seed as usize]
                 .iter()
                 .copied()
                 .filter(|&u| primary_clique[u as usize] == u32::MAX)
                 .collect();
-            work.sort_work(cands.len(), 4);
             cands.sort_unstable_by(|&a, &b| neg_adj[b as usize].len().cmp(&neg_adj[a as usize].len()));
 
+            let mut checks = 0u64;
             for cand in cands {
                 let mut connected_to_all = true;
                 for &m in &clique {
-                    work.word_ops += 2;
+                    checks += 1;
                     let key = if cand < m { (cand, m) } else { (m, cand) };
-                    work.hash_probe(1);
                     if !neg_edges.contains(&key) {
                         connected_to_all = false;
                         break;
@@ -101,10 +92,10 @@ impl WatchedAmo {
                     clique.push(cand);
                 }
             }
+            work.tick(checks);
 
             if clique.len() >= 3 {
                 let cid = cliques.len() as u32;
-                work.bytes_copied += (clique.len() * 8) as u64;
                 for &l in &clique {
                     primary_clique[l as usize] = cid;
                     lit_to_cliques[l as usize].push(cid);
@@ -155,12 +146,10 @@ impl WatchedAmo {
             self.cursor += 1;
             let l_dep = trail.deps[crate::lit::lit_var(l)];
             for &cid in &self.lit_to_cliques[l as usize] {
-                self.work.watch_visits += 1;
+                self.work.tick(self.cliques[cid as usize].len() as u64);
                 for &other in &self.cliques[cid as usize] {
-                    self.work.binary_edges += 1;
                     if other != l {
                         self.propagations += 1;
-                        self.work.trail_pushes += 1;
                         if trail
                             .enqueue_with_dep(lit_neg(other), crate::trail::Reason::Binary(l), l_dep)
                             .is_err()
@@ -191,7 +180,7 @@ impl WatchedAmo {
         cnf_lit_slab: &[Lit],
         cnf_offs: &[u32],
     ) -> PropResult {
-        self.work.word_ops += 1;
+        self.work.tick(1);
         let nc = self.cliques.len();
         let num_clauses = cnf_offs.len().saturating_sub(1);
 
@@ -200,8 +189,9 @@ impl WatchedAmo {
         if nc == 0 && self.static_excl.is_empty() {
             let mut dyn_bin_cnt = 0usize;
             let mut long_cnt = 0usize;
+            let mut scanned = 0u64;
             for cid in 0..num_clauses {
-                self.work.clause_scans += 1;
+                scanned += 1;
                 let s = cnf_offs[cid] as usize;
                 let e = cnf_offs[cid + 1] as usize;
                 if e - s < 3 {
@@ -210,7 +200,7 @@ impl WatchedAmo {
                 let mut unass = 0usize;
                 let mut sat = false;
                 for &l in &cnf_lit_slab[s..e] {
-                    self.work.literal_reads += 1;
+                    scanned += 1;
                     let ev = trail.eval(l);
                     if ev > 0 {
                         sat = true;
@@ -230,10 +220,12 @@ impl WatchedAmo {
                 } else if unass >= 3 {
                     long_cnt += 1;
                     if long_cnt > 64 {
+                        self.work.tick(scanned);
                         return PropResult::NoChange;
                     }
                 }
             }
+            self.work.tick(scanned);
             if dyn_bin_cnt < 6 || long_cnt < 2 {
                 return PropResult::NoChange;
             }
@@ -249,8 +241,9 @@ impl WatchedAmo {
         let mut eo_clauses: Vec<Vec<Lit>> = Vec::new();
         let mut active: Vec<Lit> = Vec::with_capacity(16);
 
+        let mut scanned = 0u64;
         for cid in 0..num_clauses {
-            self.work.clause_scans += 1;
+            scanned += 1;
             let s = cnf_offs[cid] as usize;
             let e = cnf_offs[cid + 1] as usize;
             if e - s < 2 {
@@ -258,16 +251,11 @@ impl WatchedAmo {
             }
             if e - s == 2 {
                 if !self.static_excl.is_empty() {
-                    self.work.literal_reads += 2;
+                    scanned += 2;
                     let l0 = cnf_lit_slab[s];
                     let l1 = cnf_lit_slab[s + 1];
-                    if trail.eval(l0) == 0 && trail.eval(l1) == 0 {
-                        self.work.word_ops += 2;
-                        self.work.hash_probe(1);
-                        if self.has_static_excl(l0, l1) {
-                            self.work.bytes_copied += 8;
-                            eo_clauses.push(vec![l0, l1]);
-                        }
+                    if trail.eval(l0) == 0 && trail.eval(l1) == 0 && self.has_static_excl(l0, l1) {
+                        eo_clauses.push(vec![l0, l1]);
                     }
                 }
                 continue;
@@ -277,7 +265,7 @@ impl WatchedAmo {
             active.clear();
 
             for &l in &cnf_lit_slab[s..e] {
-                self.work.literal_reads += 1;
+                scanned += 1;
                 let ev = trail.eval(l);
                 if ev > 0 {
                     sat = true;
@@ -296,7 +284,6 @@ impl WatchedAmo {
                 let a = lit_neg(active[0]);
                 let b = lit_neg(active[1]);
                 let key = if a < b { (a, b) } else { (b, a) };
-                self.work.bytes_copied += 8;
                 dyn_bins.push(key);
                 continue;
             }
@@ -306,8 +293,7 @@ impl WatchedAmo {
                     let mut is_eo = true;
                     'eo: for i in 0..active.len() {
                         for j in (i + 1)..active.len() {
-                            self.work.word_ops += 2;
-                            self.work.hash_probe(1);
+                            scanned += 1;
                             if !self.has_static_excl(active[i], active[j]) {
                                 is_eo = false;
                                 break 'eo;
@@ -315,33 +301,29 @@ impl WatchedAmo {
                         }
                     }
                     if is_eo {
-                        self.work.bytes_copied += (active.len() * 4) as u64;
                         eo_clauses.push(active.clone());
                     }
                 }
                 if all_static {
-                    self.work.bytes_copied += (active.len() * 4) as u64;
                     static_cov.push(active.clone());
                 } else if other_long.len() <= 64 {
-                    self.work.bytes_copied += (active.len() * 4) as u64;
                     other_long.push(active.clone());
                 }
             }
         }
+        self.work.tick(scanned);
 
         // Step 1: EO-Parity & Bipartite EO-Balance Checks (100% sound by double-counting sum of EO clauses!).
         if eo_clauses.len() >= 3 {
             let mut lit_to_eo: HashMap<Lit, Vec<usize>> = HashMap::new();
             for (ci, cl) in eo_clauses.iter().enumerate() {
+                self.work.tick(cl.len() as u64);
                 for &l in cl {
-                    self.work.word_ops += 2;
-                    self.work.bytes_copied += 8;
-                    self.work.hash_probe(1);
                     lit_to_eo.entry(l).or_default().push(ci);
                 }
             }
             // 1a. EO-Parity: every literal appears an EVEN number of times, but #EO clauses is ODD -> UNSAT!
-            self.work.word_ops += lit_to_eo.len() as u64;
+            self.work.tick(lit_to_eo.len() as u64);
             if (eo_clauses.len() & 1) == 1 && lit_to_eo.values().all(|v| (v.len() & 1) == 0) {
                 self.packing_conflicts += 1;
                 return PropResult::Conflict;
@@ -364,15 +346,15 @@ impl WatchedAmo {
                     let mut bip = true;
                     let mut comp_a = Vec::new();
                     let mut comp_b = Vec::new();
+                    let mut bfs_steps = 0u64;
                     while head < queue.len() {
                         let u = queue[head];
                         head += 1;
-                        self.work.scc_vertices += 1;
+                        bfs_steps += 1;
                         if color[u] == 1 { comp_a.push(u); } else { comp_b.push(u); }
                         for &l in &eo_clauses[u] {
-                            self.work.word_ops += 2;
                             for &w in &lit_to_eo[&l] {
-                                self.work.scc_edges += 1;
+                                bfs_steps += 1;
                                 if w == u { continue; }
                                 if color[w] == 0 {
                                     color[w] = -color[u];
@@ -383,14 +365,15 @@ impl WatchedAmo {
                             }
                         }
                     }
+                    self.work.tick(bfs_steps);
                     if bip && !comp_a.is_empty() && !comp_b.is_empty() && comp_a.len() != comp_b.len() {
                         // Every literal in the larger side must appear in a clause of the smaller side
                         // (so `sum_{C in big} 1 <= sum_{C in small} 1` is violated!).
                         let (big, small_col) = if comp_a.len() > comp_b.len() { (&comp_a, -1i8) } else { (&comp_b, 1i8) };
                         let mut big_covered_by_small = true;
                         'cov: for &ci in big {
+                            self.work.tick(eo_clauses[ci].len() as u64);
                             for l in &eo_clauses[ci] {
-                                self.work.word_ops += 2;
                                 if !lit_to_eo[l].iter().any(|&other| color[other] == small_col) {
                                     big_covered_by_small = false;
                                     break 'cov;
@@ -410,8 +393,8 @@ impl WatchedAmo {
         if nc > 0 && !static_cov.is_empty() {
             let mut cap = vec![1usize; nc];
             for (cid, clq) in self.cliques.iter().enumerate() {
+                self.work.tick(clq.len() as u64);
                 for &l in clq {
-                    self.work.literal_reads += 1;
                     if trail.eval(l) > 0 {
                         cap[cid] = 0;
                         break;
@@ -422,21 +405,18 @@ impl WatchedAmo {
             // Build literal -> clause indices to detect overlap (disjoint vs bipartite-2-colorable).
             let mut lit_to_cs: HashMap<Lit, Vec<usize>> = HashMap::new();
             for (ci, cl) in static_cov.iter().enumerate() {
+                self.work.tick(cl.len() as u64);
                 for &l in cl {
-                    self.work.word_ops += 2;
-                    self.work.bytes_copied += 8;
-                    self.work.hash_probe(1);
                     lit_to_cs.entry(l).or_default().push(ci);
                 }
             }
-            self.work.word_ops += lit_to_cs.len() as u64;
+            self.work.tick(lit_to_cs.len() as u64);
             let has_overlap = lit_to_cs.values().any(|v| v.len() > 1);
 
             let check_disjoint_set = |subset: &[usize], cap: &[usize], cliques: &[Vec<Lit>], primary: &[u32], work: &mut Work| -> (bool, Vec<Lit>) {
                 let mut parent: Vec<usize> = (0..nc).collect();
-                fn find(parent: &mut [usize], mut x: usize, work: &mut Work) -> usize {
+                fn find(parent: &mut [usize], mut x: usize) -> usize {
                     while parent[x] != x {
-                        work.word_ops += 1;
                         parent[x] = parent[parent[x]];
                         x = parent[x];
                     }
@@ -446,14 +426,13 @@ impl WatchedAmo {
                 let mut reps = Vec::with_capacity(subset.len());
                 for &ci in subset {
                     let cl = &static_cov[ci];
+                    work.tick(cl.len() as u64);
                     let first_q = primary[cl[0] as usize] as usize;
                     for &l in cl {
-                        work.word_ops += 2;
-                        work.hash_probe(1);
                         touched_lit.insert(l);
                         let q = primary[l as usize] as usize;
-                        let ra = find(&mut parent, first_q, work);
-                        let rb = find(&mut parent, q, work);
+                        let ra = find(&mut parent, first_q);
+                        let rb = find(&mut parent, q);
                         if ra != rb {
                             parent[rb] = ra;
                         }
@@ -462,13 +441,13 @@ impl WatchedAmo {
                 }
                 let mut comp_cap = vec![0usize; nc];
                 let mut comp_cls = vec![0usize; nc];
-                work.word_ops += (nc * 2 + reps.len()) as u64;
+                work.tick((nc + reps.len()) as u64);
                 for q in 0..nc {
-                    let r = find(&mut parent, q, work);
+                    let r = find(&mut parent, q);
                     comp_cap[r] += cap[q];
                 }
                 for q in reps {
-                    let r = find(&mut parent, q, work);
+                    let r = find(&mut parent, q);
                     comp_cls[r] += 1;
                 }
                 for r in 0..nc {
@@ -482,12 +461,11 @@ impl WatchedAmo {
                     if cap[q] == 0 {
                         continue;
                     }
-                    let r = find(&mut parent, q, work);
+                    let r = find(&mut parent, q);
                     if comp_cls[r] > 0 && comp_cls[r] == comp_cap[r] {
+                        work.tick(cliques[q].len() as u64);
                         for &l in &cliques[q] {
-                            work.literal_reads += 1;
-                            work.word_ops += 2;
-                            if trail.eval(l) == 0 && { work.hash_probe(1); !touched_lit.contains(&l) } {
+                            if trail.eval(l) == 0 && !touched_lit.contains(&l) {
                                 forced.push(lit_neg(l));
                             }
                         }
@@ -505,8 +483,8 @@ impl WatchedAmo {
                 }
                 if !forced.is_empty() {
                     let start_len = trail.len();
+                    self.work.tick(forced.len() as u64);
                     for u in forced {
-                        self.work.trail_pushes += 1;
                         if trail.enqueue(u).is_err() {
                             return PropResult::Conflict;
                         }
@@ -521,6 +499,7 @@ impl WatchedAmo {
                 let mut color = vec![0i8; m];
                 let mut bipartite = true;
                 let mut queue = Vec::new();
+                let mut bfs_steps = 0u64;
                 'bip: for start in 0..m {
                     if color[start] != 0 {
                         continue;
@@ -532,11 +511,10 @@ impl WatchedAmo {
                     while head < queue.len() {
                         let u = queue[head];
                         head += 1;
-                        self.work.scc_vertices += 1;
+                        bfs_steps += 1;
                         for &l in &static_cov[u] {
-                            self.work.word_ops += 2;
                             for &w in &lit_to_cs[&l] {
-                                self.work.scc_edges += 1;
+                                bfs_steps += 1;
                                 if w == u {
                                     continue;
                                 }
@@ -551,6 +529,7 @@ impl WatchedAmo {
                         }
                     }
                 }
+                self.work.tick(bfs_steps);
                 if bipartite {
                     let side_a: Vec<usize> = (0..m).filter(|&i| color[i] == 1).collect();
                     let side_b: Vec<usize> = (0..m).filter(|&i| color[i] == -1).collect();
@@ -569,16 +548,14 @@ impl WatchedAmo {
             // Step 3a: Dynamic Clause-Projected AMO Merge on `static_cov` (`e = false` side of clique_color).
             if !has_overlap && !dyn_bins.is_empty() && static_cov.len() >= 2 {
                 let mut dyn_excl: HashSet<(Lit, Lit)> = HashSet::with_capacity(dyn_bins.len() * 2);
-                self.work.word_ops += (dyn_bins.len() * 2) as u64;
+                self.work.tick(dyn_bins.len() as u64);
                 for &key in &dyn_bins {
-                    self.work.hash_probe(1);
                     dyn_excl.insert(key);
                 }
 
                 let mut lit_clause = vec![u32::MAX; self.num_lits];
-                self.work.bytes_copied += (self.num_lits * 4) as u64;
                 for (ci, cl) in static_cov.iter().enumerate() {
-                    self.work.word_ops += cl.len() as u64;
+                    self.work.tick(cl.len() as u64);
                     for &l in cl {
                         lit_clause[l as usize] = ci as u32;
                     }
@@ -590,8 +567,8 @@ impl WatchedAmo {
                     if cap[q] == 0 {
                         continue;
                     }
+                    self.work.tick(self.cliques[q].len() as u64);
                     for &l in &self.cliques[q] {
-                        self.work.literal_reads += 1;
                         if trail.eval(l) == 0 && lit_clause[l as usize] != u32::MAX {
                             clq_active_lits[q].push((l, lit_clause[l as usize]));
                         }
@@ -604,6 +581,7 @@ impl WatchedAmo {
                 let m = active_clqs.len();
                 if m >= 2 && m <= 64 {
                     let mut adj_mask = vec![0u64; m];
+                    let mut checks = 0u64;
                     for i in 0..m {
                         let qi = active_clqs[i];
                         for j in (i + 1)..m {
@@ -614,10 +592,9 @@ impl WatchedAmo {
                                     if ca == cb {
                                         continue;
                                     }
-                                    self.work.word_ops += 2;
+                                    checks += 1;
                                     let key = if a < b { (a, b) } else { (b, a) };
-                                    self.work.hash_probe(1);
-                                    if !self.static_excl.contains(&key) && { self.work.hash_probe(1); !dyn_excl.contains(&key) } {
+                                    if !self.static_excl.contains(&key) && !dyn_excl.contains(&key) {
                                         all_excl = false;
                                         break 'pair;
                                     }
@@ -629,9 +606,10 @@ impl WatchedAmo {
                             }
                         }
                     }
+                    self.work.tick(checks);
 
                     let mut order: Vec<usize> = (0..m).collect();
-                    self.work.sort_work(m, 8);
+                    self.work.tick(m as u64);
                     order.sort_unstable_by(|&a, &b| adj_mask[b].count_ones().cmp(&adj_mask[a].count_ones()));
                     let mut used = 0u64;
                     let mut super_cliques = 0usize;
@@ -639,7 +617,7 @@ impl WatchedAmo {
                         if (used & (1u64 << seed)) != 0 {
                             continue;
                         }
-                        self.work.word_ops += m as u64;
+                        self.work.tick(m as u64);
                         let mut group = 1u64 << seed;
                         let mut common = adj_mask[seed] & !used;
                         for &cand in &order {
@@ -664,15 +642,10 @@ impl WatchedAmo {
         if dyn_bins.len() >= 6 && other_long.len() >= 2 && other_long.len() <= 64 {
             let mut dyn_adj: HashMap<Lit, Vec<Lit>> = HashMap::new();
             let mut dyn_excl: HashSet<(Lit, Lit)> = HashSet::with_capacity(dyn_bins.len() * 2);
+            self.work.tick(dyn_bins.len() as u64);
             for &(a, b) in &dyn_bins {
-                self.work.word_ops += 2;
-                self.work.hash_probe(1);
                 if dyn_excl.insert((a, b)) {
-                    self.work.binary_edges += 1;
-                    self.work.bytes_copied += 8;
-                    self.work.hash_probe(1);
                     dyn_adj.entry(a).or_default().push(b);
-                    self.work.hash_probe(1);
                     dyn_adj.entry(b).or_default().push(a);
                 }
             }
@@ -682,15 +655,9 @@ impl WatchedAmo {
             let mut dyn_clauses: Vec<&Vec<Lit>> = Vec::new();
             let mut dyn_lits: Vec<Lit> = Vec::new();
             for cl in &other_long {
-                self.work.word_ops += (cl.len() * 2) as u64;
-                if cl.iter().all(|l| {
-                    self.work.hash_probe(1);
-                    if !dyn_adj.contains_key(l) { return false; }
-                    self.work.hash_probe(1);
-                    !used_lit.contains(l)
-                }) {
+                self.work.tick(cl.len() as u64);
+                if cl.iter().all(|l| dyn_adj.contains_key(l) && !used_lit.contains(l)) {
                     for &l in cl {
-                        self.work.hash_probe(1);
                         used_lit.insert(l);
                         dyn_lits.push(l);
                     }
@@ -701,7 +668,7 @@ impl WatchedAmo {
             if dyn_clauses.len() >= 2 && !dyn_lits.is_empty() {
                 // Sort clauses by descending dynamic exclusion degree so dense cores (e.g., K_4 in 3-coloring)
                 // aren't diluted by low-degree peripheral clauses!
-                self.work.sort_work(dyn_clauses.len(), 8);
+                self.work.tick(dyn_clauses.len() as u64);
                 dyn_clauses.sort_unstable_by(|a, b| {
                     let da: usize = a.iter().map(|l| dyn_adj[l].len()).sum();
                     let db: usize = b.iter().map(|l| dyn_adj[l].len()).sum();
@@ -713,38 +680,33 @@ impl WatchedAmo {
                     for cl in &dyn_clauses[..p] {
                         sub_lits.extend_from_slice(cl);
                     }
-                    self.work.sort_work(sub_lits.len(), 4);
+                    self.work.tick(sub_lits.len() as u64);
                     sub_lits.sort_unstable_by(|a, b| dyn_adj[b].len().cmp(&dyn_adj[a].len()));
                     let mut covered_lit: HashSet<Lit> = HashSet::with_capacity(sub_lits.len() * 2);
                     let mut num_dyn_cliques = 0usize;
 
+                    let mut checks = 0u64;
                     for &seed in &sub_lits {
-                        self.work.word_ops += 1;
-                        self.work.hash_probe(1);
                         if covered_lit.contains(&seed) {
                             continue;
                         }
                         let mut clq = vec![seed];
-                        self.work.hash_probe(1);
                         covered_lit.insert(seed);
                         for &cand in &sub_lits {
-                            self.work.hash_probe(1);
                             if covered_lit.contains(&cand) {
                                 continue;
                             }
                             let mut ok = true;
                             for &m in &clq {
-                                self.work.word_ops += 2;
+                                checks += 1;
                                 let key = if cand < m { (cand, m) } else { (m, cand) };
-                                self.work.hash_probe(1);
-                                if !dyn_excl.contains(&key) && { self.work.hash_probe(1); !self.static_excl.contains(&key) } {
+                                if !dyn_excl.contains(&key) && !self.static_excl.contains(&key) {
                                     ok = false;
                                     break;
                                 }
                             }
                             if ok {
                                 clq.push(cand);
-                                self.work.hash_probe(1);
                                 covered_lit.insert(cand);
                             }
                         }
@@ -753,6 +715,7 @@ impl WatchedAmo {
                             break;
                         }
                     }
+                    self.work.tick(checks);
                     if num_dyn_cliques < p {
                         self.packing_conflicts += 1;
                         return PropResult::Conflict;

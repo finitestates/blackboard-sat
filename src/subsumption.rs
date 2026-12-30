@@ -119,7 +119,7 @@ pub fn forward_subsumption_and_ssr(
 ) -> SubsumptionResult {
     let n = f.num_vars;
     let m = f.num_clauses();
-    scratch.work.word_ops += 1;
+    scratch.work.tick(1);
     if m < 2 {
         return SubsumptionResult {
             subsumed: 0,
@@ -144,8 +144,7 @@ pub fn forward_subsumption_and_ssr(
     scratch.mod_clauses.clear();
     scratch.order.clear();
 
-    scratch.work.clause_scans += m as u64;
-    scratch.work.literal_reads += f.input_lits() as u64;
+    scratch.work.tick(m as u64 + f.input_lits() as u64);
     for cid in 0..m {
         let cl = f.clause(cid);
         scratch.sigs[cid] = clause_var_sig(cl);
@@ -228,6 +227,7 @@ pub fn forward_subsumption_and_ssr(
                 continue;
             }
 
+            let mut scanned = 0u64;
             for &c2_id in occ_list {
                 if c2_id == c1_id || scratch.deleted[c2_id] {
                     continue;
@@ -236,7 +236,7 @@ pub fn forward_subsumption_and_ssr(
                 if work >= MAX_SUB_WORK {
                     break;
                 }
-                scratch.work.word_ops += 1;
+                scanned += 1;
                 if (sig1 & !scratch.sigs[c2_id]) != 0 {
                     continue;
                 }
@@ -255,8 +255,7 @@ pub fn forward_subsumption_and_ssr(
                     if c1.len() > c2.len() {
                         continue;
                     }
-                    scratch.work.clause_jumps += 2;
-                    scratch.work.literal_reads += (c1.len() + c2.len()) as u64;
+                    scratch.work.tick((c1.len() + c2.len()) as u64);
                     (c2.len(), classify_subsumption(c1, c2))
                 };
 
@@ -276,13 +275,14 @@ pub fn forward_subsumption_and_ssr(
                             new_i
                         };
                         scratch.mod_clauses[mi].retain(|&x| x != drop_l);
-                        scratch.work.literal_writes += scratch.mod_clauses[mi].len() as u64;
+                        scratch.work.tick(scratch.mod_clauses[mi].len() as u64);
                         scratch.sigs[c2_id] = clause_var_sig(&scratch.mod_clauses[mi]);
                         ssr_lits += 1;
 
                         let new_len = scratch.mod_clauses[mi].len();
                         match new_len {
                             0 => {
+                                scratch.work.tick(scanned);
                                 return SubsumptionResult {
                                     subsumed,
                                     ssr_lits,
@@ -295,6 +295,7 @@ pub fn forward_subsumption_and_ssr(
                                 let u = scratch.mod_clauses[mi][0];
                                 match bb.publish_unit(u) {
                                     PublishRes::GlobalUnsat => {
+                                        scratch.work.tick(scanned);
                                         return SubsumptionResult {
                                             subsumed,
                                             ssr_lits,
@@ -320,6 +321,7 @@ pub fn forward_subsumption_and_ssr(
                     }
                 }
             }
+            scratch.work.tick(scanned);
         }
     }
 
@@ -348,7 +350,7 @@ pub fn forward_subsumption_and_ssr(
         lit_slab.extend_from_slice(cl);
         clause_offs.push(lit_slab.len() as u32);
     }
-    scratch.work.literal_writes += lit_slab.len() as u64;
+    scratch.work.tick(lit_slab.len() as u64);
 
     SubsumptionResult {
         subsumed,

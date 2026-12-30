@@ -19,47 +19,36 @@ pub(crate) fn split_connected_components(
     let n = formula.num_vars;
     let m = formula.num_clauses();
     if n == 0 || m <= 1 {
-        w.word_ops += 1;
+        w.tick(1);
         return None;
     }
 
     let mut parent: Vec<usize> = (0..=n).collect();
     let mut active = vec![false; n + 1];
-    w.bytes_copied += (n + 1) as u64 * 9;
-    w.word_ops += (n + 1) as u64;
+    w.tick((n + 1) as u64 + m as u64 + formula.input_lits() as u64);
 
-    fn find(parent: &mut [usize], mut x: usize, w: &mut crate::work::Work) -> usize {
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
         while parent[x] != x {
             parent[x] = parent[parent[x]];
-            w.bytes_copied += 8;
             x = parent[x];
-            w.word_ops += 2;
         }
-        w.word_ops += 1;
         x
     }
 
     for cid in 0..m {
-        w.clause_scans += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             continue;
         }
         let v0 = lit_var(cl[0]);
-        w.literal_reads += 1;
         active[v0] = true;
-        w.bytes_copied += 1;
-        let r0 = find(&mut parent, v0, w);
+        let r0 = find(&mut parent, v0);
         for &l in &cl[1..] {
             let v = lit_var(l);
-            w.literal_reads += 1;
             active[v] = true;
-            w.bytes_copied += 1;
-            let rv = find(&mut parent, v, w);
+            let rv = find(&mut parent, v);
             if r0 != rv {
                 parent[rv] = r0;
-                w.bytes_copied += 8;
-                w.word_ops += 1;
             }
         }
     }
@@ -68,16 +57,13 @@ pub(crate) fn split_connected_components(
     let mut root_to_cid: HashMap<usize, usize> = HashMap::new();
     let mut comp_vars: Vec<Vec<usize>> = Vec::new();
     let mut var_to_local: Vec<(usize, usize)> = vec![(usize::MAX, 0); n + 1];
-    w.bytes_copied += (n + 1) as u64 * 16;
 
     for v in 1..=n {
-        w.word_ops += 1;
         if !active[v] {
             continue;
         }
-        let r = find(&mut parent, v, w);
+        let r = find(&mut parent, v);
         let comp_idx = *root_to_cid.entry(r).or_insert_with(|| {
-            w.bytes_copied += 16;
             let idx = comp_vars.len();
             comp_vars.push(vec![0]); // 1-indexed local variables (slot 0 unused)
             idx
@@ -85,8 +71,6 @@ pub(crate) fn split_connected_components(
         let local_v = comp_vars[comp_idx].len();
         comp_vars[comp_idx].push(v);
         var_to_local[v] = (comp_idx, local_v);
-        w.word_ops += 2;
-        w.bytes_copied += 24;
     }
 
     if comp_vars.len() <= 1 {
@@ -94,20 +78,17 @@ pub(crate) fn split_connected_components(
     }
 
     let k = comp_vars.len();
-    w.bytes_copied += 4 * k as u64;
+    w.tick(k as u64 + m as u64 + formula.input_lits() as u64);
     let mut comp_slabs: Vec<Vec<Lit>> = vec![Vec::new(); k];
     let mut comp_offs: Vec<Vec<u32>> = vec![vec![0]; k];
 
     for cid in 0..m {
-        w.clause_scans += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             continue;
         }
         let (comp_idx, _) = var_to_local[lit_var(cl[0])];
         let slab = &mut comp_slabs[comp_idx];
-        w.literal_reads += cl.len() as u64;
-        w.word_ops += 2 * cl.len() as u64 + 1;
         for &l in cl {
             let (_, lv) = var_to_local[lit_var(l)];
             let mapped = if lit_is_neg(l) {
@@ -118,8 +99,6 @@ pub(crate) fn split_connected_components(
             slab.push(mapped);
         }
         comp_offs[comp_idx].push(slab.len() as u32);
-        w.literal_writes += cl.len() as u64;
-        w.bytes_copied += 4 * cl.len() as u64 + 4;
     }
 
     let mut out: Vec<(Formula, Vec<usize>)> = Vec::with_capacity(k);
@@ -136,7 +115,6 @@ pub(crate) fn split_connected_components(
     }
 
     // Solve smallest components first so small UNSAT cores refute immediately without touching decoys!
-    w.sort_work(k, 16);
     out.sort_unstable_by_key(|(f, _)| f.lit_slab.len());
     Some(out)
 }
@@ -152,55 +130,41 @@ pub(crate) fn split_connected_components_orig(
     let n = formula.num_vars;
     let m = formula.num_clauses();
     if formula.unsat_on_load || n == 0 || (m + formula.unit_lits.len()) <= 1 {
-        w.word_ops += 1;
+        w.tick(1);
         return None;
     }
     let mut parent: Vec<usize> = (0..=n).collect();
     let mut active = vec![false; n + 1];
-    w.bytes_copied += (n + 1) as u64 * 9;
-    w.word_ops += (n + 1) as u64;
+    w.tick((n + 1) as u64 + m as u64 + formula.input_lits() as u64);
 
-    fn find(parent: &mut [usize], mut x: usize, w: &mut crate::work::Work) -> usize {
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
         while parent[x] != x {
             parent[x] = parent[parent[x]];
-            w.bytes_copied += 8;
             x = parent[x];
-            w.word_ops += 2;
         }
-        w.word_ops += 1;
         x
     }
 
     for &u in &formula.unit_lits {
         let v = lit_var(u);
-        w.literal_reads += 1;
-        w.word_ops += 2;
         if v > 0 && v <= n {
             active[v] = true;
-            w.bytes_copied += 1;
         }
     }
     for cid in 0..m {
-        w.clause_scans += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             return None;
         }
         let v0 = lit_var(cl[0]);
-        w.literal_reads += 1;
         active[v0] = true;
-        w.bytes_copied += 1;
-        let r0 = find(&mut parent, v0, w);
+        let r0 = find(&mut parent, v0);
         for &l in &cl[1..] {
             let v = lit_var(l);
-            w.literal_reads += 1;
             active[v] = true;
-            w.bytes_copied += 1;
-            let rv = find(&mut parent, v, w);
+            let rv = find(&mut parent, v);
             if r0 != rv {
                 parent[rv] = r0;
-                w.bytes_copied += 8;
-                w.word_ops += 1;
             }
         }
     }
@@ -208,22 +172,17 @@ pub(crate) fn split_connected_components_orig(
     let mut root_to_cid: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
     let mut comp_vars: Vec<Vec<usize>> = Vec::new();
     let mut var_to_comp: Vec<usize> = vec![usize::MAX; n + 1];
-    w.bytes_copied += (n + 1) as u64 * 8;
 
     for v in 1..=n {
-        w.word_ops += 1;
         if !active[v] {
             continue;
         }
-        let r = find(&mut parent, v, w);
+        let r = find(&mut parent, v);
         let comp_idx = *root_to_cid.entry(r).or_insert_with(|| {
-            w.bytes_copied += 16;
             let idx = comp_vars.len();
             comp_vars.push(Vec::new());
             idx
         });
-        w.word_ops += 2;
-        w.bytes_copied += 16;
         comp_vars[comp_idx].push(v);
         var_to_comp[v] = comp_idx;
     }
@@ -233,7 +192,7 @@ pub(crate) fn split_connected_components_orig(
     }
 
     let k = comp_vars.len();
-    w.bytes_copied += 4 * k as u64; // initial offsets
+    w.tick(k as u64 + m as u64 + formula.input_lits() as u64);
     let mut comp_slabs: Vec<Vec<Lit>> = vec![Vec::new(); k];
     let mut comp_offs: Vec<Vec<u32>> = vec![vec![0]; k];
     let mut comp_units: Vec<Vec<Lit>> = vec![Vec::new(); k];
@@ -242,10 +201,6 @@ pub(crate) fn split_connected_components_orig(
         let v = lit_var(u);
         if v > 0 && v <= n && var_to_comp[v] != usize::MAX {
             comp_units[var_to_comp[v]].push(u);
-            w.literal_reads += 1;
-            w.word_ops += 3;
-            w.bytes_copied += 4;
-            w.literal_writes += 1;
         }
     }
     for cid in 0..m {
@@ -254,14 +209,9 @@ pub(crate) fn split_connected_components_orig(
             continue;
         }
         let comp_idx = var_to_comp[lit_var(cl[0])];
-        w.clause_scans += 1;
-        w.literal_reads += cl.len() as u64;
-        w.word_ops += 2;
         let slab = &mut comp_slabs[comp_idx];
         slab.extend_from_slice(cl);
         comp_offs[comp_idx].push(slab.len() as u32);
-        w.literal_writes += cl.len() as u64;
-        w.bytes_copied += 4 * cl.len() as u64 + 4;
     }
 
     let mut out: Vec<(Formula, Vec<usize>)> = Vec::with_capacity(k);
@@ -282,7 +232,6 @@ pub(crate) fn split_connected_components_orig(
             vars.first().copied().unwrap_or(usize::MAX),
         )
     });
-    w.word_ops += k as u64 * (1 + k.max(1).ilog2() as u64);
     Some(out)
 }
 

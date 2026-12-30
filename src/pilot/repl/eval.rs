@@ -44,7 +44,8 @@ impl ReplSession {
                     }
                 };
                 let f = &stack.last().unwrap().formula;
-                let mut split_bill=Work::default();let plan=metered_split(f, rule).settle(&mut split_bill);
+                let mut split_bill = Work::default();
+                let plan = metered_split(f, rule, &mut split_bill);
                 let count = plan.len();
                 if count == 0 {
                     emit_error(&mut out, cfg.json_mode, "eval-split", "No split plan for this formula");
@@ -409,7 +410,8 @@ impl ReplSession {
                 let mut rows = vec![(format!("autopilot({})", cfg.split_rule.name()), auto, ExplainMove::Autopilot)];
                 for rule in [SplitRule::SpCube4, SplitRule::SpTau4, SplitRule::UpBig, SplitRule::BigMs] {
                     if rule == cfg.split_rule { continue; }
-                    let mut split_bill=Work::default();let plan=metered_split(f, rule).settle(&mut split_bill);
+                    let mut split_bill = Work::default();
+                    let plan = metered_split(f, rule, &mut split_bill);
                     if plan.len() == 0 { continue; }
                     let branches = plan.enumerate().map(|(i, c)| (format!("b{i}"), restrict_formula_lits(f, &c)));
                     let score = eval_branches(f, branches, split_bill, child_cfg.clone(), cfg.eval_all_branches);
@@ -534,7 +536,7 @@ impl ReplSession {
                 match define_ite(f, lits[0], lits[1], lits[2]) {
                     None => {
                         let ow = transform_work(f, None);
-                        let tk = ow.mem_cost();
+                        let tk = ow.cost();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
@@ -586,7 +588,7 @@ impl ReplSession {
                     Err(e) => emit_error(&mut out, cfg.json_mode, "eval-add-clause", &e),
                     Ok((None, rup)) => {
                         let ow = rup.move_work(f, None);
-                        let tk = ow.mem_cost();
+                        let tk = ow.cost();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
@@ -638,7 +640,7 @@ impl ReplSession {
                 match resolve_clause_pair(f, c1, c2) {
                     Err(e) => emit_error(&mut out, cfg.json_mode, "eval-res-pair", &e),
                     Ok(None) => {
-                        let tk = transform_work(f, None).mem_cost();
+                        let tk = transform_work(f, None).cost();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
@@ -690,7 +692,7 @@ impl ReplSession {
                 match res {
                     Err(e) => emit_error(&mut out, cfg.json_mode, "eval-hbr", &e),
                     Ok(None) => {
-                        let tk = transform_work(f, None).mem_cost();
+                        let tk = transform_work(f, None).cost();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(out, "{{\"event\":\"eval_hbr\",\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}");
@@ -738,7 +740,7 @@ impl ReplSession {
                 match apply_bridge(f, lits[0], lits[1]) {
                     Err(e) => emit_error(&mut out, cfg.json_mode, "eval-bridge", &e),
                     Ok(None) => {
-                        let tk = transform_work(f, None).mem_cost();
+                        let tk = transform_work(f, None).cost();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(out, "{{\"event\":\"eval_bridge\",\"lits\":{},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}", json_lits(&lits));
@@ -831,7 +833,7 @@ impl ReplSession {
                 let autarky = is_autarky(f, &lits);
                 match restrict_formula_lits(f, &lits) {
                     None => {
-                        let tk = transform_work(f, None).mem_cost();
+                        let tk = transform_work(f, None).cost();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
@@ -891,7 +893,7 @@ impl ReplSession {
                 }
                 match substitute_equiv(f, lit_var(lit), v, lit_is_neg(lit)) {
                     None => {
-                        let tk = transform_work(f, None).mem_cost();
+                        let tk = transform_work(f, None).cost();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(out, "{{\"event\":\"eval_subst\",\"var\":{v},\"lit\":{dlit},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}");
@@ -1072,7 +1074,7 @@ impl ReplSession {
                     }
                 };
                 let (outcome, rstats) = reduce_with_config(f, &bb, rcfg);
-                let pass_cost = rstats.work.mem_cost();
+                let pass_cost = rstats.work.cost();
                 let down_cfg = make_rfs_cfg(cur_frame, &cfg, false, cutoff.resolve(active_baseline_cost));
                 let score = match outcome {
                     ReduceOutcome::Unsat => Score { opening: rstats.work, ..Score::default() },
@@ -1162,7 +1164,7 @@ impl ReplSession {
                 match define_xor2(f, v1, v2) {
                     None => {
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
-                        let cost = transform_work(f, None).mem_cost();
+                        let cost = transform_work(f, None).cost();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
@@ -1210,7 +1212,7 @@ impl ReplSession {
                     Err(e) => emit_error(&mut out, cfg.json_mode, "eval-resolve", &e),
                     Ok(None) => {
                         let bprof = effective_profile_label(stack.last().unwrap(), &cfg, false);
-                        let cost = transform_work(f, None).mem_cost();
+                        let cost = transform_work(f, None).cost();
                         let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                         if cfg.json_mode {
                             let _ = writeln!(
@@ -1266,7 +1268,8 @@ impl ReplSession {
                 let mut rows = vec![(format!("autopilot({})", cfg.split_rule.name()), auto, ExplainMove::Autopilot)];
                 for rule in [SplitRule::SpCube4, SplitRule::SpTau4, SplitRule::UpBig, SplitRule::BigMs] {
                     if rule == cfg.split_rule { continue; }
-                    let mut split_bill=Work::default();let plan=metered_split(f, rule).settle(&mut split_bill);
+                    let mut split_bill = Work::default();
+                    let plan = metered_split(f, rule, &mut split_bill);
                     if plan.len() == 0 { continue; }
                     let branches = plan.enumerate().map(|(i, c)| (format!("b{i}"), restrict_formula_lits(f, &c)));
                     let score = eval_branches(f, branches, split_bill, child_cfg.clone(), cfg.eval_all_branches);

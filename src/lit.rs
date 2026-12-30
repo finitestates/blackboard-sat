@@ -3,17 +3,14 @@
 /// Variables are 1-indexed (`1..=num_vars`); `0` is reserved as invalid/sentinel.
 pub type Lit = u32;
 
-/// Shared work-v12-a price for each inspected occurrence and first bitmap mark.
+/// Charge 1 tick for inspecting a literal and marking its variable active.
 pub(crate) fn mark_active(lit: Lit, seen: &mut [bool], w: &mut crate::work::Work) -> bool {
-    w.literal_reads += 1;
-    w.word_ops += 2;
+    w.tick(1);
     let i = lit_var(lit);
     if seen[i] {
         return false;
     }
     seen[i] = true;
-    w.bytes_copied += 1;
-    w.word_ops += 1;
     true
 }
 pub const LIT_NONE: Lit = 0;
@@ -163,7 +160,7 @@ impl Formula {
 
     pub fn active_vars_metered(&self, w: &mut crate::work::Work) -> usize {
         let mut seen = vec![false; self.num_vars + 1];
-        w.bytes_copied += seen.len() as u64;
+        w.tick((self.num_vars + 1 + self.num_clauses()) as u64);
         let mut count = 0usize;
         for &u in &self.unit_lits {
             if mark_active(u, &mut seen, w) {
@@ -171,7 +168,6 @@ impl Formula {
             }
         }
         for cid in 0..self.num_clauses() {
-            w.clause_scans += 1;
             for &l in self.clause(cid) {
                 if mark_active(l, &mut seen, w) {
                     count += 1;
@@ -456,7 +452,7 @@ impl ArticulationScratch {
         let n = f.num_vars;
         let m = f.num_clauses();
         let total_nodes = n + m + 1;
-        work.word_ops += 2;
+        work.tick(1);
 
         if self.var_deg.len() <= n {
             self.var_deg.resize(n + 1, 0);
@@ -468,7 +464,6 @@ impl ArticulationScratch {
         self.detached_sum[..=n].fill(0);
         self.detached_max[..=n].fill(0);
         self.min_side[..=n].fill(0);
-        work.bytes_copied += 16 * (n + 1) as u64;
 
         if n < 3 || m < 2 {
             return &self.min_side[..=n];
@@ -484,43 +479,21 @@ impl ArticulationScratch {
         self.disc[..total_nodes].fill(0);
         self.to.clear();
         self.next.clear();
-        work.bytes_copied += 8 * total_nodes as u64;
 
+        work.tick(m as u64 + f.input_lits() as u64);
         for cid in 0..m {
-            let mut view = MeteredFormula::new(f, work);
-            let mut cl = view.scan_clause(cid);
-            let mut lits = [0u32; 8];
-            let mut len = 0usize;
-            let mut overflow: Vec<Lit> = Vec::new();
-            for l in cl.iter() {
-                if len < lits.len() {
-                    lits[len] = l;
-                } else {
-                    if overflow.is_empty() {
-                        overflow.extend_from_slice(&lits);
-                    }
-                    overflow.push(l);
-                }
-                len += 1;
-            }
-            if len < 2 {
+            let cl = f.clause(cid);
+            if cl.len() < 2 {
                 continue;
             }
             let c_node = (n + 1 + cid) as u32;
-            let slice: &[Lit] = if overflow.is_empty() {
-                &lits[..len]
-            } else {
-                &overflow
-            };
-            for &l in slice {
+            for &l in cl {
                 let v = lit_var(l);
-                work.word_ops += 2;
                 if v >= 1 && v <= n {
                     let vu = v as u32;
                     self.var_deg[v] = self.var_deg[v].saturating_add(1);
                     self.add_edge(vu, c_node);
                     self.add_edge(c_node, vu);
-                    work.bytes_copied += 16;
                 }
             }
         }
@@ -528,8 +501,8 @@ impl ArticulationScratch {
         let n_u32 = n as u32;
         let mut timer = 0u32;
 
+        work.tick(n as u64);
         for start_v in 1..=n {
-            work.word_ops += 1;
             if self.var_deg[start_v] == 0 || self.disc[start_v] != 0 {
                 continue;
             }
@@ -543,14 +516,13 @@ impl ArticulationScratch {
             self.sub_vars[start_v] = 1;
             self.comp_vars.push(start);
             self.dfs.push((start, 0, self.head[start_v]));
-            work.scc_vertices += 1;
-            work.bytes_copied += 24;
+            let mut dfs_steps = 1u64;
 
             while let Some((u, parent, edge)) = self.dfs.pop() {
                 if edge != u32::MAX {
                     self.dfs.push((u, parent, self.next[edge as usize]));
                     let w = self.to[edge as usize];
-                    work.scc_edges += 1;
+                    dfs_steps += 1;
                     if w == parent {
                         continue;
                     }
@@ -566,13 +538,11 @@ impl ArticulationScratch {
                             self.sub_vars[wi] = 0;
                         }
                         self.dfs.push((w, u, self.head[wi]));
-                        work.scc_vertices += 1;
-                        work.bytes_copied += 24;
+                        dfs_steps += 1;
                     } else if self.disc[wi] < self.low[u as usize] {
                         self.low[u as usize] = self.disc[wi];
                     }
                 } else if parent != 0 {
-                    work.word_ops += 3;
                     let ui = u as usize;
                     let pi = parent as usize;
                     let sv = self.sub_vars[ui];
@@ -591,11 +561,12 @@ impl ArticulationScratch {
                     }
                 }
             }
+            work.tick(dfs_steps);
 
             let comp_total = self.comp_vars.len() as u32;
             if comp_total >= 3 {
+                work.tick(comp_total as u64);
                 for &vu in &self.comp_vars {
-                    work.word_ops += 3;
                     let vi = vu as usize;
                     let dsum = self.detached_sum[vi];
                     if dsum > 0 {
@@ -616,7 +587,7 @@ impl ArticulationScratch {
     }
 }
 
-/// A read capability. No raw clause or meter escapes this view.
+/// Thin fuel-charging view over a `Formula`.
 pub struct MeteredFormula<'a> {
     formula: &'a Formula,
     work: &'a mut crate::work::Work,
@@ -630,15 +601,15 @@ impl<'a> MeteredFormula<'a> {
         Self { formula, work }
     }
     pub fn clause_len(&mut self, id: usize) -> usize {
-        self.work.word_ops += 1;
+        self.work.tick(1);
         (self.formula.clause_offs[id + 1] - self.formula.clause_offs[id]) as usize
     }
     pub fn clause_jump(&mut self, id: usize) -> MeteredClause<'_> {
-        self.work.clause_jumps += 1;
+        self.work.tick(1);
         MeteredClause { lits: self.formula.clause(id), work: self.work }
     }
     pub fn scan_clause(&mut self, id: usize) -> MeteredClause<'_> {
-        self.work.clause_scans += 1;
+        self.work.tick(1);
         MeteredClause {
             lits: self.formula.clause(id),
             work: self.work,
@@ -662,13 +633,12 @@ impl<'a> MeteredFormula<'a> {
         }
     }
     pub fn verify(&mut self, model: &[u8]) -> bool {
-        self.work.word_ops += 2;
+        self.work.tick(1);
         if self.formula.unsat_on_load || model.len() <= self.formula.num_vars {
             return false;
         }
         for i in 0..self.formula.unit_lits.len() {
             let u = self.units().read(i);
-            self.work.word_ops += 2;
             if (model[lit_var(u)] != 0) == lit_is_neg(u) {
                 return false;
             }
@@ -678,7 +648,6 @@ impl<'a> MeteredFormula<'a> {
             let mut ok = false;
             for i in 0..clause.lits.len() {
                 let l = clause.read(i);
-                clause.work.word_ops += 2;
                 if (model[lit_var(l)] != 0) != lit_is_neg(l) {
                     ok = true;
                     break;
@@ -693,13 +662,11 @@ impl<'a> MeteredFormula<'a> {
 }
 impl MeteredClause<'_> {
     pub fn read(&mut self, i: usize) -> Lit {
-        self.work.literal_reads += 1;
+        self.work.tick(1);
         self.lits[i]
     }
     pub fn iter(&mut self) -> impl Iterator<Item = Lit> + '_ {
-        self.lits
-            .iter()
-            .copied()
-            .inspect(|_| self.work.literal_reads += 1)
+        self.work.tick(self.lits.len() as u64);
+        self.lits.iter().copied()
     }
 }

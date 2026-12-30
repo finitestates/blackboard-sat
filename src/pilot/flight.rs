@@ -14,7 +14,6 @@ pub(super) struct Profile {
     pub compute_used: u64,
     pub metered: Work,
     pub billed: u64,
-    pub carry: u64,
     pub rows: BTreeMap<String, Counter>,
     pub invocations: BTreeMap<String, u64>,
     pub probes: BTreeMap<String, u64>,
@@ -23,9 +22,8 @@ pub(super) struct Profile {
 }
 impl Profile {
     pub fn bill(&mut self, name: &str, owner: &str, w: Work, total: &mut u64, hit: bool) {
-        // Stream partial cache lines across operations and recursive nodes.
         self.metered += w;
-        let cost = w.stream_cost(crate::work::CostModel::MemCost, &mut self.carry);
+        let cost = w.cost();
         self.billed += cost;
         *total += cost;
         self.charge(name, owner, cost);
@@ -46,8 +44,6 @@ impl Profile {
         self.control_used += other.control_used;
         self.compute_used += other.compute_used;
         self.metered += other.metered;
-        // bill() already streamed partial lines in execution order. A depth
-        // aggregate is a report, never the owner of the next node's carry.
         self.billed += other.billed;
         for (key, v) in &other.rows {
             let c = self.rows.entry(key.clone()).or_default();
@@ -124,13 +120,13 @@ pub(super) fn group(
     scratch: &mut adaptive::Scratch,
     cap: selectors::DiscoveryLimit,
 ) -> Option<SelectorValue> {
-    work.word_ops += 1;
+    work.tick(1);
     if sel != "@top-amo-var" {
         if let Some(g) = &scratch.groups {
             return g.pick(sel, index, work);
         }
     }
-    work.bytes_copied += 8 * (f.num_vars + 1) as u64;
+    work.tick((f.num_vars + 1) as u64);
     let mut edges = BTreeSet::new();
     let mut degree = vec![0usize; f.num_vars + 1];
 
@@ -153,14 +149,11 @@ pub(super) fn group(
             }
             len += 1;
         }
-        work.word_ops += len as u64;
         if len == 2 && lit_var(first) != lit_var(second) {
-            work.tree_access(edges.len());
-            if edges.insert(pair(lit_neg(first), lit_neg(second))) {
-                work.bytes_copied += 8;
-            }
+            edges.insert(pair(lit_neg(first), lit_neg(second)));
         }
     }
+    work.tick(edges.len() as u64);
     if edges.is_empty() {
         if sel != "@top-amo-var" {
             scratch.groups = Some(Arc::new(adaptive::Groups {
@@ -183,19 +176,18 @@ pub(super) fn group(
             if cap.reached(*work) {
                 return None;
             }
-            work.tree_access(forward.len());
+            work.tick(1);
             forward.entry(a).or_default().push(b);
-            work.bytes_copied += 4;
         }
-        work.bytes_copied += 16 * (f.num_vars + 1) as u64;
+        work.tick((f.num_vars + 1) as u64);
         for (&a, next) in &forward {
             for (i, &b) in next.iter().enumerate() {
+                if cap.reached(*work) {
+                    return None;
+                }
+                let rem = next.len() - (i + 1);
+                work.tick(rem as u64);
                 for &c in &next[i + 1..] {
-                    if cap.reached(*work) {
-                        return None;
-                    }
-                    work.binary_edges += 1;
-                    work.tree_access(edges.len());
                     if lit_var(b) != lit_var(c) && edges.contains(&(b, c)) {
                         for l in [a, b, c] {
                             amo[lit_var(l)] += 1;
@@ -204,7 +196,7 @@ pub(super) fn group(
                 }
             }
         }
-        work.word_ops += amo.iter().sum::<usize>() as u64 + amo.len() as u64;
+        work.tick(amo.len() as u64);
         adaptive::rank_work(work, amo.iter().filter(|&&v| v > 0).count(), 8);
         return ranked(amo);
     }
@@ -236,16 +228,11 @@ pub(super) fn group(
         }
         let pairs_checked = buf.len().saturating_mul(buf.len().saturating_sub(1)) / 2
             + usize::from(!is_eo && !buf.is_empty());
-        work.binary_edges += pairs_checked as u64;
-        for _ in 0..pairs_checked {
-            work.tree_access(edges.len());
-        }
+        work.tick(pairs_checked as u64);
         if is_eo && buf.len() >= 2 {
-            work.bytes_copied += 4 * buf.len() as u64 + 24;
-            work.sort_work(buf.len(), 4);
+            work.tick(buf.len() as u64);
             let mut g = buf.clone();
             g.sort_unstable();
-            work.tree_access(groups.len());
             groups.insert(g);
         }
     }
@@ -325,13 +312,10 @@ pub(super) fn portfolio<W: Write>(
         }
         for n in budgets {
             let budget = positive_budget(&n)?;
-            planning.bytes_copied += 24 + n.len() as u64;
-            planning.word_ops += 2;
             for name in &names {
-                planning.word_ops += 2;
-                planning.bytes_copied += 32 + name.len() as u64;
                 plans.push((name.clone(), budget));
             }
+            planning.tick(names.len() as u64 + 1);
         }
     } else {
         for token in words {
@@ -351,7 +335,7 @@ pub(super) fn portfolio<W: Write>(
     {
         return Err("Attempt index outside portfolio".into());
     }
-    let (mut solver, mut selectors, mut native) = (0u64, planning.mem_cost(), 0u64);
+    let (mut solver, mut selectors, mut native) = (0u64, planning.cost(), 0u64);
     let mut attempts_total = 0u64;
     let mut attempts_consistent = true;
     let mut verdict = "INCOMPLETE";
@@ -459,7 +443,7 @@ pub(super) fn portfolio<W: Write>(
         }
     }
     let total = solver.saturating_add(selectors);
-    let plan_cost = planning.mem_cost();
+    let plan_cost = planning.cost();
     let expected = plan_cost.saturating_add(attempts_total);
     let total_delta = total as i128 - expected as i128;
     let consistent = attempts_consistent && total_delta == 0;
@@ -500,8 +484,7 @@ pub(super) fn neighborhood(
     work: &mut Work,
 ) -> (Vec<u8>, Vec<bool>, Vec<u32>) {
     let (n, m) = (cur.num_vars, cur.num_clauses());
-    work.bytes_copied += (5 * (n + 1) + m) as u64;
-    work.word_ops += spec.seeds.len() as u64;
+    work.tick((n + 1 + spec.seeds.len()) as u64);
     let mut var_dist = vec![u8::MAX; n + 1];
     for &s in &spec.seeds {
         if s <= n {
@@ -514,10 +497,7 @@ pub(super) fn neighborhood(
     if spec.mode == FlLocalMode::Cands && spec.hops == 0 {
         for cid in 0..m {
             let cl = cur.clause(cid);
-            work.word_ops += 1;
             if cl.len() == 2 {
-                work.clause_scans += 1;
-                work.literal_reads += 2;
                 let v0 = lit_var(cl[0]);
                 let v1 = lit_var(cl[1]);
                 if v0 <= n {
@@ -528,16 +508,17 @@ pub(super) fn neighborhood(
                 }
             }
         }
+        work.tick(m as u64);
     } else {
         let passes = if spec.hops == 0 { 1 } else { spec.hops };
         let mut newly_reached: Vec<usize> = Vec::new();
         for hop in 0..passes {
             newly_reached.clear();
             let frontier_max = hop as u8;
+            let mut scanned_lits = 0u64;
             for cid in 0..m {
                 let cl = cur.clause(cid);
-                work.clause_scans += 1;
-                work.literal_reads += cl.len() as u64;
+                scanned_lits += cl.len() as u64;
                 if hop == 0 && cl.len() == 2 {
                     let v0 = lit_var(cl[0]);
                     let v1 = lit_var(cl[1]);
@@ -558,8 +539,6 @@ pub(super) fn neighborhood(
                     for &l in cl {
                         let v = lit_var(l);
                         if v <= n && var_dist[v] == u8::MAX {
-                            work.bytes_copied += 8;
-                            work.word_ops += 1;
                             newly_reached.push(v);
                         }
                     }
@@ -571,6 +550,7 @@ pub(super) fn neighborhood(
                     var_dist[v] = next_dist;
                 }
             }
+            work.tick(m as u64 + scanned_lits + newly_reached.len() as u64);
         }
     }
 
@@ -589,13 +569,13 @@ pub(super) fn cone_counts(
     // between two 1-hop neighbors of seed 1 without expanding to hop H+1).
     if spec.hops >= 1 {
         let max_d = spec.hops as u8;
+        let mut scanned = 0u64;
         for cid in 0..m {
             if clause_in_cone[cid] {
                 continue;
             }
             let cl = cur.clause(cid);
-            work.clause_scans += 1;
-            work.literal_reads += cl.len() as u64;
+            scanned += 1 + cl.len() as u64;
             if !cl.is_empty()
                 && cl.iter().all(|&l| {
                     let v = lit_var(l);
@@ -605,17 +585,17 @@ pub(super) fn cone_counts(
                 clause_in_cone[cid] = true;
             }
         }
+        work.tick(scanned);
     }
-    work.bytes_copied += (n + 1) as u64;
-    work.word_ops += m as u64;
     let mut orig_in_cone = vec![false; n + 1];
     let mut cone_clauses = 0usize;
+    let mut scanned = (n + 1 + m) as u64;
     for cid in 0..m {
         if clause_in_cone[cid] {
             cone_clauses += 1;
-            work.clause_scans += 1;
-            work.literal_reads += cur.clause(cid).len() as u64;
-            for &l in cur.clause(cid) {
+            let cl = cur.clause(cid);
+            scanned += cl.len() as u64;
+            for &l in cl {
                 let v = lit_var(l);
                 if v <= n {
                     orig_in_cone[v] = true;
@@ -623,6 +603,7 @@ pub(super) fn cone_counts(
             }
         }
     }
+    work.tick(scanned);
     (orig_in_cone, cone_clauses)
 }
 

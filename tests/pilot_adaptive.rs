@@ -92,15 +92,21 @@ fn independent_selector_and_combined_caps_are_resumable() {
 }
 #[test]
 fn combined_cap_includes_prior_node_work() {
+    let base_log = run(FORCED, &format!("{POLICY}eval-all on\neval-seq p\n"));
+    let full = events(&base_log, "eval_seq")[0];
+    let full_total = count(full, "total_cost");
+    let full_sel = count(full, "selector_cost");
+    assert!(full_total > full_sel + 1, "{base_log}");
+    let cap = (full_sel + full_total) / 2;
     let log = run(
         FORCED,
-        &format!("{POLICY}eval-all on\ncutoff-cost 240\neval-seq p\nresume-latest 1000\n"),
+        &format!("{POLICY}eval-all on\ncutoff-cost {cap}\neval-seq p\nresume-latest 1000\n"),
     );
     let r = events(&log, "eval_seq")[0];
     assert!(
         r.contains("total_cutoff")
-            && count(r, "total_cost") >= 240
-            && count(r, "selector_cost") < 240,
+            && count(r, "total_cost") >= cap
+            && count(r, "selector_cost") < cap,
         "{log}"
     );
     assert!(events(&log, "resume")[0].contains(r#""logical_verdict":"SAT""#));

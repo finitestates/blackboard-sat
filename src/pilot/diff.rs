@@ -32,7 +32,7 @@ pub(super) fn write_status<W: Write>(out: &mut W, frame: &PilotFrame, depth: usi
             p_ratio,
             deficit,
             if fl_open { "OPEN" } else { "CLOSED" },
-            frame.work.mem_cost(),
+            frame.work.cost(),
             frame.siblings.len(),
             cfg.fl_fss_metric.as_str(),
             m2_eff
@@ -60,7 +60,7 @@ pub(super) fn write_status<W: Write>(out: &mut W, frame: &PilotFrame, depth: usi
             p_ratio,
             deficit,
             if fl_open { "OPEN" } else { "CLOSED" },
-            frame.work.mem_cost(),
+            frame.work.cost(),
             frame.siblings.len()
         );
     }

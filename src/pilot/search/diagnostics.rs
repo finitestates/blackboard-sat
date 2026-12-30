@@ -95,7 +95,7 @@ impl Search {
         let mut combined = self.score.opening;
         combined += self.score.downstream;
         combined += p.metered;
-        let raw = combined.mem_cost() as i128 - solver as i128 - selector;
+        let raw = combined.cost() as i128 - solver as i128 - selector;
         let depth = p.billed as i128 - selector;
         let operation = ops - total;
         let owner = macros - total;
@@ -216,7 +216,7 @@ mod tests {
         let mut s = Search::default();
         let p = &mut s.depths.entry(0).or_default().profile;
         p.charge("noop", "root", 5);
-        p.metered.word_ops = 3;
+        p.metered.ticks = 3;
         p.billed = 2;
         let report = s.audit_json(0);
         assert!(s.audit_json(1).contains(r#""total_delta":1"#));
