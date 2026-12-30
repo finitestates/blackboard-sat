@@ -480,3 +480,42 @@ fn restart_discards_unreturned_hooks() {
     assert_eq!(bank.get("once"), Some(&1));
     assert_eq!(bank.get("hooks").copied().unwrap_or(0), 0);
 }
+
+#[test]
+fn hook_budget_is_shared_across_helpers() {
+    let prefix = "macro work = repeat 20000 do noop\nmacro child = solve-leaf\n";
+    let single = run(&format!(
+        "{prefix}macro h = work\neval-seq split 1 recurse child after h\nquit\n"
+    ));
+    assert!(!single.contains(r#""event":"error""#), "{single}");
+    let double = run(&format!(
+        "{prefix}macro h = {{ work ; work }}\neval-seq split 1 recurse child after h\nquit\n"
+    ));
+    assert!(
+        double.contains("Hook exceeded 65536 operations"),
+        "{double}"
+    );
+}
+
+#[test]
+fn forbidden_writes_check_permissions_before_interpolation() {
+    for hook in ["set path.x = {1 / 0}", "bad"] {
+        let log = run(&format!("macro bad = set path.x = {{1 / 0}}\nmacro h = {hook}\nmacro child = solve-leaf\neval-seq split 1 recurse child after h\nquit\n"));
+        assert!(
+            log.contains("set path is unavailable in Hook"),
+            "{hook}: {log}"
+        );
+        assert!(!log.contains("division by zero"), "{hook}: {log}");
+    }
+    for body in ["set search.x = {1 / 0}", "bad"] {
+        let log = run(&format!("macro bad = set search.x = {{1 / 0}}\neval-seq try {{ probe {{ {body} }} }} else set search.fallback = 1\nquit\n"));
+        assert!(
+            log.contains("unavailable in Probe") || log.contains("read-only"),
+            "{body}: {log}"
+        );
+        assert!(
+            !log.contains("division by zero") && !log.contains(r#""fallback":1"#),
+            "{body}: {log}"
+        );
+    }
+}
