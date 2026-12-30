@@ -70,21 +70,21 @@ def audit(tmp, args):
     r = pilot(tiny,"eval-all on\neval-var 1\ncutoff 1\neval-var 1\nsweep 1")
     full, partial = ev(r,"eval_var")
     check("all-branch completion", partial["verdict"]=="CUTOFF" or partial.get("complete") is False
-          or partial["cache_ticks"]==full["cache_ticks"],
-          f"full={full['cache_ticks']}, limited={partial['cache_ticks']}, verdict={partial['verdict']}")
+          or partial["mem_cost"]==full["mem_cost"],
+          f"full={full['mem_cost']}, limited={partial['mem_cost']}, verdict={partial['verdict']}")
     rank = [v for v in ev(r,"sweep")[0]["ranked"] if v["move"]=="var:1"]
     check("partial score excluded from ratios", not rank or rank[0].get("ratio") is None
-          or rank[0]["cache_ticks"]==full["cache_ticks"], rank)
+          or rank[0]["mem_cost"]==full["mem_cost"], rank)
     r = pilot(tiny,"branch 1 | -1 2 | -1 -2\nnext\nnext")
     labels = [s["label"] for s in ev(r,"status")]
     check("next reaches third sibling", any("b2" in s for s in labels),labels)
     r = pilot(tiny,"pass full\nstatus",0)
-    check("terminal pass cumulative ticks", ev(r,"pass")[0]["cum_ticks"]==ev(r,"status")[-1]["cum_ticks"],
-          [ev(r,"pass")[0]["cum_ticks"],ev(r,"status")[-1]["cum_ticks"]])
+    check("terminal pass cumulative cost", ev(r,"pass")[0]["cum_cost"]==ev(r,"status")[-1]["cum_cost"],
+          [ev(r,"pass")[0]["cum_cost"],ev(r,"status")[-1]["cum_cost"]])
     r = pilot(tiny,"eval-split vanilla-ms",0)
     score = ev(r,"eval_split")[0]
-    check("split total includes opening move", score["move_ticks"]>0 and score["cache_ticks"]==score["move_ticks"]+score["downstream_ticks"],
-          f"nodes={score['nodes']}, ticks={score['cache_ticks']}")
+    check("split total includes opening move", score["move_cost"]>0 and score["mem_cost"]==score["move_cost"]+score["downstream_cost"],
+          f"nodes={score['nodes']}, cost={score['mem_cost']}")
 
     opts = ["--leaf-limit",0,"--ladder","none","--split","vanilla-ms"]
     pair = cnf("pair",[[1,2,3],[4,5,6]])
@@ -94,16 +94,16 @@ def audit(tmp, args):
     expected = 1-(1-p)**2
     check("AND coverage after SAT", p==0.125 and abs(both[-1]["space_closed"]-expected)<1e-6,
           f"single={p}, pair={both[-1]['space_closed']}, expected={expected}")
-    ticks = [e["cum_work"]["ticks"] for e in both if "cum_work" in e]
-    check("global serial clock never decreases",ticks==sorted(ticks),ticks)
+    cost = [e["cum_work"]["ticks"] for e in both if "cum_work" in e]
+    check("global serial clock never decreases",cost==sorted(cost),cost)
     ob = trace("bin",cnf("bin",[[1,2]]),"--leaf-limit",0)
     last = ev(ob,"pass_end")[-1]["after"]
     final = ev(ob,"node_exit")[-1]["state"]
     check("terminal snapshot agrees with last pass",last==final,
           f"bins={last['bins']} -> {final['bins']}")
     work = ob[-1]["total_work"]
-    check("T0 SCC traversals recorded",work["scc_e"]>0 and work["scc_v"]>0,
-          f"vertices={work['scc_v']}, edges={work['scc_e']}")
+    check("T0 SCC work recorded",work["ticks"]>0,
+          f"ticks={work['ticks']}")
 
     signs = [[s*i for i,s in enumerate(row,1)] for row in itertools.product([1,-1],repeat=7)]
     u = cnf("all",signs)
@@ -113,7 +113,7 @@ def audit(tmp, args):
           all(t[-1]["verdict"]=="unsat" and t[-1]["space_closed"]==1 for t in ts),
           f"node counts={list(map(len,trees))}")
     vectors = [t[-1]["total_work"] for t in ts]
-    check("same tree, same raw work", vectors[0]==vectors[1]==vectors[2],
+    check("same tree, same fuel ticks", vectors[0]==vectors[1]==vectors[2],
           f"1T/2T/4T ticks={[v['ticks'] for v in vectors]}")
     replay = ["--replay",u,tmp/"u1.jsonl","--at-node","0.b0","--counterfactual",*opts]
     cut = [trace(f"limit{n}",*replay,"--threads",n,"--cutoff",0) for n in (1,2)]
@@ -175,9 +175,9 @@ def audit(tmp, args):
     records = [ev(rewrites, "eval_"+name)[0]
                for name in ("def_or", "def_and", "def_xor", "resolve", "pass")]
     check("Pilot scores include the opening rewrite or pass",
-          all(e["complete"] and e["move_ticks"] > 0 and
-              e["cache_ticks"] == e["move_ticks"] + e["downstream_ticks"] for e in records),
-          [e["move_ticks"] for e in records])
+          all(e["complete"] and e["move_cost"] > 0 and
+              e["mem_cost"] == e["move_cost"] + e["downstream_cost"] for e in records),
+          [e["move_cost"] for e in records])
 
     nodes = tmp/"nodes.jsonl"
     run(u, *opts, "--threads", 4, "--observe", nodes, "--obs-level", "nodes")
@@ -196,7 +196,7 @@ def audit(tmp, args):
     header.pop("accounting_version")
     for label, rows in [("missing version", [header, *one[1:]]),
                         ("old version", [dict(header, accounting_version="work-v1"), *one[1:]]),
-                        ("previous billing", [dict(header, accounting_version="work-v3"), *one[1:]]),
+                        ("previous billing", [dict(header, accounting_version="work-v12-a"), *one[1:]]),
                         ("missing footer", one[:-1])]:
         write_rows(rows)
         report = analyze("--compare", tmp/"one.jsonl", other)

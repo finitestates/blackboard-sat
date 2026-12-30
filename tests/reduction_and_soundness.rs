@@ -1928,7 +1928,9 @@ fn test_articulation_scratch_cut_balance() {
     ];
     let f_root = Formula::parse_dimacs(&make_dimacs(9, &cls_root)).unwrap();
     let mut art = ArticulationScratch::new(16);
-    let ms = art.compute_cut_balance(&f_root);
+    let mut art_work = blackboard_sat::work::Work::default();
+    let ms = art.compute_cut_balance(&f_root, &mut art_work);
+    assert!(art_work.ticks > 0);
     assert_eq!(ms[1], 4, "DFS root cut-vertex 1 must have min_side=4, got {:?}", ms);
     for v in 2..=9 {
         assert_eq!(ms[v], 0, "Non-cut var {v} must have min_side=0, got {:?}", ms);
@@ -1946,7 +1948,7 @@ fn test_articulation_scratch_cut_balance() {
         vec![8, 9, 5],
     ];
     let f_int = Formula::parse_dimacs(&make_dimacs(9, &cls_int)).unwrap();
-    let ms_int = art.compute_cut_balance(&f_int);
+    let ms_int = art.compute_cut_balance(&f_int, &mut art_work);
     assert_eq!(ms_int[5], 4, "Internal cut-vertex 5 must have min_side=4, got {:?}", ms_int);
     for v in 1..=9 {
         if v != 5 {
@@ -1958,7 +1960,7 @@ fn test_articulation_scratch_cut_balance() {
     let mut cls_2conn = cls_int.clone();
     cls_2conn.push(vec![2, 7]);
     let f_2conn = Formula::parse_dimacs(&make_dimacs(9, &cls_2conn)).unwrap();
-    let ms_2conn = art.compute_cut_balance(&f_2conn);
+    let ms_2conn = art.compute_cut_balance(&f_2conn, &mut art_work);
     for v in 1..=9 {
         assert_eq!(ms_2conn[v], 0, "2-connected graph must have no cut-vertices, got {:?}", ms_2conn);
     }
@@ -1977,7 +1979,7 @@ fn test_articulation_scratch_cut_balance() {
         vec![9, 10, 5],
     ];
     let f_3petal = Formula::parse_dimacs(&make_dimacs(10, &cls_3petal)).unwrap();
-    let ms_3petal = art.compute_cut_balance(&f_3petal);
+    let ms_3petal = art.compute_cut_balance(&f_3petal, &mut art_work);
     assert_eq!(ms_3petal[5], 6, "3-petal cut-vertex 5 must have min_side=6, got {:?}", ms_3petal);
 }
 
@@ -2773,7 +2775,7 @@ fn test_v32_lazy_ms_prefix_and_xor_rref_budget() {
     wx.max_rref_bytes = 16; // Force budget bailout cleanly
     let mut trail = Trail::new(xf.num_vars);
     let bb = GlobalBlackboard::new(xf.num_vars);
-    let res = wx.run_gauss_exit(&mut trail, &xf.lit_slab, &xf.clause_offs, &bb);
+    let res = wx.run_gauss_exit(&mut trail, xf.raw_parts().0, xf.raw_parts().1, &bb);
     assert!(matches!(res, PropResult::NoChange));
     assert_eq!(wx.gauss_budget_skips, 1);
 }
@@ -2966,10 +2968,9 @@ fn test_v32_reduce_stop_reasons_and_terminal_sizes() {
 fn test_v33_work_accounting_nonzero_and_cost_models() {
     use blackboard_sat::reduce::LadderSpec;
     use blackboard_sat::rfs::{solve_rfs, RfsConfig, SplitRule};
-    use blackboard_sat::work::CostModel;
 
     // Build a non-trivial UNSAT random 3-SAT instance (PHP(5,4) style or dense 3-SAT)
-    // so probing, reduction, and splitting all execute and populate the Work vector.
+    // so probing, reduction, and splitting all execute and populate the Work counter.
     let mut seed: u64 = 0x517C_C1B7_2722_0A95u64;
     let mut next_u64 = || {
         seed ^= seed << 13;
@@ -2998,33 +2999,16 @@ fn test_v33_work_accounting_nonzero_and_cost_models() {
         trace_depth: None,
         ladder: Some(LadderSpec::parse("t0,fl1,vivify").unwrap()),
         split_rule: SplitRule::SpCube4,
-            fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+        fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
         ..RfsConfig::default()
-        };
+    };
     let (_out, rfs_stats, rstats) = solve_rfs(&f, cfg);
 
     assert!(
         !rfs_stats.work.is_zero(),
-        "Expected non-zero Work vector after RFS solve"
+        "Expected non-zero Work after RFS solve"
     );
-    assert!(
-        rfs_stats.work.literal_reads > 0 || rfs_stats.work.clause_visits > 0,
-        "Expected literal_reads or clause_visits > 0, got {:?}",
-        rfs_stats.work
-    );
-    assert!(
-        rfs_stats.work.trail_pushes > 0 || rstats.work.trail_pushes > 0,
-        "Expected trail_pushes > 0 during propagation/probing"
-    );
-
-    let u = rfs_stats.work.weighted_cost(CostModel::Uniform);
-    let c = rfs_stats.work.weighted_cost(CostModel::CacheTicks);
-    let mt = rfs_stats.work.weighted_cost(CostModel::MemTraffic);
-    assert!(u > 0 && c > 0 && mt > 0, "All 3 abstract cost models must be > 0");
-    assert!(
-        c >= u,
-        "CacheTicks ({c}) should be >= Uniform ({u}) due to clause/watch weights"
-    );
+    assert!(rfs_stats.work.cost() > 0 && rstats.work.cost() > 0);
     assert!(
         rfs_stats.work.format_compact().contains("ticks="),
         "format_compact should include ticks="
@@ -3625,7 +3609,7 @@ fn test_v35_substitute_equiv_units_and_pilot_bounds_safety() {
     // 1. UNSAT formula whose contradiction depends on a unit clause in `formula.unit_lits`.
     let unsat_with_unit = "p cnf 4 5\n1 0\n-1 2 0\n-2 3 0\n-3 4 0\n-4 -1 0\n";
     let f_unsat = Formula::parse_dimacs(unsat_with_unit).unwrap();
-    assert_eq!(f_unsat.unit_lits.len(), 1);
+    assert_eq!(f_unsat.raw_parts().2.len(), 1);
     let cfg = RfsConfig::default();
 
     for (v1, v2) in [(1, 2), (2, 1), (1, 4), (2, 3)] {
@@ -4008,7 +3992,7 @@ quit\n";
 }
 
 #[test]
-fn test_xor_cache_ticks_determinism() {
+fn test_xor_mem_cost_determinism() {
     use blackboard_sat::rfs::{solve_rfs_parallel_obs, RfsConfig};
 
     let cnf = "\
@@ -4031,8 +4015,8 @@ p cnf 6 12
     let (_, s1, _) = solve_rfs_parallel_obs(&f, cfg, 1, None);
     let (_, s2, _) = solve_rfs_parallel_obs(&f, cfg, 1, None);
     let (_, s3, _) = solve_rfs_parallel_obs(&f, cfg, 1, None);
-    assert_eq!(s1.work.cache_ticks(), s2.work.cache_ticks());
-    assert_eq!(s2.work.cache_ticks(), s3.work.cache_ticks());
+    assert_eq!(s1.work.cost(), s2.work.cost());
+    assert_eq!(s2.work.cost(), s3.work.cost());
 }
 
 #[test]
@@ -4239,7 +4223,7 @@ fn test_v36_pilot_faithful_in_tree_profile_cutoff_wave_vars_and_preview_er() {
     let f = Formula::parse_dimacs(&make_dimacs(n, &clauses)).unwrap();
 
     // Record obs-v1 trace to find a genuine mid-search node (depth >= 1).
-    let trace_path = std::env::temp_dir().join("bb_v36_pilot_profile_test.jsonl");
+    let trace_path = std::env::temp_dir().join(format!("bb_v36_pilot_profile_test_{}.jsonl", std::process::id()));
     let trace_path_str = trace_path.to_string_lossy().to_string();
     let obs = Arc::new(Observatory::from_file(&trace_path_str, ObsLevel::Nodes).unwrap());
     let cfg = RfsConfig {
@@ -4313,7 +4297,7 @@ quit
             start_depth: replayed.depth,
             start_flags: replayed.subtree_flags,
             profile_mode: PilotProfileMode::Auto,
-            cutoff_ticks: None,
+            cutoff_cost: None,
             ..PilotConfig::default()
         },
         Cursor::new(script.as_bytes()),

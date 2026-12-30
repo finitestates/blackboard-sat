@@ -15,26 +15,13 @@ use blackboard_sat::rfs::{
 use blackboard_sat::scheduler::SolveOutcome;
 
 fn make_formula(num_vars: usize, clauses: &[&[i32]]) -> Formula {
-    let mut lit_slab = Vec::new();
-    let mut clause_offs = vec![0u32];
-    let mut unit_lits = Vec::new();
-    for cl in clauses {
-        if cl.len() == 1 {
-            unit_lits.push(lit_from_dimacs(cl[0]));
-        } else {
-            for &d in *cl {
-                lit_slab.push(lit_from_dimacs(d));
-            }
-            clause_offs.push(lit_slab.len() as u32);
-        }
+    let mut input=format!("p cnf {num_vars} {}\n",clauses.len());
+    for clause in clauses{
+        for d in *clause{input.push_str(&format!("{d} "));}
+        input.push_str("0\n");
     }
-    Formula {
-        num_vars,
-        lit_slab,
-        clause_offs,
-        unit_lits,
-        unsat_on_load: false,
-    }
+    Formula::parse_dimacs(&input).unwrap()
+
 }
 
 fn is_sat(f: &Formula) -> bool {
@@ -54,8 +41,8 @@ fn eval_formula_under_assignment(f: &Formula, base_vars: usize, mask: usize) -> 
             let val = ((full >> v) & 1) != 0;
             if lit_is_neg(l) { !val } else { val }
         };
-        let units_ok = f.unit_lits.iter().all(|&u| sat_lit(u));
-        let cls_ok = (0..f.num_clauses()).all(|cid| f.clause(cid).iter().any(|&l| sat_lit(l)));
+        let units_ok = f.raw_parts().2.iter().all(|&u| sat_lit(u));
+        let cls_ok = (0..f.num_clauses()).all(|cid| f.raw_clause(cid).iter().any(|&l| sat_lit(l)));
         if units_ok && cls_ok {
             return true;
         }
@@ -206,14 +193,14 @@ fn effective_binary_count_resists_def_or_spoofing() {
             &[1, 2, 6],
         ],
     );
-    let m2_before = (0..f.num_clauses()).filter(|&i| f.clause(i).len() == 2).count();
+    let m2_before = (0..f.num_clauses()).filter(|&i| f.raw_clause(i).len() == 2).count();
     let eff_before = effective_binary_count(&f);
     assert_eq!(m2_before, 6);
     assert!(eff_before > 0.0);
 
     let (nf, _z, rew) = define_or(&f, lit_from_dimacs(1), lit_from_dimacs(2)).unwrap();
     assert_eq!(rew, 3);
-    let m2_after = (0..nf.num_clauses()).filter(|&i| nf.clause(i).len() == 2).count();
+    let m2_after = (0..nf.num_clauses()).filter(|&i| nf.raw_clause(i).len() == 2).count();
     let eff_after = effective_binary_count(&nf);
     assert_eq!(m2_after, m2_before + 5);
     assert!(

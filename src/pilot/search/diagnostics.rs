@@ -35,8 +35,8 @@ impl Search {
     // One row per observed DFS boundary. Large indivisible moves may skip
     // several thresholds. Reserve the final slot for the actual stop.
     pub(super) fn sample(&mut self, interval: u64, end: bool) {
-        let solver = self.score.ticks();
-        let selectors = self.selector_ticks;
+        let solver = self.score.cost();
+        let selectors = self.selector_cost;
         let total = solver.saturating_add(selectors);
         let bucket = total / interval;
         if !end && bucket <= self.sampled_bucket {
@@ -55,7 +55,7 @@ impl Search {
         };
         let depth = edges.last().map_or(0, |e| e.depth);
         let coverage = self.covered.min(1.0);
-        self.progress.push(format!(r#"{{"total_ticks":{total},"cache_ticks":{solver},"selector_ticks":{selectors},"completed_subtrees":{},"tree_coverage":{coverage},"pending_branches":{pending},"next_depth":{depth},"max_depth":{},"final":{end}}}"#,self.completed,self.max_depth));
+        self.progress.push(format!(r#"{{"total_cost":{total},"mem_cost":{solver},"selector_cost":{selectors},"completed_subtrees":{},"tree_coverage":{coverage},"pending_branches":{pending},"next_depth":{depth},"max_depth":{},"final":{end}}}"#,self.completed,self.max_depth));
     }
     pub(in crate::pilot) fn samples_json(&self, interval: Option<u64>) -> String {
         let Some(interval) = interval else {
@@ -70,7 +70,7 @@ impl Search {
 }
 
 impl Search {
-    pub(super) fn combined_profile(&self) -> flight::Profile {
+    pub(in crate::pilot) fn combined_profile(&self) -> flight::Profile {
         let mut p = flight::Profile::default();
         for d in self.depths.values() {
             p.merge(&d.profile);
@@ -83,46 +83,51 @@ impl Search {
         let (mut ops, mut macros) = (0i128, 0i128);
         for (key, row) in &p.rows {
             if key.starts_with("macro:") {
-                macros += row.ticks as i128;
+                macros += row.cost as i128;
             } else {
-                ops += row.ticks as i128;
+                ops += row.cost as i128;
             }
         }
-        let selector = self.selector_ticks as i128;
-        let solver = self.score.ticks();
+        let selector = self.selector_cost as i128;
+        let solver = self.score.cost();
         let total = reported_total as i128;
         let sum = total - solver as i128 - selector;
-        let raw = p.metered.cache_ticks() as i128 - selector;
+        let mut combined = self.score.opening;
+        combined += self.score.downstream;
+        combined += p.metered;
+        let raw = combined.cost() as i128 - solver as i128 - selector;
         let depth = p.billed as i128 - selector;
         let operation = ops - total;
         let owner = macros - total;
         let ok = [sum, raw, depth, operation, owner].iter().all(|&n| n == 0);
         format!(
-            r#"{{"event":"audit_work","accounting_version":"{}","consistent":{ok},"total_ticks":{total},"total_delta":{sum},"policy_delta":{raw},"operation_delta":{operation},"macro_delta":{owner},"depth_delta":{depth}}}"#,
+            r#"{{"event":"audit_work","accounting_version":"{}","consistent":{ok},"total_cost":{total},"total_delta":{sum},"policy_delta":{raw},"operation_delta":{operation},"macro_delta":{owner},"depth_delta":{depth}}}"#,
             crate::work::ACCOUNTING_VERSION
         )
     }
 
     pub(in crate::pilot) fn cutoff_json(&self, cfg: &PilotConfig, limit: Option<u64>) -> String {
-        let solver = self.score.ticks();
-        let (kind, budget, spent) = match self.score.stop_reason {
-            Some("selector_cutoff") => ("selector", cfg.flight.selector, self.selector_ticks),
-            Some("total_cutoff") => (
-                "total",
-                cfg.flight.total,
-                solver.saturating_add(self.selector_ticks),
-            ),
-            Some("cutoff") => ("solver", limit, solver),
-            _ => return String::new(),
-        };
+        let solver = self.score.cost();
+        if !self
+            .score
+            .stop_reason
+            .is_some_and(|r| r.ends_with("cutoff"))
+        {
+            return String::new();
+        }
+        let (kind, budget, spent) = (
+            "total",
+            cfg.flight.budget(limit),
+            solver.saturating_add(self.selector_cost),
+        );
         let Some(budget) = budget else {
             return String::new();
         };
         let overshoot = spent.saturating_sub(budget);
         format!(
-            r#","cutoff_info":{{"kind":"{kind}","budget":{budget},"spent":{spent},"overshoot":{overshoot},"last_operation":"{}","last_operation_ticks":{},"depth":{}}}"#,
+            r#","cutoff_info":{{"kind":"{kind}","budget":{budget},"spent":{spent},"overshoot":{overshoot},"last_operation":"{}","last_operation_cost":{},"depth":{}}}"#,
             json_escape(&self.last),
-            self.last_ticks,
+            self.last_cost,
             self.last_depth
         )
     }
@@ -133,7 +138,7 @@ impl Search {
             .rows
             .iter()
             .filter(|(k, _)| k.starts_with('@'))
-            .map(|(k, v)| format!(r#""{}":{}"#, json_escape(k), v.ticks))
+            .map(|(k, v)| format!(r#""{}":{}"#, json_escape(k), v.cost))
             .collect::<Vec<_>>()
             .join(",");
         let probes = p
@@ -166,7 +171,7 @@ impl Search {
             summary.siblings = saved.stack.len().saturating_sub(1);
             for e in &saved.stack {
                 summary.depth = summary.depth.max(e.depth);
-                let n = match &e.ready {
+                let n = match e.ready.as_ref().or(e.component.as_deref()) {
                     Some(f) => f.active_vars(),
                     None => match e.step.apply(&e.parent) {
                         Ok(f) => f.as_ref().map_or(0, Formula::active_vars),
@@ -211,7 +216,7 @@ mod tests {
         let mut s = Search::default();
         let p = &mut s.depths.entry(0).or_default().profile;
         p.charge("noop", "root", 5);
-        p.metered.word_ops = 3;
+        p.metered.ticks = 3;
         p.billed = 2;
         let report = s.audit_json(0);
         assert!(s.audit_json(1).contains(r#""total_delta":1"#));

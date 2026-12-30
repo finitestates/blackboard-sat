@@ -59,7 +59,7 @@ fn portfolio_restarts_accounts_and_stops() {
     assert!(!r.contains("f(2)"));
     assert_eq!(count(r, "native_calls"), 0);
     let attempts: Vec<_> = r.split("\"call\":").skip(1).collect();
-    for k in ["cache_ticks", "selector_ticks", "total_ticks"] {
+    for k in ["mem_cost", "selector_cost", "total_cost"] {
         assert_eq!(
             count(r, k),
             attempts.iter().map(|s| count(s, k)).sum::<u64>()
@@ -67,8 +67,8 @@ fn portfolio_restarts_accounts_and_stops() {
     }
     let base = solo(EO, &format!("{POLICY}eval-seq p\n"));
     assert_eq!(
-        count(attempts[1], "total_ticks"),
-        count(events(&base, "eval_seq")[0], "total_ticks")
+        count(attempts[1], "total_cost"),
+        count(events(&base, "eval_seq")[0], "total_cost")
     );
 }
 #[test]
@@ -99,7 +99,7 @@ fn portfolio_stops_on_unsat() {
 }
 #[test]
 fn probe_metrics_drive_policy_and_accumulate() {
-    let log=solo(EO,"eval-seq fl-local cands hops=0 limit=1 1 ; fl-local cands hops=0 limit=1 1 ; if probe_candidates == 1 and probe_polarities == 2 and probe_ticks > 0 and probe_lits_removed == 0 then solve-leaf\n");
+    let log=solo(EO,"eval-seq fl-local cands hops=0 limit=1 1 ; fl-local cands hops=0 limit=1 1 ; if probe_candidates == 1 and probe_polarities == 2 and probe_cost > 0 and probe_lits_removed == 0 then solve-leaf\n");
     let r = events(&log, "eval_seq")[0];
     assert_eq!(count(r, "leaf_calls"), 1);
     for part in [
@@ -129,8 +129,8 @@ fn measurements_match_live_cone_and_cut() {
         assert_eq!(count(r, k), count(events(&log, "fl_local")[0], k));
     }
     assert!(r.contains("solve-leaf"), "{r}");
-    assert!(count(r, "selector_ticks") > 0);
-    assert_eq!(count(r, "move_ticks"), 0);
+    assert!(count(r, "selector_cost") > 0);
+    assert_eq!(count(r, "move_cost"), 0);
 }
 #[test]
 fn signed_choice_visits_every_alternative_and_lifts_model() {
@@ -174,12 +174,12 @@ fn profile_tracks_misses_cache_hits_and_overshoot() {
     assert_eq!(count(p, "no_candidate"), 1);
     assert!(p.contains("\"macro_calls\":{\"p\":2}"));
     assert_eq!(
-        count(p.split_once("\"macro:p\":").unwrap().1, "ticks"),
-        count(rows[0], "total_ticks")
+        count(p.split_once("\"macro:p\":").unwrap().1, "cost"),
+        count(rows[0], "total_cost")
     );
     assert_eq!(
-        count(rows[1], "overshoot_ticks"),
-        count(rows[1], "total_ticks") - 1
+        count(rows[1], "overshoot_cost"),
+        count(rows[1], "total_cost") - 1
     );
     assert!(rows[1].contains("\"last_operation\":\"@smallest-eo#1\""));
 }
@@ -196,9 +196,9 @@ fn restore_choice_frontier_preserves_profile() {
     let a = events(&log, "eval_seq")[0];
     let b = events(&resumed, "resume")[0];
     for key in [
-        "total_ticks",
+        "total_cost",
         "policy_nodes",
-        "selector_ticks",
+        "selector_cost",
         "leaf_calls",
     ] {
         assert_eq!(count(a, key), count(b, key));

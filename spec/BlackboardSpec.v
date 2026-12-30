@@ -4832,7 +4832,7 @@ Proof.
 Qed.
 
 (* ========================================================================= *)
-(* 30. Machine-Independent Work Accounting (`work-v9`, `src/work.rs`,        *)
+(* 30. Machine-Independent Work Accounting (`work-v12`, `src/work.rs`,       *)
 (*     `src/pilot/flight.rs::Profile::bill`): Streaming-Carry Conservation   *)
 (* ========================================================================= *)
 
@@ -4841,7 +4841,9 @@ Record WorkVec := mkWork {
   w_lit_w   : nat;
   w_bin_e   : nat;
   w_watch_v : nat;
-  w_cl_v    : nat;
+  w_cl_s    : nat;
+  w_cl_j    : nat;
+  w_map_p   : nat;
   w_scc_v   : nat;
   w_scc_e   : nat;
   w_t_push  : nat;
@@ -4850,14 +4852,16 @@ Record WorkVec := mkWork {
   w_bytes   : nat;
 }.
 
-Definition work_zero : WorkVec := mkWork 0 0 0 0 0 0 0 0 0 0 0.
+Definition work_zero : WorkVec := mkWork 0 0 0 0 0 0 0 0 0 0 0 0 0.
 
 Definition work_add (a b : WorkVec) : WorkVec :=
   mkWork (w_lit_r a + w_lit_r b)
          (w_lit_w a + w_lit_w b)
          (w_bin_e a + w_bin_e b)
          (w_watch_v a + w_watch_v b)
-         (w_cl_v a + w_cl_v b)
+         (w_cl_s a + w_cl_s b)
+         (w_cl_j a + w_cl_j b)
+         (w_map_p a + w_map_p b)
          (w_scc_v a + w_scc_v b)
          (w_scc_e a + w_scc_e b)
          (w_t_push a + w_t_push b)
@@ -4865,16 +4869,16 @@ Definition work_add (a b : WorkVec) : WorkVec :=
          (w_wops a + w_wops b)
          (w_bytes a + w_bytes b).
 
-Definition non_byte_cache_ticks (w : WorkVec) : nat :=
-  8 * w_cl_v w + 4 * w_watch_v w + w_lit_r w + 2 * w_lit_w w + w_bin_e w
+Definition non_byte_mem_cost (w : WorkVec) : nat :=
+  2 * w_cl_s w + 8 * w_cl_j w + 4 * w_map_p w + 4 * w_watch_v w + w_lit_r w + 2 * w_lit_w w + w_bin_e w
   + 2 * w_scc_v w + 2 * w_scc_e w + w_t_push w + w_t_pop w + w_wops w.
 
-Definition cache_ticks (w : WorkVec) : nat :=
-  non_byte_cache_ticks w + w_bytes w / 64.
+Definition mem_cost (w : WorkVec) : nat :=
+  non_byte_mem_cost w + w_bytes w / 64.
 
 Definition bill_step (carry : nat) (w : WorkVec) : nat * nat :=
   let total_bytes := carry + w_bytes w in
-  (non_byte_cache_ticks w + total_bytes / 64, total_bytes mod 64).
+  (non_byte_mem_cost w + total_bytes / 64, total_bytes mod 64).
 
 Fixpoint bill_trace (carry : nat) (ws : list WorkVec) : nat * nat :=
   match ws with
@@ -4906,13 +4910,13 @@ Qed.
 Lemma bill_trace_exact : forall ws carry,
   carry < 64 ->
   fst (bill_trace carry ws) =
-    non_byte_cache_ticks (work_sum ws) + (carry + w_bytes (work_sum ws)) / 64 /\
+    non_byte_mem_cost (work_sum ws) + (carry + w_bytes (work_sum ws)) / 64 /\
   snd (bill_trace carry ws) =
     (carry + w_bytes (work_sum ws)) mod 64.
 Proof.
   induction ws as [| w rest IH]; intros carry Hc.
   - cbn [bill_trace work_sum fst snd].
-    change (non_byte_cache_ticks work_zero) with 0.
+    change (non_byte_mem_cost work_zero) with 0.
     change (w_bytes work_zero) with 0.
     rewrite Nat.add_0_r. split.
     + rewrite Nat.div_small by lia. lia.
@@ -4923,7 +4927,7 @@ Proof.
     destruct (IH ((carry + w_bytes w) mod 64) Hmod) as [IH1 IH2].
     rewrite Etr in IH1, IH2. cbn [fst snd] in *.
     destruct (div_mod_64_chain (carry + w_bytes w) (w_bytes (work_sum rest))) as [Hd Hm].
-    unfold non_byte_cache_ticks, work_add in *. cbn [w_lit_r w_lit_w w_bin_e w_watch_v w_cl_v w_scc_v w_scc_e w_t_push w_t_pop w_wops w_bytes] in *.
+    unfold non_byte_mem_cost, work_add in *. cbn [w_lit_r w_lit_w w_bin_e w_watch_v w_cl_s w_cl_j w_map_p w_scc_v w_scc_e w_t_push w_t_pop w_wops w_bytes] in *.
     split.
     + rewrite IH1. rewrite <- Nat.add_assoc in Hd. lia.
     + rewrite IH2, Hm, Nat.add_assoc. reflexivity.
@@ -4931,13 +4935,13 @@ Qed.
 
 (* Theorem 30a (`audit-work` `policy_delta == 0` conservation law):
    Streaming `bytes_copied % 64` across any sequence of operations produces the
-   exact same `CacheTicks` total as aggregating the raw `Work` vector once. *)
+   exact same `MemCost` total as aggregating the raw `Work` vector once. *)
 Theorem streaming_carry_conservation : forall ws,
-  fst (bill_trace 0 ws) = cache_ticks (work_sum ws).
+  fst (bill_trace 0 ws) = mem_cost (work_sum ws).
 Proof.
   intro ws.
   destruct (bill_trace_exact ws 0 ltac:(lia)) as [H1 _].
-  unfold cache_ticks. simpl in H1. exact H1.
+  unfold mem_cost. simpl in H1. exact H1.
 Qed.
 
 (* Theorem 30b (Checkpoint/Resume billing invariance):
@@ -4956,6 +4960,76 @@ Proof.
     destruct (bill_trace c1 ws2) as [t2 c2].
     rewrite IH. f_equal. lia.
 Qed.
+
+(* 30c. work-v12. A logical transition emits one WorkVec. Attribution
+   (solver, selector, hook) does not change the shared byte stream.
+   These results concern the semantics. Rust event coverage is tested separately. *)
+Definition commit_cost {A : Type} (budget : nat) (ws : list WorkVec)
+  (outcome : A) : option A :=
+  if Nat.leb (fst (bill_trace 0 ws)) budget then Some outcome else None.
+
+Theorem committed_within_budget : forall (A : Type) b ws (a : A),
+  commit_cost b ws a = Some a <-> mem_cost (work_sum ws) <= b.
+Proof.
+  intros A b ws a. unfold commit_cost. rewrite streaming_carry_conservation.
+  destruct (Nat.leb_spec0 (mem_cost (work_sum ws)) b).
+  - split; auto.
+  - split; [discriminate | contradiction].
+Qed.
+
+Theorem resume_commit : forall (A : Type) b xs ys (a : A),
+  let '(prefix, carry) := bill_trace 0 xs in
+  let '(suffix, _) := bill_trace carry ys in
+  commit_cost b (xs ++ ys) a =
+    if Nat.leb (prefix + suffix) b then Some a else None.
+Proof.
+  intros A b xs ys a. unfold commit_cost.
+  pose proof (streaming_carry_checkpoint_invariant xs ys 0) as H.
+  destruct (bill_trace 0 xs) as [x c].
+  destruct (bill_trace c ys) as [y d]. rewrite H. reflexivity.
+Qed.
+
+(* work-v11-a. A resumed command retains a prefix and discards the
+   interrupted suffix. Only the retained carry enters the logical bill.
+   Replay is the discarded incremental cost under its original carry. *)
+Theorem replay_conservation : forall xs abandoned resumed prior,
+  let '(prefix, carry) := bill_trace 0 xs in
+  let '(lost, _) := bill_trace carry abandoned in
+  let '(fresh, _) := bill_trace carry resumed in
+  prior + mem_cost (work_sum (xs ++ abandoned)) + fresh =
+  prior + lost + mem_cost (work_sum (xs ++ resumed)).
+Proof.
+  intros xs abandoned resumed prior.
+  pose proof (streaming_carry_checkpoint_invariant xs abandoned 0) as H.
+  pose proof (streaming_carry_checkpoint_invariant xs resumed 0) as G.
+  rewrite <- (streaming_carry_conservation (xs ++ abandoned)).
+  rewrite <- (streaming_carry_conservation (xs ++ resumed)).
+  destruct (bill_trace 0 xs) as [p c].
+  destruct (bill_trace c abandoned) as [a d].
+  destruct (bill_trace c resumed) as [b e].
+  rewrite H, G. simpl. lia.
+Qed.
+
+(* Cost-independent semantics only. Budget-sensitive policies can choose
+   different actions under different models. *)
+Section MeterTransparency.
+  Context {S Op : Type} (step : S -> Op -> S) (charge : S -> Op -> WorkVec).
+  Fixpoint metered_run (state : S) (ops : list Op) : S * list WorkVec :=
+    match ops with
+    | [] => (state, [])
+    | op :: rest =>
+      let '(last, trace) := metered_run (step state op) rest in
+      (last, charge state op :: trace)
+    end.
+  Theorem erase_meter : forall ops state,
+    fst (metered_run state ops) = fold_left step ops state.
+  Proof.
+    induction ops as [|op rest IH]; intro state; simpl.
+    - reflexivity.
+    - rewrite <- IH. destruct (metered_run (step state op) rest). reflexivity.
+  Qed.
+End MeterTransparency.
+
 
 (* ========================================================================= *)
 (* 31. Conflict-Driven Learning & Trail-Clause Soundness Over Stateless RFS  *)
@@ -5094,6 +5168,237 @@ Proof.
   intros F Href rho HF.
   apply (conflict_driven_refutation_sound F [] Href rho HF).
   constructor.
+Qed.
+
+(* ========================================================================= *)
+(* 32. `v40` Pilot Expressiveness Primitives (`factor`, `cubesplit`,         *)
+(*     read-only `probe { ... }`, `try-model`, and `restart`)                *)
+(* ========================================================================= *)
+
+(* Variable-support predicate for connected-component factoring (`factor`). *)
+Definition cnf_vars_in (P : Var -> bool) (F : list (list Lit)) : Prop :=
+  Forall (fun C => Forall (fun l => P (fst l) = true) C) F.
+
+Lemma eval_lit_agree : forall rho1 rho2 (l : Lit),
+  rho1 (fst l) = rho2 (fst l) ->
+  eval_lit rho1 l = eval_lit rho2 l.
+Proof.
+  intros rho1 rho2 [v s] Heq.
+  unfold eval_lit. simpl in *. rewrite Heq. reflexivity.
+Qed.
+
+Lemma sat_clause_agree_on : forall C rho1 rho2 P,
+  Forall (fun l => P (fst l) = true) C ->
+  (forall v, P v = true -> rho1 v = rho2 v) ->
+  sat_clause rho1 C <-> sat_clause rho2 C.
+Proof.
+  intros C rho1 rho2 P Hsupp Hagree.
+  unfold sat_clause. rewrite Forall_forall in Hsupp.
+  split; intro H; apply Exists_exists in H as [l [Hin Hl]];
+    apply Exists_exists; exists l; split; try exact Hin.
+  - rewrite <- (eval_lit_agree rho1 rho2 l (Hagree (fst l) (Hsupp l Hin))). exact Hl.
+  - rewrite (eval_lit_agree rho1 rho2 l (Hagree (fst l) (Hsupp l Hin))). exact Hl.
+Qed.
+
+Lemma sat_cnf_agree_on : forall F rho1 rho2 P,
+  cnf_vars_in P F ->
+  (forall v, P v = true -> rho1 v = rho2 v) ->
+  sat_cnf rho1 F <-> sat_cnf rho2 F.
+Proof.
+  intros F rho1 rho2 P Hsupp Hagree.
+  unfold sat_cnf, cnf_vars_in in *.
+  rewrite !Forall_forall in *.
+  split; intros H C Hin;
+    [apply (proj1 (sat_clause_agree_on C rho1 rho2 P (Hsupp C Hin) Hagree))
+    | apply (proj2 (sat_clause_agree_on C rho1 rho2 P (Hsupp C Hin) Hagree))];
+    exact (H C Hin).
+Qed.
+
+(* 32a. Disjoint AND-Component Factoring (`factor recurse NAME`):
+   If `F1` and `F2` have disjoint variable supports (`P1`, `P2`), then `F1 ++ F2`
+   is satisfiable iff both `F1` and `F2` are independently satisfiable, and the
+   disjoint witness merge `fun v => if P1 v then rho1 v else rho2 v` satisfies
+   `F1 ++ F2` directly in original variable coordinates. *)
+Theorem factor_components_sat_iff : forall F1 F2 P1 P2,
+  cnf_vars_in P1 F1 ->
+  cnf_vars_in P2 F2 ->
+  (forall v, ~ (P1 v = true /\ P2 v = true)) ->
+  (exists rho, sat_cnf rho (F1 ++ F2)) <->
+  ((exists rho1, sat_cnf rho1 F1) /\ (exists rho2, sat_cnf rho2 F2)).
+Proof.
+  intros F1 F2 P1 P2 Hs1 Hs2 Hdisj. split.
+  - intros [rho Hall].
+    unfold sat_cnf in Hall. apply Forall_app in Hall as [H1 H2].
+    split; [exists rho; exact H1 | exists rho; exact H2].
+  - intros [[rho1 H1] [rho2 H2]].
+    set (rho := fun v => if P1 v then rho1 v else rho2 v).
+    exists rho.
+    unfold sat_cnf. apply Forall_app. split.
+    + assert (Ha1 : forall v, P1 v = true -> rho1 v = rho v).
+      { intros v Hv. unfold rho. rewrite Hv. reflexivity. }
+      exact (proj1 (sat_cnf_agree_on F1 rho1 rho P1 Hs1 Ha1) H1).
+    + assert (Ha2 : forall v, P2 v = true -> rho2 v = rho v).
+      { intros v Hv. unfold rho.
+        destruct (P1 v) eqn:Ep1; [exfalso; exact (Hdisj v (conj Ep1 Hv)) | reflexivity]. }
+      exact (proj1 (sat_cnf_agree_on F2 rho2 rho P2 Hs2 Ha2) H2).
+Qed.
+
+(* 32b. General n-Component UNSAT Short-Circuit Soundness (`factor`):
+   If any component `Fi` in a factored decomposition `comps` is UNSAT, then
+   `concat comps` is immediately UNSAT without exploring remaining components. *)
+Lemma sat_cnf_concat_in : forall rho comps Fi,
+  sat_cnf rho (concat comps) ->
+  In Fi comps ->
+  sat_cnf rho Fi.
+Proof.
+  intros rho comps Fi.
+  induction comps as [| G rest IH]; simpl; intros Hall Hin.
+  - contradiction.
+  - unfold sat_cnf in Hall. apply Forall_app in Hall as [HG Hrest].
+    destruct Hin as [Heq | Hin].
+    + subst G. exact HG.
+    + exact (IH Hrest Hin).
+Qed.
+
+Theorem factor_components_unsat_shortcircuit : forall comps Fi,
+  In Fi comps ->
+  (forall rho, ~ sat_cnf rho Fi) ->
+  forall rho, ~ sat_cnf rho (concat comps).
+Proof.
+  intros comps Fi Hin Hunsat rho Hall.
+  exact (Hunsat rho (sat_cnf_concat_in rho comps Fi Hall Hin)).
+Qed.
+
+(* 32c. Multi-Literal Cube Partition Soundness (`cubesplit`):
+   Whenever `F |= K_1 \/ ... \/ K_d`, partitioning search into the `d` restricted
+   subproblems `F /\ K_i` preserves satisfiability bidirectionally. *)
+Theorem cubesplit_cover_sound : forall F (cubes : list (list Lit)),
+  (forall rho, sat_cnf rho F -> Exists (sat_cube rho) cubes) ->
+  (exists rho, sat_cnf rho F) <->
+  Exists (fun K => exists rho, sat_cnf rho F /\ sat_cube rho K) cubes.
+Proof.
+  intros F cubes Hcov. split.
+  - intros [rho HF].
+    pose proof (Hcov rho HF) as Hex.
+    eapply Exists_impl; [| exact Hex].
+    intros K HK. exists rho. split; [exact HF | exact HK].
+  - intro Hex.
+    apply Exists_exists in Hex as [K [_ [rho [HF _]]]].
+    exists rho. exact HF.
+Qed.
+
+(* 32d. Kernel Cover Verifier Soundness (`poly::verify_cube_cover`):
+   If every assignment `rho` either satisfies some cube `K` in `cubes` or
+   falsifies a blocking clause `B` entailed by `F` (RUP-verified against `F`),
+   then `cubes` is a sound exhaustive cover of `F`. *)
+Theorem cubesplit_rup_cover_verifier_sound : forall F (cubes : list (list Lit)),
+  (forall rho,
+     Exists (sat_cube rho) cubes \/
+     exists B, (forall rho', sat_cnf rho' F -> sat_clause rho' B) /\ ~ sat_clause rho B) ->
+  forall rho, sat_cnf rho F -> Exists (sat_cube rho) cubes.
+Proof.
+  intros F cubes Hcheck rho HF.
+  destruct (Hcheck rho) as [Hsat | [B [Hent Hfalse]]].
+  - exact Hsat.
+  - exfalso. exact (Hfalse (Hent rho HF)).
+Qed.
+
+(* 32e. Composable Read-Only `probe { ... }` Soundness:
+   (1) Verified-model SAT shortcut: if a probe returns a witness `rho` passing
+       `sat_cnf rho F` (`parent_formula.verify_model`), then `F` is SAT
+       regardless of any exploratory steps inside the isolated probe copy.
+   (2) Failed-literal detection: if `probe { assume {l} ; ... }` soundly refutes
+       `F /\ l`, then `F |= neg_lit l`. *)
+Theorem probe_sat_witness_sound : forall F (rho : Env),
+  sat_cnf rho F ->
+  exists m, sat_cnf m F.
+Proof.
+  intros F rho Hsat. exists rho. exact Hsat.
+Qed.
+
+Theorem probe_unsat_failed_lit_sound : forall F (l : Lit),
+  (forall rho, sat_cnf rho F -> eval_lit rho l = true -> False) ->
+  forall rho, sat_cnf rho F -> eval_lit rho (neg_lit l) = true.
+Proof.
+  intros F l Href rho HF.
+  rewrite eval_neg_lit.
+  destruct (eval_lit rho l) eqn:El; [| reflexivity].
+  exfalso. exact (Href rho HF El).
+Qed.
+
+(* 32f. Candidate-Model Verification Exit (`try-model`):
+   (1) Passing `check_candidate_model` certifies `F` is SAT.
+   (2) Failing `check_candidate_model` guarantees a falsified clause witness in `F`
+       (grounding `model_unsat > 0` and `model_first_unsat` for WalkSAT/ProbSAT). *)
+Theorem try_model_sound : forall F (rho_cand : Env),
+  sat_cnf rho_cand F ->
+  exists rho, sat_cnf rho F.
+Proof.
+  intros F rho_cand Hsat. exists rho_cand. exact Hsat.
+Qed.
+
+Lemma exists_unsat_clause_of_not_sat_cnf : forall F (rho : Env),
+  ~ sat_cnf rho F ->
+  exists C, In C F /\ ~ sat_clause rho C.
+Proof.
+  induction F as [| C rest IH]; intros rho Hnot.
+  - exfalso. apply Hnot. constructor.
+  - destruct (Exists_dec (fun l => eval_lit rho l = true) C
+                (fun l => bool_dec (eval_lit rho l) true)) as [HsatC | HunsatC].
+    + destruct (IH rho) as [C' [Hin Hns]].
+      * intro Hrest. apply Hnot. constructor; [exact HsatC | exact Hrest].
+      * exists C'. split; [right; exact Hin | exact Hns].
+    + exists C. split; [left; reflexivity | exact HunsatC].
+Qed.
+
+(* 32g. An attempt may abort at any decision trail. A fresh root always
+   starts from F, discarding that trail and its reconstruction stack.
+   Heuristic state can change arbitrarily because the same obligations
+   apply to every transformation it selects. *)
+Inductive RestartReach (F : list (list Lit)) :
+    nat -> list (list Lit) -> (Env -> Env) -> list Lit -> Prop :=
+| restart_initial : RestartReach F 0 F (fun rho => rho) []
+| restart_decide : forall n G lift trail l,
+    RestartReach F n G lift trail ->
+    RestartReach F n G lift (l :: trail)
+| restart_reset : forall n G lift (abandoned : list Lit),
+    RestartReach F n G lift abandoned ->
+    RestartReach F (S n) F (fun rho => rho) []
+| restart_transform : forall n G lift H undo,
+    RestartReach F n G lift [] ->
+    (forall rho, sat_cnf rho G -> exists sigma, sat_cnf sigma H) ->
+    (forall sigma, sat_cnf sigma H -> sat_cnf (undo sigma) G) ->
+    RestartReach F n H (fun sigma => lift (undo sigma)) [].
+
+(* A decision restriction alone cannot discharge the forward obligation.
+   Every reachable root both preserves satisfiability and lifts witnesses. *)
+Lemma restart_root_invariant : forall F n G lift trail,
+  RestartReach F n G lift trail ->
+  (forall rho, sat_cnf rho F -> exists sigma, sat_cnf sigma G) /\
+  (forall sigma, sat_cnf sigma G -> sat_cnf (lift sigma) F).
+Proof.
+  intros F n G lift trail run.
+  induction run as [|n G lift trail l run IH|n G lift abandoned run IH|n G lift H undo run IH forward backward].
+  - split; intros rho Hr; [exists rho | ]; assumption.
+  - exact IH.
+  - split; intros rho Hr; [exists rho | ]; assumption.
+  - destruct IH as [preserve reconstruct]. split.
+    + intros rho Hr. destruct (preserve rho Hr) as [sigma Hs].
+      exact (forward sigma Hs).
+    + intros sigma Hs. exact (reconstruct _ (backward sigma Hs)).
+Qed.
+
+Theorem restart_refutation_sound : forall F n G lift,
+  RestartReach F n G lift [] ->
+  (CDRefutes G [] -> forall rho, ~ sat_cnf rho F) /\
+  (forall sigma, sat_cnf sigma G -> sat_cnf (lift sigma) F).
+Proof.
+  intros F n G lift run.
+  destruct (restart_root_invariant F n G lift [] run) as [preserve reconstruct].
+  split.
+  - intros refute rho Hr. destruct (preserve rho Hr) as [sigma Hs].
+    exact (conflict_driven_root_unsat_sound G refute sigma Hs).
+  - exact reconstruct.
 Qed.
 
 (* --- Native OCaml Extraction for Differential Fuzzing -------------------- *)

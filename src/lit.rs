@@ -3,17 +3,14 @@
 /// Variables are 1-indexed (`1..=num_vars`); `0` is reserved as invalid/sentinel.
 pub type Lit = u32;
 
-/// Shared work-v9 price for each inspected occurrence and first bitmap mark.
+/// Charge 1 tick for inspecting a literal and marking its variable active.
 pub(crate) fn mark_active(lit: Lit, seen: &mut [bool], w: &mut crate::work::Work) -> bool {
-    w.literal_reads += 1;
-    w.word_ops += 2;
+    w.tick(1);
     let i = lit_var(lit);
     if seen[i] {
         return false;
     }
     seen[i] = true;
-    w.bytes_copied += 1;
-    w.word_ops += 1;
     true
 }
 pub const LIT_NONE: Lit = 0;
@@ -40,20 +37,32 @@ pub fn lit_is_neg(lit: Lit) -> bool {
 
 #[inline(always)]
 pub fn lit_sign_i8(lit: Lit) -> i8 {
-    if lit_is_neg(lit) { -1 } else { 1 }
+    if lit_is_neg(lit) {
+        -1
+    } else {
+        1
+    }
 }
 
 #[inline(always)]
 pub fn lit_from_dimacs(signed: i32) -> Lit {
     debug_assert!(signed != 0);
     let v = signed.unsigned_abs() as usize;
-    if signed > 0 { lit_pos(v) } else { lit_neg(lit_pos(v)) }
+    if signed > 0 {
+        lit_pos(v)
+    } else {
+        lit_neg(lit_pos(v))
+    }
 }
 
 #[inline(always)]
 pub fn lit_to_dimacs(lit: Lit) -> i32 {
     let v = lit_var(lit) as i32;
-    if lit_is_neg(lit) { -v } else { v }
+    if lit_is_neg(lit) {
+        -v
+    } else {
+        v
+    }
 }
 
 #[inline(always)]
@@ -95,7 +104,11 @@ impl XorCut {
         for slot in vars.iter_mut().skip(k) {
             *slot = 0;
         }
-        Self { vars, k: k as u8, rhs }
+        Self {
+            vars,
+            k: k as u8,
+            rhs,
+        }
     }
 }
 
@@ -110,9 +123,9 @@ pub struct CardStab {
 #[derive(Clone, Debug)]
 pub struct Formula {
     pub num_vars: usize,
-    pub lit_slab: Vec<Lit>,
-    pub clause_offs: Vec<u32>, // length = num_clauses + 1
-    pub unit_lits: Vec<Lit>,
+    pub(crate) lit_slab: Vec<Lit>,
+    pub(crate) clause_offs: Vec<u32>, // length = num_clauses + 1
+    pub(crate) unit_lits: Vec<Lit>,
     pub unsat_on_load: bool,
 }
 
@@ -140,6 +153,25 @@ impl Formula {
             if v < seen.len() && !seen[v] {
                 seen[v] = true;
                 count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn active_vars_metered(&self, w: &mut crate::work::Work) -> usize {
+        let mut seen = vec![false; self.num_vars + 1];
+        w.tick((self.num_vars + 1 + self.num_clauses()) as u64);
+        let mut count = 0usize;
+        for &u in &self.unit_lits {
+            if mark_active(u, &mut seen, w) {
+                count += 1;
+            }
+        }
+        for cid in 0..self.num_clauses() {
+            for &l in self.clause(cid) {
+                if mark_active(l, &mut seen, w) {
+                    count += 1;
+                }
             }
         }
         count
@@ -226,7 +258,27 @@ impl Formula {
     }
 
     #[inline]
-    pub fn clause(&self, cid: usize) -> &[Lit] {
+    /// Escape hatch for serialization, diagnostics and independent test oracles.
+    pub fn raw_parts(&self) -> (&[Lit], &[u32], &[Lit]) {
+        (&self.lit_slab, &self.clause_offs, &self.unit_lits)
+    }
+    #[doc(hidden)]
+    pub fn raw_reserve_for_test(&mut self, n: usize) {
+        self.lit_slab.reserve_exact(n);
+        self.unit_lits.reserve(n);
+        self.clause_offs.reserve(n)
+    }
+    #[doc(hidden)]
+    pub fn raw_units_for_test(&mut self, units: Vec<Lit>) {
+        assert!(units
+            .iter()
+            .all(|&l| (1..=self.num_vars).contains(&lit_var(l))));
+        self.unit_lits = units
+    }
+    pub fn raw_clause(&self, id: usize) -> &[Lit] {
+        self.clause(id)
+    }
+    pub(crate) fn clause(&self, cid: usize) -> &[Lit] {
         let s = self.clause_offs[cid] as usize;
         let e = self.clause_offs[cid + 1] as usize;
         &self.lit_slab[s..e]
@@ -292,7 +344,9 @@ impl Formula {
         if !cur.is_empty() {
             cur.sort_unstable();
             cur.dedup();
-            let taut = cur.windows(2).any(|w| lit_var(w[0]) == lit_var(w[1]) && w[0] != w[1]);
+            let taut = cur
+                .windows(2)
+                .any(|w| lit_var(w[0]) == lit_var(w[1]) && w[0] != w[1]);
             if !taut {
                 if cur.len() == 1 {
                     unit_lits.push(cur[0]);
@@ -394,10 +448,11 @@ impl ArticulationScratch {
     /// `min_side[v] = (comp_vars - 1) - max_remaining_component_vars(G \ {v})`.
     /// `min_side[v] > 0` iff removing `v` disconnects its primal component into >= 2
     /// variable-containing subformulas, with at least `min_side[v]` variables outside the largest piece.
-    pub fn compute_cut_balance(&mut self, f: &Formula) -> &[u32] {
+    pub fn compute_cut_balance(&mut self, f: &Formula, work: &mut crate::work::Work) -> &[u32] {
         let n = f.num_vars;
         let m = f.num_clauses();
         let total_nodes = n + m + 1;
+        work.tick(1);
 
         if self.var_deg.len() <= n {
             self.var_deg.resize(n + 1, 0);
@@ -425,6 +480,7 @@ impl ArticulationScratch {
         self.to.clear();
         self.next.clear();
 
+        work.tick(m as u64 + f.input_lits() as u64);
         for cid in 0..m {
             let cl = f.clause(cid);
             if cl.len() < 2 {
@@ -445,6 +501,7 @@ impl ArticulationScratch {
         let n_u32 = n as u32;
         let mut timer = 0u32;
 
+        work.tick(n as u64);
         for start_v in 1..=n {
             if self.var_deg[start_v] == 0 || self.disc[start_v] != 0 {
                 continue;
@@ -459,11 +516,13 @@ impl ArticulationScratch {
             self.sub_vars[start_v] = 1;
             self.comp_vars.push(start);
             self.dfs.push((start, 0, self.head[start_v]));
+            let mut dfs_steps = 1u64;
 
             while let Some((u, parent, edge)) = self.dfs.pop() {
                 if edge != u32::MAX {
                     self.dfs.push((u, parent, self.next[edge as usize]));
                     let w = self.to[edge as usize];
+                    dfs_steps += 1;
                     if w == parent {
                         continue;
                     }
@@ -479,6 +538,7 @@ impl ArticulationScratch {
                             self.sub_vars[wi] = 0;
                         }
                         self.dfs.push((w, u, self.head[wi]));
+                        dfs_steps += 1;
                     } else if self.disc[wi] < self.low[u as usize] {
                         self.low[u as usize] = self.disc[wi];
                     }
@@ -501,9 +561,11 @@ impl ArticulationScratch {
                     }
                 }
             }
+            work.tick(dfs_steps);
 
             let comp_total = self.comp_vars.len() as u32;
             if comp_total >= 3 {
+                work.tick(comp_total as u64);
                 for &vu in &self.comp_vars {
                     let vi = vu as usize;
                     let dsum = self.detached_sum[vi];
@@ -525,3 +587,86 @@ impl ArticulationScratch {
     }
 }
 
+/// Thin fuel-charging view over a `Formula`.
+pub struct MeteredFormula<'a> {
+    formula: &'a Formula,
+    work: &'a mut crate::work::Work,
+}
+pub struct MeteredClause<'a> {
+    lits: &'a [Lit],
+    work: &'a mut crate::work::Work,
+}
+impl<'a> MeteredFormula<'a> {
+    pub fn new(formula: &'a Formula, work: &'a mut crate::work::Work) -> Self {
+        Self { formula, work }
+    }
+    pub fn clause_len(&mut self, id: usize) -> usize {
+        self.work.tick(1);
+        (self.formula.clause_offs[id + 1] - self.formula.clause_offs[id]) as usize
+    }
+    pub fn clause_jump(&mut self, id: usize) -> MeteredClause<'_> {
+        self.work.tick(1);
+        MeteredClause { lits: self.formula.clause(id), work: self.work }
+    }
+    pub fn scan_clause(&mut self, id: usize) -> MeteredClause<'_> {
+        self.work.tick(1);
+        MeteredClause {
+            lits: self.formula.clause(id),
+            work: self.work,
+        }
+    }
+    pub fn mark_active(&mut self, seen: &mut [bool]) {
+        for &l in &self.formula.unit_lits {
+            mark_active(l, seen, self.work);
+        }
+        for id in 0..self.formula.num_clauses() {
+            let c = self.scan_clause(id);
+            for &l in c.lits {
+                mark_active(l, seen, c.work);
+            }
+        }
+    }
+    pub fn units(&mut self) -> MeteredClause<'_> {
+        MeteredClause {
+            lits: &self.formula.unit_lits,
+            work: self.work,
+        }
+    }
+    pub fn verify(&mut self, model: &[u8]) -> bool {
+        self.work.tick(1);
+        if self.formula.unsat_on_load || model.len() <= self.formula.num_vars {
+            return false;
+        }
+        for i in 0..self.formula.unit_lits.len() {
+            let u = self.units().read(i);
+            if (model[lit_var(u)] != 0) == lit_is_neg(u) {
+                return false;
+            }
+        }
+        for id in 0..self.formula.num_clauses() {
+            let mut clause = self.scan_clause(id);
+            let mut ok = false;
+            for i in 0..clause.lits.len() {
+                let l = clause.read(i);
+                if (model[lit_var(l)] != 0) != lit_is_neg(l) {
+                    ok = true;
+                    break;
+                }
+            }
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+}
+impl MeteredClause<'_> {
+    pub fn read(&mut self, i: usize) -> Lit {
+        self.work.tick(1);
+        self.lits[i]
+    }
+    pub fn iter(&mut self) -> impl Iterator<Item = Lit> + '_ {
+        self.work.tick(self.lits.len() as u64);
+        self.lits.iter().copied()
+    }
+}

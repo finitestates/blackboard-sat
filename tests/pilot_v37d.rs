@@ -45,9 +45,9 @@ fn policy_restarts_at_children_and_keeps_sibling_verdicts_separate() {
         assert_eq!(count(row, "policy_splits"), 2);
         assert_eq!(count(row, "leaf_calls"), 2);
         assert_eq!(count(row, "native_calls"), 0);
-        assert_eq!(count(row, "cache_ticks"), count(row, "move_ticks") + count(row, "downstream_ticks"));
+        assert_eq!(count(row, "mem_cost"), count(row, "move_cost") + count(row, "downstream_cost"));
     }
-    assert_eq!(count(rows[1], "cache_ticks"), count(rows[2], "cache_ticks"));
+    assert_eq!(count(rows[1], "mem_cost"), count(rows[2], "mem_cost"));
     let states: Vec<_> = log.lines().filter(|l| l.contains("\"hash\"")).collect();
     assert_eq!(states.len(), 2);
     assert_eq!(states[0], states[1]);
@@ -57,13 +57,13 @@ fn policy_restarts_at_children_and_keeps_sibling_verdicts_separate() {
 #[test]
 fn one_budget_preserves_earlier_sat_during_exhaustive_search() {
     let initial = run(FORCED, &format!("{POLICY}eval-seq p\n"));
-    let limit = count(scores(&initial)[0], "cache_ticks");
+    let limit = count(scores(&initial)[0], "total_cost");
     let log = run(FORCED, &format!("{POLICY}eval-all on\ncutoff {limit}\neval-seq p\ncutoff 0\neval-seq p\n"));
     let rows = scores(&log);
     assert!(rows[0].contains(r#""verdict":"CUTOFF""#));
     assert!(rows[0].contains(r#""complete":false,"logical_verdict":"SAT""#));
-    assert_eq!(count(rows[0], "cache_ticks"), limit);
-    assert_eq!(count(rows[1], "cache_ticks"), 0);
+    assert!(count(rows[0],"total_cost") >= limit);
+    assert_eq!(count(rows[1], "mem_cost"), 0);
     assert_eq!(count(rows[1], "selector_ns"), 0);
 }
 

@@ -5,56 +5,37 @@ use std::cmp::Ordering;
 
 // Explicit heap operations keep comparison and movement charges independent
 // of the standard library's sorting algorithm and the host pointer size.
-fn sort<T>(a: &mut [T], bytes: u64, cmp: fn(&T, &T, &mut Work) -> Ordering, w: &mut Work) {
-    let swap = |a: &mut [T], i, j, w: &mut Work| {
-        a.swap(i, j);
-        w.bytes_copied += 2 * bytes;
-        if bytes == 4 {
-            w.literal_reads += 2;
-            w.literal_writes += 2;
-        }
-    };
-    let sift = |a: &mut [T], mut root: usize, end: usize, w: &mut Work| {
+fn sort<T>(a: &mut [T], _bytes: u64, cmp: fn(&T, &T, &mut Work) -> Ordering, w: &mut Work) {
+    let mut steps = a.len() as u64;
+    let sift = |a: &mut [T], mut root: usize, end: usize, steps: &mut u64, w: &mut Work| {
         while 2 * root + 1 < end {
             let mut child = 2 * root + 1;
-            w.word_ops += 4;
+            *steps += 1;
             if child + 1 < end && cmp(&a[child], &a[child + 1], w).is_lt() {
                 child += 1;
             }
             if !cmp(&a[root], &a[child], w).is_lt() {
                 break;
             }
-            swap(a, root, child, w);
+            a.swap(root, child);
             root = child;
         }
     };
     for root in (0..a.len() / 2).rev() {
-        sift(a, root, a.len(), w);
+        sift(a, root, a.len(), &mut steps, w);
     }
     for end in (1..a.len()).rev() {
-        swap(a, 0, end, w);
-        sift(a, 0, end, w);
+        a.swap(0, end);
+        sift(a, 0, end, &mut steps, w);
     }
-    w.word_ops += 2 * a.len() as u64;
+    w.tick(steps);
 }
-fn literal(a: &Lit, b: &Lit, w: &mut Work) -> Ordering {
-    w.literal_reads += 2;
-    w.word_ops += 1;
+fn literal(a: &Lit, b: &Lit, _w: &mut Work) -> Ordering {
     a.cmp(b)
 }
 fn clause(a: &[Lit], b: &[Lit], w: &mut Work) -> Ordering {
-    w.word_ops += 1;
-    let len = a.len().cmp(&b.len());
-    if len != Ordering::Equal {
-        return len;
-    }
-    for (x, y) in a.iter().zip(b) {
-        let ord = literal(x, y, w);
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    Ordering::Equal
+    w.tick(1);
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 
 pub(super) fn apply(f: &Formula, args: &str) -> Result<SeqStepOutcome, String> {
@@ -88,16 +69,16 @@ fn build_original_and_sigs(
     let mut neg_sum = vec![0u64; n + 1];
     let mut bin_pos = vec![0u64; n + 1];
     let mut bin_neg = vec![0u64; n + 1];
-    w.bytes_copied += 57 * (n + 1) as u64;
 
     let mut original = Vec::with_capacity(f.num_clauses() + f.unit_lits.len());
+    let mut scanned = (n + 1) as u64;
     for row in (0..f.num_clauses())
         .map(|id| f.clause(id))
         .chain(f.unit_lits.iter().map(std::slice::from_ref))
     {
-        w.clause_visits += 1;
         let mut a = row.to_vec();
         let len = row.len();
+        scanned += 1 + len as u64;
         for &l in row {
             let v = lit_var(l);
             active[v] = true;
@@ -119,20 +100,14 @@ fn build_original_and_sigs(
                 }
             }
         }
-        w.literal_reads += len as u64;
-        w.literal_writes += len as u64;
-        w.word_ops += 5 * len as u64;
-        w.bytes_copied += 4 * len as u64 + 24;
         sort(&mut a, 4, literal, w);
         original.push(a);
     }
+    w.tick(scanned);
     // Second quick pass over binary clauses to fold partner degrees into each signature.
     for id in 0..f.num_clauses() {
         let row = f.clause(id);
         if let &[a, b] = row {
-            w.clause_visits += 1;
-            w.literal_reads += 2;
-            w.word_ops += 6;
             let (va, vb) = (lit_var(a), lit_var(b));
             let da = (pos_cnt[va] + neg_cnt[va]) as u64;
             let db = (pos_cnt[vb] + neg_cnt[vb]) as u64;
@@ -148,10 +123,10 @@ fn build_original_and_sigs(
             }
         }
     }
+    w.tick(f.num_clauses() as u64);
     sort(&mut original, 24, |a, b, w| clause(a, b, w), w);
     let mut sigs = vec![(0, 0, 0, 0, 0, 0, 0, 0, 0, 0); n + 1];
     for v in 1..=n {
-        w.word_ops += 2;
         sigs[v] = (
             pos_cnt[v],
             neg_cnt[v],
@@ -165,20 +140,16 @@ fn build_original_and_sigs(
             bin_neg[v],
         );
     }
+    w.tick(n as u64);
     (original, active, sigs)
 }
 
 fn has_binary_exclusion(original: &[Vec<Lit>], x: Lit, y: Lit, w: &mut Work) -> bool {
     let exclusion = [lit_neg(x.min(y)), lit_neg(x.max(y))];
-    w.literal_reads += 2;
-    w.literal_writes += 2;
-    w.bytes_copied += 8;
-    w.word_ops += 3;
+    w.tick(1);
     let (mut lo, mut hi) = (0, original.len());
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        w.word_ops += 4;
-        w.clause_visits += 1;
         match clause(&original[mid], &exclusion, w) {
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
@@ -195,7 +166,7 @@ fn verify_cycles(
     w: &mut Work,
 ) -> bool {
     let mut perm = vec![0usize; f.num_vars + 1];
-    w.bytes_copied += 8 * perm.len() as u64;
+    w.tick(perm.len() as u64);
     for cyc in cycles {
         if cyc.len() < 2 {
             return false;
@@ -207,15 +178,16 @@ fn verify_cycles(
                 return false;
             }
             perm[u] = v;
-            w.word_ops += 4;
         }
+        w.tick(cyc.len() as u64);
     }
     let mut image = Vec::with_capacity(original.len());
+    let mut scanned = 0u64;
     for row in (0..f.num_clauses())
         .map(|id| f.clause(id))
         .chain(f.unit_lits.iter().map(std::slice::from_ref))
     {
-        w.clause_visits += 1;
+        scanned += 1 + row.len() as u64;
         let mut b = Vec::with_capacity(row.len());
         for &l in row {
             let v = lit_var(l);
@@ -225,17 +197,12 @@ fn verify_cycles(
                 lit_pos(perm[v]) | (l & 1)
             });
         }
-        let n = row.len() as u64;
-        w.literal_reads += n;
-        w.literal_writes += n;
-        w.word_ops += 3 * n;
-        w.bytes_copied += 4 * n + 24;
         sort(&mut b, 4, literal, w);
         image.push(b);
     }
+    w.tick(scanned);
     sort(&mut image, 24, |a, b, w| clause(a, b, w), w);
     for (a, b) in original.iter().zip(&image) {
-        w.clause_visits += 2;
         if !clause(a, b, w).is_eq() {
             return false;
         }
@@ -255,9 +222,9 @@ fn discover_symmetry(
     for v in 1..=f.num_vars {
         if active[v] {
             buckets.entry(sigs[v]).or_default().push(v);
-            w.word_ops += 2;
         }
     }
+    w.tick(f.num_vars as u64);
     let mut groups: Vec<Vec<usize>> = buckets.into_values().filter(|g| g.len() >= 2).collect();
     groups.sort_unstable_by_key(|g| g[0]);
     if groups.is_empty() {
@@ -319,22 +286,20 @@ fn discover_symmetry(
     let n = f.num_vars;
     let mut occ: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
     let mut unit_mask = vec![0u8; n + 1];
-    w.bytes_copied += (24 + 1) * (n + 1) as u64;
     for id in 0..f.num_clauses() {
         let row = f.clause(id);
         for &l in row {
             occ[lit_var(l)].push(id);
-            w.word_ops += 1;
         }
     }
     for &u in &f.unit_lits {
         unit_mask[lit_var(u)] |= if lit_is_neg(u) { 2 } else { 1 };
-        w.word_ops += 1;
     }
+    w.tick((n + 1) as u64 + f.input_lits() as u64);
 
     let local_transposition_ok = |u: usize, v: usize, w: &mut Work| -> bool {
         if unit_mask[u] != unit_mask[v] || occ[u].len() != occ[v].len() {
-            w.word_ops += 2;
+            w.tick(1);
             return false;
         }
         let mut orig_local: Vec<Vec<Lit>> = Vec::with_capacity(occ[u].len() + occ[v].len());
@@ -343,10 +308,10 @@ fn discover_symmetry(
         touched.extend_from_slice(&occ[v]);
         touched.sort_unstable();
         touched.dedup();
-        w.word_ops += touched.len() as u64 * 2;
+        let mut scanned = touched.len() as u64;
         for id in touched {
             let row = f.clause(id);
-            w.clause_visits += 1;
+            scanned += row.len() as u64;
             let mut a = row.to_vec();
             let mut b = Vec::with_capacity(row.len());
             for &l in row {
@@ -359,13 +324,12 @@ fn discover_symmetry(
                     l
                 });
             }
-            w.literal_reads += row.len() as u64;
-            w.literal_writes += 2 * row.len() as u64;
             sort(&mut a, 4, literal, w);
             sort(&mut b, 4, literal, w);
             orig_local.push(a);
             img_local.push(b);
         }
+        w.tick(scanned);
         sort(&mut orig_local, 24, |a, b, w| clause(a, b, w), w);
         sort(&mut img_local, 24, |a, b, w| clause(a, b, w), w);
         for (a, b) in orig_local.iter().zip(&img_local) {
@@ -435,8 +399,8 @@ fn discover_symmetry(
                     used[v] = true;
                 }
                 cycs.push(c);
-                w.word_ops += k as u64;
             }
+            w.tick((cycs.len() * k) as u64 + 1);
             if !cycs.is_empty() {
                 if let Some(found) = test_cycles(cycs, &mut checks, w) {
                     return Ok((found, original));
@@ -467,6 +431,7 @@ fn discover_symmetry(
             let mut cycs = Vec::new();
             let mut used = vec![false; n + 1];
             let mut a = u0;
+            let mut steps = 0u64;
             while a + span <= n {
                 if active[a]
                     && (0..k).all(|j| {
@@ -480,9 +445,10 @@ fn discover_symmetry(
                     }
                     cycs.push(c);
                 }
-                w.word_ops += k as u64;
+                steps += k as u64;
                 a += s;
             }
+            w.tick(steps);
             if cycs.len() >= 2 {
                 if let Some(found) = test_cycles(cycs, &mut checks, w) {
                     return Ok((found, original));
@@ -515,8 +481,8 @@ fn discover_symmetry(
                 used[a] = true;
                 used[b] = true;
                 cycs.push(vec![a, b]);
-                w.word_ops += 3;
             }
+            w.tick(cycs.len() as u64 + 1);
             if cycs.len() >= 2 {
                 if let Some(found) = test_cycles(cycs, &mut checks, w) {
                     return Ok((found, original));
@@ -543,6 +509,7 @@ fn discover_symmetry(
             let mut cycs = Vec::new();
             let mut used = vec![false; n + 1];
             let mut a = u;
+            let mut steps = 0u64;
             while a + d <= n {
                 let b = a + d;
                 if active[a] && active[b] && sigs[a] == sigs[b] && !used[a] && !used[b] {
@@ -550,9 +517,10 @@ fn discover_symmetry(
                     used[b] = true;
                     cycs.push(vec![a, b]);
                 }
-                w.word_ops += 3;
+                steps += 1;
                 a += s;
             }
+            w.tick(steps);
             if cycs.len() >= 2 {
                 if let Some(found) = test_cycles(cycs, &mut checks, w) {
                     return Ok((found, original));
@@ -580,6 +548,7 @@ fn discover_symmetry(
                 let mut cycs = Vec::new();
                 let mut used = vec![false; n + 1];
                 let mut base = u;
+                let mut steps = 0u64;
                 while base + span - 1 <= n {
                     let mut block_pairs = Vec::new();
                     let mut ok = true;
@@ -600,8 +569,9 @@ fn discover_symmetry(
                         cycs.push(pair);
                     }
                     base += span;
-                    w.word_ops += span as u64;
+                    steps += span as u64;
                 }
+                w.tick(steps);
                 if cycs.len() >= 2 {
                     if let Some(found) = test_cycles(cycs, &mut checks, w) {
                         return Ok((found, original));
@@ -643,8 +613,8 @@ fn discover_symmetry(
                                 cycs.push(vec![a, b]);
                             }
                         }
-                        w.word_ops += 2 * bw as u64;
                     }
+                    w.tick(((num_blocks / 2) * bw) as u64);
                     if cycs.len() >= 2 {
                         if let Some(found) = test_cycles(cycs, &mut checks, w) {
                             return Ok((found, original));
@@ -687,7 +657,6 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
                 .ok_or("Expected positive prefix length")?;
             prefix_len = Some(k);
             cycles.next();
-            w.word_ops += 2;
         } else if let Some(m) = tok.strip_prefix("mode=") {
             if mode_seen {
                 return Err("Duplicate mode= option in sym-break".into());
@@ -699,7 +668,6 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
                 _ => return Err("Expected sym-break mode=compact or mode=auto".into()),
             }
             cycles.next();
-            w.word_ops += 2;
         } else if let Some(spec) = tok.strip_prefix("blocks=") {
             if blocks.is_some() {
                 return Err("Duplicate blocks= option in sym-break".into());
@@ -719,7 +687,6 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
                 .ok_or("Expected positive stride in blocks=COUNTxSTRIDE")?;
             blocks = Some((cnt, stride));
             cycles.next();
-            w.word_ops += 4;
         } else if let Some(s) = tok.strip_prefix("skip=") {
             if skip_blocks.is_some() {
                 return Err("Duplicate skip= option in sym-break".into());
@@ -729,7 +696,6 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
                 .map_err(|_| "Expected non-negative integer in skip=K")?;
             skip_blocks = Some(k);
             cycles.next();
-            w.word_ops += 2;
         } else if let Some(s) = tok.strip_prefix("limit=") {
             if limit_opt.is_some() {
                 return Err("Duplicate limit= option in sym-break".into());
@@ -741,11 +707,11 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
                 .ok_or("Expected sym-break limit=1..256")?;
             limit_opt = Some(k);
             cycles.next();
-            w.word_ops += 2;
         } else {
             break;
         }
     }
+    w.tick(1);
     if skip_blocks.is_some() && blocks.is_none() {
         return Err("sym-break skip= requires blocks=COUNTxSTRIDE".into());
     }
@@ -767,7 +733,6 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
         }
         let mut perm = vec![0usize; f.num_vars + 1];
         let mut active = vec![false; perm.len()];
-        w.bytes_copied += 9 * perm.len() as u64;
         let mut pairs = Vec::new();
         let (cnt, stride) = blocks.unwrap_or((1, 1));
         let skip = skip_blocks.unwrap_or(0);
@@ -776,8 +741,7 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
         }
         // Each cycle needs at least two distinct variables. Bound the work
         // before expansion and stream offsets without a count-sized allocation.
-        w.word_ops += 4;
-        w.bytes_copied += 16 * templates.len() as u64;
+        w.tick((perm.len() + templates.len()) as u64);
         if cnt > f.num_vars / 2 / templates.len()
             || (cnt - 1)
                 .checked_mul(stride)
@@ -787,7 +751,6 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
         }
         for b in (skip..cnt).chain(0..skip) {
             let off = b * stride;
-            w.word_ops += 2;
             for &cycle in &templates {
                 let mut first = None;
                 let mut prev = None;
@@ -801,17 +764,13 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
                         .checked_add(off)
                         .filter(|&v| v > 0 && v <= f.num_vars)
                         .ok_or("sym-break expects positive in-range cycles such as 1:2 3:4")?;
-                    w.word_ops += 5;
                     if perm[v] != 0 {
                         return Err("sym-break requires disjoint cycles".into());
                     }
                     perm[v] = v;
-                    w.bytes_copied += 8;
                     if let Some(u) = prev {
                         perm[u] = v;
                         pairs.push((lit_pos(u), lit_pos(v)));
-                        w.bytes_copied += 16;
-                        w.literal_writes += 2;
                     }
                     first.get_or_insert(v);
                     prev = Some(v);
@@ -820,9 +779,9 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
                     return Err("sym-break cycles must move at least two variables".into());
                 }
                 perm[prev.unwrap()] = first.unwrap();
-                w.bytes_copied += 8;
             }
         }
+        w.tick(pairs.len() as u64 + 1);
         if pairs.is_empty() {
             return Err("Expected sym-break A:B [C:D ...]".into());
         }
@@ -837,11 +796,12 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
         }
         let mut original = Vec::new();
         let mut image = Vec::new();
+        let mut scanned = 0u64;
         for row in (0..f.num_clauses())
             .map(|id| f.clause(id))
             .chain(f.unit_lits.iter().map(std::slice::from_ref))
         {
-            w.clause_visits += 1;
+            scanned += 1 + row.len() as u64;
             let mut a = row.to_vec();
             let mut b = Vec::with_capacity(row.len());
             for &l in row {
@@ -853,17 +813,12 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
                     lit_pos(perm[v]) | (l & 1)
                 });
             }
-            let n = row.len() as u64;
-            w.literal_reads += 2 * n;
-            w.literal_writes += 2 * n;
-            w.word_ops += 4 * n;
-            w.bytes_copied += 9 * n + 48;
             sort(&mut a, 4, literal, w);
             sort(&mut b, 4, literal, w);
             original.push(a);
             image.push(b);
         }
-        w.word_ops += 2 * perm.len() as u64;
+        w.tick(scanned + perm.len() as u64);
         if perm.iter().zip(active).any(|(&v, seen)| v != 0 && !seen) {
             return Err(StepError::Target(
                 "inactive",
@@ -874,7 +829,6 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
             sort(rows, 24, |a, b, w| clause(a, b, w), w);
         }
         for (a, b) in original.iter().zip(&image) {
-            w.clause_visits += 2;
             if !clause(a, b, w).is_eq() {
                 return Err(StepError::Target(
                     "permutation",
@@ -906,35 +860,15 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
     // For mutually exclusive coordinates the first true literal must be
     // on the left. Bound the quadratic direct encoding to short prefixes.
     if count <= 8
-        && pairs.iter().all(|&(x, y)| {
-            let exclusion = [lit_neg(x.min(y)), lit_neg(x.max(y))];
-            w.literal_reads += 2;
-            w.literal_writes += 2;
-            w.bytes_copied += 8;
-            w.word_ops += 3;
-            // Keep the work trace stable across library implementations.
-            let (mut lo, mut hi) = (0, original.len());
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                w.word_ops += 4;
-                w.clause_visits += 1;
-                match clause(&original[mid], &exclusion, w) {
-                    Ordering::Less => lo = mid + 1,
-                    Ordering::Greater => hi = mid,
-                    Ordering::Equal => return true,
-                }
-            }
-            false
-        })
+        && pairs
+            .iter()
+            .all(|&(x, y)| has_binary_exclusion(&original, x, y, w))
     {
         let mut out = f.clone();
+        w.tick((pairs.len() + f.unit_lits.len()) as u64);
         for (i, &(_, y)) in pairs.iter().enumerate() {
-            w.literal_reads += 2 + i as u64;
-            w.word_ops += 3 + i as u64;
             if i == 0 {
                 for &u in &f.unit_lits {
-                    w.literal_reads += 1;
-                    w.word_ops += 1;
                     if u == y {
                         *w += transform_work(f, Some(&out));
                         return Ok(SeqStepOutcome::Terminal("UNSAT", *w, "sym-break".into()));
@@ -959,15 +893,12 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
     let mut out = f.clone();
     let mut prefix = None;
     for (i, (x, y)) in pairs.into_iter().enumerate() {
-        w.literal_reads += 2;
-        w.word_ops += 4;
         let mut append = |a, b| {
             if let Some(g) = prefix {
                 out.lit_slab.push(lit_neg(g));
             }
             out.lit_slab.extend([a, b]);
             out.clause_offs.push(out.lit_slab.len() as u32);
-            w.word_ops += 3;
         };
         append(x, lit_neg(y));
         if i + 1 < count {
@@ -978,6 +909,7 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
             prefix = Some(next);
         }
     }
+    w.tick(count as u64);
     *w += transform_work(f, Some(&out));
     Ok(SeqStepOutcome::Next(out, *w, "sym-break".into()))
 }
@@ -998,8 +930,7 @@ mod tests {
             let SeqStepOutcome::Next(g, w, _) = apply(&f, cycles).unwrap() else {
                 panic!()
             };
-            assert!(w.bytes_copied > g.payload_bytes() && w.literal_writes > g.input_lits() as u64);
-            assert!(w.word_ops > 0 && w.literal_reads > f.input_lits() as u64);
+            assert!(w.ticks > (f.input_lits() + g.input_lits()) as u64);
             for mask in 0usize..32 {
                 let bits = |i: usize| ((mask >> (i - 1)) & 1) as u8;
                 let mut model = vec![0; g.num_vars + 1];

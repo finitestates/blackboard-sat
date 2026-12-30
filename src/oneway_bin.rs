@@ -78,20 +78,20 @@ impl OnewayBinScratch {
                 continue;
             }
             timer += 1;
-            self.work.scc_vertices += 1;
+            let mut dfs_steps = 1u64;
             self.disc[start_usize] = timer;
             self.dfs_stack.push((start_usize as Lit, 0));
 
             while let Some((u, edge_idx)) = self.dfs_stack.pop() {
                 let ui = u as usize;
                 if edge_idx < self.adj[ui].len() {
-                    self.work.scc_edges += 1;
+                    dfs_steps += 1;
                     self.dfs_stack.push((u, edge_idx + 1));
                     let w = self.adj[ui][edge_idx];
                     let wi = w as usize;
                     if self.disc[wi] == 0 {
                         timer += 1;
-                        self.work.scc_vertices += 1;
+                        dfs_steps += 1;
                         self.disc[wi] = timer;
                         self.dfs_stack.push((w, 0));
                     }
@@ -100,6 +100,7 @@ impl OnewayBinScratch {
                     self.fin[ui] = timer;
                 }
             }
+            self.work.tick(dfs_steps);
         }
     }
 }
@@ -131,7 +132,7 @@ pub fn oneway_big_failed_literals(
 ) -> Result<usize, ()> {
     let m = f.num_clauses();
     let mut bin_count = 0usize;
-    scratch.work.clause_visits += m as u64;
+    scratch.work.tick(1 + m as u64);
     for cid in 0..m {
         if f.clause(cid).len() == 2 {
             bin_count += 1;
@@ -147,6 +148,7 @@ pub fn oneway_big_failed_literals(
     for l in 2..num_lits {
         scratch.adj[l].clear();
     }
+    scratch.work.tick(m as u64 + 2 * bin_count as u64);
     for cid in 0..m {
         let cl = f.clause(cid);
         if cl.len() == 2 {
@@ -236,7 +238,7 @@ pub fn oneway_big_failed_literals(
         }
     }
 
-    scratch.work.binary_edges += bfs_work as u64;
+    scratch.work.tick(bfs_work as u64);
     Ok(units)
 }
 
@@ -270,8 +272,7 @@ pub fn oneway_binary_implication_reduce(
     let m = f.num_clauses();
     let mut bin_count = 0usize;
     let mut long_count = 0usize;
-    scratch.work.clause_visits += m as u64;
-    scratch.work.literal_reads += f.input_lits() as u64;
+    scratch.work.tick(1 + m as u64 + f.input_lits() as u64);
     for cid in 0..m {
         match f.clause(cid).len() {
             2 => bin_count += 1,
@@ -460,13 +461,12 @@ pub fn oneway_binary_implication_reduce(
             if scratch.deleted[cid] {
                 continue;
             }
-            scratch.work.clause_visits += 1;
             let cl: &[Lit] = if scratch.mod_idx[cid] != u32::MAX {
                 &scratch.mod_clauses[scratch.mod_idx[cid] as usize]
             } else {
                 f.clause(cid)
             };
-            scratch.work.literal_reads += cl.len() as u64;
+            scratch.work.tick(cl.len() as u64);
             if cl.contains(&ns)
                 && cl
                     .iter()
@@ -490,11 +490,10 @@ pub fn oneway_binary_implication_reduce(
                 } else {
                     f.clause(cid)
                 };
+                scratch.work.tick(cl.len() as u64);
                 cl.contains(&s) && cl.iter().any(|&v| v != s && scratch.visited[v as usize] == ep)
             };
-            scratch.work.clause_visits += 1;
             if can_drop {
-                scratch.work.literal_writes += 1;
                 let mi = if scratch.mod_idx[cid] != u32::MAX {
                     scratch.mod_idx[cid] as usize
                 } else {
@@ -524,7 +523,7 @@ pub fn oneway_binary_implication_reduce(
 
     // Commit simultaneous Transitive Reduction (TRD) ONLY when exact BFS verified a strict
     // acyclic DAG with zero failed literals (`!has_cycle && units == 0 && !hit_budget`).
-    scratch.work.binary_edges += bfs_work as u64;
+    scratch.work.tick(bfs_work as u64);
     if !has_cycle && units == 0 && !hit_budget && !scratch.trd_cands.is_empty() {
         for idx in 0..scratch.trd_cands.len() {
             let cid = scratch.trd_cands[idx];

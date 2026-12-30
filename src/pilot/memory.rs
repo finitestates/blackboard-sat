@@ -11,21 +11,30 @@ pub(super) const MAX_TABLES: usize = 64;
 const MAX_HOOK_OPS: usize = 65_536;
 
 #[derive(Clone, Default)]
+pub(super) struct Decision {
+    pub kind: u8,
+    pub cube: TrailLits,
+    pub ids: TrailLits,
+}
+#[derive(Clone, Default)]
 pub(super) struct Memory {
     pub path: Bank,
     pub search: Bank,
     pub tables: Tables,
     pub trail: TrailLits,
     pub child: Child,
+    pub frames: Vec<Decision>,
 }
 
 #[derive(Default, Clone)]
 pub(super) struct Child {
-    pub ticks: u64,
-    pub solver_ticks: u64,
-    pub selector_ticks: u64,
-    pub leaf_ticks: u64,
-    pub scc_ticks: u64,
+    pub work: Work,
+    pub decision: Decision,
+    pub cost: u64,
+    pub solver_cost: u64,
+    pub selector_cost: u64,
+    pub leaf_cost: u64,
+    pub scc_cost: u64,
     pub equivs: u64,
     pub splits: u64,
     pub leaf_calls: u64,
@@ -40,19 +49,23 @@ pub(super) struct Child {
 pub(super) fn feedback(x: &str) -> bool {
     matches!(
         x,
-        "last_child_ticks"
-            | "last_child_solver_ticks"
-            | "last_child_selector_ticks"
-            | "last_child_leaf_ticks"
-            | "last_child_scc_ticks"
+        "last_child_cost"
+            | "last_child_solver_cost"
+            | "last_child_selector_cost"
+            | "last_child_leaf_cost"
+            | "last_child_scc_cost"
             | "last_child_equivs"
             | "last_child_splits"
             | "last_child_leaf_calls"
             | "last_child_nodes"
+            | "last_child_ticks"
+            | "last_child_work"
             | "last_child_removed"
             | "last_child_conflict"
             | "last_split_imbalance"
             | "last_child_depth"
+            | "last_child_kind"
+            | "last_child_cube_len"
             | "last_child_lit"
             | "last_child_var"
             | "path_depth"
@@ -60,7 +73,7 @@ pub(super) fn feedback(x: &str) -> bool {
 }
 
 pub(super) fn indexed(scope: &str, index: i64, w: &mut Work) -> Result<String, String> {
-    w.word_ops += 3;
+    w.tick(1);
     if index < 0 {
         return Err("Register index must be non-negative".into());
     }
@@ -78,8 +91,7 @@ pub(super) fn scratch_get(scratch: &[i64], index: i64, w: &mut Work) -> Result<i
     if index < 0 || index as usize >= MAX_ARRAY_LEN {
         return Err(format!("scratch index out of range 0..{}", MAX_ARRAY_LEN));
     }
-    w.word_ops += 2;
-    w.bytes_copied += 8;
+    w.tick(1);
     Ok(scratch.get(index as usize).copied().unwrap_or(0))
 }
 
@@ -95,12 +107,10 @@ pub(super) fn scratch_set(
     let idx = index as usize;
     if idx >= scratch.len() {
         let grow = (idx + 1 - scratch.len()) as u64;
-        w.word_ops += grow;
-        w.bytes_copied += 8 * grow;
+        w.tick(grow);
         scratch.resize(idx + 1, 0);
     }
-    w.word_ops += 2;
-    w.bytes_copied += 8;
+    w.tick(1);
     let old = scratch[idx];
     scratch[idx] = val;
     Ok(format!("scratch[{idx}] {old} -> {val}"))
@@ -157,13 +167,7 @@ impl Memory {
         } else {
             &self.search
         };
-        w.word_ops += 2 + k.len() as u64;
-        w.bytes_copied += 8;
-        if bank.len() > 16 {
-            let depth = (usize::BITS - bank.len().leading_zeros()) as u64;
-            w.word_ops += depth;
-            w.bytes_copied += 8 * depth;
-        }
+        w.tick(1);
         Ok(bank.get(name).copied().unwrap_or(0))
     }
 
@@ -172,8 +176,7 @@ impl Memory {
         if index < 0 || index as usize >= MAX_ARRAY_LEN {
             return Err(format!("table index out of range 0..{}", MAX_ARRAY_LEN));
         }
-        w.word_ops += 3;
-        w.bytes_copied += 8;
+        w.tick(1);
         Ok(self
             .tables
             .get(name)
@@ -183,10 +186,36 @@ impl Memory {
 
     pub fn table_len(&self, name: &str, w: &mut Work) -> Result<i64, String> {
         table_name(name)?;
-        w.word_ops += 2;
+        w.tick(1);
         Ok(self.tables.get(name).map_or(0, |v| v.len() as i64))
     }
 
+    pub fn decay(
+        &mut self,
+        name: &str,
+        a: i64,
+        b: i64,
+        start: i64,
+        len: i64,
+        w: &mut Work,
+        hook: bool,
+    ) -> Result<(), String> {
+        if b == 0 {
+            return Err("Zero decay divisor".into());
+        }
+        for i in start..len {
+            if hook && i > 0 {
+                trace::hook_start(*w)
+            }
+            let x = self
+                .table_get(name, i, w)?
+                .checked_mul(a)
+                .and_then(|v| v.checked_div(b))
+                .ok_or("Decay overflow")?;
+            self.table_set(name, i, x, w, hook)?;
+        }
+        Ok(())
+    }
     pub fn table_set(
         &mut self,
         name: &str,
@@ -212,12 +241,10 @@ impl Memory {
         let vec = Arc::make_mut(arc);
         if idx >= vec.len() {
             let grow = (idx + 1 - vec.len()) as u64;
-            w.word_ops += grow;
-            w.bytes_copied += 8 * grow;
+            w.tick(grow);
             vec.resize(idx + 1, 0);
         }
-        w.word_ops += 3;
-        w.bytes_copied += 8;
+        w.tick(1);
         let old = vec[idx];
         vec[idx] = val;
         trace::write(&format!("table.{name}"), old, val, hook, *w);
@@ -225,8 +252,7 @@ impl Memory {
     }
 
     pub fn trail_lit(&self, index: i64, w: &mut Work) -> Result<i64, String> {
-        w.word_ops += 2;
-        w.bytes_copied += 8;
+        w.tick(1);
         if index < 0 || index as usize >= self.trail.len() {
             return Err("Trail depth out of range".into());
         }
@@ -253,20 +279,22 @@ impl Memory {
         }
         let c = &self.child;
         if k == "last_child_lit" {
-            w.word_ops += 1;
-            w.bytes_copied += 8;
+            w.tick(1);
             return Ok(Some(c.lit));
         }
         let n = match k {
-            "last_child_ticks" => c.ticks,
-            "last_child_solver_ticks" => c.solver_ticks,
-            "last_child_selector_ticks" => c.selector_ticks,
-            "last_child_leaf_ticks" => c.leaf_ticks,
-            "last_child_scc_ticks" => c.scc_ticks,
+            "last_child_kind" => c.decision.kind as u64,
+            "last_child_cube_len" => c.decision.literals(&c.lit).len() as u64,
+            "last_child_cost" => c.cost,
+            "last_child_solver_cost" => c.solver_cost,
+            "last_child_selector_cost" => c.selector_cost,
+            "last_child_leaf_cost" => c.leaf_cost,
+            "last_child_scc_cost" => c.scc_cost,
             "last_child_equivs" => c.equivs,
             "last_child_splits" => c.splits,
             "last_child_leaf_calls" => c.leaf_calls,
             "last_child_nodes" => c.nodes,
+            "last_child_ticks" | "last_child_work" => c.work.ticks,
             "last_child_removed" => c.removed,
             "last_child_conflict" => c.conflict as u64,
             "last_split_imbalance" => c.imbalance,
@@ -275,8 +303,7 @@ impl Memory {
             "path_depth" => self.trail.len() as u64,
             _ => return Ok(None),
         };
-        w.word_ops += 1;
-        w.bytes_copied += 8;
+        w.tick(1);
         Ok(Some(
             i64::try_from(n).map_err(|_| "Feedback outside signed integer range")?,
         ))
@@ -334,7 +361,13 @@ impl Memory {
         }
     }
 
-    fn assign_bank(&mut self, lhs: &str, v: i64, w: &mut Work, hook: bool) -> Result<String, String> {
+    fn assign_bank(
+        &mut self,
+        lhs: &str,
+        v: i64,
+        w: &mut Work,
+        hook: bool,
+    ) -> Result<String, String> {
         let (scope, name) = key(lhs)?;
         let bank = if scope == "path" {
             &mut self.path
@@ -342,13 +375,9 @@ impl Memory {
             &mut self.search
         };
         let old = bank.get(name).copied();
-        // Always copy on write, independent of Arc reference counts or checkpoint replay.
-        // Cost scales linearly with bank size so large register banks are budgeted accurately.
-        w.word_ops += 3 + lhs.len() as u64 + bank.len() as u64;
-        w.bytes_copied += bank.keys().map(|k| k.len() as u64 + 8).sum::<u64>() + 8;
-        if old.is_none() {
-            w.bytes_copied += name.len() as u64;
-        }
+        // A named register is a native scalar, independent of its spelling
+        // and the interpreter’s snapshot representation.
+        w.tick(1);
         let mut next = (**bank).clone();
         next.insert(name.to_owned(), v);
         *bank = Arc::new(next);
@@ -397,6 +426,7 @@ enum HookCond {
 
 #[derive(Clone, Debug)]
 enum HookStmt {
+    Decay(String, String, String),
     Set(String),
     Int {
         name: String,
@@ -610,7 +640,7 @@ fn eval_hook_cond(
         HookCond::Cmp(op, a, b) => {
             let a = program::control::value(a, vars, mem, w)?;
             let b = program::control::value(b, vars, mem, w)?;
-            w.word_ops += 1;
+            w.tick(1);
             Ok(match *op {
                 "==" => a == b,
                 "!=" => a != b,
@@ -624,14 +654,14 @@ fn eval_hook_cond(
             if !eval_hook_cond(lhs, vars, mem, w)? {
                 return Ok(false);
             }
-            w.word_ops += 1;
+            w.tick(1);
             eval_hook_cond(rhs, vars, mem, w)
         }
         HookCond::Or(lhs, rhs) => {
             if eval_hook_cond(lhs, vars, mem, w)? {
                 return Ok(true);
             }
-            w.word_ops += 1;
+            w.tick(1);
             eval_hook_cond(rhs, vars, mem, w)
         }
     }
@@ -664,9 +694,18 @@ fn parse_hook_block(
         if *total_stmts > 64 {
             return Err("Hooks require 1..64 statements".into());
         }
-        if let Some(cond) = step.strip_prefix("if ") {
-            let (ts, te) = find_hook_word(cond, "then")?
-                .ok_or("Expected hook condition then set")?;
+        if let Some(args) = step.strip_prefix("decay table.") {
+            let (name, ratio) = args
+                .split_once(char::is_whitespace)
+                .ok_or("Expected decay table.NAME A/B")?;
+            table_name(name)?;
+            let (a, b) = ratio.split_once('/').ok_or("Expected A/B")?;
+            program::control::validate_hook_expr(a, locals)?;
+            program::control::validate_hook_expr(b, locals)?;
+            out.push(HookStmt::Decay(name.into(), a.into(), b.into()));
+        } else if let Some(cond) = step.strip_prefix("if ") {
+            let (ts, te) =
+                find_hook_word(cond, "then")?.ok_or("Expected hook condition then set")?;
             let test = cond[..ts].trim();
             let rest = cond[te..].trim();
             let parsed_cond = parse_hook_cond(test, locals)?;
@@ -779,8 +818,18 @@ fn exec_hook_stmts(
             return Err(format!("Hook exceeded {MAX_HOOK_OPS} operations"));
         }
         trace::hook_start(*w);
-        w.word_ops += 1;
         match stmt {
+            HookStmt::Decay(name, a, b) => {
+                let a = program::control::value(a, vars, mem, w)?;
+                let b = program::control::value(b, vars, mem, w)?;
+                let len = mem.table_len(name, w)?;
+                *ops += len as usize;
+                if *ops > MAX_HOOK_OPS {
+                    return Err("Hook decay exceeds operation limit".into());
+                }
+                mem.decay(name, a, b, 0, len, w, true)?;
+                writes.push(format!("decay table.{name} {a}/{b}"));
+            }
             HookStmt::Set(assign) => {
                 writes.push(mem.assign(
                     assign,
@@ -796,15 +845,10 @@ fn exec_hook_stmts(
                     return Err("Cannot overwrite active loop variable in hook".into());
                 }
                 let v = program::control::value(expr, vars, mem, w)?;
-                w.word_ops += 1;
-                w.bytes_copied += 8;
                 vars.insert(name.clone(), v);
             }
             HookStmt::If { cond, yes, no } => {
                 let take = eval_hook_cond(cond, vars, mem, w)?;
-                if no.is_some() {
-                    w.word_ops += 1;
-                }
                 if take {
                     exec_hook_stmts(yes, mem, vars, locked, w, writes, ops)?;
                 } else if let Some(other) = no {
@@ -824,7 +868,7 @@ fn exec_hook_stmts(
                     let prev = vars.get(var).copied();
                     locked.insert(var.clone());
                     for i in lo..=hi {
-                        w.word_ops += 2;
+                        w.tick(1); // loop iteration
                         vars.insert(var.clone(), i);
                         let res = exec_hook_stmts(body, mem, vars, locked, w, writes, ops);
                         if res.is_err() {
@@ -881,28 +925,49 @@ pub(super) fn hook(mem: &mut Memory, body: &str, w: &mut Work) -> Result<Vec<Str
     let mut locked = BTreeSet::new();
     let mut writes = Vec::new();
     let mut ops = 0usize;
-    exec_hook_stmts(&stmts, mem, &mut vars, &mut locked, w, &mut writes, &mut ops)?;
+    exec_hook_stmts(
+        &stmts,
+        mem,
+        &mut vars,
+        &mut locked,
+        w,
+        &mut writes,
+        &mut ops,
+    )?;
     Ok(writes)
+}
+
+impl Decision {
+    pub fn literals<'a>(&'a self, trail_lit: &'a i64) -> &'a [i64] {
+        if self.kind == 1 {
+            std::slice::from_ref(trail_lit)
+        } else {
+            &self.cube
+        }
+    }
 }
 
 impl Child {
     pub fn json(&self) -> String {
         format!(
-            r#"{{"depth":{},"ticks":{},"nodes":{},"removed":{},"conflict":{},"imbalance":{},"solver_ticks":{},"selector_ticks":{},"leaf_ticks":{},"scc_ticks":{},"equivs":{},"splits":{},"leaf_calls":{},"lit":{}}}"#,
+            r#"{{"work":{},"depth":{},"cost":{},"nodes":{},"removed":{},"conflict":{},"imbalance":{},"solver_cost":{},"selector_cost":{},"leaf_cost":{},"scc_cost":{},"equivs":{},"splits":{},"leaf_calls":{},"lit":{},"kind":{},"cube":{:?}}}"#,
+            self.work.to_json_object(),
             self.depth,
-            self.ticks,
+            self.cost,
             self.nodes,
             self.removed,
             self.conflict,
             self.imbalance,
-            self.solver_ticks,
-            self.selector_ticks,
-            self.leaf_ticks,
-            self.scc_ticks,
+            self.solver_cost,
+            self.selector_cost,
+            self.leaf_cost,
+            self.scc_cost,
             self.equivs,
             self.splits,
             self.leaf_calls,
-            self.lit
+            self.lit,
+            self.decision.kind,
+            self.decision.literals(&self.lit)
         )
     }
 }

@@ -45,7 +45,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage:\n  blackboard_sat <file.cnf> [--threads N] [--cutoff <ticks>] [--verify] [--model] [--meter] [--stats] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--sat-rod <N|ballistic|off>] [--ladder <csv|default|none>] [--split <sp-cube4|sp-tau4|beam2-tau4|up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--observe <trace.jsonl>] [--obs-level <nodes|passes>] [--seed N]\n  blackboard_sat <file.cnf> --compile|--compile-fast|--reduce-only [--out <compiled.cnf>] [--witness <file.undo>] [--verify] [--model] [--ladder <spec>]\n  blackboard_sat [orig.cnf] --reconstruct <file.undo> <solver_model.txt> [--verify] [--out <full_model.txt>]\n  blackboard_sat --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--strict-replay] [--out <node.cnf>] [--counterfactual] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--threads N] [--observe <cf.jsonl>] [--obs-level <nodes|passes>] [--verify]\n  blackboard_sat --pilot|--pilot-solo <file.cnf> [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--json] [--eval-all] [--profile <auto|full|in-tree|low>] [--cutoff <ticks>]\n  blackboard_sat --pilot|--pilot-solo --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--strict-replay] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--json] [--eval-all] [--profile <auto|full|in-tree|low>] [--cutoff <ticks>]"
+            "Usage:\n  blackboard_sat <file.cnf> [--threads N] [--cutoff <cost>] [--verify] [--model] [--meter] [--stats] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--sat-rod <N|ballistic|off>] [--ladder <csv|default|none>] [--split <sp-cube4|sp-tau4|beam2-tau4|up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--observe <trace.jsonl>] [--obs-level <nodes|passes>] [--seed N]\n  blackboard_sat <file.cnf> --compile|--compile-fast|--reduce-only [--out <compiled.cnf>] [--witness <file.undo>] [--verify] [--model] [--ladder <spec>]\n  blackboard_sat [orig.cnf] --reconstruct <file.undo> <solver_model.txt> [--verify] [--out <full_model.txt>]\n  blackboard_sat --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--strict-replay] [--out <node.cnf>] [--counterfactual] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--threads N] [--observe <cf.jsonl>] [--obs-level <nodes|passes>] [--verify]\n  blackboard_sat --pilot|--pilot-solo <file.cnf> [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--json] [--eval-all] [--profile <auto|full|in-tree|low>] [--cutoff <cost>]\n  blackboard_sat --pilot|--pilot-solo --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--strict-replay] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--json] [--eval-all] [--profile <auto|full|in-tree|low>] [--cutoff <cost>]"
         );
         process::exit(2);
     }
@@ -63,7 +63,7 @@ fn main() {
     let mut eval_all_branches = false;
     let mut pilot_profile_mode = pilot::PilotProfileMode::Auto;
     let mut strict_replay = false;
-    let mut pilot_cutoff_ticks: Option<u64> = None;
+    let mut pilot_cutoff_cost: Option<u64> = None;
     let mut observe_path: Option<String> = None;
     let mut obs_level = ObsLevel::Nodes;
     let mut seed: Option<u64> = None;
@@ -159,9 +159,9 @@ fn main() {
                     process::exit(2);
                 }
                 match args[i].parse::<u64>() {
-                    Ok(v) => pilot_cutoff_ticks = Some(v),
+                    Ok(v) => pilot_cutoff_cost = Some(v),
                     Err(_) => {
-                        eprintln!("Invalid --cutoff '{}': expected integer CacheTicks", args[i]);
+                        eprintln!("Invalid --cutoff '{}': expected integer MemCost", args[i]);
                         process::exit(2);
                     }
                 }
@@ -395,7 +395,7 @@ fn main() {
                     start_depth: replayed.depth,
                     start_flags: replayed.subtree_flags,
                     profile_mode: pilot_profile_mode,
-                    cutoff_ticks: pilot_cutoff_ticks,
+                    cutoff_cost: pilot_cutoff_cost,
                     split_rule,
                     ladder,
                     solo: pilot_solo,
@@ -439,7 +439,7 @@ fn main() {
                 fl_fss_reach,
                 fl_fss_metric,
                 start_in_tree: (replayed.depth > 0).then_some(replayed.subtree_flags),
-                max_cache_ticks: pilot_cutoff_ticks,
+                max_mem_cost: pilot_cutoff_cost,
             };
             let (outcome, rfs_stats, _rstats) =
                 solve_rfs_parallel_obs_at_depth(&replayed.formula, cfg, threads, obs.as_ref(), replayed.depth);
@@ -564,7 +564,7 @@ fn main() {
                 start_depth: 0,
                 start_flags: crate::rfs::SubtreeFlags::default(),
                 profile_mode: pilot_profile_mode,
-                cutoff_ticks: pilot_cutoff_ticks,
+                cutoff_cost: pilot_cutoff_cost,
                 split_rule,
                 ladder,
                 solo: pilot_solo,
@@ -677,7 +677,7 @@ fn main() {
             split_rule,
             fl_fss_reach,
             fl_fss_metric,
-            max_cache_ticks: pilot_cutoff_ticks,
+            max_mem_cost: pilot_cutoff_cost,
             ..RfsConfig::default()
         };
         let (outcome, rfs_stats, rstats, sat_rod_report) =
@@ -719,13 +719,13 @@ fn main() {
         if show_stats || meter {
             if let Some(rep) = sat_rod_report {
                 println!(
-                    "c sat_rod mode={} parallel={} hit={} fl={} dfs_visits={} ticks={}",
+                    "c sat_rod mode={} parallel={} hit={} fl={} dfs_visits={} cost={}",
                     rep.mode.label(),
                     rep.parallel,
                     rep.hit,
                     rep.fl_used,
                     rep.dfs_visits,
-                    rep.ticks
+                    rep.cost
                 );
             }
             println!("c reduce {}", rstats.format_summary());

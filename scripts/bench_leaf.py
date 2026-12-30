@@ -50,7 +50,7 @@ def bench(binary, path, repeats):
             raise ValueError(f"{path}: unexpected native handoff")
         report["modes"][name] = {
             "ms": statistics.median(e["wall_ms"] for e in group),
-            "ticks": statistics.median(e["cache_ticks"] for e in group),
+            "cost": statistics.median(e["mem_cost"] for e in group),
             "leaf": group[0]["leaf"],
         }
     return report

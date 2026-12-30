@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v39-work-v9";
+const VERSION: &str = "Pilot-v43-fuel-v1";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -97,6 +97,19 @@ impl Disk for BranchStep {
                 lits.put(s);
                 add_clause.put(s);
             }
+            Self::Prefix(_, i) => {
+                6u8.put(s);
+                i.put(s);
+            }
+            Self::Cube(lits) => {
+                4u8.put(s);
+                lits.put(s);
+            }
+            Self::Component { index, total } => {
+                5u8.put(s);
+                index.put(s);
+                total.put(s);
+            }
         }
     }
     fn get(l: &mut Lines<'_>) -> Result<Self> {
@@ -114,6 +127,12 @@ impl Disk for BranchStep {
             3 => Ok(Self::Clause {
                 lits: Vec::get(l)?,
                 add_clause: bool::get(l)?,
+            }),
+            6 => Ok(Self::Prefix(Default::default(), usize::get(l)?)),
+            4 => Ok(Self::Cube(Vec::get(l)?)),
+            5 => Ok(Self::Component {
+                index: usize::get(l)?,
+                total: usize::get(l)?,
             }),
             _ => Err("Invalid checkpoint branch".into()),
         }
@@ -159,20 +178,7 @@ macro_rules! fields {
         }
     }}
 }
-fields!(
-    Work,
-    literal_reads,
-    literal_writes,
-    binary_edges,
-    watch_visits,
-    clause_visits,
-    scc_vertices,
-    scc_edges,
-    trail_pushes,
-    trail_pops,
-    word_ops,
-    bytes_copied
-);
+fields!(Work, ticks);
 fields!(
     crate::rfs::LeafStats,
     calls,
@@ -191,16 +197,32 @@ fields!(
     work,
     legacy
 );
+impl Disk for memory::Decision {
+    fn put(&self, s: &mut String) {
+        self.kind.put(s);
+        self.cube.as_ref().put(s);
+        self.ids.as_ref().put(s)
+    }
+    fn get(l: &mut Lines<'_>) -> Result<Self> {
+        Ok(Self {
+            kind: u8::get(l)?,
+            cube: Arc::new(Vec::get(l)?),
+            ids: Arc::new(Vec::get(l)?),
+        })
+    }
+}
 fields!(
     memory::Child,
-    solver_ticks,
-    selector_ticks,
-    leaf_ticks,
-    scc_ticks,
+    work,
+    decision,
+    solver_cost,
+    selector_cost,
+    leaf_cost,
+    scc_cost,
     equivs,
     splits,
     leaf_calls,
-    ticks,
+    cost,
     removed,
     conflict,
     nodes,
@@ -208,7 +230,7 @@ fields!(
     depth,
     lit
 );
-fields!(Visit, before, path, trail, lit, ticks, nodes, open, models, removed, imbalance, after);
+fields!(Visit, before, path, trail, lit, cost, nodes, open, satisfied, removed, imbalance, after);
 impl Disk for memory::Bank {
     fn put(&self, s: &mut String) {
         self.as_ref().put(s)
@@ -255,6 +277,7 @@ impl Disk for memory::Memory {
             vec.as_ref().put(s);
         }
         self.trail.put(s);
+        self.frames.put(s);
         self.child.put(s);
     }
     fn get(l: &mut Lines<'_>) -> Result<Self> {
@@ -281,17 +304,19 @@ impl Disk for memory::Memory {
             }
         }
         let trail = memory::TrailLits::get(l)?;
+        let frames = Vec::get(l)?;
         let child = memory::Child::get(l)?;
         Ok(Self {
             path,
             search,
             tables,
+            frames,
             trail,
             child,
         })
     }
 }
-fields!(adaptive::Sample, conflicts, forced, ticks, removed);
+fields!(adaptive::Sample, conflicts, forced, cost, removed);
 impl Disk for adaptive::Window {
     fn put(&self, s: &mut String) {
         self.0.put(s);
@@ -317,12 +342,11 @@ fields!(
     History,
     memory,
     graph_node,
-    graph_ticks,
+    graph_cost,
     scc_history,
     counts,
     limits,
     solver_limit,
-    carry,
     probes,
     work,
     selectors,
@@ -340,7 +364,15 @@ fields!(
     unknown,
     coverage
 );
-fields!(FlightLimits, sample, max_depth, selector, total);
+fields!(
+    FlightLimits,
+    control,
+    compute,
+    sample,
+    max_depth,
+    selector,
+    total
+);
 fields!(SubtreeFlags, has_xor, has_amo, low_structure);
 fields!(
     ResidualSummary,
@@ -350,25 +382,26 @@ fields!(
     bins,
     max_len,
     depth,
-    ticks
+    cost
 );
 fields!(
     Depth, weight, profile, owner, split_name, nodes, splits, conflicts, sat, unsat, t0_sat,
     t0_unsat, removed, leaves, pairs, imbalance, first_size
 );
-fields!(flight::Counter, calls, ticks, hits, misses);
+fields!(flight::Counter, calls, cost, hits, misses);
 fields!(
     flight::Profile,
-    carry,
+    control_used,
+    compute_used,
     metered,
     billed,
     rows,
     invocations,
     probes,
-    last_ticks,
+    last_cost,
     last
 );
-fields!(Branch, step, ticks, nodes, splits, sat, incomplete);
+fields!(Branch, step, cost, nodes, splits, sat, incomplete);
 fields!(
     Score,
     leaf,
@@ -385,21 +418,34 @@ fields!(
     all_branches,
     branches
 );
+fields!(
+    AndGroup,
+    compact,
+    depth,
+    stack_base,
+    remaining,
+    cur_comp,
+    open_before,
+    comp_vars,
+    merged_model
+);
 // The stack is rebuilt separately. A live frontier has no nested paused search.
 fields!(
     Search,
-    scc_ticks,
+    scc_cost,
     equivs,
-    leaf_ticks,
+    leaf_cost,
     memory,
     visits,
-    models,
+    and_stack,
+    restarts,
+    root_prior,
     graph_node,
-    graph_ticks,
+    graph_cost,
     scc_history,
     counts,
     last,
-    last_ticks,
+    last_cost,
     last_depth,
     completed,
     covered,
@@ -407,7 +453,7 @@ fields!(
     sampled_bucket,
     score,
     selector_ns,
-    selector_ticks,
+    selector_cost,
     policy_nodes,
     policy_splits,
     leaf_calls,
@@ -417,7 +463,6 @@ fields!(
     depths,
     branch,
     probes,
-    carry,
     recent,
     samples
 );
@@ -456,9 +501,11 @@ impl Search {
             || n > 1_000_000
             || search.native_calls != 0
             || search.samples > 32
-            || search.carry >= 64
         {
             return Err("Invalid frontier".into());
+        }
+        if search.memory.frames.len() != search.visits.len() {
+            return Err("Inconsistent decision depth".into());
         }
         let mut edges = Vec::new();
         for _ in 0..n {
@@ -472,7 +519,13 @@ impl Search {
             return Err("Invalid checkpoint depth".into());
         }
         let mut edges = edges.into_iter().peekable();
-        let mut p = root.clone();
+        let mut p = if let Some(rp) = search.root_prior.clone() {
+            let mut orig = cfg.clone();
+            orig.flight = rp.limits;
+            Program::run_with_prior(frame, &orig, macros, &root.source, rp.solver_limit, rp)?
+        } else {
+            root.clone()
+        };
         let mut trail = Arc::new(Trail {
             prior: Default::default(),
             previous: None,
@@ -488,19 +541,47 @@ impl Search {
             }
             let split = p.branch.clone().ok_or("Missing checkpoint decision")?;
             let children = split.children();
+            if d == 1 {
+                if let Some(Branch {
+                    step: step @ BranchStep::Prefix(..),
+                    ..
+                }) = &mut search.branch
+                {
+                    let BranchStep::Prefix(_, index) = step else {
+                        unreachable!()
+                    };
+                    let Some(restored @ BranchStep::Prefix(..)) = children.get(*index) else {
+                        return Err("Invalid root cube index".into());
+                    };
+                    *step = restored.clone();
+                }
+            }
+            let apply = |step: &BranchStep, f: &Formula| match split.component(step) {
+                Some(part) => Ok(Some((*part).clone())),
+                None => step.apply(f),
+            };
             let formula = Arc::new(p.formula);
             let mut pending = children.iter().rev();
+            // Prefix payloads are rebuilt from the validated split, never from disk.
+            let mut checked = |saved: BranchStep| -> Result<BranchStep> {
+                let step = pending.next().ok_or("Missing branch")?;
+                match (step, &saved) {
+                    (BranchStep::Prefix(_, i), BranchStep::Prefix(_, j)) if i == j => (),
+                    _ if step == &saved => (),
+                    _ => return Err("Invalid pending branch".into()),
+                }
+                Ok(step.clone())
+            };
             while edges.peek().is_some_and(|e| e.0 == d) {
                 let (_, step, ready) = edges.next().unwrap();
-                if pending.next() != Some(&step) {
-                    return Err("Invalid pending branch".into());
-                }
+                let step = checked(step)?;
                 let ready = if ready {
-                    Some(step.apply(&formula)?.ok_or("Invalid pending restriction")?)
+                    Some(apply(&step, &formula)?.ok_or("Invalid pending restriction")?)
                 } else {
                     None
                 };
                 search.stack.push(Edge {
+                    component: split.component(&step),
                     path: p.memory.path.clone(),
                     trail_lits: cur_trail.clone(),
                     after: p.after.clone(),
@@ -516,16 +597,14 @@ impl Search {
                 break;
             }
             let step = BranchStep::get(l)?;
-            if pending.next() != Some(&step) {
-                return Err("Invalid path decision".into());
-            }
+            let step = checked(step)?;
             trail_lits.push(step.decision_lit());
             let prior = History::get(l)?;
-            if prior.carry >= 64 || prior.memory.trail.as_ref() != &trail_lits {
-                return Err("Invalid accounting carry".into());
+            if prior.memory.trail.as_ref() != &trail_lits {
+                return Err("Invalid checkpoint trail".into());
             }
             let child = PilotFrame {
-                formula: step.apply(&formula)?.ok_or("Invalid decision")?,
+                formula: apply(&step, &formula)?.ok_or("Invalid decision")?,
                 depth: frame.depth + d,
                 subtree_flags: frame.subtree_flags,
                 label: String::new(),
@@ -560,13 +639,16 @@ impl Checkpoint {
         let mut text = String::new();
         let s = &mut text;
         VERSION.to_string().put(s);
+        "and-feedback-2".to_string().put(s);
+        self.initial.put(s);
         self.hash.put(s);
         self.flags.put(s);
         self.depth.put(s);
         self.summary.put(s);
-        self.ticks.put(s);
+        self.cost.put(s);
         self.selectors.put(s);
         self.wall_ns.put(s);
+        self.replay.put(s);
         self.selector_ns.put(s);
         self.solver_budget.put(s);
         self.macros.put(s);
@@ -613,6 +695,10 @@ impl Checkpoint {
         if l.next() != Some(VERSION) {
             return Err("Unsupported checkpoint version".into());
         }
+        if l.next() != Some("and-feedback-2") {
+            return Err("Unsupported v40 checkpoint layout".into());
+        }
+        let initial = <memory::Memory as Disk>::get(l)?;
         let hash = String::get(l)?;
         let flags = SubtreeFlags::get(l)?;
         let depth = usize::get(l)?;
@@ -626,9 +712,10 @@ impl Checkpoint {
         if !(0.0..=1.0).contains(&summary.coverage) {
             return Err("Invalid coverage".into());
         }
-        let ticks = u64::get(l)?;
+        let cost = u64::get(l)?;
         let selectors = u64::get(l)?;
         let wall_ns = u128::get(l)?;
+        let replay = u64::get(l)?;
         let selector_ns = u128::get(l)?;
         let solver_budget = Option::get(l)?;
         let macros: Macros = Disk::get(l)?;
@@ -648,14 +735,28 @@ impl Checkpoint {
                 .transpose()?,
             ..Default::default()
         };
-        if config.flight.sample == Some(0) || !(1..=4096).contains(&config.flight.max_depth) {
+        if !(1..=100_000_000).contains(&config.flight.control)
+            || !(1..=100_000_000).contains(&config.flight.compute)
+            || config.flight.sample == Some(0)
+            || !(1..=4096).contains(&config.flight.max_depth)
+        {
             return Err("Invalid checkpoint guard".into());
         }
         let (root, frontier) = if bool::get(l)? {
             // Ancestors may have taken different decisions under earlier budgets.
             let mut original = config.clone();
             original.flight = FlightLimits::get(l)?;
-            let p = Program::run(frame, &original, &macros, &body, Option::get(l)?)?;
+            let p = Program::run_with_prior(
+                frame,
+                &original,
+                &macros,
+                &body,
+                Option::get(l)?,
+                History {
+                    memory: initial.clone(),
+                    ..Default::default()
+                },
+            )?;
             let f = Search::restore(l, frame, &config, &macros, &p)?;
             (Some(p), Some(Box::new(f)))
         } else {
@@ -665,13 +766,14 @@ impl Checkpoint {
             return Err("Trailing checkpoint data".into());
         }
         Ok(Self {
+            initial,
             hash,
             summary,
             flags,
             depth,
-            ticks,
+            cost,
             selectors,
-            wall_ns,
+            wall_ns, replay,
             selector_ns,
             solver_budget,
             config,

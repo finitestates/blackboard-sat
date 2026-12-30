@@ -42,7 +42,7 @@ fn cutoff_cannot_win_an_explanation() {
     for limit in ["0.01x", "0", "1"] {
         let cmd = format!("auto\ncutoff {limit}\nexplain var 1\n");
         let log = run(TINY, &cmd, true);
-        for field in ["CUTOFF", "\"comparable\":false", "\"saved_percent\":null", "\"delta_ticks\":null"] {
+        for field in ["CUTOFF", "\"comparable\":false", "\"saved_percent\":null", "\"delta_cost\":null"] {
             assert!(log.contains(field), "{log}");
         }
         assert!(!run(TINY, &cmd, false).contains("% saved"));
@@ -56,9 +56,9 @@ fn switching_profiles_invalidates_the_budget_and_sweep() {
     let log = run(TINY, "sweep 1\ncutoff 1.2x\nprofile in-tree\ncutoff\nexplain 1\nauto\ncutoff\n", true);
     let rows: Vec<_> = log.lines().filter(|l| l.contains("\"event\":\"cutoff\"")).collect();
     assert_eq!(rows.len(), 3);
-    assert!(!rows[0].contains("\"effective_ticks\":null"));
-    assert!(rows[1].contains("\"baseline_ticks\":null") && rows[1].contains("\"effective_ticks\":null"));
-    assert!(!rows[2].contains("\"effective_ticks\":null"));
+    assert!(!rows[0].contains("\"effective_cost\":null"));
+    assert!(rows[1].contains("\"baseline_cost\":null") && rows[1].contains("\"effective_cost\":null"));
+    assert!(!rows[2].contains("\"effective_cost\":null"));
     assert_ne!(rows[0], rows[2]);
     assert!(log.contains("No sweep results"));
 }
@@ -108,14 +108,14 @@ fn strict_rup_follows_chained_units_and_prices_the_check() {
     let f = formula(text);
     let (_, proof) = add_lemma_clause(&f, &[lit(4)], true).unwrap();
     assert_eq!(proof.status, RupStatus::Rup);
-    assert!(proof.ticks > 0);
+    assert!(proof.cost > 0);
     let log = run(text, "eval-add-clause --rup 4\neval-seq add-clause --rup 4\nexplain add-clause --rup 4\n", true);
-    let ticks: Vec<u64> = log.lines().filter_map(|l| l.split_once("\"move_ticks\":"))
+    let cost: Vec<u64> = log.lines().filter_map(|l| l.split_once("\"move_cost\":"))
         .map(|(_, rest)| rest.split(',').next().unwrap().parse().unwrap()).collect();
-    assert_eq!(ticks.len(), 3, "{log}");
-    assert_eq!(ticks[0], ticks[1]);
-    assert!(ticks[0] > proof.ticks);
-    assert!(log.contains(&format!("\"opening_ticks\":{}", ticks[0])));
+    assert_eq!(cost.len(), 3, "{log}");
+    assert_eq!(cost[0], cost[1]);
+    assert!(cost[0] > proof.cost);
+    assert!(log.contains(&format!("\"opening_cost\":{}", cost[0])));
 }
 
 #[test]

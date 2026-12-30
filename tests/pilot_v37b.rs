@@ -53,10 +53,10 @@ fn inactive_assumptions_fail_without_committing_a_partial_macro() {
 #[test]
 fn repeated_schur_autopilot_cost_is_stable() {
     let log=run(schur(14), &"auto\n".repeat(40));
-    let ticks:Vec<_>=log.lines().filter(|l|l.contains("\"event\":\"autopilot\"")).map(|l|{
+    let cost:Vec<_>=log.lines().filter(|l|l.contains("\"event\":\"autopilot\"")).map(|l|{
         assert!(l.contains("\"verdict\":\"UNSAT\""));
-        l.split("\"cache_ticks\":").nth(1).unwrap().split(',').next().unwrap().parse::<u64>().unwrap()
+        l.split("\"mem_cost\":").nth(1).unwrap().split(',').next().unwrap().parse::<u64>().unwrap()
     }).collect();
-    assert_eq!(ticks.len(),40);
-    assert!(ticks[0]>0 && ticks.iter().all(|&t| t==ticks[0]),"{ticks:?}");
+    assert_eq!(cost.len(),40);
+    assert!(cost[0]>0 && cost.iter().all(|&t| t==cost[0]),"{cost:?}");
 }

@@ -92,14 +92,14 @@ expand-seq resolve @top-bve-var
         exps[5]
     );
 
-    // Pure 3-SAT (no binaries): has @top-big-var must be false and still bill selector_ticks > 0.
+    // Pure 3-SAT (no binaries): has @top-big-var must be false and still bill selector_cost > 0.
     let pure3 = "p cnf 4 2\n1 2 3 0\n-1 -2 4 0\n";
     let plog = run_solo(
         pure3,
         "expand-seq if has @top-big-var then pass t0 else pass t0\n",
     );
     assert!(events(&plog, "error").is_empty(), "{plog}");
-    assert!(count(events(&plog, "expand_seq")[0], "selector_ticks") > 0);
+    assert!(count(events(&plog, "expand_seq")[0], "selector_cost") > 0);
 }
 
 #[test]
@@ -125,10 +125,10 @@ expand-seq split @top-cut-var#2 recurse fin
     assert!(exps[2].contains("split 2 recurse fin"), "chain cut#2: {}", exps[2]);
     // Tarjan DFS work must be billed on top of the base scan.
     assert!(
-        count(exps[1], "selector_ticks") > count(exps[0], "selector_ticks"),
+        count(exps[1], "selector_cost") > count(exps[0], "selector_cost"),
         "cut-var should bill Tarjan graph traversal: cut={} vs var={}",
-        count(exps[1], "selector_ticks"),
-        count(exps[0], "selector_ticks")
+        count(exps[1], "selector_cost"),
+        count(exps[0], "selector_cost")
     );
 
     // Star centered at DFS root v=1: (1 2) (1 3) (1 4) -> v=1 must be detected as cut var!
@@ -149,7 +149,7 @@ expand-seq split @top-cut-var#2 recurse fin
         assert!(events(&blog, "error").is_empty(), "{blog}");
         let exp = events(&blog, "expand_seq")[0];
         assert!(exp.contains("pass:t0") && !exp.contains("split "), "{exp}");
-        assert!(count(exp, "selector_ticks") > 0, "{exp}");
+        assert!(count(exp, "selector_cost") > 0, "{exp}");
     }
 }
 
@@ -240,16 +240,16 @@ eval-seq if has @split:sp-tau4 then split @split:sp-tau4 recurse fin else solve-
     let log = run_solo(cnf, cmds);
     assert!(events(&log, "error").is_empty(), "{log}");
     let exps = events(&log, "expand_seq");
-    let van_ticks = count(exps[0], "selector_ticks");
-    let sp_ticks = count(exps[1], "selector_ticks");
+    let van_cost = count(exps[0], "selector_cost");
+    let sp_cost = count(exps[1], "selector_cost");
     assert!(
-        sp_ticks > van_ticks,
-        "@split:sp-tau4 ({sp_ticks}) should bill more than @split:vanilla-ms ({van_ticks})"
+        sp_cost > van_cost,
+        "@split:sp-tau4 ({sp_cost}) should bill more than @split:vanilla-ms ({van_cost})"
     );
     // Guarded `if has @split:sp-tau4 then split @split:sp-tau4` must match direct `split @split:sp-tau4` (no double count).
     let evals = events(&log, "eval_seq");
-    let sp_direct = count(evals[0], "selector_ticks");
-    let sp_guarded = count(evals[1], "selector_ticks");
+    let sp_direct = count(evals[0], "selector_cost");
+    let sp_guarded = count(evals[1], "selector_cost");
     assert!(
         sp_guarded > sp_direct && sp_guarded < sp_direct * 2,
         "has @split:sp-tau4 expected discovery + streaming cache hit (direct={sp_direct}, guarded={sp_guarded})"

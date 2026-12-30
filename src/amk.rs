@@ -47,8 +47,13 @@ fn canonical_card_stab(mut lits: Vec<Lit>, cap: usize) -> CardStab {
 ///
 /// Every published `CardStab` is a pure logical entailment of `f` (100% sound even when
 /// auxiliary counter variables are shared elsewhere in the formula).
-pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize, ()> {
+pub fn extract_amk_counters(
+    f: &Formula,
+    bb: &GlobalBlackboard,
+    work: &mut crate::work::Work,
+) -> Result<usize, ()> {
     let m = f.num_clauses();
+    work.tick(1);
     if m < 3 || m > 65_536 {
         return Ok(0);
     }
@@ -60,9 +65,11 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
     let mut impl_in: BTreeMap<Lit, Vec<Lit>> = BTreeMap::new();
     let mut tern_out: HashMap<(Lit, Lit), Vec<Lit>> = HashMap::new();
 
+    work.tick(m as u64);
     for cid in 0..m {
         let cl = f.clause(cid);
         if cl.len() == 2 {
+            work.tick(2);
             let a = cl[0];
             let b = cl[1];
             if bin_set.insert(pack_bin(a, b)) {
@@ -73,6 +80,7 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
                 impl_in.entry(a).or_default().push(lit_neg(b));
             }
         } else if cl.len() == 3 {
+            work.tick(3);
             let (l0, l1, l2) = (cl[0], cl[1], cl[2]);
             // (l0 \/ l1 \/ l2) means (~l0 /\ ~l1 -> l2), (~l0 /\ ~l2 -> l1), (~l1 /\ ~l2 -> l0)
             for &(p, q, r) in &[
@@ -89,18 +97,11 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
         return Ok(0);
     }
 
-    let has_impl = |u: Lit, v: Lit| -> bool { bin_set.contains(&pack_bin(lit_neg(u), v)) };
-    let has_excl = |u: Lit, v: Lit| -> bool { bin_set.contains(&pack_bin(lit_neg(u), lit_neg(v))) };
-    let has_tern = |a: Lit, b: Lit, c: Lit| -> bool {
-        tern_out
-            .get(&canon_pair(a, b))
-            .is_some_and(|vs| vs.contains(&c))
-    };
-
     // 2. Seed leaf nodes (`[x]`) and 1-hop Sinz register buffers (`x -> s_{1,1}`).
     let mut nodes: Vec<UnaryNode> = Vec::new();
     let mut by_first_out: HashMap<Lit, usize> = HashMap::new();
 
+    work.tick(impl_out.len() as u64);
     for &src in impl_out.keys() {
         if !by_first_out.contains_key(&src) {
             let id = nodes.len();
@@ -116,6 +117,7 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
     // Lift pure 1-input buffer registers `x -> s` when `s` is only implied by a single `x`
     // (covers Sinz step i=1: `~x_1 \/ s_{1,1}`).
     let seed_len = nodes.len();
+    work.tick(seed_len as u64);
     for idx in 0..seed_len {
         let x = nodes[idx].out[0];
         // Never lift contrapositives of merge-node outputs (`~c1 -> x` where `c1` has >= 2 incoming impls).
@@ -123,6 +125,7 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
             continue;
         }
         if let Some(outs) = impl_out.get(&x) {
+            work.tick(outs.len() as u64);
             for &s in outs {
                 let already_lifted = by_first_out
                     .get(&s)
@@ -145,10 +148,11 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
 
     let mut candidates: Vec<(Vec<Lit>, usize)> = Vec::new();
 
-    let mut record_cand = |mut lits: Vec<Lit>, cap: usize| {
+    let mut record_cand = |mut lits: Vec<Lit>, cap: usize, work: &mut crate::work::Work| {
         if cap == 0 || lits.len() <= cap {
             return;
         }
+        work.tick(lits.len() as u64 + candidates.len() as u64);
         lits.sort_unstable();
         lits.dedup();
         if lits.len() > cap && !candidates.iter().any(|(c, ck)| *ck == cap && *c == lits) {
@@ -166,6 +170,7 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
 
     for _round in 0..MAX_INPUTS {
         let mut added_any = false;
+        work.tick(impl_in.len() as u64);
         let cur_targets: Vec<Lit> = impl_in
             .iter()
             .filter_map(|(&c1, ins)| if ins.len() >= 2 { Some(c1) } else { None })
@@ -180,10 +185,12 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
             };
             let mut merged_c1 = false;
             'pair_search: for ii in 0..ins.len() {
+                work.tick(1);
                 let Some(&id_a) = by_first_out.get(&ins[ii]) else {
                     continue;
                 };
                 for jj in (ii + 1)..ins.len() {
+                    work.tick(1);
                     let Some(&id_b) = by_first_out.get(&ins[jj]) else {
                         continue;
                     };
@@ -198,6 +205,7 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
                     let node_b = &nodes[id_b];
                     let total_in = node_a.inputs.len() + node_b.inputs.len();
                     let prev_len = by_first_out.get(&c1).map_or(0, |&id| nodes[id].inputs.len());
+                    work.tick((node_a.inputs.len() * node_b.inputs.len()) as u64);
                     if total_in <= prev_len || total_in > MAX_INPUTS || !inputs_disjoint(&node_a.inputs, &node_b.inputs) {
                         continue;
                     }
@@ -213,6 +221,7 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
                     let max_r = total_in.min(MAX_K);
                     let mut out_c = vec![c1];
                     for t in 2..=max_r {
+                        work.tick(1);
                         // Exact truncation guard: neither A nor B may be truncated below t unless full.
                         if node_a.out.len() < node_a.inputs.len().min(t)
                             || node_b.out.len() < node_b.inputs.len().min(t)
@@ -237,20 +246,29 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
 
                         let mut found_ct: Option<Lit> = None;
                         for &ct in cands {
+                            work.tick(out_c.len() as u64 + 1);
                             if out_c.iter().any(|&l| lit_var(l) == lit_var(ct)) {
                                 continue;
                             }
-                            if t <= node_a.out.len() && !has_impl(node_a.out[t - 1], ct) {
+                            if t <= node_a.out.len()
+                                && !bin_set.contains(&pack_bin(lit_neg(node_a.out[t - 1]), ct))
+                            {
                                 continue;
                             }
-                            if t <= node_b.out.len() && !has_impl(node_b.out[t - 1], ct) {
+                            if t <= node_b.out.len()
+                                && !bin_set.contains(&pack_bin(lit_neg(node_b.out[t - 1]), ct))
+                            {
                                 continue;
                             }
                             let mut all_pairs_ok = true;
                             for i in 1..=node_a.out.len().min(t - 1) {
                                 let j = t - i;
                                 if j >= 1 && j <= node_b.out.len() {
-                                    if !has_tern(node_a.out[i - 1], node_b.out[j - 1], ct) {
+                                    work.tick(1);
+                                    let ok = tern_out
+                                        .get(&canon_pair(node_a.out[i - 1], node_b.out[j - 1]))
+                                        .is_some_and(|vs| vs.contains(&ct));
+                                    if !ok {
                                         all_pairs_ok = false;
                                         break;
                                     }
@@ -282,7 +300,11 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
                         for i in 1..=node_a.inputs.len().min(k) {
                             let j = k + 1 - i;
                             if j >= 1 && j <= node_b.inputs.len().min(k) {
-                                if !has_excl(node_a.out[i - 1], node_b.out[j - 1]) {
+                                work.tick(1);
+                                if !bin_set.contains(&pack_bin(
+                                    lit_neg(node_a.out[i - 1]),
+                                    lit_neg(node_b.out[j - 1]),
+                                )) {
                                     is_capped = false;
                                     break;
                                 }
@@ -298,9 +320,10 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
                     let mut combined_inputs = Vec::with_capacity(total_in);
                     combined_inputs.extend_from_slice(&node_a.inputs);
                     combined_inputs.extend_from_slice(&node_b.inputs);
+                    work.tick(total_in as u64);
 
                     if is_capped {
-                        record_cand(combined_inputs.clone(), k);
+                        record_cand(combined_inputs.clone(), k, work);
                     }
 
                     let new_id = nodes.len();
@@ -326,6 +349,7 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
 
     // 4. Final-cap / root-overflow scan (handles Sinz final step `~s_{m-1,k} \/ ~x_m`
     //    and Totalizer roots where `c_{k+1} = false` leaves binary clauses `~a_i \/ ~b_{k+1-i}`).
+    work.tick(nodes.len() as u64);
     let multi_nodes: Vec<usize> = nodes
         .iter()
         .enumerate()
@@ -342,6 +366,7 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
         let top = node_a.out[k - 1];
         // `(~top \/ ~x)` means `top -> ~x`.
         if let Some(neg_xs) = impl_out.get(&top) {
+            work.tick(neg_xs.len() as u64);
             for &neg_x in neg_xs {
                 let x = lit_neg(neg_x);
                 let vx = lit_var(x);
@@ -353,7 +378,7 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
                 if node_a.inputs.len() + 1 > k && node_a.inputs.len() + 1 <= MAX_INPUTS {
                     let mut all_in = node_a.inputs.clone();
                     all_in.push(x);
-                    record_cand(all_in, k);
+                    record_cand(all_in, k, work);
                 }
             }
         }
@@ -365,6 +390,7 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
         for jj in (ii + 1)..multi_nodes.len() {
             let node_b = &nodes[multi_nodes[jj]];
             let total_in = node_a.inputs.len() + node_b.inputs.len();
+            work.tick(1);
             if total_in > MAX_INPUTS || !inputs_disjoint(&node_a.inputs, &node_b.inputs) {
                 continue;
             }
@@ -387,17 +413,21 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
                     let j = k + 1 - i;
                     if j >= 1 && j <= node_b.inputs.len().min(k) {
                         pairs_checked += 1;
-                        if !has_excl(node_a.out[i - 1], node_b.out[j - 1]) {
+                        if !bin_set.contains(&pack_bin(
+                            lit_neg(node_a.out[i - 1]),
+                            lit_neg(node_b.out[j - 1]),
+                        )) {
                             all_excl = false;
                             break;
                         }
                     }
                 }
+                work.tick(pairs_checked as u64);
                 if all_excl && pairs_checked > 0 {
                     let mut all_in = Vec::with_capacity(total_in);
                     all_in.extend_from_slice(&node_a.inputs);
                     all_in.extend_from_slice(&node_b.inputs);
-                    record_cand(all_in, k);
+                    record_cand(all_in, k, work);
                     break;
                 }
             }
@@ -406,10 +436,12 @@ pub fn extract_amk_counters(f: &Formula, bb: &GlobalBlackboard) -> Result<usize,
 
     // Keep only maximal constraints for the same cap `k` (drop strict prefix subsumptions
     // from intermediate Sinz steps so `BB_STAB_CAP` only holds the strongest recovered cuts).
+    work.tick(candidates.len() as u64);
     candidates.sort_unstable_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
     let mut published = 0usize;
     for i in 0..candidates.len() {
         let (ref li, ki) = candidates[i];
+        work.tick(candidates.len() as u64);
         let subsumed = candidates.iter().enumerate().any(|(j, (lj, kj))| {
             i != j && *kj == ki && lj.len() > li.len() && li.iter().all(|l| lj.binary_search(l).is_ok())
         });

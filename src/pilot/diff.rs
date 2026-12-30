@@ -16,7 +16,7 @@ pub(super) fn write_status<W: Write>(out: &mut W, frame: &PilotFrame, depth: usi
     if cfg.json_mode {
         let _ = writeln!(
             out,
-            "{{\"event\":\"status\",\"step\":{},\"depth\":{},\"profile\":\"{}\",\"label\":\"{}\",\"hash\":\"{}\",\"n\":{},\"m\":{},\"m2\":{},\"m3\":{},\"lits\":{},\"a_tot\":{:.4},\"a2\":{:.4},\"p\":{:.4},\"fss_deficit\":{:.2},\"fl_gate\":\"{}\",\"cum_ticks\":{},\"siblings\":{},\"fl_metric\":\"{}\",\"m2_eff\":{:.2}}}",
+            "{{\"event\":\"status\",\"step\":{},\"depth\":{},\"profile\":\"{}\",\"label\":\"{}\",\"hash\":\"{}\",\"n\":{},\"m\":{},\"m2\":{},\"m3\":{},\"lits\":{},\"a_tot\":{:.4},\"a2\":{:.4},\"p\":{:.4},\"fss_deficit\":{:.2},\"fl_gate\":\"{}\",\"cum_cost\":{},\"siblings\":{},\"fl_metric\":\"{}\",\"m2_eff\":{:.2}}}",
             depth,
             frame.depth,
             prof,
@@ -32,7 +32,7 @@ pub(super) fn write_status<W: Write>(out: &mut W, frame: &PilotFrame, depth: usi
             p_ratio,
             deficit,
             if fl_open { "OPEN" } else { "CLOSED" },
-            frame.work.cache_ticks(),
+            frame.work.cost(),
             frame.siblings.len(),
             cfg.fl_fss_metric.as_str(),
             m2_eff
@@ -45,7 +45,7 @@ pub(super) fn write_status<W: Write>(out: &mut W, frame: &PilotFrame, depth: usi
         };
         let _ = writeln!(
             out,
-            "[step {} | {} | prof={} | hash={}] n={} m={} (m2={}, m3={}){} | a_tot={:.3} a2={:.3} p={:.3} | fss_deficit={:.1} (fl={}) | cum_ticks={} | siblings={}",
+            "[step {} | {} | prof={} | hash={}] n={} m={} (m2={}, m3={}){} | a_tot={:.3} a2={:.3} p={:.3} | fss_deficit={:.1} (fl={}) | cum_cost={} | siblings={}",
             depth,
             frame.label,
             prof,
@@ -60,7 +60,7 @@ pub(super) fn write_status<W: Write>(out: &mut W, frame: &PilotFrame, depth: usi
             p_ratio,
             deficit,
             if fl_open { "OPEN" } else { "CLOSED" },
-            frame.work.cache_ticks(),
+            frame.work.cost(),
             frame.siblings.len()
         );
     }
@@ -339,7 +339,7 @@ pub(super) fn write_help<W: Write>(out: &mut W) {
          path                         Show full ancestry stack from root to current frame\n  \
          siblings                     Show explored and remaining sibling branches on current frame\n  \
          diff [bookmark]              Structural diff vs bookmark (or previous step): bins, vars, equivs, shortened, XOR3\n  \
-         eval-pass <name>             Counterfactual: pass <name> + autopilot (reports pass + downstream CacheTicks)\n  \
+         eval-pass <name>             Counterfactual: pass <name> + autopilot (reports pass + downstream MemCost)\n  \
          eval-add-clause [--rup] ...  Counterfactual: single clause/lemma + autopilot\n  \
          eval-del-clause [--rup] cid  Counterfactual: clause deletion + autopilot\n  \
          eval-res-pair <c1> <c2>      Counterfactual: single-pair resolution + autopilot\n  \
@@ -370,17 +370,17 @@ pub(super) fn write_help<W: Write>(out: &mut W) {
          sym-chain blocks=RxS A..B    Verify compact cycles and run t0 after each stage\n  \
          fallbacks                    Last policy fallback reasons\n  \
          audit-work                   Reconcile the last individual policy score\n  \
-         portfolio [--stats] CALL:TICKS ...    Restart policies under combined budgets\n  \
+         portfolio [--stats] CALL:COST ...    Restart policies under combined budgets\n  \
          portfolio NAME P=1..5 budget=1000,5000   Restart a grid for each budget\n  \
          choicesplit @smallest-eo [order=natural|reverse|degree|least-constraining] recurse NAME (in eval-seq)\n  \
          sweep-param NAME P=1..10:1   Evaluate numeric macro arguments\n  \
-         cutoff-selector / cutoff-total TICKS|off, set-max-depth N\n  \
+         cutoff-cost COST|off, set-max-depth N, set-fuel CONTROL COMPUTE\n  \
          checkpoints / checkpoint-info NAME / drop-checkpoint NAME\n  \
-         save-checkpoint / load-checkpoint NAME FILE, resume-latest TICKS\n  \
-         checkpoint NAME / resume NAME TICKS      Save or continue a Solo cutoff\n  \
+         save-checkpoint / load-checkpoint NAME FILE, resume-latest COST\n  \
+         checkpoint NAME / resume NAME COST      Save or continue a Solo cutoff\n  \
          eval-seq <c1> ; <c2> [; ..]  Counterfactual: multi-step macro (supports @top-* selectors) + autopilot\n  \
          eval-resolve <v> [max_res]   Counterfactual: manual BVE resolve <v> + autopilot\n  \
-         eval-split <rule>            Counterfactual: autopilot branches of <rule> and report total CacheTicks\n  \
+         eval-split <rule>            Counterfactual: autopilot branches of <rule> and report total MemCost\n  \
          eval-var <v>                 Counterfactual: autopilot 2-way split (+v | -v)\n  \
          eval-eq <v1> <v2>            Counterfactual: autopilot 2-var parity cut (v2 := +v1 | v2 := -v1)\n  \
          eval-xor3 <v1> <v2> <v3>     Counterfactual: autopilot 3-var XOR parity cut (even | odd)\n  \
@@ -396,12 +396,12 @@ pub(super) fn write_help<W: Write>(out: &mut W) {
          set-ladder [spec|default]    Show/set active reduction ladder\n  \
          set-root-leaf [on|off]       Try the configured leaf limit before root reduction\n  \
          set-leaf-limit [N]           Show/set active bit_leaf_solve limit (0..={MAX_LEAF_LIMIT})\n  \
-         cutoff [off|<ticks>|<R>x]    Show/set CacheTicks cutoff for eval-*/sweep counterfactuals\n  \
+         cutoff [off|<cost>|<R>x]    Show/set MemCost cutoff for eval-*/sweep counterfactuals\n  \
          sweep [K]                    Batch counterfactual: rank autopilot, built-in splitters & top-K vars\n  \
          sweep-ops [K]                Broad operator discovery sweep: vars + eq/clause/xor3/def-or/def-xor\n  \
          explain [auto|<rank>|<op>]   Pass-cost & decisive-pass breakdown (compare sweep rank #<N> vs autopilot)\n  \
          apply <rank> [branch_idx]    Commit ranked move #<N> from last sweep/sweep-ops directly\n  \
-         autopilot                    Finish current formula with configured v39 solver and report CacheTicks\n  \
+         autopilot                    Finish current formula with configured v40 solver and report MemCost\n  \
          undo [N|all]                 Pop N frames (default 1, or all back to step 0)\n  \
          mark <name> | goto <name>    Save or restore a named formula snapshot (list with marks)\n  \
          save <path.cnf>              Write current formula to DIMACS file\n  \

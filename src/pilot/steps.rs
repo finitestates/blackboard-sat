@@ -63,12 +63,16 @@ pub(super) fn parse_fl_local_spec(rest: &str, max_var: usize) -> Result<FlLocalS
         let low = tok.to_ascii_lowercase();
         if low == "cands" {
             if mode.is_some() {
-                return Err("fl-local: duplicate mode specifier (use cands or cone once)".to_string());
+                return Err(
+                    "fl-local: duplicate mode specifier (use cands or cone once)".to_string(),
+                );
             }
             mode = Some(FlLocalMode::Cands);
         } else if low == "cone" {
             if mode.is_some() {
-                return Err("fl-local: duplicate mode specifier (use cands or cone once)".to_string());
+                return Err(
+                    "fl-local: duplicate mode specifier (use cands or cone once)".to_string(),
+                );
             }
             mode = Some(FlLocalMode::Cone);
         } else if let Some(val) = low.strip_prefix("hops=") {
@@ -130,13 +134,19 @@ pub(super) fn remap_local_lit(l: Lit, local_to_orig: &[usize]) -> Lit {
 // Temporary HBR/C3 edges never enter this list. Count only published pairs
 // still present verbatim after reduction, excluding unrelated T0 shortenings.
 pub(super) fn finish_fl_local(
-    cur: &Formula, frame: &PilotFrame, cfg: &PilotConfig,
-    bb: Arc<GlobalBlackboard>, mut work: Work, lbl: String, mut stats: FlLocalStats,
-    undo: &mut crate::reduce::UndoStack, model: &mut Option<Vec<u8>>,
+    cur: &Formula,
+    frame: &PilotFrame,
+    cfg: &PilotConfig,
+    bb: Arc<GlobalBlackboard>,
+    mut work: Work,
+    lbl: String,
+    mut stats: FlLocalStats,
+    undo: &mut crate::reduce::UndoStack,
+    model: &mut Option<Vec<u8>>,
 ) -> Result<(SeqStepOutcome, FlLocalStats), String> {
     if bb.epoch() == 0 {
         stats.unchanged = true;
-        work.bytes_copied += cur.payload_bytes();
+        work.tick((cur.input_lits() + cur.num_clauses()).max(1) as u64);
         return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
     }
     let mut published = Vec::new();
@@ -156,10 +166,11 @@ pub(super) fn finish_fl_local(
         ReduceOutcome::Reduced(nf, u) => {
             if !published.is_empty() {
                 use crate::lit::pack_bin;
-                let mut pending: BTreeSet<_> = published.into_iter().map(|(a,b)| pack_bin(a,b)).collect();
+                let mut pending: BTreeSet<_> =
+                    published.into_iter().map(|(a, b)| pack_bin(a, b)).collect();
                 for cid in 0..nf.num_clauses() {
                     if let [a, b] = nf.clause(cid) {
-                        stats.materialized_bins += usize::from(pending.remove(&pack_bin(*a,*b)));
+                        stats.materialized_bins += usize::from(pending.remove(&pack_bin(*a, *b)));
                     }
                 }
             }
@@ -197,7 +208,7 @@ pub(super) fn run_fl_local(
     if n == 0 || m < 2 {
         let lbl = format!("fl-local:{}(h={},c=0)", spec.mode.as_str(), spec.hops);
         stats.unchanged = true;
-        work.bytes_copied += cur.payload_bytes();
+        work.tick((cur.input_lits() + cur.num_clauses()).max(1) as u64);
         return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
     }
 
@@ -209,7 +220,7 @@ pub(super) fn run_fl_local(
         }
     }
 
-    work.bytes_copied += (n + 1) as u64;
+    work.tick((n + 1 + cur.unit_lits.len()) as u64);
     match spec.mode {
         FlLocalMode::Cands => {
             let (var_dist, _, bin_deg) = flight::neighborhood(cur, spec, &mut work);
@@ -239,14 +250,9 @@ pub(super) fn run_fl_local(
             let lbl = format!("fl-local:cands(h={},c={})", spec.hops, cands.len());
             if cands.is_empty() {
                 stats.unchanged = true;
-                work.bytes_copied += cur.payload_bytes();
+                work.tick((cur.input_lits() + cur.num_clauses()).max(1) as u64);
                 return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
             }
-
-            // Bill the 2x clause-slab scan performed by `fl_probe_depth1_with_cands`
-            // (degree count pass + binary/2WL watchlist populate pass).
-            work.clause_visits += (m as u64).saturating_mul(2);
-            work.literal_reads += (cur.lit_slab.len() as u64).saturating_mul(2);
 
             let bb = Arc::new(GlobalBlackboard::new(n));
             let mut scratch = FlProbeScratch::new(n);
@@ -262,7 +268,10 @@ pub(super) fn run_fl_local(
             }
             if let Some(m) = res.sat_model.filter(|m| cur.verify_model(m)) {
                 *model = Some(m);
-                return Ok((SeqStepOutcome::Terminal("SAT", work, format!("{lbl}:sat")), stats));
+                return Ok((
+                    SeqStepOutcome::Terminal("SAT", work, format!("{lbl}:sat")),
+                    stats,
+                ));
             }
             finish_fl_local(cur, frame, cfg, bb, work, lbl, stats, undo, model)
         }
@@ -276,8 +285,7 @@ pub(super) fn run_fl_local(
             };
             let (orig_in_cone, cone_clauses) = (&cone.vars, cone.clauses);
             let (var_dist, clause_in_cone) = (&cone.dist, &cone.selected);
-            work.bytes_copied += 8 * (n + 1) as u64 + 12 * (cone.size + 1) as u64;
-            work.word_ops += (n + m + cone.size) as u64;
+            work.tick((n + m + cone.size + 1) as u64);
             let mut orig_to_local = vec![0usize; n + 1];
             let mut local_to_orig = vec![0usize];
             for v in 1..=n {
@@ -294,19 +302,17 @@ pub(super) fn run_fl_local(
             let mut clause_offs: Vec<u32> = Vec::with_capacity(cone_clauses + 1);
             clause_offs.push(0);
             let mut local_bin_deg = vec![0u32; k + 1];
+            let mut cone_scan = 0u64;
             for cid in 0..m {
                 if !clause_in_cone[cid] {
                     continue;
                 }
-                // Separate the remapping scan from compact payload storage
-                // and from the two FL setup scans over the finished cone.
-                work.clause_visits += 1;
+                cone_scan += 1;
                 let cl = cur.clause(cid);
                 if cl.len() < 2 {
                     continue;
                 }
-                work.literal_reads += cl.len() as u64;
-                work.literal_writes += cl.len() as u64;
+                cone_scan += cl.len() as u64;
                 for &l in cl {
                     let lv = orig_to_local[lit_var(l)];
                     let ll = if lit_is_neg(l) {
@@ -324,6 +330,7 @@ pub(super) fn run_fl_local(
                 }
                 clause_offs.push(lit_slab.len() as u32);
             }
+            work.tick(cone_scan);
 
             let f_cone = Formula {
                 num_vars: k,
@@ -332,7 +339,7 @@ pub(super) fn run_fl_local(
                 unit_lits: Vec::new(),
                 unsat_on_load: false,
             };
-            work.bytes_copied += f_cone.payload_bytes();
+            work.tick((f_cone.input_lits() + f_cone.num_clauses()).max(1) as u64);
 
             let mut local_cands: Vec<usize> = Vec::new();
             for lv in 1..=k {
@@ -362,14 +369,9 @@ pub(super) fn run_fl_local(
             );
             if k == 0 || f_cone.num_clauses() < 2 || local_cands.is_empty() {
                 stats.unchanged = true;
-                work.bytes_copied += cur.payload_bytes();
+                work.tick((cur.input_lits() + cur.num_clauses()).max(1) as u64);
                 return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
             }
-
-            // Bill the 2x clause-slab scan performed by `fl_probe_depth1_with_cands`
-            // strictly on the compact cone sub-formula.
-            work.clause_visits += (f_cone.num_clauses() as u64).saturating_mul(2);
-            work.literal_reads += (f_cone.lit_slab.len() as u64).saturating_mul(2);
 
             let bb_cone = GlobalBlackboard::new(k);
             let mut scratch = FlProbeScratch::new(k);
@@ -393,7 +395,7 @@ pub(super) fn run_fl_local(
             }
             if bb_cone.epoch() == 0 {
                 stats.unchanged = true;
-                work.bytes_copied += cur.payload_bytes();
+                work.tick((cur.input_lits() + cur.num_clauses()).max(1) as u64);
                 return Ok((SeqStepOutcome::Next(cur.clone(), work, lbl), stats));
             }
 
@@ -401,9 +403,8 @@ pub(super) fn run_fl_local(
             let mut u_cur = 0usize;
             let mut units_buf = Vec::new();
             bb_cone.read_units_since(&mut u_cur, &mut units_buf);
+            work.tick(units_buf.len() as u64);
             for &lu in &units_buf {
-                work.literal_writes += 1;
-                work.bytes_copied += 4;
                 if bb_main.publish_unit(remap_local_lit(lu, &local_to_orig))
                     == PublishRes::GlobalUnsat
                 {
@@ -416,9 +417,8 @@ pub(super) fn run_fl_local(
             let mut e_cur = 0usize;
             let mut equivs_buf = Vec::new();
             bb_cone.read_equivs_since(&mut e_cur, &mut equivs_buf);
+            work.tick(equivs_buf.len() as u64);
             for &(la, lb) in &equivs_buf {
-                work.literal_writes += 2;
-                work.bytes_copied += 8;
                 if bb_main.publish_equiv(
                     remap_local_lit(la, &local_to_orig),
                     remap_local_lit(lb, &local_to_orig),
@@ -433,9 +433,8 @@ pub(super) fn run_fl_local(
             let mut b_cur = 0usize;
             let mut bins_buf = Vec::new();
             bb_cone.read_bins_since(&mut b_cur, &mut bins_buf);
+            work.tick(bins_buf.len() as u64);
             for &(la, lb) in &bins_buf {
-                work.literal_writes += 2;
-                work.bytes_copied += 8;
                 if bb_main.publish_bin(
                     remap_local_lit(la, &local_to_orig),
                     remap_local_lit(lb, &local_to_orig),
@@ -454,6 +453,7 @@ pub(super) fn run_fl_local(
 }
 
 pub(super) fn apply_seq_step(
+    meter: &mut Work,
     cur: &Formula,
     frame: &PilotFrame,
     cfg: &PilotConfig,
@@ -508,7 +508,7 @@ pub(super) fn apply_seq_step(
             {
                 return Err("Usage in seq: def-ite <c> <t> <e> (three distinct vars)".to_string());
             }
-            match define_ite(cur, lits[0], lits[1], lits[2]) {
+            match crate::pilot_ops::metered_define_ite(cur, lits[0], lits[1], lits[2],meter) {
                 None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), "def-ite:unsat".to_string())),
                 Some((nf, z, pairs)) => {
                     let w = transform_work(cur, Some(&nf));
@@ -521,7 +521,7 @@ pub(super) fn apply_seq_step(
             if lits.len() < 2 {
                 return Err("Usage in seq: bva <l1> <l2> [l3 ...]".to_string());
             }
-            let (nf, z, matched, q) = define_bva(cur, &lits)
+            let (nf, z, matched, q) = crate::pilot_ops::metered_define_bva(cur, &lits,meter)
                 .ok_or_else(|| "bva found no complete biclique (or duplicate vars)".to_string())?;
             let w = transform_work(cur, Some(&nf));
             Ok(SeqStepOutcome::Next(nf, w, format!("bva:z{z}({matched}->{})", lits.len() + q)))
@@ -545,7 +545,7 @@ pub(super) fn apply_seq_step(
             }
             let c1 = toks[0].parse::<usize>().map_err(|_| "Invalid cid1 in res-pair".to_string())?;
             let c2 = toks[1].parse::<usize>().map_err(|_| "Invalid cid2 in res-pair".to_string())?;
-            match resolve_clause_pair(cur, c1, c2)? {
+            match crate::pilot_ops::metered_resolve_clause_pair(cur, c1, c2, meter)? {
                 None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), format!("res-pair({c1},{c2}):unsat"))),
                 Some((nf, pv, _, _)) => {
                     let w = transform_work(cur, Some(&nf));
@@ -557,7 +557,7 @@ pub(super) fn apply_seq_step(
             let toks: Vec<&str> = rest.split_whitespace().collect();
             if toks.is_empty() || toks[0].eq_ignore_ascii_case("all") {
                 let limit = toks.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(256);
-                match apply_hbr_all(cur, limit) {
+                match crate::pilot_ops::metered_apply_hbr_all(cur, limit,meter) {
                     None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), "hbr:all:unsat".to_string())),
                     Some((nf, ab, au)) => {
                         let w = transform_work(cur, Some(&nf));
@@ -569,7 +569,7 @@ pub(super) fn apply_seq_step(
                 if lits.len() != 2 {
                     return Err("Usage in seq: hbr [<l1> <l2> | all [limit]]".to_string());
                 }
-                match apply_hbr_pair(cur, lits[0], lits[1])? {
+                match crate::pilot_ops::metered_apply_hbr_pair(cur, lits[0], lits[1], meter)? {
                     None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), "hbr:unsat".to_string())),
                     Some((nf, ab, au)) => {
                         let w = transform_work(cur, Some(&nf));
@@ -583,7 +583,7 @@ pub(super) fn apply_seq_step(
             if lits.len() != 2 {
                 return Err("Usage in seq: bridge <l1> <l2>".to_string());
             }
-            match apply_bridge(cur, lits[0], lits[1])? {
+            match crate::pilot_ops::metered_apply_bridge(cur, lits[0], lits[1], meter)? {
                 None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), "bridge:unsat".to_string())),
                 Some(BridgeResult::Hbr { formula, added_bins, added_units, .. }) => {
                     let w = transform_work(cur, Some(&formula));
@@ -603,7 +603,7 @@ pub(super) fn apply_seq_step(
             Ok(SeqStepOutcome::Next(nf, w, format!("del-clause({cid}:{})", rup.status.as_str())))
         }
         "assume" => {
-            let lits = parse_assumptions(rest, cur)?;
+            let lits = parse_lits_in_range(rest,cur.num_vars)?;
             for &l in &lits { undo.push(crate::reduce::UndoOp::SetLit(l)); }
             match restrict_formula_lits(cur, &lits) {
                 None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), format!("assume{}:unsat", format_cube(&lits)))),
@@ -653,14 +653,19 @@ pub(super) fn apply_seq_step(
             if v == 0 || v > cur.num_vars {
                 return Err(format!("resolve var must be in 1..={}", cur.num_vars));
             }
-            match resolve_var(cur, v, max_res) {
+            match crate::rfs::metered_resolve_var(cur, v, max_res,meter) {
                 Err(e) => Err(e),
                 Ok(None) => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), format!("resolve({v}):unsat"))),
                 Ok(Some((nf, res_cnt, _))) => {
                     let w = transform_work(cur, Some(&nf));
-                    let pos_clauses = (0..cur.num_clauses()).map(|i| cur.clause(i))
-                        .filter(|c| c.contains(&lit_pos(v)))
-                        .map(|c| c.iter().copied().filter(|&l| l != lit_pos(v)).collect()).collect();
+                    let mut pos_clauses=Vec::new();
+                    let mut view=crate::lit::MeteredFormula::new(cur,meter);
+                    for i in 0..cur.num_clauses(){
+                        let mut clause=view.scan_clause(i);
+                        if clause.iter().any(|l|l==lit_pos(v)){
+                            pos_clauses.push(clause.iter().filter(|&l|l!=lit_pos(v)).collect());
+                        }
+                    }
                     undo.push(crate::reduce::UndoOp::ElimVar { var: v, pos_clauses });
                     Ok(SeqStepOutcome::Next(nf, w, format!("resolve({v},res={res_cnt})")))
                 }
@@ -690,4 +695,3 @@ pub(super) fn apply_seq_step(
         )),
     }
 }
-

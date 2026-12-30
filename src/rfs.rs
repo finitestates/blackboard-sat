@@ -117,7 +117,7 @@ impl SplitRule {
             Self::PolarHeavy => pick_split_big_ms(formula, scratch, true),
             Self::AsymmMs => pick_split_ms_weighted(formula, scratch, true),
             Self::SymMs => pick_split_ms_weighted(formula, scratch, false),
-            Self::VanillaMs => pick_split_vanilla_ms(formula),
+            Self::VanillaMs => pick_split_vanilla_ms(formula,scratch),
         }
     }
 }
@@ -142,8 +142,8 @@ pub struct RfsConfig {
     /// the given `SubtreeFlags` instead of running root-only passes (`ReduceConfig::full()`).
     /// Used by `--replay --counterfactual` and `--pilot` at mid-search nodes.
     pub start_in_tree: Option<SubtreeFlags>,
-    /// Optional cooperative `CacheTicks` cutoff budget (returns `SolveOutcome::Interrupted` once reached).
-    pub max_cache_ticks: Option<u64>,
+    /// Optional cooperative `MemCost` cutoff budget (returns `SolveOutcome::Interrupted` once reached).
+    pub max_mem_cost: Option<u64>,
 }
 
 impl Default for RfsConfig {
@@ -157,7 +157,7 @@ impl Default for RfsConfig {
             fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
             fl_fss_metric: FlFssMetric::Raw,
             start_in_tree: None,
-            max_cache_ticks: None,
+            max_mem_cost: None,
         }
     }
 }
@@ -206,7 +206,7 @@ pub struct RfsStats {
     pub peak_queue_len: usize,
     /// Aggregated pass counters across all descendant (`depth > 0`) reductions.
     pub tree_reduce: ReduceStats,
-    /// Total machine-independent computational work vector (`work-v9`).
+    /// Total deterministic work counter (`fuel-v1`).
     pub work: Work,
 }
 
@@ -244,7 +244,7 @@ impl RfsStats {
 
     pub fn format_summary(&self) -> String {
         format!(
-            "nodes={} splits={} (ms_cl:{},cut:{}) comp_splits={} leaf=(calls:{},sat:{},unsat:{}) max_depth={} space_closed={:.6} peak_threads={} peak_q={} ticks={} tree_red=(r:{},t0:{},fl:{}/{}/{},ple:{},aut:{},horn:{})",
+            "nodes={} splits={} (ms_cl:{},cut:{}) comp_splits={} leaf=(calls:{},sat:{},unsat:{}) max_depth={} space_closed={:.6} peak_threads={} peak_q={} cost={} tree_red=(r:{},t0:{},fl:{}/{}/{},ple:{},aut:{},horn:{})",
             self.nodes,
             self.splits,
             self.clause_splits,
@@ -257,7 +257,7 @@ impl RfsStats {
             self.space_closed,
             self.peak_os_threads.max(1),
             self.peak_queue_len,
-            self.work.cache_ticks(),
+            self.work.cost(),
             self.tree_reduce.rounds,
             self.tree_reduce.t0_runs,
             self.tree_reduce.t3_fl_units,
@@ -273,6 +273,7 @@ impl RfsStats {
 /// Strictly isolated scratch buffer for `pick_split` (compile-time firewall:
 /// holds NO `GlobalBlackboard`, NO `ReduceScratch`, and NO probe telemetry).
 struct SplitScratch {
+    work: Work,
     lit_deg: Vec<u32>,
     long_deg: Vec<u32>,
     big_adj: Vec<Vec<Lit>>,
@@ -315,6 +316,7 @@ impl SplitScratch {
     fn new(max_vars: usize) -> Self {
         let num_lits = (max_vars + 1) * 2;
         Self {
+            work: Work::default(),
             lit_deg: vec![0u32; num_lits],
             long_deg: vec![0u32; num_lits],
             big_adj: (0..num_lits).map(|_| Vec::new()).collect(),
@@ -433,9 +435,10 @@ impl GraphScratch {
 
     /// Zero-allocation O(L) check for whether `formula` has 2+ disconnected components.
     /// Avoids calling `split_connected_components` (and its HashMap/Vec allocations) on the 99% single-component path.
-    fn has_multiple_components(&mut self, formula: &Formula) -> bool {
+    fn has_multiple_components(&mut self, formula: &Formula, w: &mut Work) -> bool {
         let n = formula.num_vars;
         let m = formula.num_clauses();
+        w.tick(1);
         if n == 0 || m <= 1 {
             return false;
         }
@@ -444,6 +447,7 @@ impl GraphScratch {
             self.uf_parent[v] = v;
             self.used[v] = false;
         }
+        w.tick((n + 1 + m + formula.lit_slab.len()) as u64);
 
         #[inline]
         fn find(parent: &mut [usize], mut x: usize) -> usize {
@@ -587,7 +591,7 @@ fn partition_leaf_vars_greedy(
             let mut completed = 0u32;
             let mut touched = 0u32;
             stats.partition_checks += cl_masks.len() as u64;
-            stats.work.bytes_copied += (cl_masks.len() as u64).saturating_mul(8);
+            stats.work.tick(cl_masks.len() as u64);
             for &(cm, w) in &cl_masks {
                 if (cm & bit) != 0 {
                     if (cm & !cand_mask) == 0 {
@@ -649,15 +653,14 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
 
     let n = formula.num_vars;
     let mut deg = vec![0u32; n + 1];
+    stats.work.tick((formula.unit_lits.len() + formula.num_clauses() + formula.lit_slab.len()) as u64);
     for &u in &formula.unit_lits {
-        stats.work.literal_reads += 1;
         let v = lit_var(u);
         if v <= n {
             deg[v] = deg[v].saturating_add(1);
         }
     }
     for cid in 0..formula.num_clauses() {
-        stats.work.clause_visits += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             stats.legacy = estimate_leaf_work(formula, formula.active_vars());
@@ -665,7 +668,6 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
         }
         let w = if cl.len() == 2 { 2u32 } else { 1u32 };
         for &l in cl {
-            stats.work.literal_reads += 1;
             let v = lit_var(l);
             if v <= n {
                 deg[v] = deg[v].saturating_add(w);
@@ -711,8 +713,8 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
             (1u128 << (1usize << k)) - 1
         };
 
+        stats.work.tick(formula.unit_lits.len() as u64);
         for &u in &formula.unit_lits {
-            stats.work.literal_reads += 1;
             let idx = var_to_local[lit_var(u)] as usize;
             let m = if lit_is_neg(u) { !MASK128[idx] } else { MASK128[idx] };
             stats.intersections += 1;
@@ -724,10 +726,10 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
         }
 
         for cid in 0..formula.num_clauses() {
-            stats.work.clause_visits += 1;
+            let cl = formula.clause(cid);
+            stats.work.tick(1 + cl.len() as u64);
             let mut cmask = 0u128;
-            for &l in formula.clause(cid) {
-                stats.work.literal_reads += 1;
+            for &l in cl {
                 let idx = var_to_local[lit_var(l)] as usize;
                 stats.mask_unions += 1;
                 cmask |= if lit_is_neg(l) { !MASK128[idx] } else { MASK128[idx] };
@@ -752,7 +754,7 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
     for (ai, &(_, v)) in active.iter().enumerate() {
         var_to_local[v] = ai as u8;
     }
-    stats.work.literal_reads += formula.lit_slab.len() as u64;
+    stats.work.tick(formula.lit_slab.len() as u64);
     partition_leaf_vars_greedy(formula, &active, &var_to_local, &mut local_to_var, stats);
     for idx in 0..k {
         var_to_local[local_to_var[idx]] = idx as u8;
@@ -768,8 +770,8 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
         };
         let mut base_inner: u128 = u128::MAX;
 
+        stats.work.tick((formula.unit_lits.len() + formula.lit_slab.len()) as u64);
         for &u in &formula.unit_lits {
-            stats.work.literal_reads += 1;
             let idx = var_to_local[lit_var(u)] as usize;
             if idx < 7 {
                 stats.intersections += 1;
@@ -807,7 +809,6 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
             let mut inner_mask = 0u128;
 
             for &l in formula.clause(cid) {
-                stats.work.literal_reads += 1;
                 let idx = var_to_local[lit_var(l)] as usize;
                 if idx < 7 {
                     has_inner = true;
@@ -900,8 +901,8 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
     let mut base_mid: u128 = u128::MAX;
     let mut base_inner: u128 = u128::MAX;
 
+    stats.work.tick((formula.unit_lits.len() + formula.lit_slab.len()) as u64);
     for &u in &formula.unit_lits {
-        stats.work.literal_reads += 1;
         let idx = var_to_local[lit_var(u)] as usize;
         if idx < 7 {
             stats.intersections += 1;
@@ -971,7 +972,6 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
         let mut inner_mask = 0u128;
 
         for &l in formula.clause(cid) {
-            stats.work.literal_reads += 1;
             let idx = var_to_local[lit_var(l)] as usize;
             if idx < 7 {
                 has_inner = true;
@@ -1131,13 +1131,18 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
 
 /// Renumbers active variables of `formula` into `1..=k` when density drops below 75%.
 /// Used inline inside `solve_rfs_node` (no hidden recursion!).
-fn compact_active_vars(formula: &Formula, scratch: &mut GraphScratch) -> Option<(Formula, Vec<usize>)> {
+fn compact_active_vars(
+    formula: &Formula,
+    scratch: &mut GraphScratch,
+    w: &mut Work,
+) -> Option<(Formula, Vec<usize>)> {
     let n = formula.num_vars;
     if n <= 16 {
         return None;
     }
     scratch.ensure_vars(n);
     scratch.used[..=n].fill(false);
+    w.tick((n + 1 + formula.unit_lits.len() + formula.lit_slab.len()) as u64);
     let mut active_cnt = 0usize;
     for &u in &formula.unit_lits {
         let v = lit_var(u);
@@ -1186,30 +1191,77 @@ fn compact_active_vars(formula: &Formula, scratch: &mut GraphScratch) -> Option<
         unit_lits,
         unsat_on_load: formula.unsat_on_load,
     };
+    w.tick((n + formula.input_lits() + compact.input_lits()) as u64);
     Some((compact, local_to_global))
 }
 
 /// Pure O(L) formula restriction `F[lits = true]` reusing `scratch.vals` and `scratch.tmp_clause`.
-/// One input scan plus the logical payload of the materialized child.
+/// One input scan plus the materialized child size.
 /// An immediate conflict still incurs the input scan.
 pub(crate) fn transform_work(parent: &Formula, child: Option<&Formula>) -> Work {
-    Work {
-        clause_visits: (parent.num_clauses() + parent.unit_lits.len()) as u64,
-        literal_reads: parent.input_lits() as u64,
-        literal_writes: child.map_or(0, |f| f.input_lits() as u64),
-        bytes_copied: child.map_or(0, Formula::payload_bytes),
-        ..Work::default()
-    }
+    let input = (parent.num_clauses() + parent.unit_lits.len() + parent.input_lits()) as u64;
+    let output = child.map_or(0, |f| f.input_lits() as u64);
+    Work::new(input.saturating_add(output).max(1))
 }
 
-fn charge_remap(f: &Formula, work: &mut Work, obs: Option<&Arc<Observatory>>, path: &str) {
-    let delta = Work {
-        bytes_copied: f.payload_bytes(),
-        literal_writes: f.input_lits() as u64,
-        ..Work::default()
+fn compact_metered(
+    formula: &Formula,
+    scratch: &mut GraphScratch,
+    work: &mut Work,
+    obs: Option<&Arc<Observatory>>,
+    path: &str,
+) -> (Option<Formula>, Option<Vec<usize>>) {
+    let mut delta = Work::default();
+    let res = match compact_active_vars(formula, scratch, &mut delta) {
+        Some((c, map)) => (Some(c), Some(map)),
+        None => (None, None),
     };
-    *work += delta;
-    if let Some(o) = obs { o.emit_work(path, "remap", &delta); }
+    if !delta.is_zero() {
+        *work += delta;
+        if let Some(o) = obs {
+            o.emit_work(path, "remap", &delta);
+        }
+    }
+    res
+}
+
+fn active_vars_metered_obs(
+    formula: &Formula,
+    work: &mut Work,
+    obs: Option<&Arc<Observatory>>,
+    path: &str,
+) -> usize {
+    let mut delta = Work::default();
+    let count = formula.active_vars_metered(&mut delta);
+    if !delta.is_zero() {
+        *work += delta;
+        if let Some(o) = obs {
+            o.emit_work(path, "active_vars", &delta);
+        }
+    }
+    count
+}
+
+fn factor_metered(
+    cur: &Formula,
+    scratch: &mut GraphScratch,
+    work: &mut Work,
+    obs: Option<&Arc<Observatory>>,
+    path: &str,
+) -> Option<Vec<(Formula, Vec<usize>)>> {
+    let mut delta = Work::default();
+    let components = if scratch.has_multiple_components(cur, &mut delta) {
+        split_connected_components(cur, &mut delta)
+    } else {
+        None
+    };
+    if !delta.is_zero() {
+        *work += delta;
+        if let Some(o) = obs {
+            o.emit_work(path, "factor", &delta);
+        }
+    }
+    components
 }
 
 fn restrict_metered(
@@ -1440,14 +1492,14 @@ fn emit_ms_plan(lits: &[Lit]) -> SplitPlan {
 
 /// Pure textbook Monien-Speckenmeyer baseline (`SplitRule::VanillaMs`):
 /// selects the first shortest active clause in natural literal order with zero degree heuristics.
-fn pick_split_vanilla_ms(formula: &Formula) -> Option<SplitPlan> {
+fn pick_split_vanilla_ms(formula: &Formula,scratch:&mut SplitScratch) -> Option<SplitPlan> {
     let m = formula.num_clauses();
     let mut best_cid: Option<usize> = None;
     let mut min_len = usize::MAX;
     for cid in 0..m {
-        let cl = formula.clause(cid);
-        if !cl.is_empty() && cl.len() < min_len {
-            min_len = cl.len();
+        let len = crate::lit::MeteredFormula::new(formula, &mut scratch.work).clause_len(cid);
+        if len != 0 && len < min_len {
+            min_len = len;
             best_cid = Some(cid);
             if min_len == 2 {
                 break;
@@ -1455,6 +1507,7 @@ fn pick_split_vanilla_ms(formula: &Formula) -> Option<SplitPlan> {
         }
     }
     let cid = best_cid?;
+    scratch.work.tick(1 + formula.clause(cid).len() as u64);
     Some(emit_ms_plan(formula.clause(cid)))
 }
 
@@ -1482,6 +1535,7 @@ fn pick_split_ms_weighted(
     scratch.ensure_vars(n);
     let num_lits = (n + 1) * 2;
     scratch.lit_deg[..num_lits].fill(0);
+    scratch.work.tick((m + formula.lit_slab.len()) as u64);
     let mut min_len = usize::MAX;
     for cid in 0..m {
         let cl = formula.clause(cid);
@@ -1507,6 +1561,7 @@ fn pick_split_ms_weighted(
     let mut best_cid = 0usize;
     let mut best_score = 0u64;
     let mut best_flip2 = false;
+    scratch.work.tick(m as u64);
     for cid in 0..m {
         let cl = formula.clause(cid);
         if cl.len() != min_len {
@@ -1587,6 +1642,7 @@ fn pick_split_big_ms(
     for l in 2..num_lits {
         scratch.big_adj[l].clear();
     }
+    scratch.work.tick((num_lits + m + formula.lit_slab.len()) as u64);
 
     let mut min_len = usize::MAX;
     for cid in 0..m {
@@ -1620,7 +1676,8 @@ fn pick_split_big_ms(
     // variable-bearing pieces with at least 4 variables outside the largest piece,
     // splitting on `[v] / [~v]` guarantees Step 4 AND-factoring fires on BOTH children!
     if n >= 9 {
-        scratch.art.compute_cut_balance(formula);
+        scratch.art.compute_cut_balance(formula, &mut scratch.work);
+        scratch.work.tick(n as u64);
         let mut best_cut_v = 0usize;
         let mut best_cut_key = (0u32, 0u32);
         for v in 1..=n {
@@ -1658,6 +1715,7 @@ fn pick_split_big_ms(
         // Falsifying `a` in a 3-clause `(a, b, c)` creates the new binary `(b \/ c)`, whose
         // percolation impact scales with how strongly `~b` and `~c` already couple into F.
         scratch.long_deg[..num_lits].fill(0);
+        scratch.work.tick((m + formula.lit_slab.len()) as u64);
         for cid in 0..m {
             let cl = formula.clause(cid);
             if cl.len() == 3 {
@@ -1688,11 +1746,13 @@ fn pick_split_big_ms(
             scratch.bfs_q.push(start);
             let mut head = 0usize;
             let mut total = 0u64;
+            let mut edge_steps = 0u64;
             while head < scratch.bfs_q.len() {
                 let u = scratch.bfs_q[head];
                 head += 1;
                 total += scratch.long_deg[lit_neg(u) as usize] as u64 + 1;
                 let alen = scratch.big_adj[u as usize].len();
+                edge_steps += alen as u64;
                 for j in 0..alen {
                     let w = scratch.big_adj[u as usize][j];
                     let wi = w as usize;
@@ -1702,6 +1762,7 @@ fn pick_split_big_ms(
                     }
                 }
             }
+            scratch.work.tick(head as u64 + edge_steps);
             total
         }
 
@@ -1710,6 +1771,7 @@ fn pick_split_big_ms(
         let mut best_sum = 0u64;
         let mut best_first_lit: Lit = 0;
 
+        scratch.work.tick(n as u64);
         for v in 1..=n {
             let lp = lit_pos(v);
             let ln = lit_neg(lp);
@@ -1751,6 +1813,7 @@ fn pick_split_big_ms(
         let mut best_perm = [0u32; 3];
         let mut best_score = 0u128;
         let mut found = false;
+        scratch.work.tick(m as u64);
         for cid in 0..m {
             let cl = formula.clause(cid);
             if cl.len() != 3 {
@@ -1813,12 +1876,14 @@ fn eval_up_readonly(formula: &Formula, start: Lit, scratch: &mut SplitScratch) -
     scratch.up_trail.push(start);
 
     let mut head = 0usize;
+    let mut prop_steps = 1u64;
     'prop: while head < scratch.up_trail.len() {
         let u = scratch.up_trail[head];
         head += 1;
 
         // 1) Binary implication closure edges `u -> w`
         let blen = scratch.big_adj[u as usize].len();
+        prop_steps += blen as u64;
         for j in 0..blen {
             let w = scratch.big_adj[u as usize][j];
             let wv = lit_var(w);
@@ -1836,9 +1901,11 @@ fn eval_up_readonly(formula: &Formula, start: Lit, scratch: &mut SplitScratch) -
         // 2) Long clauses (`len >= 3`) containing `~u`
         let neg_u = lit_neg(u) as usize;
         let olen = scratch.occ3[neg_u].len();
+        prop_steps += olen as u64;
         for j in 0..olen {
             let cid = scratch.occ3[neg_u][j] as usize;
             let cl = formula.clause(cid);
+            prop_steps += cl.len() as u64;
             let mut sat = false;
             let mut unass = 0u32;
             let mut r0: Lit = 0;
@@ -1894,6 +1961,7 @@ fn eval_up_readonly(formula: &Formula, start: Lit, scratch: &mut SplitScratch) -
     }
 
     res.units = scratch.up_trail.len() as u64;
+    scratch.work.tick(prop_steps + res.units);
     for &l in &scratch.up_trail {
         scratch.up_val[lit_var(l)] = 0;
     }
@@ -1925,6 +1993,7 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
     for l in 2..num_lits {
         scratch.big_adj[l].clear();
     }
+    scratch.work.tick((num_lits + m + formula.lit_slab.len()) as u64);
 
     let mut min_len = usize::MAX;
     for cid in 0..m {
@@ -1954,7 +2023,8 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
 
     // 1-Separator Tarjan articulation-vertex priority (identical to BigMs).
     if n >= 9 {
-        scratch.art.compute_cut_balance(formula);
+        scratch.art.compute_cut_balance(formula, &mut scratch.work);
+        scratch.work.tick(n as u64);
         let mut best_cut_v = 0usize;
         let mut best_cut_key = (0u32, 0u32);
         for v in 1..=n {
@@ -1998,6 +2068,7 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
             active_vars += 1;
         }
     }
+    scratch.work.tick(n as u64);
 
     // Precompute `big_reach[l] = |BIG(l)|` for BIG-welding transitive gain on new binaries.
     if scratch.big_reach.len() < num_lits {
@@ -2005,6 +2076,7 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
     }
     scratch.big_reach[..num_lits].fill(1);
     if min_len == 2 {
+        let mut bfs_steps = num_lits as u64;
         for l in 2..num_lits {
             if scratch.big_adj[l].is_empty() {
                 continue;
@@ -2018,6 +2090,7 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
                 let u = scratch.bfs_q[head];
                 head += 1;
                 let alen = scratch.big_adj[u as usize].len();
+                bfs_steps += 1 + alen as u64;
                 for j in 0..alen {
                     let w = scratch.big_adj[u as usize][j];
                     let wi = w as usize;
@@ -2029,9 +2102,11 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
             }
             scratch.big_reach[l] = scratch.bfs_q.len() as u32;
         }
+        scratch.work.tick(bfs_steps);
     }
 
     // Static O(L) 2-hop percolation weights for top-32 candidate pre-filtering.
+    scratch.work.tick((m + formula.lit_slab.len()) as u64);
     for cid in 0..m {
         let cl = formula.clause(cid);
         if cl.len() == 3 {
@@ -2060,11 +2135,13 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
         scratch.bfs_q.push(start);
         let mut head = 0usize;
         let mut total = 0u64;
+        let mut edge_steps = 0u64;
         while head < scratch.bfs_q.len() {
             let u = scratch.bfs_q[head];
             head += 1;
             total = total.saturating_add(scratch.long_deg[lit_neg(u) as usize] as u64 + 1);
             let alen = scratch.big_adj[u as usize].len();
+            edge_steps += alen as u64;
             for j in 0..alen {
                 let w = scratch.big_adj[u as usize][j];
                 let wi = w as usize;
@@ -2074,10 +2151,12 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
                 }
             }
         }
+        scratch.work.tick(head as u64 + edge_steps);
         total
     }
 
     scratch.cands.clear();
+    scratch.work.tick(n as u64);
     for v in 1..=n {
         let lp = lit_pos(v);
         let ln = lit_neg(lp);
@@ -2101,6 +2180,7 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
     for l in 2..num_lits {
         scratch.occ3[l].clear();
     }
+    scratch.work.tick((num_lits + m + formula.lit_slab.len()) as u64);
     for cid in 0..m {
         let cl = formula.clause(cid);
         if cl.len() >= 3 {
@@ -2188,7 +2268,8 @@ fn try_articulation_cut_split(formula: &Formula, scratch: &mut SplitScratch) -> 
     if n < 9 {
         return None;
     }
-    scratch.art.compute_cut_balance(formula);
+    scratch.art.compute_cut_balance(formula, &mut scratch.work);
+    scratch.work.tick(n as u64);
     let mut best_cut_v = 0usize;
     let mut best_cut_key = (0u32, 0u32);
     for v in 1..=n {
@@ -2256,6 +2337,7 @@ fn prep_percolation_scratch(
         scratch.up_val.resize(n + 1, 0);
     }
     scratch.up_val[..=n].fill(0);
+    scratch.work.tick((num_lits + m + formula.lit_slab.len()) as u64);
 
     let mut min_len = usize::MAX;
     let mut m2 = 0usize;
@@ -2300,6 +2382,7 @@ fn prep_percolation_scratch(
             active_vars += 1;
         }
     }
+    scratch.work.tick(n as u64);
 
     // Precompute 8-word bitset BIG transitive closure (`reach_bits`) when `m2 > 0 && num_lits <= 512`.
     let use_bits = m2 > 0 && num_lits <= 512;
@@ -2308,6 +2391,7 @@ fn prep_percolation_scratch(
         if scratch.reach_bits.len() < num_lits {
             scratch.reach_bits.resize(num_lits, [0u64; 8]);
         }
+        let mut bfs_steps = num_lits as u64;
         for l in 2..num_lits {
             let mut bits = [0u64; 8];
             bits[l >> 6] |= 1u64 << (l & 63);
@@ -2321,6 +2405,7 @@ fn prep_percolation_scratch(
                     let u = scratch.bfs_q[head];
                     head += 1;
                     let alen = scratch.big_adj[u as usize].len();
+                    bfs_steps += 1 + alen as u64;
                     for j in 0..alen {
                         let w = scratch.big_adj[u as usize][j];
                         let wi = w as usize;
@@ -2334,6 +2419,7 @@ fn prep_percolation_scratch(
             }
             scratch.reach_bits[l] = bits;
         }
+        scratch.work.tick(bfs_steps);
     }
 
     Some((min_len, active_vars, m2, use_bits, words))
@@ -2342,10 +2428,11 @@ fn prep_percolation_scratch(
 /// Exact 2-branch Newton Kullmann effective reduction: solves `e^{-a y} + e^{-b y} = 1`
 /// and returns `ln(2) / y` (higher = smaller asymptotic branching tree).
 #[inline]
-fn kullmann_eff_red(a: f64, b: f64) -> f64 {
+fn kullmann_eff_red(scratch: &mut SplitScratch, a: f64, b: f64) -> f64 {
     let da = a.max(0.05);
     let db = b.max(0.05);
     let mut y = std::f64::consts::LN_2 * 2.0 / (da + db);
+    scratch.work.tick(1);
     for _ in 0..5 {
         let ea = (-da * y).exp();
         let eb = (-db * y).exp();
@@ -2363,12 +2450,13 @@ fn kullmann_eff_red(a: f64, b: f64) -> f64 {
 /// across the 4 depth-2 grandchildren `[x, y_0], [x, ~y_0], [~x, y_1], [~x, ~y_1]`
 /// and returns `2 * ln(2) / y` (exact per-ply effective reduction rate).
 #[inline]
-fn kullmann_eff_red4(d0: f64, d1: f64, d2: f64, d3: f64) -> f64 {
+fn kullmann_eff_red4(scratch: &mut SplitScratch, d0: f64, d1: f64, d2: f64, d3: f64) -> f64 {
     let a = d0.max(0.05);
     let b = d1.max(0.05);
     let c = d2.max(0.05);
     let d = d3.max(0.05);
     let mut y = 2.0 * std::f64::consts::LN_2 * 4.0 / (a + b + c + d);
+    scratch.work.tick(1);
     for _ in 0..6 {
         let ea = (-a * y).exp();
         let eb = (-b * y).exp();
@@ -2398,6 +2486,7 @@ fn fill_big_reach(
     }
     scratch.big_reach[..num_lits].fill(1);
     if use_bits {
+        scratch.work.tick((num_lits * words.max(1)) as u64);
         for l in 2..num_lits {
             let mut cnt = 0u32;
             let bits = scratch.reach_bits[l];
@@ -2407,6 +2496,7 @@ fn fill_big_reach(
             scratch.big_reach[l] = cnt.max(1);
         }
     } else if m2 > 0 {
+        let mut bfs_steps = num_lits as u64;
         for l in 2..num_lits {
             if scratch.big_adj[l].is_empty() {
                 continue;
@@ -2420,6 +2510,7 @@ fn fill_big_reach(
                 let u = scratch.bfs_q[head];
                 head += 1;
                 let alen = scratch.big_adj[u as usize].len();
+                bfs_steps += 1 + alen as u64;
                 for j in 0..alen {
                     let w = scratch.big_adj[u as usize][j];
                     let wi = w as usize;
@@ -2431,6 +2522,7 @@ fn fill_big_reach(
             }
             scratch.big_reach[l] = scratch.bfs_q.len() as u32;
         }
+        scratch.work.tick(bfs_steps);
     }
 }
 
@@ -2544,6 +2636,7 @@ fn eval_up_dilemma2(
     scratch.up_trail.push(start);
 
     let mut head = base_trail_len;
+    let mut prop_steps = 1u64;
     'prop: while head < scratch.up_trail.len() {
         let u = scratch.up_trail[head];
         head += 1;
@@ -2551,6 +2644,7 @@ fn eval_up_dilemma2(
         let neg_u = lit_neg(u) as usize;
 
         let blen = scratch.big_adj[u_idx].len();
+        prop_steps += blen as u64;
         for j in 0..blen {
             let w = scratch.big_adj[u_idx][j];
             let wv = lit_var(w);
@@ -2567,6 +2661,7 @@ fn eval_up_dilemma2(
 
         if use_ply1_bins {
             let dlen = scratch.ply1_bin_adj[u_idx].len();
+            prop_steps += dlen as u64;
             for j in 0..dlen {
                 let w = scratch.ply1_bin_adj[u_idx][j];
                 let wv = lit_var(w);
@@ -2583,9 +2678,11 @@ fn eval_up_dilemma2(
         }
 
         let olen = scratch.occ3[neg_u].len();
+        prop_steps += olen as u64;
         for j in 0..olen {
             let cid = scratch.occ3[neg_u][j] as usize;
             let cl = formula.clause(cid);
+            prop_steps += cl.len() as u64;
             let mut sat = false;
             let mut unass = 0u32;
             let mut r0: Lit = 0;
@@ -2668,6 +2765,7 @@ fn eval_up_dilemma2(
                         }
 
                         if use_bits {
+                            prop_steps += words as u64;
                             let r0_bits = scratch.reach_bits[r0 as usize];
                             let r1_bits = scratch.reach_bits[r1 as usize];
                             let nr1 = lit_neg(r1) as usize;
@@ -2704,6 +2802,7 @@ fn eval_up_dilemma2(
     }
 
     res.units = scratch.up_trail.len().saturating_sub(base_trail_len);
+    scratch.work.tick(prop_steps + res.units as u64);
     if !record_ply1 {
         for &l in &scratch.up_trail[base_trail_len..] {
             scratch.up_val[lit_var(l)] = 0;
@@ -2731,6 +2830,7 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
     fill_big_reach(scratch, num_lits, m2, use_bits, words);
 
     scratch.long_deg[..num_lits].fill(0);
+    scratch.work.tick((m + formula.lit_slab.len()) as u64);
     for cid in 0..m {
         let cl = formula.clause(cid);
         if cl.len() == 3 {
@@ -2749,6 +2849,7 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
     }
 
     scratch.cands.clear();
+    scratch.work.tick(n as u64);
     for v in 1..=n {
         let lp = lit_pos(v);
         let ln = lit_neg(lp);
@@ -2765,11 +2866,13 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
             sc.bfs_q.push(start);
             let mut head = 0usize;
             let mut total = 0u64;
+            let mut edge_steps = 0u64;
             while head < sc.bfs_q.len() {
                 let u = sc.bfs_q[head];
                 head += 1;
                 total = total.saturating_add(sc.long_deg[lit_neg(u) as usize] as u64 + 1);
                 let alen = sc.big_adj[u as usize].len();
+                edge_steps += alen as u64;
                 for j in 0..alen {
                     let w = sc.big_adj[u as usize][j];
                     let wi = w as usize;
@@ -2779,6 +2882,7 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
                     }
                 }
             }
+            sc.work.tick(head as u64 + edge_steps);
             total
         };
         let wp = pre_w(lp, scratch);
@@ -2939,7 +3043,7 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
                         let s2n = score_side_up(r2n, ply1_n).min(1e7);
                         let d2p = to_tau_dim(s2p);
                         let d2n = to_tau_dim(s2n);
-                        let eff = kullmann_eff_red(d1 + d2p, d1 + d2n);
+                        let eff = kullmann_eff_red(scratch, d1 + d2p, d1 + d2n);
                         if eff > best_ply2 {
                             best_ply2 = eff;
                             best_pair = [d1 + d2p, d1 + d2n];
@@ -2949,6 +3053,9 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
                     side_sc[si] = best_ply2.max(d1);
                 }
 
+                scratch.work.tick(
+                    (scratch.up_trail.len() + scratch.ply1_touched.len() + scratch.ply1_nuc_vars.len()) as u64,
+                );
                 for &l in &scratch.up_trail {
                     scratch.up_val[lit_var(l)] = 0;
                 }
@@ -2964,6 +3071,7 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
             }
 
             let total_sc = kullmann_eff_red4(
+                scratch,
                 side_leaves[0][0],
                 side_leaves[0][1],
                 side_leaves[1][0],
@@ -3028,6 +3136,11 @@ fn run_survey_prop(formula: &Formula, scratch: &mut SplitScratch, iters: usize, 
     }
     scratch.sp_w[..num_lits].fill(1.0);
     scratch.sp_chi[..num_lits].fill(0.0);
+    scratch.work.tick(
+        ((iters + 2) as u64)
+            .saturating_mul((m + total_lits + formula.unit_lits.len()) as u64)
+            .saturating_add(num_lits as u64),
+    );
 
     for &u in &formula.unit_lits {
         if (u as usize) < num_lits {
@@ -3225,6 +3338,7 @@ fn eval_sp_up_beam(
     scratch.up_trail.push(start);
 
     let mut head = base_trail_len;
+    let mut prop_steps = 1u64;
     'prop: while head < scratch.up_trail.len() {
         let u = scratch.up_trail[head];
         head += 1;
@@ -3232,6 +3346,7 @@ fn eval_sp_up_beam(
         let neg_u = lit_neg(u) as usize;
 
         let blen = scratch.big_adj[u_idx].len();
+        prop_steps += blen as u64;
         for j in 0..blen {
             let w = scratch.big_adj[u_idx][j];
             let wv = lit_var(w);
@@ -3248,6 +3363,7 @@ fn eval_sp_up_beam(
 
         if use_ply1_bins {
             let dlen = scratch.ply1_bin_adj[u_idx].len();
+            prop_steps += dlen as u64;
             for j in 0..dlen {
                 let w = scratch.ply1_bin_adj[u_idx][j];
                 let wv = lit_var(w);
@@ -3264,9 +3380,11 @@ fn eval_sp_up_beam(
         }
 
         let olen = scratch.occ3[neg_u].len();
+        prop_steps += olen as u64;
         for j in 0..olen {
             let cid = scratch.occ3[neg_u][j] as usize;
             let cl = formula.clause(cid);
+            prop_steps += cl.len() as u64;
             let mut sat = false;
             let mut unass = 0u32;
             let mut r0: Lit = 0;
@@ -3361,6 +3479,7 @@ fn eval_sp_up_beam(
                             scratch.ply1_nuc_deg[v1] = scratch.ply1_nuc_deg[v1].saturating_add(1);
                         }
                         if use_bits {
+                            prop_steps += words as u64;
                             let r0_bits = scratch.reach_bits[r0 as usize];
                             let r1_bits = scratch.reach_bits[r1 as usize];
                             let nr1 = lit_neg(r1) as usize;
@@ -3414,6 +3533,7 @@ fn eval_sp_up_beam(
     }
 
     res.units = scratch.up_trail.len().saturating_sub(base_trail_len);
+    scratch.work.tick(prop_steps + res.units as u64);
     if !record_ply1 {
         for &l in &scratch.up_trail[base_trail_len..] {
             scratch.up_val[lit_var(l)] = 0;
@@ -3445,6 +3565,7 @@ fn pick_split_sp_beam(
     run_survey_prop(formula, scratch, 6, 0.4);
 
     scratch.cands.clear();
+    scratch.work.tick(n as u64);
     for v in 1..=n {
         let lp = lit_pos(v);
         let ln = lit_neg(lp);
@@ -3631,7 +3752,7 @@ fn pick_split_sp_beam(
                         let s2n = score_side(r2n, ply1_n) * (1.0 + 0.25 * w_contra);
                         let d2p = if r2p.conflict { 100.0 } else { to_tau_dim(s2p) };
                         let d2n = if r2n.conflict { 100.0 } else { to_tau_dim(s2n) };
-                        let eff = kullmann_eff_red(d1 + d2p, d1 + d2n);
+                        let eff = kullmann_eff_red(scratch, d1 + d2p, d1 + d2n);
                         if eff > best_ply2 {
                             best_ply2 = eff;
                             best_pair = [d1 + d2p, d1 + d2n];
@@ -3656,6 +3777,9 @@ fn pick_split_sp_beam(
                     side_sc[si] = best_ply2.max(d1);
                 }
 
+                scratch.work.tick(
+                    (scratch.up_trail.len() + scratch.ply1_touched.len() + scratch.ply1_nuc_vars.len()) as u64,
+                );
                 for &l in &scratch.up_trail {
                     scratch.up_val[lit_var(l)] = 0;
                 }
@@ -3671,6 +3795,7 @@ fn pick_split_sp_beam(
             }
 
             let total_sc = kullmann_eff_red4(
+                scratch,
                 side_leaves[0][0],
                 side_leaves[0][1],
                 side_leaves[1][0],
@@ -3743,52 +3868,16 @@ fn pick_split_sp_beam(
 }
 
 /// Worst-case upper bound assuming no pre-sieving or early exit.
-/// Retained solely for diagnostic `legacy_ticks`; `work.cache_ticks()` uses `measured_leaf`.
+/// Retained solely for diagnostic `legacy_cost`; `work.cost()` uses `measured_leaf`.
 #[inline]
 fn estimate_leaf_work(f: &Formula, k: usize) -> Work {
     let k = k.min(MAX_LEAF_LIMIT);
     let inner_words = if k <= 7 { 1u64 } else { 1u64 << (k - 7) };
-    Work {
-        clause_visits: f.num_clauses() as u64,
-        literal_reads: f.input_lits() as u64,
-        word_ops: inner_words.saturating_mul((f.num_clauses() as u64).max(1)),
-        ..Work::default()
-    }
-}
-
-#[inline]
-pub(crate) fn estimate_split_work(f: &Formula, rule: SplitRule) -> Work {
-    let m = f.num_clauses() as u64;
-    let l = f.input_lits() as u64;
-    let bins = (0..f.num_clauses())
-        .filter(|&cid| f.clause(cid).len() == 2)
-        .count() as u64;
-    match rule {
-        SplitRule::VanillaMs | SplitRule::SymMs | SplitRule::AsymmMs => Work {
-            clause_visits: m,
-            literal_reads: l,
-            ..Work::default()
-        },
-        SplitRule::BigMs | SplitRule::PolarHeavy => Work {
-            clause_visits: m,
-            literal_reads: l,
-            binary_edges: bins.saturating_mul(2),
-            ..Work::default()
-        },
-        SplitRule::UpBig => Work {
-            clause_visits: m.saturating_mul(2),
-            literal_reads: l.saturating_mul(2),
-            binary_edges: bins.saturating_mul(4),
-            ..Work::default()
-        },
-        SplitRule::Beam2Tau4 | SplitRule::SpTau4 | SplitRule::SpCube4 => Work {
-            clause_visits: m.saturating_mul(3),
-            literal_reads: l.saturating_mul(3),
-            binary_edges: bins.saturating_mul(6),
-            word_ops: (f.active_vars() as u64).saturating_mul(8),
-            ..Work::default()
-        },
-    }
+    Work::new(
+        (f.num_clauses() as u64)
+            .saturating_add(f.input_lits() as u64)
+            .saturating_add(inner_words.saturating_mul((f.num_clauses() as u64).max(1))),
+    )
 }
 
 fn collect_plan_cubes_for_obs(plan: &SplitPlan) -> Vec<Vec<i32>> {
@@ -3892,7 +3981,7 @@ fn solve_rfs_node(
     obs: Option<&Arc<Observatory>>,
     node_path: &str,
 ) -> (SolveOutcome, Option<ReduceStats>) {
-    if cfg.max_cache_ticks.is_some_and(|lim| stats.work.cache_ticks() >= lim) {
+    if cfg.max_mem_cost.is_some_and(|lim| stats.work.cost() >= lim) {
         return (SolveOutcome::Interrupted, None);
     }
     stats.nodes += 1;
@@ -3908,18 +3997,12 @@ fn solve_rfs_node(
 
     // Step 1: Compact sparse variable IDs in-place (kept as a local remap frame, never recurses).
     let (work_owned, remap): (Option<Formula>, Option<Vec<usize>>) =
-        match compact_active_vars(input, &mut scratch.graph) {
-            Some((c, map)) => {
-                charge_remap(&c, &mut stats.work, obs, node_path);
-                (Some(c), Some(map))
-            }
-            None => (None, None),
-        };
+        compact_metered(input, &mut scratch.graph, &mut stats.work, obs, node_path);
     let work: &Formula = work_owned.as_ref().unwrap_or(input);
     let leaf_cap = cfg.leaf_limit.min(MAX_LEAF_LIMIT);
 
     // Step 2: Fast bit-parallel leaf shortcut before reduction when already tiny.
-    if (depth > 0 || cfg.root_leaf) && leaf_cap > 0 && work.active_vars() <= leaf_cap {
+    if (depth > 0 || cfg.root_leaf) && leaf_cap > 0 && active_vars_metered_obs(work, &mut stats.work, obs, node_path) <= leaf_cap {
         stats.leaf_calls += 1;
         let (model, leaf) = measured_leaf(work);
         stats.leaf_stats.merge(&leaf);
@@ -4048,9 +4131,9 @@ fn solve_rfs_node(
             if depth > 0 {
                 stats.tree_reduce.merge_counts(&rs);
             }
-            if cfg.max_cache_ticks.is_some_and(|lim| stats.work.cache_ticks() >= lim) {
+            if cfg.max_mem_cost.is_some_and(|lim| stats.work.cost() >= lim) {
                 if let Some(o) = obs {
-                    o.emit_node_exit(node_path, depth, "interrupted", "tick_cutoff", &stats.work, FormulaSnap::of(&rf));
+                    o.emit_node_exit(node_path, depth, "interrupted", "cost_cutoff", &stats.work, FormulaSnap::of(&rf));
                 }
                 return (SolveOutcome::Interrupted, if depth == 0 { Some(rs) } else { None });
             }
@@ -4099,7 +4182,7 @@ fn solve_rfs_node(
     let root_rs = if depth == 0 { Some(rstats) } else { None };
 
     // Post-reduction leaf check.
-    if leaf_cap > 0 && cur.active_vars() <= leaf_cap {
+    if leaf_cap > 0 && active_vars_metered_obs(&cur, &mut stats.work, obs, node_path) <= leaf_cap {
         stats.leaf_calls += 1;
         let (model, leaf) = measured_leaf(&cur);
         stats.leaf_stats.merge(&leaf);
@@ -4128,8 +4211,7 @@ fn solve_rfs_node(
     }
 
     // Step 4: Factor disconnected components (local `space_closed` per component).
-    if scratch.graph.has_multiple_components(&cur) {
-        if let Some(components) = split_connected_components(&cur) {
+    if let Some(components) = factor_metered(&cur, &mut scratch.graph, &mut stats.work, obs, node_path) {
             stats.comp_splits += 1;
             if let Some(o) = obs {
                 let sizes: Vec<(usize, usize)> = components
@@ -4147,17 +4229,17 @@ fn solve_rfs_node(
             let mut combined = vec![0u8; work_num_vars + 1];
             let mut prod_open = 1.0_f64;
             for (ci, (sub_f, local_to_global)) in components.into_iter().enumerate() {
-                if cfg.max_cache_ticks.is_some_and(|lim| stats.work.cache_ticks() >= lim) {
+                if cfg.max_mem_cost.is_some_and(|lim| stats.work.cost() >= lim) {
                     stats.space_closed += weight * (1.0 - prod_open);
                     if let Some(o) = obs {
-                        o.emit_node_exit(node_path, depth, "interrupted", "tick_cutoff", &stats.work, cur_snap.unwrap());
+                        o.emit_node_exit(node_path, depth, "interrupted", "cost_cutoff", &stats.work, cur_snap.unwrap());
                     }
                     return (SolveOutcome::Interrupted, root_rs);
                 }
                 let mut comp_stats = RfsStats::default();
                 let mut comp_cfg = cfg;
-                if let Some(lim) = cfg.max_cache_ticks {
-                    comp_cfg.max_cache_ticks = Some(lim.saturating_sub(stats.work.cache_ticks()));
+                if let Some(lim) = cfg.max_mem_cost {
+                    comp_cfg.max_mem_cost = Some(lim.saturating_sub(stats.work.cost()));
                 }
                 let child_path = if obs.is_some() {
                     format!("{node_path}.c{ci}")
@@ -4205,12 +4287,13 @@ fn solve_rfs_node(
             }
             let lifted = lift_model(combined, Some(&undo), remap.as_deref(), input.num_vars);
             return (SolveOutcome::Sat(lifted), root_rs);
-        }
     }
 
     // Step 5: Pure, read-only zero-lookahead split rule (`cfg.split_rule`).
-    let split_work = estimate_split_work(&cur, cfg.split_rule);
-    let Some(plan) = cfg.split_rule.pick(&cur, &mut scratch.split) else {
+    let plan = cfg.split_rule.pick(&cur, &mut scratch.split);
+    let split_work=std::mem::take(&mut scratch.split.work);
+    stats.work += split_work;
+    let Some(plan) = plan else {
         let mut m = vec![0u8; work.num_vars + 1];
         for &u in &cur.unit_lits {
             m[lit_var(u)] = if lit_is_neg(u) { 0 } else { 1 };
@@ -4221,7 +4304,7 @@ fn solve_rfs_node(
         let lifted = lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
         return (SolveOutcome::Sat(lifted), root_rs);
     };
-    stats.work += split_work;
+
 
     stats.splits += 1;
     if plan.is_cut_split {
@@ -4323,7 +4406,7 @@ fn solve_rfs_node(
                         }
                         SolveOutcome::Interrupted => {
                             if let Some(o) = obs {
-                                o.emit_node_exit(node_path, depth, "interrupted", "tick_cutoff", &stats.work, cur_snap.unwrap());
+                                o.emit_node_exit(node_path, depth, "interrupted", "cost_cutoff", &stats.work, cur_snap.unwrap());
                             }
                             return (SolveOutcome::Interrupted, root_rs);
                         }
@@ -4375,7 +4458,7 @@ fn solve_rfs_node(
                 }
                 SolveOutcome::Interrupted => {
                     if let Some(o) = obs {
-                        o.emit_node_exit(node_path, depth, "interrupted", "tick_cutoff", &stats.work, cur_snap.unwrap());
+                        o.emit_node_exit(node_path, depth, "interrupted", "cost_cutoff", &stats.work, cur_snap.unwrap());
                     }
                     return (SolveOutcome::Interrupted, root_rs);
                 }
@@ -4714,7 +4797,7 @@ pub fn solve_rfs_parallel_obs_at_depth(
 ) -> (SolveOutcome, RfsStats, ReduceStats) {
     // A shared cooperative limit needs one ordered ledger. Use serial dispatch for bounded runs.
     let depth = if cfg.start_in_tree.is_some() { depth.max(1) } else { 0 };
-    if threads <= 1 || cfg.max_cache_ticks.is_some() {
+    if threads <= 1 || cfg.max_mem_cost.is_some() {
         return solve_serial_at_depth(formula, cfg, obs, depth);
     }
     let budget = ThreadBudget::new(threads);
@@ -4763,18 +4846,12 @@ fn solve_rfs_parallel_inner(
         }
     };
     let (work_owned, remap): (Option<Formula>, Option<Vec<usize>>) =
-        match compact_active_vars(input, &mut scratch.graph) {
-            Some((c, map)) => {
-                charge_remap(&c, &mut stats.work, obs, node_path);
-                (Some(c), Some(map))
-            }
-            None => (None, None),
-        };
+        compact_metered(input, &mut scratch.graph, &mut stats.work, obs, node_path);
     let work: &Formula = work_owned.as_ref().unwrap_or(input);
     let leaf_cap = cfg.leaf_limit.min(MAX_LEAF_LIMIT);
 
     // Step 2: Fast pre-reduction leaf shortcut when starting in-tree on a tiny node.
-    if (start_depth > 0 || cfg.root_leaf) && leaf_cap > 0 && work.active_vars() <= leaf_cap {
+    if (start_depth > 0 || cfg.root_leaf) && leaf_cap > 0 && active_vars_metered_obs(work, &mut stats.work, obs, node_path) <= leaf_cap {
         stats.leaf_calls += 1;
         let (model, leaf) = measured_leaf(work);
         stats.leaf_stats.merge(&leaf);
@@ -4890,7 +4967,7 @@ fn solve_rfs_parallel_inner(
     };
 
     // Post-reduction leaf check at root.
-    if leaf_cap > 0 && cur.active_vars() <= leaf_cap {
+    if leaf_cap > 0 && active_vars_metered_obs(&cur, &mut stats.work, obs, node_path) <= leaf_cap {
         stats.leaf_calls += 1;
         let (model, leaf) = measured_leaf(&cur);
         stats.leaf_stats.merge(&leaf);
@@ -4919,8 +4996,7 @@ fn solve_rfs_parallel_inner(
     }
 
     // Step 4 (root): Connected-component AND-factoring with strict OS-thread cap.
-    if scratch.graph.has_multiple_components(&cur) {
-        if let Some(components) = split_connected_components(&cur) {
+    if let Some(components) = factor_metered(&cur, &mut scratch.graph, &mut stats.work, obs, node_path) {
             stats.comp_splits += 1;
             if let Some(o) = obs {
                 let sizes: Vec<(usize, usize)> = components
@@ -5116,12 +5192,13 @@ fn solve_rfs_parallel_inner(
             }
             let lifted = lift_model(combined, Some(&undo), remap.as_deref(), input.num_vars);
             return (SolveOutcome::Sat(lifted), stats, rstats);
-        }
     }
 
     // Step 5 (root): Pure-`&Formula` Split -> bounded stateless work-stealing OR-pool.
-    let split_work = estimate_split_work(&cur, cfg.split_rule);
-    let Some(plan) = cfg.split_rule.pick(&cur, &mut scratch.split) else {
+    let plan = cfg.split_rule.pick(&cur, &mut scratch.split);
+    let split_work=std::mem::take(&mut scratch.split.work);
+    stats.work += split_work;
+    let Some(plan) = plan else {
         let mut m = vec![0u8; work.num_vars + 1];
         for &u in &cur.unit_lits {
             m[lit_var(u)] = if lit_is_neg(u) { 0 } else { 1 };
@@ -5132,7 +5209,7 @@ fn solve_rfs_parallel_inner(
         let lifted = lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
         return (SolveOutcome::Sat(lifted), stats, rstats);
     };
-    stats.work += split_work;
+
 
     stats.splits += 1;
     if plan.is_cut_split {
@@ -5442,7 +5519,7 @@ fn solve_rfs_parallel_inner(
                     if let Some(o) = obs {
                         o.emit_rod(&root_rod_mode.label(), true, rod_model.is_some(), visits, rod_fl, rod_work);
                     }
-                    let rod_ticks = rod_work.cache_ticks();
+                    let rod_cost = rod_work.cost();
                     let mut rod_stats = RfsStats::default();
                     rod_stats.work = rod_work;
                     pool_ref.merge_worker_stats(&rod_stats);
@@ -5459,7 +5536,7 @@ fn solve_rfs_parallel_inner(
                             hit,
                             fl_used: rod_fl,
                             dfs_visits: visits,
-                            ticks: rod_ticks,
+                            cost: rod_cost,
                         });
                     }
                     if hit || matches!(root_rod_mode, SatRodMode::Ballistic) {
@@ -5532,17 +5609,11 @@ fn solve_rfs_node_par(
         }
     };
     let (work_owned, remap): (Option<Formula>, Option<Vec<usize>>) =
-        match compact_active_vars(input, &mut scratch.graph) {
-            Some((c, map)) => {
-                charge_remap(&c, &mut stats.work, obs, node_path);
-                (Some(c), Some(map))
-            }
-            None => (None, None),
-        };
+        compact_metered(input, &mut scratch.graph, &mut stats.work, obs, node_path);
     let work: &Formula = work_owned.as_ref().unwrap_or(input);
     let leaf_cap = cfg.leaf_limit.min(MAX_LEAF_LIMIT);
 
-    if (depth > 0 || cfg.root_leaf) && leaf_cap > 0 && work.active_vars() <= leaf_cap {
+    if (depth > 0 || cfg.root_leaf) && leaf_cap > 0 && active_vars_metered_obs(work, &mut stats.work, obs, node_path) <= leaf_cap {
         stats.leaf_calls += 1;
         let (model, leaf) = measured_leaf(work);
         stats.leaf_stats.merge(&leaf);
@@ -5653,7 +5724,7 @@ fn solve_rfs_node_par(
         low_structure: flags.low_structure,
     };
 
-    if leaf_cap > 0 && cur.active_vars() <= leaf_cap {
+    if leaf_cap > 0 && active_vars_metered_obs(&cur, &mut stats.work, obs, node_path) <= leaf_cap {
         stats.leaf_calls += 1;
         let (model, leaf) = measured_leaf(&cur);
         stats.leaf_stats.merge(&leaf);
@@ -5681,8 +5752,7 @@ fn solve_rfs_node_par(
         };
     }
 
-    if scratch.graph.has_multiple_components(&cur) {
-        if let Some(components) = split_connected_components(&cur) {
+    if let Some(components) = factor_metered(&cur, &mut scratch.graph, &mut stats.work, obs, node_path) {
             stats.comp_splits += 1;
             if let Some(o) = obs {
                 let sizes: Vec<(usize, usize)> = components
@@ -5751,11 +5821,12 @@ fn solve_rfs_node_par(
             }
             let lifted = lift_model(combined, Some(&undo), remap.as_deref(), input.num_vars);
             return (SolveOutcome::Sat(lifted), None);
-        }
     }
 
-    let split_work = estimate_split_work(&cur, cfg.split_rule);
-    let Some(plan) = cfg.split_rule.pick(&cur, &mut scratch.split) else {
+    let plan = cfg.split_rule.pick(&cur, &mut scratch.split);
+    let split_work=std::mem::take(&mut scratch.split.work);
+    stats.work += split_work;
+    let Some(plan) = plan else {
         let mut m = vec![0u8; work.num_vars + 1];
         for &u in &cur.unit_lits {
             m[lit_var(u)] = if lit_is_neg(u) { 0 } else { 1 };
@@ -5766,7 +5837,7 @@ fn solve_rfs_node_par(
         let lifted = lift_model(m, Some(&undo), remap.as_deref(), input.num_vars);
         return (SolveOutcome::Sat(lifted), None);
     };
-    stats.work += split_work;
+
 
     stats.splits += 1;
     if plan.is_cut_split {
@@ -6120,7 +6191,7 @@ pub fn replay_to_node(
     let expected_hops = hops.len() + 1;
     for hop in hops {
         // Step 1: Compact
-        let work_owned = compact_active_vars(&cur, &mut scratch.graph).map(|(c, _)| c);
+        let work_owned = compact_active_vars(&cur, &mut scratch.graph, &mut Work::default()).map(|(c, _)| c);
         let work: &Formula = work_owned.as_ref().unwrap_or(&cur);
 
         // Step 3: Reduce using the trace's original config
@@ -6198,7 +6269,7 @@ pub fn replay_to_node(
 
         match hop {
             PathHop::Comp(ci) => {
-                let comps = split_connected_components(&reduced).ok_or_else(|| {
+                let comps = split_connected_components(&reduced, &mut Work::default()).ok_or_else(|| {
                     format!("Expected factor split at '{cur_path}' for hop c{ci}, found single component")
                 })?;
                 if ci >= comps.len() {
@@ -6287,6 +6358,17 @@ pub fn preview_split_cubes(formula: &Formula, rule: SplitRule) -> Vec<Vec<Lit>> 
 #[derive(Clone)]
 pub(crate) struct SplitCubes(Option<SplitBranchCursor>);
 
+impl SplitCubes {
+    // An MS cursor encodes k cubes in k literals. Keep that representation
+    // across the Pilot queue instead of building k(k+1)/2 literal copies.
+    pub(crate) fn into_policy(self) -> Result<Vec<Vec<Lit>>, Vec<Lit>> {
+        match self.0 {
+            Some(SplitBranchCursor::MsClause { lits, .. }) => Err(lits),
+            _ => Ok(self.collect()),
+        }
+    }
+}
+
 impl Iterator for SplitCubes {
     type Item = Vec<Lit>;
     fn next(&mut self) -> Option<Self::Item> {
@@ -6302,8 +6384,13 @@ impl Iterator for SplitCubes {
 impl ExactSizeIterator for SplitCubes {}
 
 pub(crate) fn split_cubes(formula: &Formula, rule: SplitRule) -> SplitCubes {
-    let mut scratch = SplitScratch::new(formula.num_vars);
-    SplitCubes(rule.pick(formula, &mut scratch).map(SplitPlan::into_cursor))
+    metered_split(formula, rule, &mut Work::default())
+}
+pub(crate) fn metered_split(formula: &Formula, rule: SplitRule, work: &mut Work) -> SplitCubes {
+    let mut scratch = SplitScratch::new(if rule == SplitRule::VanillaMs { 0 } else { formula.num_vars });
+    let plan = rule.pick(formula, &mut scratch);
+    *work += scratch.work;
+    SplitCubes(plan.map(SplitPlan::into_cursor))
 }
 
 /// Restrict `formula` by assigning `lits` true (for `--pilot`); returns `None` on immediate UNSAT.
@@ -6811,6 +6898,13 @@ pub fn resolve_var(
     v: usize,
     max_resolvents: usize,
 ) -> Result<Option<(Formula, usize, usize)>, String> {
+    metered_resolve_var(formula,v,max_resolvents,&mut Work::default())
+}
+pub(crate) fn metered_resolve_var(
+    formula: &Formula,
+    v: usize,
+    max_resolvents: usize,
+meter:&mut Work) -> Result<Option<(Formula, usize, usize)>, String> {
     if formula.unsat_on_load {
         return Ok(None);
     }
@@ -6819,6 +6913,7 @@ pub fn resolve_var(
     }
     let pv = lit_pos(v);
     let nv = lit_neg(pv);
+    meter.tick((formula.unit_lits.len() + formula.num_clauses()) as u64);
     for &u in &formula.unit_lits {
         if lit_var(u) == v {
             return Err(format!("Variable {v} is already a unit literal"));
@@ -6872,6 +6967,7 @@ pub fn resolve_var(
         lit_slab.extend_from_slice(formula.clause(cid));
         clause_offs.push(lit_slab.len() as u32);
     }
+    meter.tick(other_cids.len() as u64);
 
     let mut added = 0usize;
     let mut res: Vec<Lit> = Vec::new();
@@ -6879,17 +6975,18 @@ pub fn resolve_var(
         let pcl = formula.clause(pc);
         for &nc in &neg_cids {
             let ncl = formula.clause(nc);
+            meter.tick((pcl.len() + ncl.len()) as u64);
             res.clear();
             let mut taut = false;
             for &l in pcl {
                 if l == pv {
                     continue;
                 }
-                if res.contains(&lit_neg(l)) {
+                if res.iter().any(|x| *x == lit_neg(l)) {
                     taut = true;
                     break;
                 }
-                if !res.contains(&l) {
+                if !res.iter().any(|x| *x == l) {
                     res.push(l);
                 }
             }
@@ -6898,11 +6995,11 @@ pub fn resolve_var(
                     if l == nv {
                         continue;
                     }
-                    if res.contains(&lit_neg(l)) {
+                    if res.iter().any(|x| *x == lit_neg(l)) {
                         taut = true;
                         break;
                     }
-                    if !res.contains(&l) {
+                    if !res.iter().any(|x| *x == l) {
                         res.push(l);
                     }
                 }
@@ -6998,7 +7095,7 @@ pub struct SatRodReport {
     pub hit: bool,
     pub fl_used: usize,
     pub dfs_visits: usize,
-    pub ticks: u64,
+    pub cost: u64,
 }
 
 /// Fast $O(L)$ gentle-polarity literal picker for `sat_rod_sniper`:
@@ -7139,7 +7236,7 @@ fn run_rod(
         if *strike_fl >= strike_cap
             || *strike_nodes >= strike_node_cap
             || *fl_used >= fl_budget
-            || limit.is_some_and(|lim| total_work.cache_ticks() >= lim)
+            || limit.is_some_and(|lim| total_work.cost() >= lim)
             || depth > 40
             || ext_stop.is_some_and(|s| s.load(Ordering::Relaxed))
         {
@@ -7184,7 +7281,7 @@ fn run_rod(
             return None;
         }
 
-        if limit.is_some_and(|lim| total_work.cache_ticks() >= lim) { return None; }
+        if limit.is_some_and(|lim| total_work.cost() >= lim) { return None; }
         // Step 2: Check FSS percolation cliff; fire FL if deficit <= reach (or n <= 88).
         let n_act = f1.active_vars();
         let m2 = (0..f1.num_clauses())
@@ -7235,7 +7332,7 @@ fn run_rod(
         if *strike_fl >= strike_cap
             || *strike_nodes >= strike_node_cap
             || *fl_used >= fl_budget
-            || limit.is_some_and(|lim| total_work.cache_ticks() >= lim)
+            || limit.is_some_and(|lim| total_work.cost() >= lim)
             || ext_stop.is_some_and(|s| s.load(Ordering::Relaxed))
         {
             return None;
@@ -7277,7 +7374,7 @@ fn run_rod(
             if *strike_fl >= strike_cap
                 || *strike_nodes >= strike_node_cap
                 || *fl_used >= fl_budget
-            || limit.is_some_and(|lim| total_work.cache_ticks() >= lim)
+            || limit.is_some_and(|lim| total_work.cost() >= lim)
                 || ext_stop.is_some_and(|s| s.load(Ordering::Relaxed))
             {
                 break;
@@ -7322,7 +7419,7 @@ fn run_rod(
     let mut si = 0usize;
     let mut root_unsat = false;
     while fl_used < fl_budget
-        && !limit.is_some_and(|lim| total_work.cache_ticks() >= lim)
+        && !limit.is_some_and(|lim| total_work.cost() >= lim)
         && !root_unsat
         && !ext_stop.is_some_and(|s| s.load(Ordering::Relaxed))
     {
@@ -7387,13 +7484,13 @@ pub fn solve_rfs_parallel_obs_with_rod(
         return (out, stats, rstats, None);
     }
 
-    if threads <= 1 || cfg.max_cache_ticks.is_some() {
+    if threads <= 1 || cfg.max_mem_cost.is_some() {
         let (rod_model, rod_work, rod_fl, visits) =
-            run_rod(formula, rod_mode, cfg.fl_fss_reach, None, cfg.max_cache_ticks);
+            run_rod(formula, rod_mode, cfg.fl_fss_reach, None, cfg.max_mem_cost);
         if let Some(o) = obs {
             o.emit_rod(&rod_mode.label(), false, rod_model.is_some(), visits, rod_fl, rod_work);
         }
-        let rod_ticks = rod_work.cache_ticks();
+        let rod_cost = rod_work.cost();
         if let Some(model) = rod_model {
             let mut rs = RfsStats::default();
             rs.work = rod_work;
@@ -7404,12 +7501,12 @@ pub fn solve_rfs_parallel_obs_with_rod(
                 hit: true,
                 fl_used: rod_fl,
                 dfs_visits: visits,
-                ticks: rod_ticks,
+                cost: rod_cost,
             };
             return (SolveOutcome::Sat(model), rs, ReduceStats::default(), Some(report));
         }
         let mut rest = cfg;
-        rest.max_cache_ticks = cfg.max_cache_ticks.map(|limit| limit.saturating_sub(rod_ticks));
+        rest.max_mem_cost = cfg.max_mem_cost.map(|limit| limit.saturating_sub(rod_cost));
         let (out, mut rs, rstats) = solve_rfs_obs(formula, rest, obs);
         rs.work += rod_work;
         let report = SatRodReport {
@@ -7418,7 +7515,7 @@ pub fn solve_rfs_parallel_obs_with_rod(
             hit: false,
             fl_used: rod_fl,
             dfs_visits: visits,
-            ticks: rod_ticks,
+            cost: rod_cost,
         };
         return (out, rs, rstats, Some(report));
     }
@@ -7451,7 +7548,7 @@ pub fn solve_rfs_parallel_obs_with_rod(
         hit: false,
         fl_used: 0,
         dfs_visits: 0,
-        ticks: 0,
+        cost: 0,
     }));
     (outcome, rfs_stats, rstats, report)
 }

@@ -84,19 +84,19 @@ fn undo_reduction_resolution_and_auxiliary_variables() {
 fn resume_matches_uninterrupted_across_cutoffs_and_macro_changes() {
     let baseline = run(FORCED, &format!("{POLICY}eval-all on\neval-seq p\n"));
     let full = events(&baseline, "eval_seq")[0];
-    for limit in (0..count(full, "cache_ticks")).step_by(7) {
+    for limit in (0..count(full, "mem_cost")).step_by(7) {
         let log=run(FORCED,&format!("{POLICY}eval-all on\ncutoff {limit}\neval-seq p\ncheckpoint a\nmacro p = solve\neval-all off\nresume a 10000\nmodel\n"));
         let first = events(&log, "eval_seq")[0];
         if !first.contains("CUTOFF") {
-            assert_eq!(count(first, "cache_ticks"), count(full, "cache_ticks"));
+            assert_eq!(count(first, "mem_cost"), count(full, "mem_cost"));
             continue;
         }
         let resumed = events(&log, "resume")[0];
         for k in [
-            "cache_ticks",
+            "mem_cost",
             "policy_nodes",
             "policy_splits",
-            "selector_ticks",
+            "selector_cost",
             "leaf_calls",
             "native_calls",
         ] {
@@ -122,13 +122,13 @@ fn checkpoint_requires_matching_frame_and_can_be_continued_again() {
     );
 }
 #[test]
-fn selector_cost_is_deterministic_and_outside_solver_budget() {
+fn selector_cost_includes_validation_and_is_deterministic() {
     let log=run(FORCED,"eval-all on\neval-seq eval-var 1\neval-seq eval-var @top-var\neval-seq eval-var @top-wave-var\neval-seq eval-var @top-wave-var\n");
     let rows = events(&log, "eval_seq");
-    let values: Vec<_> = rows.iter().map(|r| count(r, "selector_ticks")).collect();
-    assert_eq!(values[0], 0);
+    let values: Vec<_> = rows.iter().map(|r| count(r, "selector_cost")).collect();
+    assert!(values[0]>0 && values[1]>values[0]);
     assert!(values[1] > 0 && values[2] > values[1] && values[2] == values[3]);
-    assert_eq!(count(rows[0], "cache_ticks"), count(rows[1], "cache_ticks"));
+    assert_eq!(count(rows[0], "mem_cost"), count(rows[1], "mem_cost"));
 }
 #[test]
 fn signed_rank_flips_one_literal_and_rejects_pairs() {

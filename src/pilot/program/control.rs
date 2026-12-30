@@ -15,7 +15,11 @@ pub(in crate::pilot) fn identifier(s: &str) -> bool {
 #[derive(Default)]
 pub(in crate::pilot) struct EvalEnv<'a> {
     pub formula: Option<&'a Formula>,
-    pub active: Option<&'a mut Option<Vec<bool>>>,
+    pub(super) ranges: Option<&'a BTreeSet<String>>,
+    pub(super) extra: Option<&'a mut extra::Extra>,
+    pub fuel: (usize, usize),
+    pub(super) bulk: Option<&'a mut Bulk>,
+    pub occ: Option<&'a mut Option<poly::OccCache>>,
     pub bindings: Option<&'a BTreeMap<String, Binding>>,
     pub scratch: Option<&'a mut Vec<i64>>,
 }
@@ -32,6 +36,14 @@ fn isqrt_u64(n: u64) -> u64 {
         }
         x = next;
     }
+}
+
+fn splitmix64_hash(x: i64) -> i64 {
+    let mut z = (x as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    (z >> 12) as i64
 }
 
 // Checked, integer-only Pratt parser. Never route IDs through f64.
@@ -84,30 +96,13 @@ impl Expr<'_, '_> {
             .formula
             .ok_or("var_active requires an active formula")?;
         if v <= 0 || v as usize > f.num_vars {
-            self.work.word_ops += 2;
+            self.work.tick(1);
             return Ok(0);
         }
-        let slot = self
-            .env
-            .active
-            .as_deref_mut()
-            .ok_or("var_active requires active cache")?;
-        if slot.is_none() {
-            let mut seen = vec![false; f.num_vars + 1];
-            self.work.bytes_copied += seen.len() as u64;
-            for cid in 0..f.num_clauses() {
-                self.work.clause_visits += 1;
-                for &l in f.clause(cid) {
-                    crate::lit::mark_active(l, &mut seen, &mut self.work);
-                }
-            }
-            for &l in &f.unit_lits {
-                crate::lit::mark_active(l, &mut seen, &mut self.work);
-            }
-            *slot = Some(seen);
-        }
-        self.work.word_ops += 2;
-        Ok(i64::from(slot.as_ref().unwrap()[v as usize]))
+        let summary = self.env.extra.as_deref_mut().ok_or("No active formula")?;
+        summary.active(f, &mut self.work);
+        self.work.tick(1);
+        Ok(i64::from(summary.bitmap[v as usize]))
     }
 
     fn binding_scalar(&mut self, name: &str, signed: bool) -> Result<i64, String> {
@@ -124,8 +119,7 @@ impl Expr<'_, '_> {
         let b = bindings
             .get(name)
             .ok_or_else(|| format!("Unknown binding '{name}'"))?;
-        self.work.word_ops += 2;
-        self.work.bytes_copied += 8;
+        self.work.tick(1);
         let lit = match &b.value {
             Some(SelectorValue::Var(v)) => *v as i64,
             Some(SelectorValue::Lit(l)) => *l,
@@ -139,12 +133,81 @@ impl Expr<'_, '_> {
         Ok(if signed { lit } else { lit.abs() })
     }
 
+    fn ensure_occ(&mut self) -> Result<&mut poly::OccCache, String> {
+        let f = self
+            .env
+            .formula
+            .ok_or("Formula introspection requires a formula")?;
+        let slot = self
+            .env
+            .occ
+            .as_deref_mut()
+            .ok_or("Occurrence cache is unavailable here")?;
+        if slot.is_none() {
+            let built = poly::OccCache::build(f, &mut self.work);
+            *slot = Some(built);
+        }
+        Ok(slot.as_mut().unwrap())
+    }
+
+    fn binding_len_val(&mut self, name: &str) -> Result<i64, String> {
+        if self.hook_mode {
+            return Err("binding_len is not available inside hooks".into());
+        }
+        if self.validate_only {
+            return Ok(0);
+        }
+        let bindings = self
+            .env
+            .bindings
+            .ok_or("Binding accessors require node bindings")?;
+        let b = bindings
+            .get(name)
+            .ok_or_else(|| format!("Unknown binding '{name}'"))?;
+        self.work.tick(1);
+        let len = match &b.value {
+            None => 0,
+            Some(SelectorValue::Var(_) | SelectorValue::Lit(_)) => 1,
+            Some(SelectorValue::ErPair { .. }) => 2,
+            Some(SelectorValue::Lits(xs)) => xs.len() as i64,
+        };
+        Ok(len)
+    }
+
+    fn binding_lit_val(&mut self, name: &str, idx: i64) -> Result<i64, String> {
+        if self.hook_mode {
+            return Err("binding_lit is not available inside hooks".into());
+        }
+        if self.validate_only {
+            return Ok(0);
+        }
+        let bindings = self
+            .env
+            .bindings
+            .ok_or("Binding accessors require node bindings")?;
+        let b = bindings
+            .get(name)
+            .ok_or_else(|| format!("Unknown binding '{name}'"))?;
+        self.work.tick(1);
+        let ops = b
+            .value
+            .as_ref()
+            .map(|v| v.operands("let"))
+            .unwrap_or_default();
+        if idx < 0 || idx as usize >= ops.len() {
+            return Err(format!(
+                "Binding literal index {idx} out of range for '{name}'"
+            ));
+        }
+        Ok(ops[idx as usize])
+    }
+
     fn parse(&mut self, min: u8, depth: u8) -> Result<i64, String> {
         if depth > 32 {
             return Err("Integer nesting exceeds 32".into());
         }
         self.tail = self.tail.trim_start();
-        self.work.word_ops += 1;
+        // Parsing, local names and constants disappear when lowering to Rust.
         let mut x = if let Some(rest) = self.tail.strip_prefix('(') {
             self.tail = rest;
             let v = self.parse(0, depth + 1)?;
@@ -156,10 +219,11 @@ impl Expr<'_, '_> {
             v
         } else if let Some(rest) = self.tail.strip_prefix('-') {
             self.tail = rest;
-            let v = self.parse(3, depth + 1)?;
+            let v = self.parse(7, depth + 1)?;
             if self.validate_only {
                 0
             } else {
+                self.work.tick(1);
                 v.checked_neg().ok_or("Integer overflow")?
             }
         } else {
@@ -170,8 +234,214 @@ impl Expr<'_, '_> {
                 .count();
             let (word, rest) = self.tail.split_at(len);
             self.tail = rest;
-            self.work.word_ops += len as u64;
-            if word == "get" && self.tail.starts_with('(') {
+            if matches!(word, "remaining_control_fuel" | "remaining_compute_fuel") {
+                if self.hook_mode {
+                    return Err("Fuel is node-only".into());
+                }
+                self.work.tick(1);
+                (if word == "remaining_control_fuel" {
+                    self.env.fuel.0
+                } else {
+                    self.env.fuel.1
+                }) as i64
+            } else if matches!(
+                word,
+                "candidate_unsat"
+                    | "candidate_break"
+                    | "candidate_make"
+                    | "candidate_unsat_clause"
+                    | "candidate_value"
+            ) {
+                if self.hook_mode {
+                    return Err("Candidate queries are node-only".into());
+                }
+                let i = if word == "candidate_unsat" {
+                    0
+                } else {
+                    self.consume('(')?;
+                    let i = self.parse(0, depth + 1)?;
+                    self.consume(')')?;
+                    i
+                };
+                if self.validate_only {
+                    0
+                } else {
+                    self.env
+                        .extra
+                        .as_ref()
+                        .and_then(|e| e.candidate.as_ref())
+                        .ok_or("Run candidate-init first")?
+                        .query(word, i, &mut self.work)?
+                }
+            } else if matches!(
+                word,
+                "components" | "component_count" | "largest_component_n" | "largest_component_lits"
+            ) {
+                if self.hook_mode {
+                    return Err("Component summary is node-only".into());
+                }
+                if self.validate_only {
+                    0
+                } else {
+                    self.env.extra.as_mut().ok_or("Missing node")?.summary(
+                        word,
+                        self.env.formula.ok_or("Missing formula")?,
+                        &mut self.work,
+                    )
+                }
+            } else if matches!(
+                word,
+                "path_cube_len"
+                    | "path_cube_lit"
+                    | "last_child_cube_lit"
+                    | "path_kind"
+                    | "original_var"
+                    | "local_var"
+            ) {
+                self.consume('(')?;
+                let i = self.parse(0, depth + 1)?;
+                let j = if word == "path_cube_lit" {
+                    self.consume(',')?;
+                    self.parse(0, depth + 1)?
+                } else {
+                    i
+                };
+                self.consume(')')?;
+                if self.validate_only {
+                    0
+                } else {
+                    self.work.tick(1);
+                    match word {
+                        "original_var" | "local_var" => {
+                            if i <= 0 {
+                                return Err("Expected positive variable".into());
+                            }
+                            let mut v = i;
+                            let mut frames = self.memory.frames.iter();
+                            while let Some(f) = if word == "original_var" {
+                                frames.next_back()
+                            } else {
+                                frames.next()
+                            } {
+                                self.work.tick(1);
+                                if f.ids.is_empty() {
+                                    continue;
+                                }
+                                if word == "original_var" {
+                                    v = f.ids.get(v as usize - 1).copied().unwrap_or(0);
+                                } else {
+                                    v = f.ids.binary_search(&v).map_or(0, |i| i as i64 + 1);
+                                }
+                                if v == 0 {
+                                    break;
+                                }
+                            }
+                            v
+                        }
+                        _ => {
+                            let (f, lit) = if word == "last_child_cube_lit" {
+                                (&self.memory.child.decision, &self.memory.child.lit)
+                            } else {
+                                self.memory
+                                    .frames
+                                    .get(i as usize)
+                                    .zip(self.memory.trail.get(i as usize))
+                                    .ok_or("Invalid decision depth")?
+                            };
+                            match word {
+                                "path_kind" => f.kind as i64,
+                                "path_cube_len" => f.literals(lit).len() as i64,
+                                _ => *f
+                                    .literals(lit)
+                                    .get(j as usize)
+                                    .ok_or("Invalid cube index")?,
+                            }
+                        }
+                    }
+                }
+            } else if word == "n" && !self.validate_only && self.env.extra.is_some() {
+                self.env
+                    .extra
+                    .as_deref_mut()
+                    .unwrap()
+                    .active(self.env.formula.unwrap(), &mut self.work)
+                    .len() as i64
+            } else if matches!(word, "argmax_active" | "argmin_active" | "sum")
+                && self.tail.starts_with('(')
+            {
+                if self.hook_mode {
+                    return Err("Array reductions are node-only".into());
+                }
+                self.consume('(')?;
+                let name = self.read_ident_arg()?;
+                let (lo, hi) = if word == "sum" {
+                    self.consume(',')?;
+                    let lo = self.parse(0, depth + 1)?;
+                    self.consume(',')?;
+                    let hi = self.parse(0, depth + 1)?;
+                    (lo, hi)
+                } else {
+                    (0, 0)
+                };
+                self.consume(')')?;
+                if self.validate_only {
+                    0
+                } else if word == "sum" {
+                    if lo < 0 || hi >= memory::MAX_ARRAY_LEN as i64 {
+                        return Err("Array sum range out of bounds".into());
+                    }
+                    let mut total = 0i64;
+                    for i in lo..=hi {
+                        let gate = self.env.bulk.as_deref_mut().ok_or("sum requires a node")?;
+                        if gate.fuel == 0
+                            || gate.remaining.is_some_and(|cap| self.work.cost() > cap)
+                        {
+                            gate.interrupted = Some(self.work);
+                            return Err("Interrupted array reduction".into());
+                        }
+                        gate.fuel -= 1;
+                        let x = self.memory.table_get(&name, i, &mut self.work)?;
+                        self.work.tick(1);
+                        total = total.checked_add(x).ok_or("Array sum overflow")?;
+                    }
+                    total
+                } else {
+                    let ids = self
+                        .env
+                        .extra
+                        .as_mut()
+                        .ok_or("Missing node")?
+                        .active(self.env.formula.ok_or("Missing formula")?, &mut self.work);
+                    let (mut best, mut score) = (0, 0);
+                    for &v in ids.iter() {
+                        let gate = self
+                            .env
+                            .bulk
+                            .as_deref_mut()
+                            .ok_or("active reduction requires a node")?;
+                        if gate.fuel == 0
+                            || gate.remaining.is_some_and(|cap| self.work.cost() > cap)
+                        {
+                            gate.interrupted = Some(self.work);
+                            return Err("Interrupted array reduction".into());
+                        }
+                        gate.fuel -= 1;
+                        let x = self.memory.table_get(&name, v, &mut self.work)?;
+                        self.work.tick(1);
+                        if best == 0
+                            || if word == "argmax_active" {
+                                x > score
+                            } else {
+                                x < score
+                            }
+                        {
+                            best = v;
+                            score = x;
+                        }
+                    }
+                    best
+                }
+            } else if word == "get" && self.tail.starts_with('(') {
                 self.tail = &self.tail[1..];
                 let i = self.tail.find([',', ')']).ok_or("Expected register")?;
                 let scope = self.tail[..i].trim();
@@ -287,16 +557,19 @@ impl Expr<'_, '_> {
                     if cid < 0 || cid as usize >= f.num_clauses() {
                         return Err("Clause index out of range".into());
                     }
-                    self.work.clause_visits += 1;
-                    self.work.word_ops += 2;
-                    f.clause(cid as usize).len() as i64
+                    crate::lit::MeteredFormula::new(f, &mut self.work).clause_len(cid as usize) as i64
                 }
             } else if word == "clause_lit" && self.tail.starts_with('(') {
                 if self.hook_mode {
                     return Err("clause_lit is not available inside hooks".into());
                 }
                 self.consume('(')?;
+                let cid_source = self.tail;
                 let cid = self.parse(0, depth + 1)?;
+                let mut arg = cid_source[..cid_source.len() - self.tail.len()].trim();
+                while let Some(inner) = arg.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                    arg = inner.trim();
+                }
                 self.consume(',')?;
                 let pos = self.parse(0, depth + 1)?;
                 self.consume(')')?;
@@ -311,8 +584,11 @@ impl Expr<'_, '_> {
                     if pos < 0 || pos as usize >= cl.len() {
                         return Err("Clause literal index out of range".into());
                     }
-                    self.work.literal_reads += 1;
-                    self.work.word_ops += 3;
+                    // A direct range index streams rows. Arbitrary IDs still pay a
+                    // jump. The residual owns the cursor, so rewrites discard it.
+                    let linear = self.env.ranges.is_some_and(|ids| ids.contains(arg));
+                    let extra = self.env.extra.as_deref_mut().ok_or("Missing node")?;
+                    extra.literal_access(cid, pos, linear, &mut self.work);
                     lit_to_dimacs(cl[pos as usize]) as i64
                 }
             } else if word == "unit_lit" && self.tail.starts_with('(') {
@@ -329,8 +605,7 @@ impl Expr<'_, '_> {
                     if idx < 0 || idx as usize >= f.unit_lits.len() {
                         return Err("Unit literal index out of range".into());
                     }
-                    self.work.literal_reads += 1;
-                    self.work.word_ops += 2;
+                    self.work.tick(1);
                     lit_to_dimacs(f.unit_lits[idx as usize]) as i64
                 }
             } else if word == "var_active" && self.tail.starts_with('(') {
@@ -338,12 +613,123 @@ impl Expr<'_, '_> {
                 let v = self.parse(0, depth + 1)?;
                 self.consume(')')?;
                 self.var_active_val(v)?
+            } else if matches!(word, "var_pos_deg" | "var_neg_deg" | "var_bin_deg")
+                && self.tail.starts_with('(')
+            {
+                if self.hook_mode {
+                    return Err(format!("{word} is not available inside hooks"));
+                }
+                self.consume('(')?;
+                let v = self.parse(0, depth + 1)?;
+                self.consume(')')?;
+                if self.validate_only {
+                    0
+                } else {
+                    let num_vars = self
+                        .env
+                        .formula
+                        .ok_or_else(|| format!("{word} requires a formula"))?
+                        .num_vars;
+                    if v <= 0 || v as usize > num_vars {
+                        self.work.tick(1);
+                        0
+                    } else {
+                        let occ = self.ensure_occ()?;
+                        let val = match word {
+                            "var_pos_deg" => occ.pos_occ[v as usize].len() as i64,
+                            "var_neg_deg" => occ.neg_occ[v as usize].len() as i64,
+                            _ => occ.bin_deg[v as usize] as i64,
+                        };
+                        self.work.tick(1);
+                        val
+                    }
+                }
+            } else if word == "lit_occ_count" && self.tail.starts_with('(') {
+                if self.hook_mode {
+                    return Err("lit_occ_count is not available inside hooks".into());
+                }
+                self.consume('(')?;
+                let l = self.parse(0, depth + 1)?;
+                self.consume(')')?;
+                if self.validate_only {
+                    0
+                } else if l == 0 {
+                    return Err("Literal cannot be 0 in lit_occ_count".into());
+                } else {
+                    let num_vars = self
+                        .env
+                        .formula
+                        .ok_or("lit_occ_count requires a formula")?
+                        .num_vars;
+                    let v = l.unsigned_abs() as usize;
+                    if v == 0 || v > num_vars {
+                        self.work.tick(1);
+                        0
+                    } else {
+                        let occ = self.ensure_occ()?;
+                        let count = if l > 0 {
+                            occ.pos_occ[v].len()
+                        } else {
+                            occ.neg_occ[v].len()
+                        } as i64;
+                        self.work.tick(1);
+                        count
+                    }
+                }
+            } else if word == "lit_occ_clause" && self.tail.starts_with('(') {
+                if self.hook_mode {
+                    return Err("lit_occ_clause is not available inside hooks".into());
+                }
+                self.consume('(')?;
+                let l = self.parse(0, depth + 1)?;
+                self.consume(',')?;
+                let idx = self.parse(0, depth + 1)?;
+                self.consume(')')?;
+                if self.validate_only {
+                    0
+                } else if l == 0 {
+                    return Err("Literal cannot be 0 in lit_occ_clause".into());
+                } else {
+                    let num_vars = self
+                        .env
+                        .formula
+                        .ok_or("lit_occ_clause requires a formula")?
+                        .num_vars;
+                    let v = l.unsigned_abs() as usize;
+                    if v == 0 || v > num_vars {
+                        return Err("Literal variable out of range in lit_occ_clause".into());
+                    }
+                    let occ = self.ensure_occ()?;
+                    let slice = if l > 0 {
+                        &occ.pos_occ[v]
+                    } else {
+                        &occ.neg_occ[v]
+                    };
+                    if idx < 0 || idx as usize >= slice.len() {
+                        return Err("Occurrence index out of range".into());
+                    }
+                    let cid = slice[idx as usize] as i64;
+                    self.work.tick(1);
+                    cid
+                }
+            } else if word == "binding_len" && self.tail.starts_with('(') {
+                self.consume('(')?;
+                let name = self.read_ident_arg()?;
+                self.consume(')')?;
+                self.binding_len_val(&name)?
+            } else if word == "binding_lit" && self.tail.starts_with('(') {
+                self.consume('(')?;
+                let name = self.read_ident_arg()?;
+                self.consume(',')?;
+                let idx = self.parse(0, depth + 1)?;
+                self.consume(')')?;
+                self.binding_lit_val(&name, idx)?
             } else if matches!(word, "var" | "lit") && self.tail.starts_with('(') {
                 self.consume('(')?;
                 let name = self.read_ident_arg()?;
                 self.consume(')')?;
                 self.binding_scalar(&name, word == "lit")?
-            } else if matches!(word, "lit_var" | "lit_sign" | "abs" | "isqrt")
+            } else if matches!(word, "lit_var" | "lit_sign" | "abs" | "isqrt" | "hash")
                 && self.tail.starts_with('(')
             {
                 self.consume('(')?;
@@ -352,17 +738,12 @@ impl Expr<'_, '_> {
                 if self.validate_only {
                     0
                 } else {
+                    self.work.tick(1);
                     match word {
-                        "lit_var" | "abs" => {
-                            self.work.word_ops += 2;
-                            a.checked_abs().ok_or("Integer overflow")?
-                        }
-                        "lit_sign" => {
-                            self.work.word_ops += 2;
-                            a.signum()
-                        }
+                        "lit_var" | "abs" => a.checked_abs().ok_or("Integer overflow")?,
+                        "lit_sign" => a.signum(),
+                        "hash" => splitmix64_hash(a),
                         _ => {
-                            self.work.word_ops += 8;
                             if a < 0 {
                                 return Err("isqrt requires a non-negative integer".into());
                             }
@@ -375,18 +756,21 @@ impl Expr<'_, '_> {
                 let a = self.parse(0, depth + 1)?;
                 self.consume(',')?;
                 let b = self.parse(0, depth + 1)?;
-                self.work.word_ops += 1;
+                self.work.tick(1);
                 let result = match word {
                     "min" => a.min(b),
                     "max" => a.max(b),
                     _ => {
                         self.consume(',')?;
                         let c = self.parse(0, depth + 1)?;
-                        self.work.word_ops += 2;
                         if !self.validate_only && b > c {
                             return Err("Invalid clamp bounds".into());
                         }
-                        if self.validate_only { 0 } else { a.clamp(b, c) }
+                        if self.validate_only {
+                            0
+                        } else {
+                            a.clamp(b, c)
+                        }
                     }
                 };
                 self.consume(')')?;
@@ -394,8 +778,7 @@ impl Expr<'_, '_> {
             } else if word.starts_with("recent_scc_") && self.tail.starts_with('(') {
                 let (window, rest) = self.tail[1..].split_once(')').ok_or("Missing SCC window")?;
                 self.tail = rest;
-                self.work.word_ops += window.len() as u64 + 2;
-                self.work.bytes_copied += (word.len() + window.len() + 2) as u64;
+                self.work.tick(1);
                 let k = window
                     .trim()
                     .parse::<usize>()
@@ -403,6 +786,35 @@ impl Expr<'_, '_> {
                     .filter(|k| (1..=32).contains(k))
                     .ok_or("Expected SCC window of 1..32 attempts")?;
                 (self.metric)(&format!("{word}({k})"), &mut self.work)?
+            } else if matches!(word, "is_2sat" | "is_horn") {
+                if self.hook_mode {
+                    return Err(format!("{word} is not available inside hooks"));
+                }
+                if self.validate_only {
+                    0
+                } else {
+                    let f = self
+                        .env
+                        .formula
+                        .ok_or_else(|| format!("{word} requires a formula"))?;
+                    let slot = self
+                        .env
+                        .occ
+                        .as_deref_mut()
+                        .ok_or("Occurrence cache is unavailable here")?;
+                    if slot.is_none() {
+                        let built = poly::OccCache::build(f, &mut self.work);
+                        *slot = Some(built);
+                    }
+                    let occ = slot.as_mut().unwrap();
+                    self.work.tick(1);
+                    let val = match word {
+                        "is_2sat" => i64::from(occ.is_2sat),
+                        "is_horn" => i64::from(occ.is_horn),
+                        _ => unreachable!(),
+                    };
+                    val
+                }
             } else if matches!(word, "num_vars" | "clause_count" | "unit_count") {
                 if self.hook_mode {
                     return Err(format!("{word} is not available inside hooks"));
@@ -414,7 +826,7 @@ impl Expr<'_, '_> {
                         .env
                         .formula
                         .ok_or_else(|| format!("{word} requires a formula"))?;
-                    self.work.word_ops += 1;
+                    self.work.tick(1);
                     match word {
                         "num_vars" => f.num_vars as i64,
                         "clause_count" => f.num_clauses() as i64,
@@ -433,18 +845,13 @@ impl Expr<'_, '_> {
                         .scratch
                         .as_deref()
                         .ok_or("scratch array is unavailable here")?;
-                    self.work.word_ops += 1;
+                    self.work.tick(1);
                     buf.len() as i64
                 }
             } else if let Some(v) = self.memory.read(word, &mut self.work)? {
                 v
             } else if identifier(word) {
-                self.work.bytes_copied += 8;
-                if self.validate_only
-                    && self
-                        .hook_locals
-                        .is_some_and(|set| set.contains(word))
-                {
+                if self.validate_only && self.hook_locals.is_some_and(|set| set.contains(word)) {
                     0
                 } else {
                     match self.vars.get(word) {
@@ -459,31 +866,64 @@ impl Expr<'_, '_> {
         };
         loop {
             self.tail = self.tail.trim_start();
-            let Some(op) = self.tail.bytes().next() else {
-                break;
-            };
-            let p = match op {
-                b'+' | b'-' => 1,
-                b'*' | b'/' | b'%' => 2,
-                _ => break,
+            let (op_code, p, width) = if self.tail.starts_with("<<") {
+                (b'L', 4, 2)
+            } else if self.tail.starts_with(">>") {
+                (b'R', 4, 2)
+            } else {
+                let Some(op) = self.tail.bytes().next() else {
+                    break;
+                };
+                match op {
+                    b'|' => (b'|', 1, 1),
+                    b'^' => (b'^', 2, 1),
+                    b'&' => (b'&', 3, 1),
+                    b'+' | b'-' => (op, 5, 1),
+                    b'*' | b'/' | b'%' => (op, 6, 1),
+                    _ => break,
+                }
             };
             if p < min {
                 break;
             }
-            self.tail = &self.tail[1..];
+            self.tail = &self.tail[width..];
             let y = self.parse(p + 1, depth + 1)?;
-            self.work.word_ops += 2;
+            self.work.tick(1);
             if self.validate_only {
                 x = 0;
             } else {
-                x = match op {
-                    b'+' => x.checked_add(y),
-                    b'-' => x.checked_sub(y),
-                    b'*' => x.checked_mul(y),
-                    b'/' => x.checked_div(y),
-                    _ => x.checked_rem(y),
-                }
-                .ok_or("Integer overflow or division by zero")?;
+                x = match op_code {
+                    b'|' => x | y,
+                    b'^' => x ^ y,
+                    b'&' => x & y,
+                    b'L' => {
+                        if !(0..=63).contains(&y) {
+                            return Err("Shift count must be in 0..=63".into());
+                        }
+                        x.wrapping_shl(y as u32)
+                    }
+                    b'R' => {
+                        if !(0..=63).contains(&y) {
+                            return Err("Shift count must be in 0..=63".into());
+                        }
+                        x.wrapping_shr(y as u32)
+                    }
+                    b'+' => x
+                        .checked_add(y)
+                        .ok_or("Integer overflow or division by zero")?,
+                    b'-' => x
+                        .checked_sub(y)
+                        .ok_or("Integer overflow or division by zero")?,
+                    b'*' => x
+                        .checked_mul(y)
+                        .ok_or("Integer overflow or division by zero")?,
+                    b'/' => x
+                        .checked_div(y)
+                        .ok_or("Integer overflow or division by zero")?,
+                    _ => x
+                        .checked_rem(y)
+                        .ok_or("Integer overflow or division by zero")?,
+                };
             }
         }
         Ok(x)
@@ -589,17 +1029,20 @@ pub(in crate::pilot) fn value_in(
     Ok(x)
 }
 
+#[derive(Clone, Default)]
+pub(super) struct Bulk {
+    pub fuel: usize,
+    pub remaining: Option<u64>,
+    pub interrupted: Option<Work>,
+}
+
 impl Program {
-    pub(super) fn control_bill(&mut self, ctx: &Context, label: &str, ops: u64, bytes: u64) {
+    pub(super) fn control_bill(&mut self, ctx: &Context, label: &str, ticks: u64) {
         self.selector_cache.profile.bill(
             label,
             &self.selector_cache.owner,
-            Work {
-                word_ops: ops,
-                bytes_copied: bytes,
-                ..Default::default()
-            },
-            &mut self.selector_ticks,
+            Work::new(ticks),
+            &mut self.selector_cost,
             false,
         );
         let mut spent = ctx.prior.work;
@@ -612,7 +1055,7 @@ impl Program {
             label,
             &self.selector_cache.owner,
             w,
-            &mut self.selector_ticks,
+            &mut self.selector_cost,
             false,
         );
         let mut spent = ctx.prior.work;
@@ -621,10 +1064,9 @@ impl Program {
     }
 
     pub(super) fn validate(&mut self, key: &str, w: &mut Work) -> Result<bool, String> {
-        w.word_ops += 1;
+        w.tick(1);
         let cached = self.validated.get(key).copied();
         let alive = if let Some(value) = cached {
-            w.bytes_copied += 1;
             value
         } else {
             let targets = if let Some(b) = self.bindings.get(key) {
@@ -635,11 +1077,9 @@ impl Program {
                 })?])
             };
             let value = targets.is_some_and(|ls| {
-                w.bytes_copied += 8 * ls.len() as u64;
+                w.tick(ls.len() as u64);
                 live(&self.formula, &ls, w)
             });
-            w.word_ops += 1;
-            w.bytes_copied += key.len() as u64 + 1;
             self.validated.insert(key.into(), value);
             value
         };
@@ -647,7 +1087,7 @@ impl Program {
             "active",
             &self.selector_cache.owner,
             *w,
-            &mut self.selector_ticks,
+            &mut self.selector_cost,
             cached.is_some(),
         );
         Ok(alive)
@@ -656,13 +1096,49 @@ impl Program {
     pub(super) fn integer(&mut self, ctx: &Context, s: &str) -> Result<i64, String> {
         let mut w = Work::default();
         let x = {
+            let formula = &self.formula;
+            let metrics = &self.metrics;
+            let scc_history = &self.scc_history;
+            let probes = &self.probes;
+            let rows = &self.selector_cache.profile.rows;
+            let work = self.work;
+            let selector_cost = self.selector_cost;
+            let graph_node = self.graph_node;
+            let graph_cost = self.graph_cost;
+            let mut metric_fn = |word: &str, mw: &mut Work| -> Result<i64, String> {
+                eval_exact_int_metric(
+                    ctx,
+                    formula,
+                    metrics,
+                    scc_history,
+                    probes,
+                    rows,
+                    work,
+                    selector_cost,
+                    graph_node,
+                    graph_cost,
+                    word,
+                    mw,
+                )
+            };
             let mut env = EvalEnv {
-                formula: Some(&self.formula),
-                active: Some(&mut self.active_cache),
+                formula: Some(formula),
+                ranges: Some(&self.ranges),
+                occ: Some(&mut self.occ_cache),
                 bindings: Some(&self.bindings),
                 scratch: Some(&mut self.scratch),
+                extra: Some(&mut self.extra),
+                fuel: (self.fuel, self.compute_fuel),
+                bulk: Some(&mut self.bulk),
             };
-            value_in(s, &self.integers, &self.memory, &mut env, &mut w, &mut unknown)?
+            value_in(
+                s,
+                &self.integers,
+                &self.memory,
+                &mut env,
+                &mut w,
+                &mut metric_fn,
+            )?
         };
         self.bill_work(ctx, "integer", w);
         Ok(x)
@@ -681,7 +1157,6 @@ impl Program {
             s = tail;
         }
         out.push_str(s);
-        self.control_bill(ctx, "interpolate", 1, out.len() as u64);
         Ok(out)
     }
 
@@ -698,7 +1173,9 @@ impl Program {
         if self.stopped {
             return Ok(());
         }
-        self.control_bill(ctx, "int", 1, 8 + name.len() as u64);
+        // Registers and constant aliases have no storage cost. Preserve
+        // statement counts in the profile and fuel even for zero-cost moves.
+        self.control_bill(ctx, "int", 0);
         if !self.stopped {
             self.integers.insert(name.into(), x);
             self.binding_writes += 1;
@@ -715,34 +1192,45 @@ impl Program {
         body: &[ast::Stmt],
         depth: usize,
     ) -> Result<(), StepError> {
-        let lo = self.integer(ctx, lo)?;
-        if self.stopped {
-            return Ok(());
-        }
-        let hi = self.integer(ctx, hi)?;
-        if self.stopped {
-            return Ok(());
-        }
         if self.integers.contains_key(name) || self.loop_vars.contains(name) {
             return Err("Loop variable already bound".into());
         }
-        self.control_bill(ctx, "for", 4, name.len() as u64);
-        if self.stopped || hi < lo {
+        let active;
+        let iter: Box<dyn Iterator<Item = i64> + '_> = if lo.is_empty() && hi.is_empty() {
+            let mut w = Work::default();
+            active = self.extra.active(&self.formula, &mut w);
+            self.bill_work(ctx, "for-active", w);
+            Box::new(active.iter().copied())
+        } else {
+            let lo = self.integer(ctx, lo)?;
+            if self.stopped {
+                return Ok(());
+            }
+            let hi = self.integer(ctx, hi)?;
+            if hi >= lo && hi.abs_diff(lo) >= MAX_FOR_ITERS {
+                return Err(format!("Expected at most {MAX_FOR_ITERS} loop iterations").into());
+            }
+            Box::new(lo..=hi)
+        };
+        if self.stopped {
             return Ok(());
         }
-        if hi.abs_diff(lo) >= MAX_FOR_ITERS {
-            return Err(format!("Expected at most {MAX_FOR_ITERS} loop iterations").into());
+        if !lo.is_empty() {
+            self.ranges.insert(name.to_owned());
         }
+        // A fresh traversal must open its first body, even on a one-row formula.
+        self.extra.cursor = None;
         self.loop_vars.insert(name.to_owned());
-        for i in lo..=hi {
-            self.control_bill(ctx, "for", 3, 8);
+        for i in iter {
+            self.control_bill(ctx, "for", 1);
             if self.stopped {
                 break;
             }
             self.integers.insert(name.into(), i);
-            let result = self.execute_stmts(ctx, body, depth + 1);
+            let result = self.execute_stmts(ctx, body, depth);
             self.integers.remove(name);
             if let Err(e) = result {
+                self.ranges.remove(name);
                 self.loop_vars.remove(name);
                 return Err(e);
             }
@@ -750,10 +1238,13 @@ impl Program {
                 || self.terminal.is_some()
                 || self.branch.is_some()
                 || self.finish.is_some()
+                || self.restart
             {
                 break;
             }
         }
+        self.extra.cursor = None;
+        self.ranges.remove(name);
         self.loop_vars.remove(name);
         Ok(())
     }
@@ -828,12 +1319,7 @@ impl Program {
         if k <= leave || k - leave > rows {
             return Err("Invalid chain dimensions or leave count".into());
         }
-        self.control_bill(
-            ctx,
-            "sym-chain",
-            8 + (5 + k.ilog2() as u64) * k as u64,
-            16 * k as u64,
-        );
+        self.control_bill(ctx, "sym-chain", 1 + k as u64);
         for i in 0..k - leave {
             let base = i * stride;
             let mut j = i + 1;
@@ -852,12 +1338,7 @@ impl Program {
                 for v in &ids[j..end] {
                     step.push_str(&format!(":{}", base + v));
                 }
-                self.control_bill(
-                    ctx,
-                    "sym-chain",
-                    10 + 3 * (end - j) as u64,
-                    step.len() as u64,
-                );
+                self.control_bill(ctx, "sym-chain", 1 + (end - j) as u64);
                 if self.stopped {
                     return Ok(());
                 }

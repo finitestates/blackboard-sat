@@ -85,18 +85,18 @@ expand-seq if n > 0 and has @top-cut-var then split @top-cut-var recurse fin els
     let log = run_solo(cnf, cmds);
     assert!(events(&log, "error").is_empty(), "{log}");
     let exps = events(&log, "expand_seq");
-    let cut_ticks = count(exps[0], "selector_ticks");
-    assert!(cut_ticks > 0);
-    // work-v5: `n < 0` / `n > 0` pay uniform scan+compare ticks, while short-circuited RHS (`@top-cut-var`) is skipped!
-    let and_sc = count(exps[1], "selector_ticks");
-    let or_sc = count(exps[2], "selector_ticks");
-    assert!(and_sc > 0 && and_sc < cut_ticks, "and short-circuit should bill only LHS (got {and_sc} vs cut={cut_ticks}): {}", exps[1]);
-    assert!(or_sc > 0 && or_sc < cut_ticks, "or short-circuit should bill only LHS (got {or_sc} vs cut={cut_ticks}): {}", exps[2]);
+    let cut_cost = count(exps[0], "selector_cost");
+    assert!(cut_cost > 0);
+    // work-v5: `n < 0` / `n > 0` pay uniform scan+compare cost, while short-circuited RHS (`@top-cut-var`) is skipped!
+    let and_sc = count(exps[1], "selector_cost");
+    let or_sc = count(exps[2], "selector_cost");
+    assert!(and_sc > 0 && and_sc < cut_cost, "and short-circuit should bill only LHS (got {and_sc} vs cut={cut_cost}): {}", exps[1]);
+    assert!(or_sc > 0 && or_sc < cut_cost, "or short-circuit should bill only LHS (got {or_sc} vs cut={cut_cost}): {}", exps[2]);
     // Non-short-circuited `n > 0 and has @top-cut-var then split @top-cut-var` pays LHS + discovery + 1 cache hit (no double discovery).
-    let both = count(exps[3], "selector_ticks");
+    let both = count(exps[3], "selector_cost");
     assert!(
-        both > cut_ticks && both < cut_ticks * 2,
-        "compound has + split expected LHS + discovery + cache hit (both={both}, cut={cut_ticks}): {}",
+        both > cut_cost && both < cut_cost * 2,
+        "compound has + split expected LHS + discovery + cache hit (both={both}, cut={cut_cost}): {}",
         exps[3]
     );
 }
@@ -126,20 +126,20 @@ eval-seq if has @top-var and has @split:sp-tau4 then split @split:sp-tau4 recurs
     let log = run_solo(cnf, cmds);
     assert!(events(&log, "error").is_empty(), "{log}");
     let exps = events(&log, "expand_seq");
-    let var_ticks = count(exps[0], "selector_ticks");
-    let tau_ticks = count(exps[1], "selector_ticks");
-    assert!(tau_ticks > var_ticks);
+    let var_cost = count(exps[0].split_once("\"@top-var#1\":").unwrap().1,"cost");
+    let tau_cost = count(exps[1], "selector_cost");
+    assert!(tau_cost > var_cost);
 
     let ev = events(&log, "eval_seq")[0];
     assert!(ev.contains(r#""verdict":"CUTOFF""#), "{ev}");
     assert!(ev.contains(r#""stop_reason":"selector_cutoff""#), "{ev}");
     // Must stop right after @top-var without ever probing @split:sp-tau4!
     assert_eq!(
-        count(ev, "selector_ticks"),
-        var_ticks,
+        count(ev, "selector_cost"),
+        var_cost,
         "cutoff did not short-circuit before rhs selector: {ev}"
     );
-    assert_eq!(count(ev, "cache_ticks"), 0, "arm should not have run after cutoff: {ev}");
+    assert_eq!(count(ev, "mem_cost"), 0, "arm should not have run after cutoff: {ev}");
 }
 
 #[test]
@@ -329,15 +329,15 @@ eval-seq eqsplit -@top-sim-eq recurse fin
     assert!(exp.contains("eqsplit 3 7 recurse fin"), "expected eqsplit 3 7, got: {exp}");
     let ev = events(&log, "eval_seq")[0];
     assert!(ev.contains(r#""verdict":"SAT""#), "{ev}");
-    let ev_ticks = count(ev, "selector_ticks");
-    let exp_ticks = count(exp, "selector_ticks");
+    let ev_cost = count(ev, "selector_cost");
+    let exp_cost = count(exp, "selector_cost");
     assert!(
-        ev_ticks > exp_ticks && ev_ticks < exp_ticks * 2,
-        "has @top-sim-eq + eqsplit @top-sim-eq expected discovery + streaming cache hit (ev={ev_ticks}, exp={exp_ticks})"
+        ev_cost > exp_cost && count(ev.split_once("\"@top-sim-eq#1\":").unwrap().1,"cache_hits")==1,
+        "has @top-sim-eq + eqsplit @top-sim-eq expected discovery + streaming cache hit (ev={ev_cost}, exp={exp_cost})"
     );
     assert!(events(&log, "verify_model")[0].contains("verified"), "{log}");
 
-    // Gate-free 3-SAT: @top-sim-eq must return empty (no false positives) and still bill selector_ticks > 0.
+    // Gate-free 3-SAT: @top-sim-eq must return empty (no false positives) and still bill selector_cost > 0.
     let pure3 = "p cnf 4 2\n1 2 3 0\n-1 -2 4 0\n";
     let plog = run_solo(
         pure3,
@@ -346,7 +346,7 @@ eval-seq eqsplit -@top-sim-eq recurse fin
     assert!(events(&plog, "error").is_empty(), "{plog}");
     let pexp = events(&plog, "expand_seq")[0];
     assert!(pexp.contains("pass:t0"), "{pexp}");
-    assert!(count(pexp, "selector_ticks") > 0, "{pexp}");
+    assert!(count(pexp, "selector_cost") > 0, "{pexp}");
 }
 
 #[test]
@@ -364,7 +364,7 @@ fn false_while_conditions_cannot_refund_instruction_fuel() {
     let rows = events(&log, "eval_seq");
     assert!(rows[0].contains(r#""verdict":"SAT""#));
     assert!(rows[1].contains(r#""verdict":"STOPPED""#));
-    assert!(rows[1].contains(r#""stop_reason":"fuel""#));
+    assert!(rows[1].contains(r#""stop_reason":"control_fuel""#));
 }
 
 #[test]

@@ -287,14 +287,14 @@ impl FlProbeScratch {
         self.vals[lit_var(l)] = if lit_is_neg(l) { -1 } else { 1 };
         self.trail.push(l);
         self.direct_long.push(is_long);
-        self.work.trail_pushes += 1;
+        self.work.tick(1);
         true
     }
 
     #[inline]
     fn backtrack_to(&mut self, target_len: usize) {
         let popped = self.trail.len().saturating_sub(target_len);
-        self.work.trail_pops += popped as u64;
+        self.work.tick(popped as u64);
         while self.trail.len() > target_len {
             let l = self.trail.pop().unwrap();
             self.direct_long.pop();
@@ -336,10 +336,7 @@ impl FlProbeScratch {
         new_bins: &mut u32,
     ) -> bool {
         let mut qhead = qhead_start;
-        let mut bin_e: u64 = 0;
-        let mut w_vis: u64 = 0;
-        let mut cl_vis: u64 = 0;
-        let mut lit_r: u64 = 0;
+        let mut steps: u64 = 0;
         while qhead < self.trail.len() {
             let p = self.trail[qhead];
             qhead += 1;
@@ -348,13 +345,10 @@ impl FlProbeScratch {
             // 1. Direct binary implications `p -> q`.
             let b_len = self.bin_adj[p as usize].len();
             for i in 0..b_len {
-                bin_e += 1;
+                steps += 1;
                 let q = self.bin_adj[p as usize][i];
                 if !self.assign(q, false) {
-                    self.work.binary_edges += bin_e;
-                    self.work.watch_visits += w_vis;
-                    self.work.clause_visits += cl_vis;
-                    self.work.literal_reads += lit_r;
+                    self.work.tick(steps);
                     return false;
                 }
             }
@@ -364,7 +358,7 @@ impl FlProbeScratch {
             let fi = falsified as usize;
             let mut i = 0usize;
             while i < self.watches[fi].len() {
-                w_vis += 1;
+                steps += 1;
                 let (cid, blocker) = self.watches[fi][i];
                 if self.eval(blocker) > 0 {
                     i += 1;
@@ -375,7 +369,6 @@ impl FlProbeScratch {
                     continue;
                 }
 
-                cl_vis += 1;
                 let cl = f.clause(cid);
                 let other_w = if self.w0[cid] == falsified {
                     self.w1[cid]
@@ -397,7 +390,7 @@ impl FlProbeScratch {
                         break;
                     }
                 }
-                lit_r += scanned;
+                steps += scanned;
                 if replacement != 0 {
                     if self.w0[cid] == falsified {
                         self.w0[cid] = replacement;
@@ -424,19 +417,13 @@ impl FlProbeScratch {
                 } else {
                     i += 1;
                     if !self.assign(other_w, true) {
-                        self.work.binary_edges += bin_e;
-                        self.work.watch_visits += w_vis;
-                        self.work.clause_visits += cl_vis;
-                        self.work.literal_reads += lit_r;
+                        self.work.tick(steps);
                         return false;
                     }
                 }
             }
         }
-        self.work.binary_edges += bin_e;
-        self.work.watch_visits += w_vis;
-        self.work.clause_visits += cl_vis;
-        self.work.literal_reads += lit_r;
+        self.work.tick(steps);
         true
     }
 
@@ -541,8 +528,7 @@ impl FlProbeScratch {
             }
         }
 
-        self.work.scc_vertices += timer as u64;
-        self.work.scc_edges += scc_e;
+        self.work.tick(timer as u64 + scc_e);
         for v in 1..=n {
             if self.vals[v] != 0 {
                 continue;
@@ -1083,6 +1069,7 @@ pub fn fl_probe_depth1_with_cands(
     let n = f.num_vars;
     let m = f.num_clauses();
     let mut res = FlProbeResult::default();
+    scratch.work.tick(1);
     if n == 0 || m < 2 {
         return res;
     }
@@ -1092,6 +1079,7 @@ pub fn fl_probe_depth1_with_cands(
 
     // Fast O(m) scan: only build watchlists if binary clauses exist.
     let mut bin_count = 0usize;
+    scratch.work.tick(m as u64);
     for cid in 0..m {
         let cl = f.clause(cid);
         if cl.len() == 2 {
@@ -1113,6 +1101,7 @@ pub fn fl_probe_depth1_with_cands(
     // Collect and rank variables by binary degree descending (or use explicit caller candidates).
     scratch.cands.clear();
     if let Some(cands) = explicit_cands {
+        scratch.work.tick(cands.len() as u64);
         for &v in cands {
             if v >= 1 && v <= n && scratch.bin_deg[v] > 0 && !scratch.cands.contains(&v) {
                 scratch.cands.push(v);
@@ -1122,6 +1111,7 @@ pub fn fl_probe_depth1_with_cands(
             return res;
         }
     } else {
+        scratch.work.tick(n as u64);
         for v in 1..=n {
             if scratch.bin_deg[v] > 0 {
                 scratch.cands.push(v);
@@ -1130,6 +1120,7 @@ pub fn fl_probe_depth1_with_cands(
         if scratch.cands.is_empty() {
             return res;
         }
+        scratch.work.tick(scratch.cands.len() as u64);
         scratch.cands.sort_unstable_by(|&a, &b| {
             scratch.bin_deg[b]
                 .cmp(&scratch.bin_deg[a])
@@ -1156,6 +1147,7 @@ pub fn fl_probe_depth1_with_cands(
     scratch.imp_len[..num_lits].fill(0);
     scratch.imp_new_bins[..num_lits].fill(0);
 
+    scratch.work.tick(m as u64 * 2);
     for cid in 0..m {
         let cl = f.clause(cid);
         if cl.len() == 2 {
@@ -1665,7 +1657,7 @@ pub fn fl_probe_double_lookahead(
 ) -> FlProbeResult {
     let mut res = match scratch.cache_state {
         FlCacheState::NoBinsOrDerived => {
-            scratch.work.word_ops += 1;
+            scratch.work.tick(1);
             return FlProbeResult::default();
         }
         FlCacheState::Empty => {
@@ -1675,7 +1667,10 @@ pub fn fl_probe_double_lookahead(
             }
             d1
         }
-        FlCacheState::ReadyForDl => FlProbeResult::default(),
+        FlCacheState::ReadyForDl => {
+            scratch.work.tick(1);
+            FlProbeResult::default()
+        }
     };
     scratch.cache_state = FlCacheState::NoBinsOrDerived;
     scratch.captured_sat_model = None;
@@ -1688,6 +1683,7 @@ pub fn fl_probe_double_lookahead(
 
     {
         scratch.dl_outer.clear();
+        scratch.work.tick(num_lits.saturating_sub(2) as u64);
         for x_idx in 2..num_lits {
             let x = x_idx as Lit;
             if scratch.imp_off[x_idx] != u32::MAX
@@ -1700,6 +1696,7 @@ pub fn fl_probe_double_lookahead(
                 scratch.dl_outer.push((x, score));
             }
         }
+        scratch.work.tick(scratch.dl_outer.len() as u64);
         scratch
             .dl_outer
             .sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -2338,6 +2335,7 @@ pub fn cpr_emit_one_pr_binary(
 ) -> Result<usize, ()> {
     let n = f.num_vars;
     let m = f.num_clauses();
+    scratch.work.tick(1);
     if n == 0 || m < 2 || scratch.imp_slab.is_empty() || bb.stats_summary().1 >= m.max(64) {
         return Ok(0);
     }
@@ -2350,8 +2348,10 @@ pub fn cpr_emit_one_pr_binary(
     for l in 2..num_lits {
         scratch.lit_occ[l].clear();
     }
+    scratch.work.tick(m as u64 + f.input_lits() as u64);
     for cid in 0..m {
-        for &l in f.clause(cid) {
+        let cl = f.clause(cid);
+        for &l in cl {
             if (l as usize) < num_lits {
                 scratch.lit_occ[l as usize].push(cid);
             }
@@ -2359,6 +2359,7 @@ pub fn cpr_emit_one_pr_binary(
     }
 
     scratch.cpr_cands.clear();
+    scratch.work.tick(num_lits.saturating_sub(2) as u64);
     for q_idx in 2..num_lits {
         let deg = scratch.lit_occ[q_idx].len();
         if (1..=4).contains(&deg) {
@@ -2380,6 +2381,7 @@ pub fn cpr_emit_one_pr_binary(
             continue;
         }
         let ep = scratch.next_epoch(num_lits);
+        scratch.work.tick(len_x as u64);
         for idx in off_x..(off_x + len_x) {
             let l = scratch.imp_slab[idx];
             if (l as usize) < num_lits {
@@ -2388,12 +2390,15 @@ pub fn cpr_emit_one_pr_binary(
         }
         let vx = lit_var(x);
         let nc = scratch.cpr_cands.len();
+        let mut checks = 0u64;
         for ci in 0..nc {
+            checks += 1;
             let q = scratch.cpr_cands[ci];
             let vq = lit_var(q);
             if vq == vx || scratch.pos_mark[lit_neg(q) as usize] == ep {
                 continue;
             }
+            checks += scratch.bin_adj[x_idx].len() as u64;
             if scratch.bin_adj[x_idx].contains(&lit_neg(q)) {
                 continue;
             }
@@ -2402,6 +2407,7 @@ pub fn cpr_emit_one_pr_binary(
             for oi in 0..occ_len {
                 let cid = scratch.lit_occ[q as usize][oi];
                 let cl = f.clause(cid);
+                checks += cl.len() as u64;
                 let mut covered = false;
                 for &l in cl {
                     if lit_var(l) != vq && (l as usize) < num_lits && scratch.pos_mark[l as usize] == ep {
@@ -2415,6 +2421,8 @@ pub fn cpr_emit_one_pr_binary(
                 }
             }
             if all_covered {
+                scratch.work.tick(checks);
+                checks = 0;
                 match bb.publish_bin(lit_neg(x), lit_neg(q)) {
                     PublishRes::GlobalUnsat => return Err(()),
                     PublishRes::Published => {
@@ -2426,6 +2434,7 @@ pub fn cpr_emit_one_pr_binary(
                 }
             }
         }
+        scratch.work.tick(checks);
     }
     Ok(0)
 }

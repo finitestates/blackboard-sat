@@ -12,15 +12,20 @@ use crate::scheduler::{SolveOutcome, Solver, SolverStats};
 /// Exact O(n + L) Connected-Component Factoring (AND-split: `F = F_1 /\ ... /\ F_k`).
 /// Returns `None` if `formula` is already a single connected component (or empty),
 /// otherwise returns a list of `(sub_formula, local_to_global_vars)` sorted smallest-first.
-pub(crate) fn split_connected_components(formula: &Formula) -> Option<Vec<(Formula, Vec<usize>)>> {
+pub(crate) fn split_connected_components(
+    formula: &Formula,
+    w: &mut crate::work::Work,
+) -> Option<Vec<(Formula, Vec<usize>)>> {
     let n = formula.num_vars;
     let m = formula.num_clauses();
     if n == 0 || m <= 1 {
+        w.tick(1);
         return None;
     }
 
     let mut parent: Vec<usize> = (0..=n).collect();
     let mut active = vec![false; n + 1];
+    w.tick((n + 1) as u64 + m as u64 + formula.input_lits() as u64);
 
     fn find(parent: &mut [usize], mut x: usize) -> usize {
         while parent[x] != x {
@@ -73,6 +78,7 @@ pub(crate) fn split_connected_components(formula: &Formula) -> Option<Vec<(Formu
     }
 
     let k = comp_vars.len();
+    w.tick(k as u64 + m as u64 + formula.input_lits() as u64);
     let mut comp_slabs: Vec<Vec<Lit>> = vec![Vec::new(); k];
     let mut comp_offs: Vec<Vec<u32>> = vec![vec![0]; k];
 
@@ -113,6 +119,122 @@ pub(crate) fn split_connected_components(formula: &Formula) -> Option<Vec<(Formu
     Some(out)
 }
 
+/// Metered connected-component factoring preserving original variable IDs
+/// `1..=formula.num_vars` (handling both clauses and `unit_lits`).
+/// Returns `None` if `formula` has <= 1 component; otherwise returns `(sub_formula, active_vars)`
+/// sorted deterministically smallest-first by `(lit_count, min_var)`.
+pub(crate) fn split_connected_components_orig(
+    formula: &Formula,
+    w: &mut crate::work::Work,
+) -> Option<Vec<(Formula, Vec<usize>)>> {
+    let n = formula.num_vars;
+    let m = formula.num_clauses();
+    if formula.unsat_on_load || n == 0 || (m + formula.unit_lits.len()) <= 1 {
+        w.tick(1);
+        return None;
+    }
+    let mut parent: Vec<usize> = (0..=n).collect();
+    let mut active = vec![false; n + 1];
+    w.tick((n + 1) as u64 + m as u64 + formula.input_lits() as u64);
+
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+
+    for &u in &formula.unit_lits {
+        let v = lit_var(u);
+        if v > 0 && v <= n {
+            active[v] = true;
+        }
+    }
+    for cid in 0..m {
+        let cl = formula.clause(cid);
+        if cl.is_empty() {
+            return None;
+        }
+        let v0 = lit_var(cl[0]);
+        active[v0] = true;
+        let r0 = find(&mut parent, v0);
+        for &l in &cl[1..] {
+            let v = lit_var(l);
+            active[v] = true;
+            let rv = find(&mut parent, v);
+            if r0 != rv {
+                parent[rv] = r0;
+            }
+        }
+    }
+
+    let mut root_to_cid: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    let mut comp_vars: Vec<Vec<usize>> = Vec::new();
+    let mut var_to_comp: Vec<usize> = vec![usize::MAX; n + 1];
+
+    for v in 1..=n {
+        if !active[v] {
+            continue;
+        }
+        let r = find(&mut parent, v);
+        let comp_idx = *root_to_cid.entry(r).or_insert_with(|| {
+            let idx = comp_vars.len();
+            comp_vars.push(Vec::new());
+            idx
+        });
+        comp_vars[comp_idx].push(v);
+        var_to_comp[v] = comp_idx;
+    }
+
+    if comp_vars.len() <= 1 {
+        return None;
+    }
+
+    let k = comp_vars.len();
+    w.tick(k as u64 + m as u64 + formula.input_lits() as u64);
+    let mut comp_slabs: Vec<Vec<Lit>> = vec![Vec::new(); k];
+    let mut comp_offs: Vec<Vec<u32>> = vec![vec![0]; k];
+    let mut comp_units: Vec<Vec<Lit>> = vec![Vec::new(); k];
+
+    for &u in &formula.unit_lits {
+        let v = lit_var(u);
+        if v > 0 && v <= n && var_to_comp[v] != usize::MAX {
+            comp_units[var_to_comp[v]].push(u);
+        }
+    }
+    for cid in 0..m {
+        let cl = formula.clause(cid);
+        if cl.is_empty() {
+            continue;
+        }
+        let comp_idx = var_to_comp[lit_var(cl[0])];
+        let slab = &mut comp_slabs[comp_idx];
+        slab.extend_from_slice(cl);
+        comp_offs[comp_idx].push(slab.len() as u32);
+    }
+
+    let mut out: Vec<(Formula, Vec<usize>)> = Vec::with_capacity(k);
+    for idx in 0..k {
+        let sub_f = Formula {
+            num_vars: n,
+            lit_slab: std::mem::take(&mut comp_slabs[idx]),
+            clause_offs: std::mem::take(&mut comp_offs[idx]),
+            unit_lits: std::mem::take(&mut comp_units[idx]),
+            unsat_on_load: false,
+        };
+        out.push((sub_f, std::mem::take(&mut comp_vars[idx])));
+    }
+
+    out.sort_by_key(|(f, vars)| {
+        (
+            f.lit_slab.len() + f.unit_lits.len(),
+            vars.first().copied().unwrap_or(usize::MAX),
+        )
+    });
+    Some(out)
+}
+
 fn add_stats(dst: &mut SolverStats, src: &SolverStats) {
     dst.splits += src.splits;
     dst.conflicts += src.conflicts;
@@ -147,7 +269,7 @@ pub fn solve_parallel_detailed(
     let bb = Arc::new(GlobalBlackboard::new(formula.num_vars));
 
     // Step 0 (Regime I): Restart-to-Top Fixpoint Reduction Ladder (Tiers 0–4).
-    let (reduced, undo, rstats) = match reduce_root_to_fixpoint(formula, &bb) {
+    let (reduced, undo, mut rstats) = match reduce_root_to_fixpoint(formula, &bb) {
         (ReduceOutcome::Unsat, rs) => {
             return (SolveOutcome::Unsat, SolverStats::default(), rs, bb)
         }
@@ -158,7 +280,7 @@ pub fn solve_parallel_detailed(
     };
 
     // Step 1 (Regime I AND-split): Exact Connected-Component Factoring!
-    if let Some(components) = split_connected_components(&reduced) {
+    if let Some(components) = split_connected_components(&reduced, &mut rstats.work) {
         let mut combined_model = vec![0u8; formula.num_vars + 1];
         let mut total_stats = SolverStats::default();
         for (sub_f, local_to_global) in components {

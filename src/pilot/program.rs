@@ -1,20 +1,25 @@
 //! Session-local Pilot programs. Expansion and evaluation use the same scratch frame.
 use super::*;
-use crate::pilot_ops::{check_clause_rup, RupStatus};
+use crate::pilot_ops::RupStatus;
 mod ast;
 pub(super) mod control;
+mod extra;
 mod normal;
+pub(super) mod poly;
 pub(super) use normal::compare;
 
 pub(super) type Macros = BTreeMap<String, String>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) enum SplitKind {
     Lit(Lit),
     Eq(usize, usize),
     Xor(Vec<usize>),
     Clause(Vec<Lit>),
     Choice(Vec<Lit>),
+    Cubes(Vec<Vec<Lit>>),
+    Ms(Arc<Vec<Lit>>),
+    Factor(extra::Parts, bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +28,9 @@ pub(super) enum BranchStep {
     Eq { v1: usize, v2: usize, neg: bool },
     Xor { vars: Vec<usize>, odd: bool },
     Clause { lits: Vec<Lit>, add_clause: bool },
+    Cube(Vec<Lit>),
+    Prefix(Arc<Vec<Lit>>, usize),
+    Component { index: usize, total: usize },
 }
 
 impl Default for BranchStep {
@@ -32,9 +40,29 @@ impl Default for BranchStep {
 }
 
 impl SplitKind {
+    pub(super) fn component(&self, step: &BranchStep) -> Option<Arc<Formula>> {
+        match (self, step) {
+            (Self::Factor(parts, _), BranchStep::Component { index, .. }) => {
+                Some(parts[*index].0.clone())
+            }
+            _ => None,
+        }
+    }
     pub(super) fn children(&self) -> Vec<BranchStep> {
         match self {
             Self::Choice(g) => return g.iter().copied().map(BranchStep::Lit).collect(),
+            Self::Ms(clause) => {
+                return (0..clause.len())
+                    .map(|i| BranchStep::Prefix(clause.clone(), i))
+                    .collect()
+            }
+            Self::Cubes(cs) => return cs.iter().cloned().map(BranchStep::Cube).collect(),
+            Self::Factor(comps, _) => {
+                let total = comps.len();
+                return (0..total)
+                    .map(|index| BranchStep::Component { index, total })
+                    .collect();
+            }
             Self::Lit(l) => [BranchStep::Lit(*l), BranchStep::Lit(lit_neg(*l))],
             Self::Eq(v1, v2) => [
                 BranchStep::Eq {
@@ -74,6 +102,35 @@ impl SplitKind {
 }
 
 impl BranchStep {
+    fn prefix(xs: &[Lit], i: usize) -> Vec<Lit> {
+        xs[..i]
+            .iter()
+            .copied()
+            .map(lit_neg)
+            .chain(std::iter::once(xs[i]))
+            .collect()
+    }
+    pub(super) fn decision(&self) -> memory::Decision {
+        use BranchStep::*;
+        let (kind, cube) = match self {
+            Lit(_) => (1, vec![]), // The trail already stores the literal.
+            Cube(xs) => (2, xs.clone()),
+            Prefix(xs, i) => (2, Self::prefix(xs, *i)),
+            Component { .. } => (3, vec![]),
+            Eq { .. } => (4, vec![]),
+            Xor { .. } => (5, vec![]),
+            Clause {
+                lits,
+                add_clause: false,
+            } => (6, lits.iter().copied().map(lit_neg).collect()),
+            Clause { .. } => (6, vec![]),
+        };
+        memory::Decision {
+            kind,
+            cube: Arc::new(cube.into_iter().map(|l| lit_to_dimacs(l) as i64).collect()),
+            ..Default::default()
+        }
+    }
     pub(super) fn label(&self) -> String {
         match self {
             Self::Lit(l) => format!("[{:+}]", lit_to_dimacs(*l)),
@@ -105,6 +162,9 @@ impl BranchStep {
                     format!("clause_neg{}", format_cube(&neg))
                 }
             }
+            Self::Prefix(xs, i) => format!("cube{}", format_cube(&Self::prefix(xs, *i))),
+            Self::Cube(lits) => format!("cube{}", format_cube(lits)),
+            Self::Component { index, total } => format!("comp({}/{})", index + 1, total),
         }
     }
 
@@ -127,6 +187,9 @@ impl BranchStep {
                     Ok(restrict_formula_lits(parent, &neg))
                 }
             }
+            Self::Prefix(xs, i) => Ok(restrict_formula_lits(parent, &Self::prefix(xs, *i))),
+            Self::Cube(lits) => Ok(restrict_formula_lits(parent, lits)),
+            Self::Component { .. } => Err("Missing cached component".into()),
         }
     }
 
@@ -138,12 +201,22 @@ impl BranchStep {
             Self::Eq { v1, v2, neg } => {
                 model[*v2] = if *neg { 1 - model[*v1] } else { model[*v1] };
             }
-            Self::Xor { .. } => {}
+            Self::Xor { .. } | Self::Component { .. } => {}
             Self::Clause { lits, add_clause } => {
                 if !*add_clause {
                     for &l in lits {
                         model[lit_var(l)] = u8::from(lit_is_neg(l));
                     }
+                }
+            }
+            Self::Prefix(xs, i) => {
+                for (j, &l) in xs[..=*i].iter().enumerate() {
+                    model[lit_var(l)] = u8::from(lit_is_neg(l) ^ (j == *i));
+                }
+            }
+            Self::Cube(lits) => {
+                for &l in lits {
+                    model[lit_var(l)] = u8::from(!lit_is_neg(l));
                 }
             }
         }
@@ -152,6 +225,10 @@ impl BranchStep {
     pub(super) fn decision_lit(&self) -> i64 {
         match self {
             Self::Lit(l) => lit_to_dimacs(*l) as i64,
+            Self::Prefix(xs, i) => {
+                lit_to_dimacs(if *i == 0 { xs[0] } else { lit_neg(xs[0]) }) as i64
+            }
+            Self::Cube(lits) => lits.first().map_or(0, |&l| lit_to_dimacs(l) as i64),
             _ => 0,
         }
     }
@@ -199,8 +276,19 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
                 | "eqsplit"
                 | "xorsplit"
                 | "clausesplit"
+                | "cubesplit"
+                | "factor"
                 | "solve-leaf"
+                | "solve-2sat"
+                | "solve-horn"
                 | "solve"
+                | "probe"
+                | "candidate-init"
+                | "candidate-verify"
+                | "candidate-flip"
+                | "decay"
+                | "try-model"
+                | "restart"
                 | "set"
                 | "get"
                 | "after"
@@ -232,7 +320,7 @@ impl Binding {
             None => 0,
             Some(SelectorValue::ErPair { .. }) => 32,
             Some(SelectorValue::Lits(xs)) => 8 * xs.len() as u64,
-            Some(_) => 8,
+            Some(_) => 0,
         }
     }
 }
@@ -240,29 +328,27 @@ impl Binding {
 // Charge target scratch and every attempted membership comparison, even
 // if the final target is absent. Shared by active and bound choicesplit.
 fn live(f: &Formula, targets: &[i64], w: &mut Work) -> bool {
-    w.bytes_copied += targets.len() as u64;
     let mut seen = vec![false; targets.len()];
     let mut left = targets.len();
+    let mut visited = 0u64;
     for &lit in f.unit_lits.iter().chain(&f.lit_slab) {
-        w.literal_reads += 1;
+        visited += 1;
         let v = lit_var(lit) as u64;
         for (i, t) in targets.iter().enumerate() {
-            w.word_ops += 1;
             if seen[i] {
                 continue;
             }
-            w.word_ops += 1;
             if t.unsigned_abs() == v {
-                w.word_ops += 1;
-                w.bytes_copied += 1;
                 seen[i] = true;
                 left -= 1;
                 if left == 0 {
+                    w.tick(1 + visited);
                     return true;
                 }
             }
         }
     }
+    w.tick(1 + visited);
     false
 }
 
@@ -272,44 +358,42 @@ fn clause_present(f: &Formula, target: &[Lit], w: &mut Work) -> bool {
     let mut want = target.to_vec();
     want.sort_unstable();
     let k = want.len();
-    w.bytes_copied += 4 * k as u64;
-    w.word_ops += k as u64 * (1 + k.max(1).ilog2() as u64);
+    w.tick(1 + k as u64);
     let mut buf = Vec::with_capacity(k);
+    let mut scanned = 0u64;
     for id in 0..f.num_clauses() {
-        w.clause_visits += 1;
+        scanned += 1;
         let cl = f.clause(id);
         if cl.len() != k {
-            w.word_ops += 1;
             continue;
         }
         buf.clear();
         buf.extend_from_slice(cl);
-        w.literal_reads += k as u64;
-        w.bytes_copied += 4 * k as u64;
-        w.word_ops += k as u64 * (1 + k.max(1).ilog2() as u64);
         buf.sort_unstable();
+        scanned += k as u64;
         if buf == want {
-            w.word_ops += k as u64;
+            w.tick(scanned);
             return true;
         }
-        w.word_ops += k as u64;
     }
+    w.tick(scanned);
     false
 }
 
 #[derive(Clone)]
 pub(super) struct Program {
+    extra: extra::Extra,
     pub memory: memory::Memory,
     pub after: Option<String>,
     pub limits: FlightLimits,
     pub solver_limit: Option<u64>,
     pub graph_node: u64,
-    pub graph_ticks: u64,
+    pub graph_cost: u64,
     pub scc_history: adaptive::Window,
     pub probes: adaptive::Window,
     pub undo: crate::reduce::UndoStack,
     pub model: Option<Vec<u8>>,
-    pub selector_ticks: u64,
+    pub selector_cost: u64,
     pub removed: usize,
     pub formula: Formula,
     pub work: Work,
@@ -319,12 +403,16 @@ pub(super) struct Program {
     pub branch: Option<SplitKind>,
     pub recurse: Option<String>,
     pub finish: Option<Finish>,
+    pub restart: bool,
+    pub source: String,
     pub selectors: std::time::Duration,
     pub stopped: bool,
     pub stop_reason: Option<&'static str>,
     pub exploratory: bool,
     fuel: usize,
     compute_fuel: usize,
+    bulk: control::Bulk,
+    convergence_depth: usize,
     pub selector_cache: SelectorCache,
     pub owner: String,
     pub metrics: BTreeMap<String, f64>,
@@ -333,14 +421,16 @@ pub(super) struct Program {
     formula_gen: u64,
     integers: BTreeMap<String, i64>,
     pub(super) scratch: Vec<i64>,
-    pub(super) active_cache: Option<Vec<bool>>,
+    pub(super) occ_cache: Option<poly::OccCache>,
+    pub(super) in_probe: bool,
+    ranges: BTreeSet<String>,
     pub(super) loop_vars: BTreeSet<String>,
     validated: BTreeMap<String, bool>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Finish {
-    Leaf,
+    Leaf(usize),
     Native,
 }
 
@@ -373,16 +463,13 @@ impl Context<'_> {
 }
 
 fn parse_active_distinct_vars(
+    active: &[bool],
     spec: &str,
     f: &Formula,
     min_vars: usize,
     exact_vars: Option<usize>,
     usage: &str,
 ) -> Result<Vec<usize>, StepError> {
-    let mut active = vec![false; f.num_vars + 1];
-    for &l in f.unit_lits.iter().chain(&f.lit_slab) {
-        active[lit_var(l)] = true;
-    }
     let mut vars = Vec::new();
     let mut seen = BTreeSet::new();
     for tok in spec.split_whitespace() {
@@ -430,20 +517,23 @@ impl Program {
         prior: History,
     ) -> Result<Self, String> {
         let mut state = Self {
+            extra: Default::default(),
             memory: prior.memory.clone(),
             after: None,
             limits: config.flight,
             solver_limit: limit,
             graph_node: prior.graph_node,
-            graph_ticks: prior.graph_ticks,
+            graph_cost: prior.graph_cost,
             scc_history: prior.scc_history.clone(),
             probes: prior.probes.clone(),
             undo: Default::default(),
             model: None,
-            selector_ticks: 0,
+            selector_cost: 0,
             removed: 0,
             recurse: None,
             finish: None,
+            restart: false,
+            source: text.to_owned(),
             formula: frame.formula.clone(),
             work: Work::default(),
             steps: vec![],
@@ -454,8 +544,10 @@ impl Program {
             stopped: false,
             stop_reason: None,
             exploratory: false,
-            fuel: 4096,
-            compute_fuel: 262_144,
+            fuel: config.flight.control,
+            compute_fuel: config.flight.compute,
+            bulk: Default::default(),
+            convergence_depth: 0,
             selector_cache: SelectorCache {
                 owner: "root".into(),
                 ..Default::default()
@@ -467,11 +559,12 @@ impl Program {
             formula_gen: 0,
             integers: Default::default(),
             scratch: Vec::new(),
-            active_cache: None,
+            occ_cache: None,
+            in_probe: false,
+            ranges: BTreeSet::new(),
             loop_vars: BTreeSet::new(),
             validated: Default::default(),
         };
-        state.selector_cache.profile.carry = prior.carry;
         let ctx = Context {
             frame,
             config,
@@ -480,20 +573,6 @@ impl Program {
             limit,
             prior,
         };
-        if !ctx.prior.counts.is_empty() {
-            let n = ctx.prior.counts.len() as u64;
-            state.control_bill(
-                &ctx,
-                "history",
-                2 * n,
-                2 * ctx
-                    .prior
-                    .counts
-                    .keys()
-                    .map(|s| s.len() as u64 + 8)
-                    .sum::<u64>(),
-            );
-        }
         trace::begin(
             ctx.prior.nodes,
             frame.depth,
@@ -502,10 +581,14 @@ impl Program {
             ctx.prior.selectors,
         );
         state.execute(&ctx, text, 0)?;
+        let profile = &mut state.selector_cache.profile;
+        profile.control_used = (config.flight.control - state.fuel) as u64;
+        profile.compute_used = (config.flight.compute - state.compute_fuel) as u64;
         trace::end(&state);
         state.integers.clear();
         state.scratch.clear();
-        state.active_cache = None;
+        state.occ_cache = None;
+        state.extra = Default::default();
         state.loop_vars.clear();
         state.validated.clear();
         // A retained root/checkpoint needs the counters, never the scratch.
@@ -515,6 +598,16 @@ impl Program {
         Ok(state)
     }
 
+    fn active_ids(&mut self, ctx: &Context) -> Arc<Vec<i64>> {
+        let mut w = Work::default();
+        let ids = self.extra.active(&self.formula, &mut w);
+        self.bill_work(ctx, "active-vars", w);
+        ids
+    }
+    fn active_mask(&mut self, ctx: &Context) -> Arc<Vec<bool>> {
+        self.active_ids(ctx);
+        self.extra.bitmap.clone()
+    }
     fn metric(&self, ctx: &Context, metric: &str, bill: &mut Work, extended: bool) -> f64 {
         eval_metric_fields(
             ctx,
@@ -524,7 +617,7 @@ impl Program {
             &self.probes,
             &self.selector_cache.profile.rows,
             self.work,
-            self.selector_ticks,
+            self.selector_cost,
             metric,
             bill,
             extended,
@@ -538,19 +631,30 @@ impl Program {
         w: &mut Work,
         extended: bool,
     ) -> Result<f64, String> {
-        if extended {
-            w.word_ops += 1;
+        if matches!(x, Number::Binary(..)) {
+            w.tick(1);
         }
         match x {
             Number::Value(v) => Ok(*v),
             Number::Metric(m) => {
                 if let Some(&v) = self.integers.get(m) {
-                    w.word_ops += 1;
-                    w.bytes_copied += 8;
                     if v.unsigned_abs() > 1u64 << 53 {
                         return Err("Integer outside exact guard range".into());
                     }
                     return Ok(v as f64);
+                }
+                if matches!(m.as_str(), "n" | "a_tot" | "a2") {
+                    let n = self.extra.active(&self.formula, w).len();
+                    if m == "n" {
+                        return Ok(n as f64);
+                    }
+                    w.tick(1);
+                    let count = if m == "a2" {
+                        self.metric(ctx, "m2", w, true)
+                    } else {
+                        (self.formula.num_clauses() + self.formula.unit_lits.len()) as f64
+                    };
+                    return Ok(count / n.max(1) as f64);
                 }
                 if is_dsl_metric_expr(m) {
                     let formula = &self.formula;
@@ -559,9 +663,9 @@ impl Program {
                     let probes = &self.probes;
                     let rows = &self.selector_cache.profile.rows;
                     let work = self.work;
-                    let selector_ticks = self.selector_ticks;
+                    let selector_cost = self.selector_cost;
                     let graph_node = self.graph_node;
-                    let graph_ticks = self.graph_ticks;
+                    let graph_cost = self.graph_cost;
                     let mut metric_fn = |word: &str, mw: &mut Work| -> Result<i64, String> {
                         eval_exact_int_metric(
                             ctx,
@@ -571,18 +675,22 @@ impl Program {
                             probes,
                             rows,
                             work,
-                            selector_ticks,
+                            selector_cost,
                             graph_node,
-                            graph_ticks,
+                            graph_cost,
                             word,
                             mw,
                         )
                     };
                     let mut env = control::EvalEnv {
                         formula: Some(formula),
-                        active: Some(&mut self.active_cache),
+                        ranges: Some(&self.ranges),
+                        occ: Some(&mut self.occ_cache),
                         bindings: Some(&self.bindings),
                         scratch: Some(&mut self.scratch),
+                        extra: Some(&mut self.extra),
+                        fuel: (self.fuel, self.compute_fuel),
+                        bulk: Some(&mut self.bulk),
                     };
                     let v = control::value_in(
                         m,
@@ -602,18 +710,18 @@ impl Program {
                 }
                 normal::require(m, &self.metrics)?;
                 if m == "nodes_since_scc" {
-                    w.word_ops += 1;
+                    w.tick(1);
                     return Ok(ctx.prior.nodes.saturating_sub(self.graph_node) as f64);
                 }
-                if m == "ticks_since_scc" {
+                if m == "cost_since_scc" {
                     let mut work = ctx.prior.work;
                     work += self.work;
-                    w.word_ops += 3;
+                    w.tick(1);
                     return Ok(work
-                        .cache_ticks()
+                        .cost()
                         .saturating_add(ctx.prior.selectors)
-                        .saturating_add(self.selector_ticks)
-                        .saturating_sub(self.graph_ticks) as f64);
+                        .saturating_add(self.selector_cost)
+                        .saturating_sub(self.graph_cost) as f64);
                 }
                 Ok(self.metric(ctx, m, w, extended))
             }
@@ -629,6 +737,34 @@ impl Program {
                     '*' => a * b,
                     '/' => a / b,
                     '%' => a % b,
+                    '&' | '|' | '^' | 'L' | 'R' => {
+                        if a.fract() != 0. || b.fract() != 0. {
+                            return Err("Bitwise operators require integer operands".into());
+                        }
+                        let ai = a as i64;
+                        let bi = b as i64;
+                        let res = match op {
+                            '&' => ai & bi,
+                            '|' => ai | bi,
+                            '^' => ai ^ bi,
+                            'L' => {
+                                if !(0..=63).contains(&bi) {
+                                    return Err("Shift count must be in 0..=63".into());
+                                }
+                                ai.wrapping_shl(bi as u32)
+                            }
+                            _ => {
+                                if !(0..=63).contains(&bi) {
+                                    return Err("Shift count must be in 0..=63".into());
+                                }
+                                ai.wrapping_shr(bi as u32)
+                            }
+                        };
+                        if res.unsigned_abs() > 1u64 << 53 {
+                            return Err("Integer outside exact guard range".into());
+                        }
+                        res as f64
+                    }
                     _ => unreachable!(),
                 };
                 if !v.is_finite() {
@@ -641,21 +777,20 @@ impl Program {
     fn eval_cond(&mut self, ctx: &Context, spent: &Work, expr: &CondExpr) -> Result<bool, String> {
         match expr {
             CondExpr::Compare { lhs, op, rhs } => {
-                // work-v9: apply uniform physical-cost billing to all comparisons
-                // (operand word_ops, comparison word_op, and full metric scan work).
+                // Charge actual operands and the comparison once.
                 let extended = true;
                 let mut w = Work::default();
                 let start = Instant::now();
                 let value = self.numeric(ctx, lhs, &mut w, extended)?;
                 let threshold = self.numeric(ctx, rhs, &mut w, extended)?;
-                let before = self.selector_ticks;
+                let before = self.selector_cost;
                 if extended {
-                    w.word_ops += 1;
+                    w.tick(1);
                     self.selector_cache.profile.bill(
                         "arithmetic",
                         &self.selector_cache.owner,
                         w,
-                        &mut self.selector_ticks,
+                        &mut self.selector_cost,
                         false,
                     );
                     self.selectors += start.elapsed();
@@ -663,7 +798,7 @@ impl Program {
                         ctx.prior.nodes,
                         ctx.frame.depth,
                         "policy_guard",
-                        self.selector_ticks - before,
+                        self.selector_cost - before,
                         || format!("{lhs:?}={value} {op:?} {rhs:?}={threshold}"),
                     );
                     if self.check_budget(ctx, spent) {
@@ -681,21 +816,21 @@ impl Program {
             }
             CondExpr::Has { sel, rank } => {
                 let start = Instant::now();
-                self.discovery_limit(ctx, spent.cache_ticks());
+                self.discovery_limit(ctx, spent.cost());
                 let found = probe_selector(
                     &self.formula,
                     ctx.config,
                     sel,
                     *rank,
-                    &mut self.selector_ticks,
+                    &mut self.selector_cost,
                     Some(&mut self.selector_cache),
                 )?
                 .is_some();
                 self.selectors += start.elapsed();
                 if let Some(reason) = ctx.config.flight.stop(
                     ctx.limit,
-                    spent.cache_ticks(),
-                    ctx.prior.selectors.saturating_add(self.selector_ticks),
+                    spent.cost(),
+                    ctx.prior.selectors.saturating_add(self.selector_cost),
                 ) {
                     self.stopped = true;
                     self.stop_reason = Some(reason);
@@ -707,12 +842,12 @@ impl Program {
                 let start = Instant::now();
                 let mut w = Work::default();
                 let ok = active_at_most(&self.formula, *k, &mut w);
-                let before = self.selector_ticks;
+                let before = self.selector_cost;
                 self.selector_cache.profile.bill(
                     "active-at-most",
                     &self.selector_cache.owner,
                     w,
-                    &mut self.selector_ticks,
+                    &mut self.selector_cost,
                     false,
                 );
                 self.selectors += start.elapsed();
@@ -720,15 +855,14 @@ impl Program {
                     ctx.prior.nodes,
                     ctx.frame.depth,
                     "policy_guard",
-                    self.selector_ticks - before,
-                    || format!("active-at-most {k} = {ok} reads={}", w.literal_reads),
+                    self.selector_cost - before,
+                    || format!("active-at-most {k} = {ok} ticks={}", w.ticks),
                 );
                 Ok(!self.check_budget(ctx, spent) && ok)
             }
             CondExpr::Active { target } => {
                 let start = Instant::now();
-                let mut w = Work::default();
-                w.word_ops += 1;
+                let mut w = Work::new(1);
                 let alive = self.validate(target, &mut w)?;
                 self.selectors += start.elapsed();
                 if self.check_budget(ctx, spent) {
@@ -774,19 +908,17 @@ impl Program {
 
     fn discovery_limit(&mut self, ctx: &Context, solver: u64) {
         let limits = ctx.config.flight;
-        self.selector_cache.ceiling = limits
-            .selector
-            .into_iter()
-            .chain(limits.total.map(|v| v.saturating_sub(solver)))
-            .min()
-            .map(|v| v.saturating_sub(ctx.prior.selectors));
+        self.selector_cache.ceiling = limits.budget(ctx.limit).map(|cap| {
+            cap.saturating_sub(solver)
+                .saturating_sub(ctx.prior.selectors)
+        });
     }
 
     fn check_budget(&mut self, ctx: &Context, spent: &Work) -> bool {
         if let Some(reason) = ctx.config.flight.stop(
             ctx.limit,
-            spent.cache_ticks(),
-            ctx.prior.selectors.saturating_add(self.selector_ticks),
+            spent.cost(),
+            ctx.prior.selectors.saturating_add(self.selector_cost),
         ) {
             self.stopped = true;
             self.stop_reason = Some(reason);
@@ -798,8 +930,8 @@ impl Program {
         spent += self.work;
         if let Some(reason) = ctx.config.flight.stop(
             ctx.limit,
-            spent.cache_ticks(),
-            ctx.prior.selectors.saturating_add(self.selector_ticks),
+            spent.cost(),
+            ctx.prior.selectors.saturating_add(self.selector_cost),
         ) {
             self.stopped = true;
             self.stop_reason = Some(reason);
@@ -809,10 +941,15 @@ impl Program {
             Some(f) => self.fuel = f,
             None if ctx.config.solo => {
                 self.stopped = true;
-                self.stop_reason = Some("fuel");
+                self.stop_reason = Some("control_fuel");
                 return Ok(None);
             }
-            None => return Err("Sequence exceeded 4096 instructions".into()),
+            None => {
+                return Err(format!(
+                    "Sequence exceeded {} instructions",
+                    ctx.config.flight.control
+                ))
+            }
         }
         Ok(Some(spent))
     }
@@ -822,8 +959,8 @@ impl Program {
         spent += self.work;
         if let Some(reason) = ctx.config.flight.stop(
             ctx.limit,
-            spent.cache_ticks(),
-            ctx.prior.selectors.saturating_add(self.selector_ticks),
+            spent.cost(),
+            ctx.prior.selectors.saturating_add(self.selector_cost),
         ) {
             self.stopped = true;
             self.stop_reason = Some(reason);
@@ -833,10 +970,15 @@ impl Program {
             Some(f) => self.compute_fuel = f,
             None if ctx.config.solo => {
                 self.stopped = true;
-                self.stop_reason = Some("fuel");
+                self.stop_reason = Some("compute_fuel");
                 return Ok(None);
             }
-            None => return Err("Sequence exceeded 262144 compute instructions".into()),
+            None => {
+                return Err(format!(
+                    "Sequence exceeded {} compute instructions",
+                    ctx.config.flight.compute
+                ))
+            }
         }
         Ok(Some(spent))
     }
@@ -844,6 +986,7 @@ impl Program {
     fn is_compute_stmt(&self, stmt: &ast::Stmt) -> bool {
         match stmt {
             ast::Stmt::Int { .. }
+            | ast::Stmt::Extra(..)
             | ast::Stmt::Set { .. }
             | ast::Stmt::ClearScratch
             | ast::Stmt::Block(_)
@@ -862,18 +1005,14 @@ impl Program {
     ) -> Result<Binding, StepError> {
         let start = Instant::now();
         let mut b = self.bindings[key].clone();
-        let w = Work {
-            word_ops: 1 + u64::from(neg),
-            bytes_copied: b.bytes(),
-            ..Default::default()
-        };
+        let w = Work::new(1 + b.bytes() / 8);
         // A failed read is still work. In particular a rejected negation
         // cannot bypass the budget check or refund earlier substitutions.
         self.selector_cache.profile.bill(
             "let-read",
             &self.owner,
             w,
-            &mut self.selector_ticks,
+            &mut self.selector_cost,
             false,
         );
         self.selectors += start.elapsed();
@@ -968,6 +1107,9 @@ impl Program {
             if self.finish.is_some() {
                 return Err("A solve instruction must be last".into());
             }
+            if self.restart {
+                return Err("A restart instruction must be last".into());
+            }
             let spent = if self.is_compute_stmt(stmt) {
                 self.begin_compute_instruction(ctx)?
             } else {
@@ -976,7 +1118,32 @@ impl Program {
             let Some(spent) = spent else {
                 break;
             };
-            self.execute_stmt(ctx, stmt, spent, depth)?;
+            let selectors = ctx.prior.selectors + self.selector_cost;
+            let limits = ctx.config.flight;
+            let ceiling = limits
+                .budget(ctx.limit)
+                .map(|v| v.saturating_sub(spent.cost()));
+            self.bulk = control::Bulk {
+                fuel: self.compute_fuel,
+                remaining: ceiling.map(|v| v.saturating_sub(selectors)),
+                interrupted: None,
+            };
+            let result = self.execute_stmt(ctx, stmt, spent, depth);
+            self.compute_fuel = self.compute_fuel.min(self.bulk.fuel);
+            if let Some(w) = self.bulk.interrupted.take() {
+                self.bill_work(ctx, "array-reduction", w);
+                if !self.stopped {
+                    self.stopped = true;
+                    self.stop_reason = Some("compute_fuel");
+                }
+                break;
+            }
+            result?;
+            let mut after = ctx.prior.work;
+            after += self.work;
+            if self.check_budget(ctx, &after) {
+                self.terminal = None;
+            }
         }
         Ok(())
     }
@@ -1037,11 +1204,21 @@ impl Program {
         match stmt {
             ast::Stmt::Interpolated(_) | ast::Stmt::ParamCall(_) => unreachable!(),
             ast::Stmt::Block(stmts) => self.execute_stmts(ctx, stmts, depth)?,
+            ast::Stmt::Extra(op, args) => self.extra_op(ctx, op, args)?,
             ast::Stmt::ClearScratch => {
                 self.scratch.clear();
-                self.control_bill(ctx, "clear", 2, 0);
+                self.control_bill(ctx, "clear", 1);
             }
             ast::Stmt::Set { args } => {
+                if self.in_probe {
+                    let lhs = args.split_once('=').map(|(l, _)| l.trim()).unwrap_or("");
+                    if !lhs.starts_with("scratch[") {
+                        return Err(
+                            "probe { ... } may only write to int locals and scratch[] (persistent memory is read-only)"
+                                .into(),
+                        );
+                    }
+                }
                 let mut w = Work::default();
                 let update = {
                     let formula = &self.formula;
@@ -1050,9 +1227,9 @@ impl Program {
                     let probes = &self.probes;
                     let rows = &self.selector_cache.profile.rows;
                     let work = self.work;
-                    let selector_ticks = self.selector_ticks;
+                    let selector_cost = self.selector_cost;
                     let graph_node = self.graph_node;
-                    let graph_ticks = self.graph_ticks;
+                    let graph_cost = self.graph_cost;
                     let mut metric_fn = |word: &str, mw: &mut Work| -> Result<i64, String> {
                         eval_exact_int_metric(
                             ctx,
@@ -1062,18 +1239,22 @@ impl Program {
                             probes,
                             rows,
                             work,
-                            selector_ticks,
+                            selector_cost,
                             graph_node,
-                            graph_ticks,
+                            graph_cost,
                             word,
                             mw,
                         )
                     };
                     let mut env = control::EvalEnv {
                         formula: Some(formula),
-                        active: Some(&mut self.active_cache),
+                        ranges: Some(&self.ranges),
+                        occ: Some(&mut self.occ_cache),
                         bindings: Some(&self.bindings),
                         scratch: Some(&mut self.scratch),
+                        extra: Some(&mut self.extra),
+                        fuel: (self.fuel, self.compute_fuel),
+                        bulk: Some(&mut self.bulk),
                     };
                     self.memory.assign(
                         args,
@@ -1088,7 +1269,7 @@ impl Program {
                     "set",
                     &self.selector_cache.owner,
                     w,
-                    &mut self.selector_ticks,
+                    &mut self.selector_cost,
                     false,
                 );
                 let mut spent = ctx.prior.work;
@@ -1099,7 +1280,7 @@ impl Program {
                     ctx.prior.nodes,
                     ctx.frame.depth,
                     "register",
-                    self.selector_cache.profile.last_ticks,
+                    self.selector_cache.profile.last_cost,
                     || update,
                 );
             }
@@ -1113,15 +1294,22 @@ impl Program {
                 self.exec_chain(ctx, args, depth)?;
             }
             ast::Stmt::Solve { leaf } => {
+                if self.in_probe {
+                    return Err("Cannot call solve or solve-leaf inside probe { ... }".into());
+                }
                 let op = if *leaf { "solve-leaf" } else { "solve" };
                 self.finish = Some(if *leaf {
-                    if self.formula.active_vars() > MAX_LEAF_LIMIT {
+                    let ids = self.active_ids(ctx);
+                    if self.stopped {
+                        return Ok(());
+                    }
+                    if ids.len() > MAX_LEAF_LIMIT {
                         return Err(format!(
                             "solve-leaf accepts at most {MAX_LEAF_LIMIT} active variables"
                         )
                         .into());
                     }
-                    Finish::Leaf
+                    Finish::Leaf(ids.len())
                 } else if ctx.config.solo {
                     return Err("solve (autopilot) is disabled in solo mode".into());
                 } else {
@@ -1130,7 +1318,257 @@ impl Program {
                 self.expanded.push(op.into());
                 self.steps.push(op.into());
             }
+            ast::Stmt::Solve2Sat | ast::Stmt::SolveHorn => {
+                let is_2sat = matches!(stmt, ast::Stmt::Solve2Sat);
+                let op = if is_2sat { "solve-2sat" } else { "solve-horn" };
+                let mut w = Work::default();
+                let res = if is_2sat {
+                    poly::solve_2sat_formula(&self.formula, &mut w)
+                } else {
+                    poly::solve_horn_formula(&self.formula, &mut w)
+                };
+                let mut after = spent;
+                after += w;
+                let cost = after.cost() - spent.cost();
+                self.work += w;
+                self.selector_cache.profile.charge(op, &self.owner, cost);
+                self.expanded.push(op.into());
+                match res {
+                    Err(reason) => {
+                        return Err(StepError::Target(
+                            reason,
+                            format!("{op}: formula is {reason}"),
+                        ));
+                    }
+                    Ok(Some(m)) => {
+                        self.model = Some(m);
+                        self.terminal = Some("SAT");
+                        self.steps.push(format!("{op}:sat"));
+                    }
+                    Ok(None) => {
+                        self.terminal = Some("UNSAT");
+                        self.steps.push(format!("{op}:unsat"));
+                    }
+                }
+                self.check_budget(ctx, &after);
+            }
+            ast::Stmt::Probe(body) => {
+                if self.in_probe {
+                    return Err("Nested probe { ... } blocks are not supported".into());
+                }
+                let saved_history = (
+                    self.scc_history.clone(),
+                    self.probes.clone(),
+                    self.graph_node,
+                    self.graph_cost,
+                );
+                let saved_formula = self.formula.clone();
+                let saved_undo = std::mem::take(&mut self.undo);
+                let saved_model = self.model.take();
+                let saved_exploratory = self.exploratory;
+                let saved_terminal = self.terminal.take();
+                let saved_formula_gen = self.formula_gen;
+                let saved_occ = self.occ_cache.take();
+                let saved_extra = std::mem::take(&mut self.extra);
+                let saved_bindings = self.bindings.clone();
+                let saved_metrics = self.metrics.clone();
+                let saved_sel_values = std::mem::take(&mut self.selector_cache.values);
+                let saved_sel_scratch = std::mem::take(&mut self.selector_cache.scratch);
+                let saved_validated = std::mem::take(&mut self.validated);
+                let saved_steps = self.steps.len();
+                let saved_removed = self.removed;
+
+                let mut snap_w = transform_work(&self.formula, Some(&self.formula));
+                snap_w.tick(1);
+                self.bill_work(ctx, "probe", snap_w);
+                if self.stopped {
+                    self.occ_cache = saved_occ;
+                    self.extra = saved_extra;
+                    self.selector_cache.values = saved_sel_values;
+                    self.selector_cache.scratch = saved_sel_scratch;
+                    self.validated = saved_validated;
+                    self.undo = saved_undo;
+                    self.model = saved_model;
+                    self.terminal = saved_terminal;
+                    return Ok(());
+                }
+
+                self.in_probe = true;
+                let res = self.execute_stmts(ctx, body, depth);
+                self.in_probe = false;
+
+                let mut telemetry: Option<(i64, usize, usize, usize, usize)> = None;
+                let mut promoted_model: Option<Vec<u8>> = None;
+                if res.is_ok() && !self.stopped {
+                    let status: i64 = match self.terminal {
+                        Some("SAT") => 1,
+                        Some("UNSAT") => -1,
+                        _ if self.formula.unsat_on_load => -1,
+                        _ if self.formula.input_lits() == 0 => 1,
+                        _ => 0,
+                    };
+                    let (lits_after, m_after, m2_after, n_after) = if status != 0 {
+                        (0, 0, 0, 0)
+                    } else {
+                        let mut mw = Work::new(1 + self.formula.num_clauses() as u64);
+                        let lits_after = self.formula.input_lits();
+                        let m_after = self.formula.num_clauses() + self.formula.unit_lits.len();
+                        let mut m2_after = 0usize;
+                        for cid in 0..self.formula.num_clauses() {
+                            if self.formula.clause(cid).len() == 2 {
+                                m2_after += 1;
+                            }
+                        }
+                        let n_after = active_count(&self.formula, None, &mut mw);
+                        self.bill_work(ctx, "probe:metrics", mw);
+                        (lits_after, m_after, m2_after, n_after)
+                    };
+                    telemetry = Some((status, lits_after, m_after, m2_after, n_after));
+
+                    if status == 1 && !self.stopped {
+                        let need_len = saved_formula.num_vars.max(self.formula.num_vars) + 1;
+                        let mut m = self.model.take().unwrap_or_else(|| vec![0u8; need_len]);
+                        if m.len() < need_len {
+                            m.resize(need_len, 0);
+                        }
+                        self.undo.reconstruct_self(&mut m);
+                        m.truncate(saved_formula.num_vars + 1);
+                        let mut verify_w = transform_work(&saved_formula, None);
+                        verify_w.tick((saved_formula.input_lits() + need_len) as u64);
+                        self.bill_work(ctx, "probe:verify", verify_w);
+                        if !self.stopped && saved_formula.verify_model(&m) {
+                            promoted_model = Some(m);
+                        }
+                    }
+                }
+
+                // Always restore parent formula, bindings, metrics, and caches untouched.
+                (
+                    self.scc_history,
+                    self.probes,
+                    self.graph_node,
+                    self.graph_cost,
+                ) = saved_history;
+                self.formula = saved_formula;
+                self.undo = saved_undo;
+                self.model = saved_model;
+                self.exploratory = saved_exploratory;
+                self.terminal = saved_terminal;
+                self.formula_gen = saved_formula_gen;
+                self.occ_cache = saved_occ;
+                self.extra = saved_extra;
+                self.bindings = saved_bindings;
+                self.metrics = saved_metrics;
+                self.selector_cache.values = saved_sel_values;
+                self.selector_cache.scratch = saved_sel_scratch;
+                self.validated = saved_validated;
+                self.steps.truncate(saved_steps);
+                self.removed = saved_removed;
+
+                res?;
+                if let Some((status, lits_after, m_after, m2_after, n_after)) = telemetry {
+                    self.metrics.insert("probe_status".into(), status as f64);
+                    self.metrics
+                        .insert("probe_lits_after".into(), lits_after as f64);
+                    self.metrics.insert("probe_m_after".into(), m_after as f64);
+                    self.metrics
+                        .insert("probe_m2_after".into(), m2_after as f64);
+                    self.metrics.insert("probe_n_after".into(), n_after as f64);
+                }
+                if let Some(m) = promoted_model {
+                    self.model = Some(m);
+                    self.terminal = Some("SAT");
+                    self.steps.push("probe:sat".into());
+                }
+            }
+            ast::Stmt::TryModel { source, range } => {
+                let (lo_s, hi_s) = range
+                    .split_once("..")
+                    .ok_or("Expected LO..HI in try-model")?;
+                let lo = self.integer(ctx, lo_s)?;
+                if self.stopped {
+                    return Ok(());
+                }
+                let hi = self.integer(ctx, hi_s)?;
+                if self.stopped {
+                    return Ok(());
+                }
+                if hi < lo {
+                    return Err("Invalid empty range in try-model".into());
+                }
+                let len = hi
+                    .abs_diff(lo)
+                    .checked_add(1)
+                    .ok_or("try-model range exceeds maximum array length")?;
+                if len > memory::MAX_ARRAY_LEN as u64 {
+                    return Err("try-model range exceeds maximum array length".into());
+                }
+                if lo < 0 || hi >= memory::MAX_ARRAY_LEN as i64 {
+                    return Err("try-model index out of range".into());
+                }
+                let mut read_w = Work::new(1 + len);
+                if len != self.formula.num_vars as u64 {
+                    return Err("Expected one candidate entry per variable".into());
+                }
+                let mut vals = Vec::with_capacity(len as usize);
+                match source {
+                    ast::ModelSource::Scratch => {
+                        for idx in lo..=hi {
+                            vals.push(memory::scratch_get(&self.scratch, idx, &mut read_w)?);
+                        }
+                    }
+                    ast::ModelSource::Table(tname) => {
+                        for idx in lo..=hi {
+                            vals.push(self.memory.table_get(tname, idx, &mut read_w)?);
+                        }
+                    }
+                }
+                self.bill_work(ctx, "try-model:read", read_w);
+                if self.stopped {
+                    return Ok(());
+                }
+                let mut check_w = Work::default();
+                let (unsat, first_unsat, model_opt) =
+                    poly::check_candidate_model(&self.formula, &vals, &mut check_w);
+                let mut after = spent;
+                after += check_w;
+                let cost = after.cost() - spent.cost();
+                self.work += check_w;
+                self.selector_cache
+                    .profile
+                    .charge("try-model", &self.owner, cost);
+                self.metrics.insert("model_unsat".into(), unsat as f64);
+                self.metrics
+                    .insert("model_first_unsat".into(), first_unsat as f64);
+                if self.check_budget(ctx, &after) {
+                    return Ok(());
+                }
+                if let Some(m) = model_opt {
+                    self.model = Some(m);
+                    self.terminal = Some("SAT");
+                    self.expanded.push("try-model".into());
+                    self.steps.push("try-model:sat".into());
+                } else {
+                    return Err(StepError::Target(
+                        "unsat_model",
+                        format!(
+                            "Candidate model has {unsat} unsatisfied clauses (first cid={first_unsat})"
+                        ),
+                    ));
+                }
+            }
+            ast::Stmt::Restart => {
+                if self.in_probe {
+                    return Err("Cannot restart inside probe { ... }".into());
+                }
+                self.restart = true;
+                self.expanded.push("restart".into());
+                self.steps.push("restart".into());
+            }
             ast::Stmt::Split(spec) => {
+                if self.in_probe {
+                    return Err("Cannot split inside probe { ... }".into());
+                }
                 let op = spec.op.as_str();
                 let after = if let Some(hook) = &spec.after {
                     memory::validate_hook(ctx.macros.get(hook).ok_or("Unknown after hook")?)?;
@@ -1138,6 +1576,63 @@ impl Program {
                 } else {
                     None
                 };
+                if op == "factor" {
+                    let name = spec.target.as_str();
+                    if name.contains('(') {
+                        params::bind(ctx.macros, name)?;
+                    } else if !ctx.macros.contains_key(name) {
+                        return Err(format!("Unknown recursive policy '{name}'").into());
+                    }
+                    if self.formula.unsat_on_load || self.formula.input_lits() == 0 {
+                        self.terminal = Some(if self.formula.unsat_on_load {
+                            "UNSAT"
+                        } else {
+                            "SAT"
+                        });
+                        return Ok(());
+                    }
+                    let start = Instant::now();
+                    let mut w = Work::default();
+                    let compact = spec.first_arg == "compact";
+                    let mut parts = self.extra.parts(&self.formula, &mut w);
+                    if !parts.is_empty() {
+                        if compact {
+                            parts = extra::compact(&parts, self.formula.num_vars, &mut w);
+                        }
+                        // AND group model, copied variable IDs and pending component handles.
+                        w.tick((self.formula.num_vars + 1 + parts.len()) as u64);
+                    }
+                    self.selector_cache.profile.bill(
+                        "factor",
+                        &self.selector_cache.owner,
+                        w,
+                        &mut self.selector_cost,
+                        false,
+                    );
+                    self.selectors += start.elapsed();
+                    if self.check_budget(ctx, &spent) {
+                        return Ok(());
+                    }
+                    if parts.is_empty() {
+                        return Err(StepError::Target(
+                            "single_component",
+                            "Formula has only one connected component".into(),
+                        ));
+                    };
+                    self.branch = Some(SplitKind::Factor(parts, compact));
+                    self.recurse = Some(name.to_string());
+                    self.after = after;
+                    let mut line = format!(
+                        "factor {}recurse {name}",
+                        if compact { "compact " } else { "" }
+                    );
+                    if let Some(h) = &self.after {
+                        line.push_str(&format!(" after {h}"));
+                    }
+                    self.steps.push(line.clone());
+                    self.expanded.push(line);
+                    return Ok(());
+                }
                 let cs_is_bound_eo =
                     op == "choicesplit" && self.bindings.get(&spec.first_arg).is_some_and(|b| b.eo);
                 let order = if op == "choicesplit" {
@@ -1165,7 +1660,12 @@ impl Program {
                 } else {
                     "natural"
                 };
-                let raw_args = self.resolve_bindings(ctx, &spent, op, &spec.raw_args_pre)?;
+                let pre_spec = if op == "cubesplit" {
+                    spec.raw_args_pre.replace('|', " | ")
+                } else {
+                    spec.raw_args_pre.clone()
+                };
+                let raw_args = self.resolve_bindings(ctx, &spent, op, &pre_spec)?;
                 if self.stopped {
                     return Ok(());
                 }
@@ -1183,22 +1683,132 @@ impl Program {
                     });
                     return Ok(());
                 }
+                if op == "cubesplit" {
+                    let trimmed = raw_args.trim();
+                    let (cubes, display_arg) = if let Some(rule_name) =
+                        trimmed.strip_prefix("@split:").filter(|_| {
+                            !trimmed.contains(char::is_whitespace) && !trimmed.contains('|')
+                        }) {
+                        let start = Instant::now();
+                        let rule = SplitRule::parse(rule_name)
+                            .map_err(|e| format!("Unknown cubesplit rule '{trimmed}': {e}"))?;
+                        let mut w = Work::default();
+                        let cubes = metered_split(&self.formula, rule, &mut w);
+                        let plan = cubes.into_policy();
+                        let count = match &plan {
+                            Ok(cs) => cs.len(),
+                            Err(xs) => xs.len(),
+                        } as u64;
+                        w.tick(count);
+                        self.selector_cache.profile.bill(
+                            trimmed,
+                            &self.selector_cache.owner,
+                            w,
+                            &mut self.selector_cost,
+                            false,
+                        );
+                        self.selectors += start.elapsed();
+                        if self.check_budget(ctx, &spent) {
+                            return Ok(());
+                        }
+                        if count == 0 {
+                            return Err(StepError::Target(
+                                "no_cubes",
+                                format!("cubesplit {trimmed} produced no cubes"),
+                            ));
+                        }
+                        (
+                            match plan {
+                                Ok(cs) => SplitKind::Cubes(cs),
+                                Err(xs) => SplitKind::Ms(Arc::new(xs)),
+                            },
+                            trimmed.to_owned(),
+                        )
+                    } else {
+                        let start = Instant::now();
+                        let mut cubes: Vec<Vec<Lit>> = Vec::new();
+                        for seg in trimmed.split('|') {
+                            let seg = seg.trim();
+                            if seg.is_empty() {
+                                return Err("Empty cube in cubesplit".into());
+                            }
+                            let resolved = if seg.contains('@') {
+                                self.discovery_limit(ctx, spent.cost());
+                                resolve_seq_selectors_cached(
+                                    &self.formula,
+                                    ctx.config,
+                                    op,
+                                    seg,
+                                    &mut self.selector_cost,
+                                    Some(&mut self.selector_cache),
+                                )?
+                            } else {
+                                seg.to_owned()
+                            };
+                            if self.check_budget(ctx, &spent) {
+                                return Ok(());
+                            }
+                            let lits = parse_lits_in_range(&resolved, self.formula.num_vars)?;
+                            cubes.push(lits);
+                        }
+                        let mut w = Work::default();
+                        let ok = poly::verify_cube_cover(&self.formula, &cubes, &mut w)?;
+                        self.selector_cache.profile.bill(
+                            "cubesplit:verify",
+                            &self.selector_cache.owner,
+                            w,
+                            &mut self.selector_cost,
+                            false,
+                        );
+                        self.selectors += start.elapsed();
+                        if self.check_budget(ctx, &spent) {
+                            return Ok(());
+                        }
+                        if !ok {
+                            return Err(StepError::Target(
+                                "incomplete_cover",
+                                "Explicit cubesplit cubes do not form a verified cover of F".into(),
+                            ));
+                        }
+                        let disp = cubes
+                            .iter()
+                            .map(|c| {
+                                c.iter()
+                                    .map(|&l| lit_to_dimacs(l).to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        (SplitKind::Cubes(cubes), disp)
+                    };
+                    self.branch = Some(cubes);
+                    self.recurse = Some(name.to_string());
+                    self.after = after;
+                    let mut line = format!("cubesplit {display_arg} recurse {name}");
+                    if let Some(h) = &self.after {
+                        line.push_str(&format!(" after {h}"));
+                    }
+                    self.steps.push(line.clone());
+                    self.expanded.push(line);
+                    return Ok(());
+                }
                 let start = Instant::now();
-                self.discovery_limit(ctx, spent.cache_ticks());
+                self.discovery_limit(ctx, spent.cost());
                 let mut arg = resolve_seq_selectors_cached(
                     &self.formula,
                     ctx.config,
                     op,
                     &raw_args,
-                    &mut self.selector_ticks,
+                    &mut self.selector_cost,
                     Some(&mut self.selector_cache),
                 )?;
                 if raw_args.contains('@') {
                     self.selectors += start.elapsed();
                     if let Some(reason) = ctx.config.flight.stop(
                         ctx.limit,
-                        spent.cache_ticks(),
-                        ctx.prior.selectors.saturating_add(self.selector_ticks),
+                        spent.cost(),
+                        ctx.prior.selectors.saturating_add(self.selector_cost),
                     ) {
                         self.stopped = true;
                         self.stop_reason = Some(reason);
@@ -1227,7 +1837,7 @@ impl Program {
                                     "choicesplit:verify",
                                     &self.selector_cache.owner,
                                     w,
-                                    &mut self.selector_ticks,
+                                    &mut self.selector_cost,
                                     false,
                                 );
                                 if self.check_budget(ctx, &spent) {
@@ -1252,7 +1862,7 @@ impl Program {
                                 &format!("order:{order}"),
                                 &self.owner,
                                 w,
-                                &mut self.selector_ticks,
+                                &mut self.selector_cost,
                                 false,
                             );
                             self.selectors += start.elapsed();
@@ -1268,7 +1878,8 @@ impl Program {
                         SplitKind::Choice(choices)
                     }
                     "split" => {
-                        let lits = policy_assumptions(&arg, &self.formula)?;
+                        let lits =
+                            checked_assumptions(&self.active_mask(ctx), &arg, &self.formula)?;
                         if lits.len() != 1 {
                             return Err("Expected one split literal".into());
                         }
@@ -1276,6 +1887,7 @@ impl Program {
                     }
                     "eqsplit" => {
                         let vars = parse_active_distinct_vars(
+                            &self.active_mask(ctx),
                             &arg,
                             &self.formula,
                             2,
@@ -1285,12 +1897,19 @@ impl Program {
                         SplitKind::Eq(vars[0], vars[1])
                     }
                     "xorsplit" => {
-                        let vars =
-                            parse_active_distinct_vars(&arg, &self.formula, 2, None, spec.usage)?;
+                        let vars = parse_active_distinct_vars(
+                            &self.active_mask(ctx),
+                            &arg,
+                            &self.formula,
+                            2,
+                            None,
+                            spec.usage,
+                        )?;
                         SplitKind::Xor(vars)
                     }
                     _ => {
-                        let lits = policy_assumptions(&arg, &self.formula)?;
+                        let lits =
+                            checked_assumptions(&self.active_mask(ctx), &arg, &self.formula)?;
                         let mut seen = BTreeSet::new();
                         for &lit in &lits {
                             let v = lit_var(lit);
@@ -1315,15 +1934,15 @@ impl Program {
             }
             ast::Stmt::Repeat { count, body } => {
                 for _ in 0..*count {
-                    let before = formula_fingerprint(&self.formula);
-                    self.execute_stmts(ctx, body, depth + 1)?;
-                    if self.branch.is_some() || self.finish.is_some() {
+                    let before = self.formula_gen;
+                    self.convergence_depth += 1;
+                    let result = self.execute_stmts(ctx, body, depth);
+                    self.convergence_depth -= 1;
+                    result?;
+                    if self.branch.is_some() || self.finish.is_some() || self.restart {
                         return Err("Put search instructions after repeat".into());
                     }
-                    if self.stopped
-                        || self.terminal.is_some()
-                        || formula_fingerprint(&self.formula) == before
-                    {
+                    if self.stopped || self.terminal.is_some() || self.formula_gen == before {
                         break;
                     }
                 }
@@ -1335,14 +1954,14 @@ impl Program {
                         return Err("Expected single selector token in let NAME = @SEL".into());
                     }
                     let start = Instant::now();
-                    self.discovery_limit(ctx, spent.cache_ticks());
+                    self.discovery_limit(ctx, spent.cost());
                     let (sel, rank, neg) = parse_selector_token(expr)?;
                     let mut value = probe_selector(
                         &self.formula,
                         ctx.config,
                         sel,
                         rank,
-                        &mut self.selector_ticks,
+                        &mut self.selector_cost,
                         Some(&mut self.selector_cache),
                     )?;
                     self.selectors += start.elapsed();
@@ -1393,21 +2012,17 @@ impl Program {
                 if self.stopped {
                     return Ok(());
                 }
-                let w = Work {
-                    word_ops: 1,
-                    bytes_copied: binding.bytes(),
-                    ..Default::default()
-                };
+                let w = Work::new(1 + binding.bytes() / 8);
                 self.selector_cache.profile.bill(
                     "let",
                     &self.owner,
                     w,
-                    &mut self.selector_ticks,
+                    &mut self.selector_cost,
                     false,
                 );
                 if !self.validated.is_empty() {
                     self.validated.remove(name.as_str());
-                    self.control_bill(ctx, "invalidate", 1, 1);
+                    self.control_bill(ctx, "invalidate", 1);
                 }
                 self.bindings.insert(name.clone(), binding);
                 self.binding_writes += 1;
@@ -1419,7 +2034,7 @@ impl Program {
                 let writes = self.binding_writes;
                 let owner = self.selector_cache.owner.clone();
                 let scope = owner.split('(').next().unwrap().to_owned();
-                let result = self.execute_stmts(ctx, primary, depth + 1);
+                let result = self.execute_stmts(ctx, primary, depth);
                 if self.stopped {
                     return Ok(());
                 }
@@ -1431,6 +2046,7 @@ impl Program {
                         || self.binding_writes != writes
                         || self.branch.is_some()
                         || self.finish.is_some()
+                        || self.restart
                         || self.terminal.is_some()
                     {
                         return Err(err);
@@ -1459,25 +2075,16 @@ impl Program {
                     profile.bill(
                         "try:fallback",
                         &self.owner,
-                        Work {
-                            word_ops: 7,
-                            bytes_copied: 24 + 2 * scope.len() as u64 + reason.len() as u64,
-                            ..Default::default()
-                        },
-                        &mut self.selector_ticks,
+                        Work::new(1),
+                        &mut self.selector_cost,
                         false,
                     );
                     if self.check_budget(ctx, &spent) {
                         return Ok(());
                     }
-                    self.execute_stmts(ctx, fallback, depth + 1)?;
+                    self.execute_stmts(ctx, fallback, depth)?;
                 } else {
-                    self.control_bill(
-                        ctx,
-                        &format!("attempt:{scope}"),
-                        2,
-                        8 + scope.len() as u64,
-                    );
+                    self.control_bill(ctx, &format!("attempt:{scope}"), 1);
                 }
             }
             ast::Stmt::Noop => {}
@@ -1496,15 +2103,15 @@ impl Program {
                     if self.stopped || !cond_true {
                         break;
                     }
-                    let before = formula_fingerprint(&self.formula);
-                    self.execute_stmts(ctx, body, depth + 1)?;
-                    if self.branch.is_some() || self.finish.is_some() {
+                    let before = self.formula_gen;
+                    self.convergence_depth += 1;
+                    let result = self.execute_stmts(ctx, body, depth);
+                    self.convergence_depth -= 1;
+                    result?;
+                    if self.branch.is_some() || self.finish.is_some() || self.restart {
                         return Err("Put search instructions after while".into());
                     }
-                    if self.stopped
-                        || self.terminal.is_some()
-                        || formula_fingerprint(&self.formula) == before
-                    {
+                    if self.stopped || self.terminal.is_some() || self.formula_gen == before {
                         break;
                     }
                 }
@@ -1530,14 +2137,14 @@ impl Program {
                     return Ok(());
                 }
                 if cond_true {
-                    self.execute_stmts(ctx, yes, depth + 1)?;
+                    self.execute_stmts(ctx, yes, depth)?;
                 } else if let Some(arm) = no {
-                    self.execute_stmts(ctx, arm, depth + 1)?;
+                    self.execute_stmts(ctx, arm, depth)?;
                 }
             }
             ast::Stmt::CallOrPrimitive { op, args, .. } => {
                 let start = Instant::now();
-                self.discovery_limit(ctx, spent.cache_ticks());
+                self.discovery_limit(ctx, spent.cost());
                 // A recipe names macros and instructions, never literal handles.
                 let is_rup_slice = op == "add-clause"
                     && matches!(
@@ -1562,15 +2169,15 @@ impl Program {
                     ctx.config,
                     op,
                     &bound_args,
-                    &mut self.selector_ticks,
+                    &mut self.selector_cost,
                     Some(&mut self.selector_cache),
                 )?;
                 if args.contains('@') {
                     self.selectors += start.elapsed();
                     if let Some(reason) = ctx.config.flight.stop(
                         ctx.limit,
-                        spent.cache_ticks(),
-                        ctx.prior.selectors.saturating_add(self.selector_ticks),
+                        spent.cost(),
+                        ctx.prior.selectors.saturating_add(self.selector_cost),
                     ) {
                         self.stopped = true;
                         self.stop_reason = Some(reason);
@@ -1580,7 +2187,11 @@ impl Program {
                 let line = format!("{op} {expanded}").trim_end().to_string();
                 self.expanded.push(line.clone());
                 if op == "eval-var" {
-                    let lits = policy_assumptions(&expanded, &self.formula)?;
+                    if self.in_probe {
+                        return Err("Cannot use eval-var inside probe { ... }".into());
+                    }
+                    let lits =
+                        checked_assumptions(&self.active_mask(ctx), &expanded, &self.formula)?;
                     if lits.len() != 1 {
                         return Err("Expected eval-var LITERAL".into());
                     }
@@ -1588,7 +2199,18 @@ impl Program {
                     self.steps.push(line);
                     return Ok(());
                 }
+                if op == "assume" {
+                    checked_assumptions(&self.active_mask(ctx), &expanded, &self.formula)?;
+                    if self.stopped {
+                        return Ok(());
+                    }
+                }
                 if matches!(op.as_str(), "measure-cone" | "measure-cut") {
+                    let mask = if op == "measure-cut" {
+                        Some(self.active_mask(ctx))
+                    } else {
+                        None
+                    };
                     let start = Instant::now();
                     let mut work = Work::default();
                     let f = &self.formula;
@@ -1612,25 +2234,18 @@ impl Program {
                             "cone_fraction".into(),
                             cone.clauses as f64 / f.num_clauses().max(1) as f64,
                         );
-                        work.word_ops += 2;
-                        work.bytes_copied += 8 * spec.seeds.len() as u64;
+                        work.tick(1 + spec.seeds.len() as u64);
                     } else {
                         let lits = parse_lits_in_range(&expanded, f.num_vars)?;
                         let vars = lits.iter().map(|&l| lit_var(l)).collect::<Vec<_>>();
-                        work.word_ops += 1 + 2 * vars.len() as u64;
-                        work.bytes_copied += 12 * vars.len() as u64;
+                        work.tick(1 + vars.len() as u64);
                         hit = scratch.cut.as_ref().is_some_and(|(v, _, _)| *v == vars);
                         if !hit {
-                            policy_assumptions(&expanded, f)?;
-                            work.literal_reads += f.input_lits() as u64;
-                            let (_, after) = analyze_structural_cut(f, &vars);
+                            checked_assumptions(mask.as_deref().unwrap(), &expanded, f)?;
+                            let (_, after) = crate::pilot_ops::metered_cut(f, &vars, &mut work);
                             let largest =
                                 after.components.iter().map(|c| c.vars).max().unwrap_or(0);
-                            work.word_ops += after.num_components as u64;
-                            work.scc_vertices += 2 * (f.num_vars + f.num_clauses()) as u64;
-                            work.scc_edges += 4 * f.input_lits() as u64;
-                            work.bytes_copied +=
-                                2 * (f.num_vars + 1) as u64 + 8 * work.scc_vertices;
+                            work.tick(after.num_components as u64);
                             scratch.cut = Some((vars, after.num_components, largest));
                         }
                         let (_, components, largest) = scratch.cut.as_ref().unwrap();
@@ -1644,7 +2259,7 @@ impl Program {
                         op,
                         &self.owner,
                         work,
-                        &mut self.selector_ticks,
+                        &mut self.selector_cost,
                         hit,
                     );
                     self.check_budget(ctx, &spent);
@@ -1675,7 +2290,7 @@ impl Program {
                                 "cone-lookup",
                                 &self.owner,
                                 w,
-                                &mut self.selector_ticks,
+                                &mut self.selector_cost,
                                 hit,
                             );
                             if self.check_budget(ctx, &spent) {
@@ -1685,7 +2300,8 @@ impl Program {
                     }
                     local = Some(spec);
                 }
-                let outcome = if op == "normalize" {
+                let mut extra_work = Work::default();
+                let mut outcome = if op == "normalize" {
                     let Some(outcome) = self.normalize(ctx, &expanded, spent, depth)? else {
                         return Ok(());
                     };
@@ -1697,7 +2313,7 @@ impl Program {
                         Err(msg) => {
                             let mut after = spent;
                             after += sym_work;
-                            let cost = after.cache_ticks() - spent.cache_ticks();
+                            let cost = after.cost() - spent.cost();
                             self.work += sym_work;
                             self.selector_cache
                                 .profile
@@ -1815,12 +2431,12 @@ impl Program {
                         let (_, lit_str) = parse_rup_flag(&expanded);
                         parse_lits_in_range(lit_str, self.formula.num_vars)?
                     };
-                    let rup = check_clause_rup(&self.formula, &lits);
+                    let rup = crate::pilot_ops::strict_rup(&self.formula, &lits);
                     if !rup.is_rup() {
                         let rup_work = rup.move_work(&self.formula, None);
                         let mut after = spent;
                         after += rup_work;
-                        let cost = after.cache_ticks() - spent.cache_ticks();
+                        let cost = after.cost() - spent.cost();
                         self.work += rup_work;
                         self.selector_cache
                             .profile
@@ -1857,8 +2473,40 @@ impl Program {
                             )
                         }
                     }
+                } else if op == "del-clause" && expanded.split_whitespace().next() == Some("--rup")
+                {
+                    let (_, cid_str) = parse_rup_flag(&expanded);
+                    let cid = cid_str
+                        .parse::<usize>()
+                        .map_err(|_| "Usage in seq: del-clause [--rup] <cid>".to_string())?;
+                    let (nf, _, rup) =
+                        crate::pilot_ops::delete_mode(&self.formula, cid, false, true)?;
+                    if !rup.is_rup() {
+                        let rup_work = rup.move_work(&self.formula, None);
+                        let mut after = spent;
+                        after += rup_work;
+                        let cost = after.cost() - spent.cost();
+                        self.work += rup_work;
+                        self.selector_cache
+                            .profile
+                            .charge("del-clause", &self.owner, cost);
+                        return Err(StepError::Target(
+                            "not_rup",
+                            format!(
+                                "Clause deletion refused under --rup: clause {cid} is not RUP ({})",
+                                rup.probe_status
+                            ),
+                        ));
+                    }
+                    let w = rup.move_work(&self.formula, Some(&nf));
+                    SeqStepOutcome::Next(
+                        nf,
+                        w,
+                        format!("del-clause({cid}:{})", rup.status.as_str()),
+                    )
                 } else {
-                    apply_seq_step(
+                    let attempted = apply_seq_step(
+                        &mut extra_work,
                         &self.formula,
                         ctx.frame,
                         ctx.config,
@@ -1869,15 +2517,55 @@ impl Program {
                         &mut probe,
                         local.as_ref(),
                         cached.as_deref(),
-                    )?
+                    );
+                    match attempted {
+                        Ok(v) => v,
+                        Err(msg)
+                            if matches!(op.as_str(), "bva" | "def-or" | "def-or1")
+                                && (msg.contains("no complete") || msg.contains("no clause")) =>
+                        {
+                            extra_work += transform_work(&self.formula, None);
+                            self.bill_work(ctx, op, extra_work);
+                            return Err(StepError::Target("no_match", msg));
+                        }
+                        Err(msg) => return Err(msg.into()),
+                    }
                 };
+                let mut unchanged = probe.as_ref().is_some_and(|s| s.unchanged);
+                if self.convergence_depth > 0 && !unchanged {
+                    if let SeqStepOutcome::Next(f, _, _) = &outcome {
+                        let a = &self.formula;
+                        extra_work.tick(1);
+                        let same_shape = a.num_vars == f.num_vars
+                            && a.unsat_on_load == f.unsat_on_load
+                            && a.clause_offs.len() == f.clause_offs.len()
+                            && a.unit_lits.len() == f.unit_lits.len()
+                            && a.lit_slab.len() == f.lit_slab.len();
+                        unchanged = same_shape && {
+                            extra_work.tick(
+                                (a.clause_offs.len() + a.unit_lits.len() + a.lit_slab.len()) as u64,
+                            );
+                            a.clause_offs == f.clause_offs
+                                && a.unit_lits == f.unit_lits
+                                && a.lit_slab == f.lit_slab
+                        };
+                        if op == "normalize" {
+                            self.bill_work(ctx, "convergence", std::mem::take(&mut extra_work));
+                        }
+                    }
+                }
+                match &mut outcome {
+                    SeqStepOutcome::Next(_, w, _) | SeqStepOutcome::Terminal(_, w, _) => {
+                        *w += extra_work
+                    }
+                }
                 let (delta, remaining, label) = match &outcome {
                     SeqStepOutcome::Next(f, w, label) => (*w, f.input_lits(), label),
                     SeqStepOutcome::Terminal(_, w, label) => (*w, 0, label),
                 };
                 let mut after = spent;
                 after += delta;
-                let cost = after.cache_ticks() - spent.cache_ticks();
+                let cost = after.cost() - spent.cost();
                 let name = match op.as_str() {
                     "pass" => label.as_str(),
                     "fl-local" => {
@@ -1893,12 +2581,11 @@ impl Program {
                 if op != "normalize" {
                     profile.charge(name, &self.owner, cost);
                 }
-                let unchanged = probe.as_ref().is_some_and(|s| s.unchanged);
                 if let Some(st) = probe {
                     let sample = adaptive::Sample {
                         conflicts: st.failed as u64,
                         forced: st.units as u64,
-                        ticks: cost,
+                        cost: cost,
                         removed: self.formula.input_lits().saturating_sub(remaining) as u64,
                     };
                     // History is part of this atomic probe. If the probe
@@ -1908,8 +2595,8 @@ impl Program {
                         .flight
                         .stop(
                             ctx.limit,
-                            after.cache_ticks(),
-                            ctx.prior.selectors.saturating_add(self.selector_ticks),
+                            after.cost(),
+                            ctx.prior.selectors.saturating_add(self.selector_cost),
                         )
                         .is_some();
                     let w = self.probes.push(sample);
@@ -1917,15 +2604,15 @@ impl Program {
                         "probe-history",
                         &self.owner,
                         w,
-                        &mut self.selector_ticks,
+                        &mut self.selector_cost,
                         false,
                     );
                     if probe_crossed {
                         profile.last = name.into();
-                        profile.last_ticks = cost;
+                        profile.last_cost = cost;
                     }
                     for (key, v) in [
-                        ("probe_ticks", cost),
+                        ("probe_cost", cost),
                         ("probe_selected", st.cands_selected as u64),
                         ("probe_candidates", st.cands_probed as u64),
                         ("probe_polarities", st.polarities_probed as u64),
@@ -1953,19 +2640,16 @@ impl Program {
                         self.formula = f;
                         if !unchanged {
                             self.formula_gen += 1;
-                            self.active_cache = None;
+                            self.extra = Default::default();
+                            self.occ_cache = None;
                             if !self.validated.is_empty() {
                                 let n = self.validated.len() as u64;
                                 self.validated.clear();
                                 self.selector_cache.profile.bill(
                                     "invalidate",
                                     &self.owner,
-                                    Work {
-                                        word_ops: n,
-                                        bytes_copied: n,
-                                        ..Default::default()
-                                    },
-                                    &mut self.selector_ticks,
+                                    Work::new(n),
+                                    &mut self.selector_cost,
                                     false,
                                 );
                             }
@@ -2019,18 +2703,17 @@ enum CondExpr {
 
 // Match Formula::active_vars, including pending units. Charge only visited literals.
 fn active_at_most(f: &Formula, k: usize, w: &mut Work) -> bool {
-    w.word_ops += 2;
+    w.tick(1);
     f.num_vars <= k || active_count(f, Some(k), w) <= k
 }
 fn active_count(f: &Formula, bound: Option<usize>, w: &mut Work) -> usize {
     let mut seen = vec![false; f.num_vars + 1];
-    w.bytes_copied += seen.len() as u64;
+    w.tick(seen.len() as u64);
     let mut count = 0;
     for &lit in f.unit_lits.iter().chain(&f.lit_slab) {
         if crate::lit::mark_active(lit, &mut seen, w) {
             count += 1;
             if let Some(k) = bound {
-                w.word_ops += 1;
                 if count > k {
                     break;
                 }
@@ -2088,7 +2771,7 @@ fn is_known_metric(metric: &str) -> bool {
             "big_dual"
                 | "big_acyclic"
                 | "recent_probe_calls"
-                | "recent_probe_ticks"
+                | "recent_probe_cost"
                 | "recent_probe_forced"
                 | "recent_probe_conflicts"
                 | "recent_probe_lits_removed"
@@ -2097,24 +2780,31 @@ fn is_known_metric(metric: &str) -> bool {
                 | "probe_forced"
                 | "probe_conflicts"
                 | "probe_bins"
-                | "probe_ticks"
+                | "probe_cost"
                 | "probe_lits_removed"
                 | "probe_equivs"
                 | "probe_selected"
                 | "probe_transient_bins"
                 | "probe_published_bins"
+                | "probe_status"
+                | "probe_lits_after"
+                | "probe_m_after"
+                | "probe_m2_after"
+                | "probe_n_after"
+                | "model_unsat"
+                | "model_first_unsat"
                 | "cone_vars"
                 | "cone_clauses"
                 | "cone_fraction"
                 | "cut_components"
                 | "cut_largest_component"
-                | "remaining_solver_ticks"
-                | "remaining_selector_ticks"
-                | "remaining_total_ticks"
+                | "remaining_solver_cost"
+                | "remaining_selector_cost"
+                | "remaining_total_cost"
                 | "selector_fraction"
-                | "selector_ticks"
-                | "solver_ticks"
-                | "total_ticks"
+                | "selector_cost"
+                | "solver_cost"
+                | "total_cost"
                 | "policy_nodes"
                 | "recent_conflict_rate"
                 | "recent_samples"
@@ -2139,17 +2829,38 @@ fn is_dsl_fn_name(name: &str) -> bool {
     matches!(
         name,
         "table_len"
+            | "path_cube_len"
+            | "path_cube_lit"
+            | "last_child_cube_lit"
+            | "path_kind"
+            | "original_var"
+            | "local_var"
+            | "candidate_value"
+            | "candidate_make"
+            | "candidate_break"
+            | "candidate_unsat_clause"
+            | "argmax_active"
+            | "argmin_active"
+            | "sum"
             | "path_lit"
             | "clause_len"
             | "clause_lit"
             | "unit_lit"
             | "var_active"
+            | "var_pos_deg"
+            | "var_neg_deg"
+            | "var_bin_deg"
+            | "lit_occ_count"
+            | "lit_occ_clause"
+            | "binding_len"
+            | "binding_lit"
             | "var"
             | "lit"
             | "lit_var"
             | "lit_sign"
             | "abs"
             | "isqrt"
+            | "hash"
             | "min"
             | "max"
             | "clamp"
@@ -2157,7 +2868,22 @@ fn is_dsl_fn_name(name: &str) -> bool {
 }
 
 fn is_dsl_metric_expr(m: &str) -> bool {
-    if matches!(m, "num_vars" | "clause_count" | "unit_count" | "scratch_len") {
+    if matches!(
+        m,
+        "num_vars"
+            | "clause_count"
+            | "unit_count"
+            | "remaining_control_fuel"
+            | "remaining_compute_fuel"
+            | "candidate_unsat"
+            | "component_count"
+            | "largest_component_n"
+            | "largest_component_lits"
+            | "scratch_len"
+            | "is_2sat"
+            | "is_horn"
+            | "components"
+    ) {
         return true;
     }
     if m.contains('[') {
@@ -2178,14 +2904,13 @@ fn eval_metric_fields(
     probes: &adaptive::Window,
     rows: &BTreeMap<String, flight::Counter>,
     prog_work: Work,
-    prog_selector_ticks: u64,
+    prog_selector_cost: u64,
     metric: &str,
     bill: &mut Work,
     extended: bool,
 ) -> f64 {
     let count_key = |key: &str, w: &mut Work| -> u64 {
-        w.word_ops += 3;
-        w.bytes_copied += 16 + key.len() as u64;
+        w.tick(1);
         let now = rows.get(key).map_or(0, |row| {
             if key.starts_with('@') {
                 row.misses
@@ -2201,7 +2926,7 @@ fn eval_metric_fields(
     if let Some(owner) = metric.strip_prefix("fallback_rate:") {
         let tries = count_key(&format!("attempt:{owner}"), bill);
         let hits = count_key(&format!("recovered:{owner}"), bill);
-        bill.word_ops += 3;
+        bill.tick(1);
         return hits as f64 * 100. / tries.max(1) as f64;
     }
     if matches!(metric, "big_dual" | "big_acyclic") {
@@ -2216,28 +2941,28 @@ fn eval_metric_fields(
     if let Some(v) = metrics.get(metric) {
         return *v;
     }
-    if metric.starts_with("probe_") || metric.starts_with("cone_") || metric.starts_with("cut_") {
+    if metric.starts_with("probe_")
+        || metric.starts_with("model_")
+        || metric.starts_with("cone_")
+        || metric.starts_with("cut_")
+    {
         return 0.0;
     }
     let mut work = ctx.prior.work;
     work += prog_work;
-    let selectors = ctx.prior.selectors.saturating_add(prog_selector_ticks);
-    let total = work.cache_ticks().saturating_add(selectors);
+    let selectors = ctx.prior.selectors.saturating_add(prog_selector_cost);
+    let total = work.cost().saturating_add(selectors);
     match metric {
-        "remaining_solver_ticks" | "remaining_selector_ticks" | "remaining_total_ticks" => {
-            let (limit, used) = match metric {
-                "remaining_solver_ticks" => (ctx.limit, work.cache_ticks()),
-                "remaining_selector_ticks" => (ctx.config.flight.selector, selectors),
-                _ => (ctx.config.flight.total, total),
-            };
-            // The numeric operand is already charged. Charge subtraction separately.
-            bill.word_ops += 1;
+        "remaining_solver_cost" | "remaining_selector_cost" | "remaining_total_cost" => {
+            let (limit, used) = (ctx.config.flight.budget(ctx.limit), total);
+            // Computing the remaining budget takes a subtraction.
+            bill.tick(1);
             limit.map_or(u64::MAX, |cap| cap.saturating_sub(used)) as f64
         }
         "selector_fraction" => selectors as f64 / total.max(1) as f64,
-        "selector_ticks" => selectors as f64,
-        "solver_ticks" => work.cache_ticks() as f64,
-        "total_ticks" => total as f64,
+        "selector_cost" => selectors as f64,
+        "solver_cost" => work.cost() as f64,
+        "total_cost" => total as f64,
         "policy_nodes" => ctx.prior.nodes as f64,
         "recent_conflict_rate" => {
             ctx.prior.bits.count_ones() as f64 / ctx.prior.samples.max(1) as f64
@@ -2255,7 +2980,7 @@ fn eval_metric_fields(
             }
             if metric == "avg_len" {
                 let clauses = f.num_clauses() + f.unit_lits.len();
-                bill.word_ops += 2;
+                bill.tick(1);
                 return if clauses > 0 {
                     f.input_lits() as f64 / clauses as f64
                 } else {
@@ -2268,29 +2993,18 @@ fn eval_metric_fields(
             if matches!(metric, "m2" | "m3" | "m4" | "max_len") {
                 // Clause-header-only scans (parity with normalization `m2`).
                 let count = f.num_clauses();
+                bill.tick(count.max(1) as u64);
                 let mut acc = 0usize;
                 if metric == "max_len" && !f.unit_lits.is_empty() {
                     acc = 1;
-                    bill.word_ops += 1;
                 }
                 for cid in 0..count {
-                    bill.clause_visits += 1;
                     let len = f.clause(cid).len();
                     match metric {
-                        "m2" if len == 2 => {
-                            acc += 1;
-                            bill.word_ops += 1;
-                        }
-                        "m3" if len >= 3 => {
-                            acc += 1;
-                            bill.word_ops += 1;
-                        }
-                        "m4" if len >= 4 => {
-                            acc += 1;
-                            bill.word_ops += 1;
-                        }
+                        "m2" if len == 2 => acc += 1,
+                        "m3" if len >= 3 => acc += 1,
+                        "m4" if len >= 4 => acc += 1,
                         "max_len" => {
-                            bill.word_ops += 1;
                             if len > acc {
                                 acc = len;
                             }
@@ -2302,8 +3016,7 @@ fn eval_metric_fields(
             }
             if extended {
                 *bill += transform_work(f, None);
-                bill.bytes_copied += (f.num_vars + 1) as u64;
-                bill.word_ops += (f.num_vars + f.num_clauses() + 1) as u64;
+                bill.tick((f.num_vars + f.num_clauses() + 1) as u64);
             }
             let (_, density, a2, deficit, open, effective) = if matches!(
                 metric,
@@ -2311,9 +3024,7 @@ fn eval_metric_fields(
             ) {
                 if extended {
                     *bill += transform_work(f, None);
-                    bill.bytes_copied +=
-                        24 * (f.num_vars + 1) as u64 + 16 * f.num_clauses() as u64;
-                    bill.word_ops += f.input_lits() as u64 + 4;
+                    bill.tick((f.num_vars + f.num_clauses() + f.input_lits() + 1) as u64);
                 }
                 formula_metrics(f, ctx.config.fl_fss_reach, ctx.config.fl_fss_metric)
             } else {
@@ -2340,9 +3051,9 @@ fn eval_exact_int_metric(
     probes: &adaptive::Window,
     rows: &BTreeMap<String, flight::Counter>,
     prog_work: Work,
-    prog_selector_ticks: u64,
+    prog_selector_cost: u64,
     graph_node: u64,
-    graph_ticks: u64,
+    graph_cost: u64,
     word: &str,
     w: &mut Work,
 ) -> Result<i64, String> {
@@ -2352,16 +3063,16 @@ fn eval_exact_int_metric(
     }
     normal::require(word, metrics)?;
     let value = if word == "nodes_since_scc" {
-        w.word_ops += 1;
+        w.tick(1);
         ctx.prior.nodes.saturating_sub(graph_node) as f64
-    } else if word == "ticks_since_scc" {
+    } else if word == "cost_since_scc" {
         let mut work = ctx.prior.work;
         work += prog_work;
-        w.word_ops += 3;
-        work.cache_ticks()
+        w.tick(1);
+        work.cost()
             .saturating_add(ctx.prior.selectors)
-            .saturating_add(prog_selector_ticks)
-            .saturating_sub(graph_ticks) as f64
+            .saturating_add(prog_selector_cost)
+            .saturating_sub(graph_cost) as f64
     } else {
         eval_metric_fields(
             ctx,
@@ -2371,13 +3082,12 @@ fn eval_exact_int_metric(
             probes,
             rows,
             prog_work,
-            prog_selector_ticks,
+            prog_selector_cost,
             word,
             w,
             true,
         )
     };
-    w.word_ops += 4;
     if !value.is_finite() || value.fract() != 0. || value.abs() >= 9007199254740992. {
         return Err(format!("Metric {word} is not an exact safe integer"));
     }
@@ -2491,7 +3201,21 @@ impl CondParser<'_> {
                         return self.tokens.get(self.pos + i + 1).is_some_and(|x| {
                             matches!(
                                 x.as_str(),
-                                "+" | "-" | "*" | "/" | "%" | "<" | "<=" | "==" | "!=" | ">" | ">="
+                                "+" | "-"
+                                    | "*"
+                                    | "/"
+                                    | "%"
+                                    | "&"
+                                    | "|"
+                                    | "^"
+                                    | "<<"
+                                    | ">>"
+                                    | "<"
+                                    | "<="
+                                    | "=="
+                                    | "!="
+                                    | ">"
+                                    | ">="
                             )
                         });
                     }
@@ -2535,7 +3259,8 @@ impl CondParser<'_> {
                 }
                 Number::Metric(full)
             }
-            name if (matches!(name, "scratch" | "path" | "search") || name.starts_with("table."))
+            name if (matches!(name, "scratch" | "path" | "search")
+                || name.starts_with("table."))
                 && self.peek() == Some("[") =>
             {
                 self.next();
@@ -2551,9 +3276,19 @@ impl CondParser<'_> {
                 control::validate_expr(&full, self.locals, &mut is_known_metric)?;
                 Number::Metric(full)
             }
-            "num_vars" | "clause_count" | "unit_count" | "scratch_len" => {
-                Number::Metric(metric)
-            }
+            "num_vars"
+            | "clause_count"
+            | "unit_count"
+            | "remaining_control_fuel"
+            | "remaining_compute_fuel"
+            | "candidate_unsat"
+            | "component_count"
+            | "largest_component_n"
+            | "largest_component_lits"
+            | "scratch_len"
+            | "is_2sat"
+            | "is_horn"
+            | "components" => Number::Metric(metric),
             name if memory::feedback(name) => Number::Metric(name.into()),
             "misses" | "fallback_rate" => {
                 if self.next() != Some("(") {
@@ -2583,7 +3318,7 @@ impl CondParser<'_> {
             "-" => Number::Binary(
                 '-',
                 Box::new(Number::Value(0.)),
-                Box::new(self.number(3, depth + 1)?),
+                Box::new(self.number(7, depth + 1)?),
             ),
             _ => {
                 if let Ok(v) = metric.parse::<f64>() {
@@ -2599,15 +3334,23 @@ impl CondParser<'_> {
             }
         };
         loop {
-            let power = match self.peek() {
-                Some("+" | "-") => 1,
-                Some("*" | "/" | "%") => 2,
+            let (power, op) = match self.peek() {
+                Some("|") => (1, '|'),
+                Some("^") => (2, '^'),
+                Some("&") => (3, '&'),
+                Some("<<") => (4, 'L'),
+                Some(">>") => (4, 'R'),
+                Some("+") => (5, '+'),
+                Some("-") => (5, '-'),
+                Some("*") => (6, '*'),
+                Some("/") => (6, '/'),
+                Some("%") => (6, '%'),
                 _ => break,
             };
             if power < min {
                 break;
             }
-            let op = self.next().unwrap().chars().next().unwrap();
+            self.next();
             let rhs = self.number(power + 1, depth + 1)?;
             lhs = Number::Binary(op, Box::new(lhs), Box::new(rhs));
         }

@@ -127,7 +127,7 @@ fn try_sym_break_preserves_verification_work_and_recovers() {
     assert!(log.contains(r#""logical_verdict":"SAT""#), "{log}");
     assert!(
         log.contains(r#""sym-break":"#),
-        "sym-break verification ticks must stay charged in {log}"
+        "sym-break verification cost must stay charged in {log}"
     );
     assert!(
         log.contains(r#""try:fallback":"#),
@@ -307,7 +307,7 @@ fn minimum_signed_literal_cannot_overflow() {
 fn failed_verification_checks_solver_before_fallback() {
     let log = flight("cutoff 1\ncutoff-selector 1\neval-seq try sym-break 1:2 else solve-leaf");
     assert!(
-        log.contains(r#""kind":"solver""#)
+        log.contains(r#""kind":"total""#)
             && log.contains(r#""last_operation":"sym-break""#)
             && !log.contains(r#""try:fallback":"#),
         "{log}"
@@ -320,8 +320,8 @@ fn fallback_charged_to_caller() {
         "macro bad = split 99 recurse leaf\nmacro outer = try bad else solve-leaf\neval-seq outer",
     );
     assert!(
-        log.contains(r#""macro:outer":{"calls":2,"#)
-            && !log.contains(r#""macro:bad":"#)
+        log.contains(r#""macro:outer":{"calls":3,"#)
+            && log.contains(r#""macro:bad":{"calls":1,"#)
             && log.contains("try:fallback"),
         "{log}"
     );
@@ -349,7 +349,7 @@ fn binding_work_includes_failed_reads_and_live_scans() {
         "{log}"
     );
     assert_audit_ok(&log);
-    let ticks = |values: &str| {
+    let cost = |values: &str| {
         let log = flight(&format!(
             "eval-seq let p = {values} ; if active p then solve-leaf"
         ));
@@ -357,7 +357,7 @@ fn binding_work_includes_failed_reads_and_live_scans() {
         log.split_once(r#""active":{"#)
             .unwrap()
             .1
-            .split_once(r#""ticks":"#)
+            .split_once(r#""cost":"#)
             .unwrap()
             .1
             .split(|c: char| !c.is_ascii_digit())
@@ -366,7 +366,7 @@ fn binding_work_includes_failed_reads_and_live_scans() {
             .parse::<u64>()
             .unwrap()
     };
-    assert!(ticks("1 1 1 1 1 1 1") > ticks("1"));
+    assert!(cost("1 1 1 1 1 1 1") > cost("1"));
 }
 #[test]
 fn try_propagates_program_errors() {

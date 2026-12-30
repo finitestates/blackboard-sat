@@ -132,7 +132,7 @@ pub fn sweep<W: Write>(
                 .parse::<u64>()
                 .ok()
                 .filter(|&n| n > 0)
-                .ok_or("Expected positive integer in --budget=TICKS")?;
+                .ok_or("Expected positive integer in --budget=COST")?;
             trial_budget = Some(b);
             rest = rest.trim_start()[flag.len()..].trim_start();
         } else {
@@ -155,14 +155,14 @@ pub fn sweep<W: Write>(
             }
         };
         let s = &run.score;
-        let ticks = s.ticks();
-        let total = ticks.saturating_add(run.selector_ticks);
+        let cost = s.cost();
+        let total = cost.saturating_add(run.selector_cost);
         if local.json_mode {
             let _ = writeln!(
                 out,
-                r#"{{"event":"sweep_param","call":"{call}","verdict":"{}","cache_ticks":{ticks},"solver_ticks":{ticks},"selector_ticks":{},"total_ticks":{total},"native_calls":{},"policy_nodes":{},"selector_ns":{},"wall_ms":{:.3},"policy_profile":{},"by_depth":{},{}}}"#,
+                r#"{{"event":"sweep_param","call":"{call}","verdict":"{}","mem_cost":{cost},"solver_cost":{cost},"selector_cost":{},"total_cost":{total},"native_calls":{},"policy_nodes":{},"selector_ns":{},"wall_ms":{:.3},"policy_profile":{},"by_depth":{},{}}}"#,
                 s.verdict(),
-                run.selector_ticks,
+                run.selector_cost,
                 run.native_calls,
                 run.policy_nodes,
                 run.selector_ns,
@@ -174,9 +174,9 @@ pub fn sweep<W: Write>(
         } else {
             let _ = writeln!(
                 out,
-                "{call} -> {} solver={ticks} selector={} total={total} nodes={}",
+                "{call} -> {} solver={cost} selector={} total={total} nodes={}",
                 s.verdict(),
-                run.selector_ticks,
+                run.selector_cost,
                 run.policy_nodes
             );
         }
@@ -200,8 +200,7 @@ pub(super) fn grid<'a>(
     for arg in args {
         let (k, s) = arg.split_once('=').ok_or("Expected PARAM=VALUES")?;
         let vals = values(s)?;
-        work.word_ops += 2 * vals.len() as u64;
-        work.bytes_copied += vals.iter().map(|v| 24 + v.len() as u64).sum::<u64>();
+        work.tick(vals.len().max(1) as u64);
         if !params.contains(&k) || grid.insert(k, vals).is_some() {
             return Err(format!("Unknown or repeated parameter {k}"));
         }
@@ -217,21 +216,19 @@ pub(super) fn grid<'a>(
         let mut next = vec![];
         for prefix in calls {
             for val in vals {
-                work.word_ops += 2;
-                work.bytes_copied += 24 + 16 * (prefix.len() + 1) as u64;
                 let mut c = prefix.clone();
                 c.push(val.as_str());
                 next.push(c);
             }
         }
+        work.tick(next.len() as u64);
         calls = next;
     }
     let mut names = Vec::with_capacity(calls.len());
     for args in calls {
         let call = format!("{}({})", name, args.join(","));
-        work.word_ops += 1;
-        work.bytes_copied += 24 + call.len() as u64;
         names.push(call);
     }
+    work.tick(names.len() as u64);
     Ok(names)
 }

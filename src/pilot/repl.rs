@@ -30,8 +30,8 @@ pub(super) struct ReplSession {
 
 impl ReplSession {
     fn new(initial: Formula, cfg: PilotConfig) -> Self {
-        let cutoff = match cfg.cutoff_ticks {
-            Some(t) => PilotCutoff::Ticks(t),
+        let cutoff = match cfg.cutoff_cost {
+            Some(t) => PilotCutoff::Cost(t),
             None => PilotCutoff::Off,
         };
         let root = PilotFrame {
@@ -71,7 +71,7 @@ impl ReplSession {
         cmd_start: Instant,
         hash: &str,
         state_key: &str,
-        active_baseline_ticks: Option<u64>,
+        active_baseline_cost: Option<u64>,
     ) -> bool {
         let ReplSession {
             cfg,
@@ -101,7 +101,7 @@ impl ReplSession {
                         &mut out,
                         true,
                         "help",
-                        "commands: inspect-learning, registers, diff-policy, trace-policy, compare-policy, compare-normalize, sample-total, sym-break, sym-chain, normalize, int, for (in seq), fallbacks, audit-work, portfolio, sweep-param, set-max-depth, cutoff-selector, cutoff-total, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME [after HOOK] inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: set-fuel, inspect-learning, registers, diff-policy, trace-policy, compare-policy, compare-normalize, sample-total, sym-break, sym-chain, normalize, int, for (in seq), fallbacks, audit-work, portfolio, sweep-param, set-max-depth, cutoff-cost, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME [after HOOK] inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                 } else {
                     write_help(&mut out);
@@ -278,9 +278,9 @@ impl ReplSession {
                         let h = formula_fingerprint(&fr.formula);
                         let gate = if m.fl_open { "OPEN" } else { "CLOSED" };
                         arr.push_str(&format!(
-                            "{{\"step\":{},\"depth\":{},\"label\":\"{}\",\"hash\":\"{}\",\"n\":{},\"m\":{},\"m2\":{},\"fl_gate\":\"{}\",\"cum_ticks\":{},\"siblings\":{}}}",
+                            "{{\"step\":{},\"depth\":{},\"label\":\"{}\",\"hash\":\"{}\",\"n\":{},\"m\":{},\"m2\":{},\"fl_gate\":\"{}\",\"cum_cost\":{},\"siblings\":{}}}",
                             i, fr.depth, json_escape(&fr.label), &h[..12],
-                            m.n, m.m, m.m2, gate, fr.work.cache_ticks(), fr.siblings.len()
+                            m.n, m.m, m.m2, gate, fr.work.cost(), fr.siblings.len()
                         ));
                     }
                     arr.push(']');
@@ -294,8 +294,8 @@ impl ReplSession {
                         let marker = if i + 1 == stack.len() { "->" } else { "  " };
                         let _ = writeln!(
                             out,
-                            "  {marker} step {:2} | d={:2} | {:24} | hash={} | n={:4} m={:5} m2={:4} fl={:<6} | ticks={:9} | sib={}",
-                            i, fr.depth, fr.label, &h[..12], m.n, m.m, m.m2, gate, fr.work.cache_ticks(), fr.siblings.len()
+                            "  {marker} step {:2} | d={:2} | {:24} | hash={} | n={:4} m={:5} m2={:4} fl={:<6} | cost={:9} | sib={}",
+                            i, fr.depth, fr.label, &h[..12], m.n, m.m, m.m2, gate, fr.work.cost(), fr.siblings.len()
                         );
                     }
                 }
@@ -710,7 +710,7 @@ impl ReplSession {
                     "off" => cfg.flight.sample=None,
                     _ => match rest.parse::<u64>() {
                         Ok(n) if n>0 => cfg.flight.sample=Some(n),
-                        _ => {emit_error(&mut out,cfg.json_mode,&cmd,"Expected sample-total POSITIVE_TICKS or off");break 'cmd;}
+                        _ => {emit_error(&mut out,cfg.json_mode,&cmd,"Expected sample-total POSITIVE_COST or off");break 'cmd;}
                     }
                 }
                 let msg=cfg.flight.sample.map_or_else(||"off".to_string(),|v|v.to_string());
@@ -721,25 +721,25 @@ impl ReplSession {
                 None=>emit_error(&mut out,cfg.json_mode,&cmd,"Run eval-seq or resume first")
             },
             "diff-policy" => {
-                match trace::diff(frame,&cfg,&macros,rest,cutoff.resolve(active_baseline_ticks)){
+                match trace::diff(frame,&cfg,&macros,rest,cutoff.resolve(active_baseline_cost)){
                     Ok(report)=>{let _=writeln!(out,"{report}");}
                     Err(e)=>emit_error(&mut out,cfg.json_mode,&cmd,&e)
                 }
             }
             "inspect-learning" => {
-                match trace::inspect(frame,&cfg,&macros,rest,cutoff.resolve(active_baseline_ticks)){
+                match trace::inspect(frame,&cfg,&macros,rest,cutoff.resolve(active_baseline_cost)){
                     Ok(report)=>{let _=writeln!(out,"{report}");}
                     Err(e)=>emit_error(&mut out,cfg.json_mode,&cmd,&e)
                 }
             }
             "trace-policy" => {
-                match trace::run(frame,&cfg,&macros,rest,cutoff.resolve(active_baseline_ticks)){
+                match trace::run(frame,&cfg,&macros,rest,cutoff.resolve(active_baseline_cost)){
                     Ok(report)=>{let _=writeln!(out,"{report}");}
                     Err(e)=>emit_error(&mut out,cfg.json_mode,&cmd,&e)
                 }
             }
             "compare-policy" => {
-                match flight::compare_policy(frame,&cfg,&macros,rest,cutoff.resolve(active_baseline_ticks)){
+                match flight::compare_policy(frame,&cfg,&macros,rest,cutoff.resolve(active_baseline_cost)){
                     Ok(report)=>{let _=writeln!(out,"{report}");}
                     Err(e)=>emit_error(&mut out,cfg.json_mode,&cmd,&e)
                 }
@@ -763,7 +763,7 @@ impl ReplSession {
             "portfolio" => {
                 *pending = None;
                 *witness = None;
-                match flight::portfolio(&mut out,frame,&cfg,&macros,cutoff.resolve(active_baseline_ticks),rest,checkpoints) {
+                match flight::portfolio(&mut out,frame,&cfg,&macros,cutoff.resolve(active_baseline_cost),rest,checkpoints) {
                     Ok((model, audit)) => {
                         *witness = model.map(|m|(hash.clone(),m));
                         *last_audit = Some(audit);
@@ -772,11 +772,24 @@ impl ReplSession {
                 }
             }
             "sweep-param" => {
-                if let Err(e) = params::sweep(&mut out,frame,&cfg,&macros,cutoff.resolve(active_baseline_ticks),rest) {
+                if let Err(e) = params::sweep(&mut out,frame,&cfg,&macros,cutoff.resolve(active_baseline_cost),rest) {
                     emit_error(&mut out,cfg.json_mode,&cmd,&e);
                 }
             }
-            "set-max-depth" | "cutoff-selector" | "cutoff-total" => {
+            "set-fuel" => {
+                if rest=="default" {
+                    cfg.flight.control=FlightLimits::default().control;
+                    cfg.flight.compute=FlightLimits::default().compute;
+                } else if !rest.is_empty(){
+                    let ns:Vec<_>=rest.split_whitespace().map(|s|s.parse::<usize>().unwrap_or(0)).collect();
+                    if ns.len()!=2 || ns.iter().any(|n|!(1..=100_000_000).contains(n)){
+                        emit_error(&mut out,cfg.json_mode,&cmd,"Expected CONTROL COMPUTE limits in 1..100000000");break 'cmd;
+                    }
+                    cfg.flight.control=ns[0];cfg.flight.compute=ns[1];
+                }
+                emit_info(&mut out,cfg.json_mode,"set_fuel",&format!("{} {}",cfg.flight.control,cfg.flight.compute));
+            }
+            "set-max-depth" | "cutoff-selector" | "cutoff-cost" | "cutoff-total" => {
                 let value = if cmd == "set-max-depth" {
                     if !rest.is_empty() {
                         let Some(n) = rest.parse::<usize>().ok().filter(|n|(1..=4096).contains(n)) else {
@@ -786,10 +799,10 @@ impl ReplSession {
                     }
                     cfg.flight.max_depth.to_string()
                 } else {
-                    let slot = if cmd == "cutoff-total" { &mut cfg.flight.total } else { &mut cfg.flight.selector };
+                    let slot = if cmd == "cutoff-total" || cmd == "cutoff-cost" { &mut cfg.flight.total } else { &mut cfg.flight.selector };
                     if rest == "off" { *slot = None; }
                     else if !rest.is_empty() {
-                        let Ok(n) = rest.parse() else { emit_error(&mut out,cfg.json_mode,&cmd,"Expected ticks or off"); break 'cmd; };
+                        let Ok(n) = rest.parse() else { emit_error(&mut out,cfg.json_mode,&cmd,"Expected cost or off"); break 'cmd; };
                         *slot = Some(n);
                     }
                     slot.map_or("off".into(),|v|v.to_string())
@@ -845,7 +858,7 @@ impl ReplSession {
                         .and_then(|cp| cp.save(path.trim()).map(|_| name.to_owned())),
                     "drop-checkpoint" if path.is_empty() => checkpoints.remove(name).map(|_|name.to_owned()).ok_or("Unknown checkpoint".into()),
                     "checkpoint-info" if path.is_empty() => checkpoints.get(name).map(|cp|
-                        format!("{name} depth={} solver_ticks={} selector_ticks={} policy={}",cp.depth,cp.ticks,cp.selectors,cp.body)
+                        format!("{name} depth={} solver_cost={} selector_cost={} policy={}",cp.depth,cp.cost,cp.selectors,cp.body)
                     ).ok_or("Unknown checkpoint".into()),
                     _ => Err("Expected checkpoint name".into()),
                 };
@@ -872,7 +885,7 @@ impl ReplSession {
             }
             "seq" | "repeat" | "expand-seq" | "eval-seq" | "resume" | "resume-latest" => {
                 let cur_frame = stack.last().unwrap();
-                let mut lim = if cmd == "eval-seq" { cutoff.resolve(active_baseline_ticks) } else { None };
+                let mut lim = if cmd == "eval-seq" { cutoff.resolve(active_baseline_cost) } else { None };
                 let mut saved = None;
                 let mut resumed_cfg = cfg.clone();
                 if cmd == "resume" || cmd == "resume-latest" {
@@ -880,18 +893,21 @@ impl ReplSession {
                     let entry = if cmd=="resume-latest" { pending.as_ref() } else { args.next().and_then(|k| checkpoints.get(k)) };
                     let extra = args.next().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0);
                     let (Some(cp), Some(n), None) = (entry, extra, args.next()) else {
-                        emit_error(&mut out, cfg.json_mode, &cmd, "Expected resume KNOWN_NAME POSITIVE_TICKS");
+                        emit_error(&mut out, cfg.json_mode, &cmd, "Expected resume KNOWN_NAME POSITIVE_COST");
                         break 'cmd;
                     };
                     if cp.hash != hash || cp.depth != frame.depth || cp.flags != frame.subtree_flags {
                         emit_error(&mut out, cfg.json_mode, &cmd, "Return to the checkpoint frame before resuming");
                         break 'cmd;
                     }
-                    lim = cp.solver_budget.map(|v|v.max(cp.ticks).saturating_add(n));
+                    lim = cp.solver_budget.map(|v|v.max(cp.cost.saturating_add(cp.selectors)).saturating_add(n));
                     resumed_cfg = cp.config.clone();
                     let limits = &mut resumed_cfg.flight;
-                    limits.selector = limits.selector.map(|v|v.max(cp.selectors).saturating_add(n));
-                    limits.total = limits.total.map(|v|v.max(cp.selectors.saturating_add(cp.ticks)).saturating_add(n));
+                    // Only an interrupted node is re-executed with the enlarged limits.
+                    limits.control=limits.control.max(cfg.flight.control);
+                    limits.compute=limits.compute.max(cfg.flight.compute);
+                    limits.selector = limits.selector.map(|v|v.max(cp.cost.saturating_add(cp.selectors)).saturating_add(n));
+                    limits.total = limits.total.map(|v|v.max(cp.selectors.saturating_add(cp.cost)).saturating_add(n));
                     saved = Some(cp.clone());
                 }
                 // Score limits must not truncate manual transformations or previews.
@@ -908,7 +924,10 @@ impl ReplSession {
                 let body = saved.as_ref().map_or(body, |cp| cp.body.as_str());
                 let root = saved.and_then(|cp| cp.root.as_ref());
                 let result = match root.cloned().map_or_else(
-                    || program::Program::run(cur_frame, &cfg, macros, body, lim), Ok,
+                    || program::Program::run_with_prior(cur_frame, &cfg, macros, body, lim, History {
+                        memory: saved.map(|cp| cp.initial.clone()).unwrap_or_default(),
+                        ..Default::default()
+                    }), Ok,
                 ) {
                     Ok(p) => p,
                     Err(e) => {
@@ -922,15 +941,15 @@ impl ReplSession {
                 let step_labels = &result.steps;
                 let terminal = result.terminal;
                 let selector_ns = result.selectors.as_nanos();
-                let selector_ticks = result.selector_ticks;
+                let selector_cost = result.selector_cost;
                 let expanded = json_str_slice(&result.expanded);
                 let exploratory = result.exploratory;
                 if cmd == "expand-seq" {
                     let outcome = terminal.unwrap_or("OPEN");
                     let metrics=result.metrics.iter().map(|(k,v)|format!(r#""{k}":{v}"#)).collect::<Vec<_>>().join(",");
                     if cfg.json_mode {
-                        let _ = writeln!(out, r#"{{"event":"expand_seq","expanded":{expanded},"steps":{},"outcome":"{outcome}","selector_ns":{selector_ns},"selector_ticks":{selector_ticks},"exploratory":{exploratory},"move_ticks":{},"metrics":{{{metrics}}},"policy_profile":{}}}"#,
-                            json_str_slice(&step_labels), acc_work.cache_ticks(), result.selector_cache.profile.json());
+                        let _ = writeln!(out, r#"{{"event":"expand_seq","expanded":{expanded},"steps":{},"outcome":"{outcome}","selector_ns":{selector_ns},"selector_cost":{selector_cost},"exploratory":{exploratory},"move_cost":{},"metrics":{{{metrics}}},"policy_profile":{}}}"#,
+                            json_str_slice(&step_labels), acc_work.cost(), result.selector_cache.profile.json());
                     } else {
                         let _ = writeln!(out, "expand-seq [{}] -> {outcome} {{{metrics}}}", result.expanded.join(" ; "));
                     }
@@ -939,6 +958,10 @@ impl ReplSession {
                 if eval {
                     let bprof = effective_profile_label(cur_frame, &cfg, false);
                     let frontier = saved.and_then(|cp| cp.frontier.as_deref().cloned());
+                    let replay = saved.map_or(0, |cp| {
+                        let retained = frontier.as_ref().map_or(0, |s| s.score.cost().saturating_add(s.selector_cost));
+                        cp.replay.saturating_add(cp.cost.saturating_add(cp.selectors).saturating_sub(retained))
+                    });
                     let initial_selector_ns = frontier.as_ref().map_or(0,|s|s.selector_ns);
                     let run = match search::Search::evaluate(&result, cur_frame, &cfg, macros, lim, frontier, false) {
                         Ok(run) => run,
@@ -953,24 +976,29 @@ impl ReplSession {
                     let selector_ns = saved.map_or(0,|cp|cp.selector_ns).saturating_add(command_selector_ns);
                     let command_wall_ns = cmd_start.elapsed().as_nanos();
                     let wall_ns = saved.map_or(0,|cp|cp.wall_ns).saturating_add(command_wall_ns);
-                    let selector_ticks = run.selector_ticks;
+                    let selector_cost = run.selector_cost;
                     let telemetry = run.telemetry();
                     let profile = run.profile_json(&cfg, lim);
-                    let total_ticks = run.score.ticks().saturating_add(selector_ticks);
+                    let mut total_work=run.score.opening;
+                    total_work+=run.score.downstream;
+                    total_work+=run.combined_profile().metered;
+                    let total_cost = run.score.cost().saturating_add(selector_cost);
                     *last_fallbacks = Some(run.fallback_report(cfg.json_mode));
                     *last_registers =Some(format!(r#"{{"event":"registers","registers":{},"last_child":{}}}"#,run.memory.json(),run.memory.child.json()));
-                    *last_audit = Some(run.audit_json(total_ticks));
+                    *last_audit = Some(run.audit_json(total_cost));
                     let mut diagnostics = run.cutoff_json(&cfg,lim);
                     diagnostics.push_str(&run.samples_json(cfg.flight.sample));
-                    if cfg.solo && run.score.stop_reason.is_some_and(|r|r.ends_with("cutoff")) {
+                    if cfg.solo && run.score.stop_reason.is_some_and(|r|r.ends_with("cutoff") || r.ends_with("_fuel")) {
                         let summary = run.frontier_summary(&cur_frame.formula);
                         diagnostics.push_str(&format!(r#","frontier":{}"#,summary.json()));
                         *pending = Some(Arc::new(Checkpoint {
+                            replay,
+                            initial: saved.map(|cp| cp.initial.clone()).unwrap_or_default(),
                             summary,
                             hash: hash.clone(), depth: frame.depth, flags: frame.subtree_flags,
                             config: cfg.clone(), macros: macros.clone(), body: body.into(),
                             root: run.paused.as_ref().map(|_| result.clone()),
-                            frontier: run.paused, ticks: run.score.ticks(), selectors: selector_ticks,
+                            frontier: run.paused, cost: run.score.cost(), selectors: selector_cost,
                             solver_budget: lim, selector_ns, wall_ns,
                         }));
                     }
@@ -981,8 +1009,10 @@ impl ReplSession {
                         let _=writeln!(out,"  {}", diagnostics.trim_start_matches(','));
                     }
                     stats.push_str(&diagnostics);
+                    let physical_total_cost = total_cost.saturating_add(replay);
+                    stats.push_str(&format!(r#","cost_model":"MemCost","total_work":{}"#,total_work.to_json_object()));
                     let score = run.score;
-                    stats.push_str(&format!(r#","selector_ticks":{selector_ticks},"by_depth":{telemetry},"policy_profile":{profile},"model_available":{}"#,witness.is_some()));
+                    stats.push_str(&format!(r#","selector_cost":{selector_cost},"by_depth":{telemetry},"policy_profile":{profile},"model_available":{}"#,witness.is_some()));
                     if rest.starts_with("--model ") {
                         if let Some((_,m)) = &witness {
                             let lits = signed_model(m);
@@ -1001,24 +1031,24 @@ impl ReplSession {
                             effective_profile_label(cur_frame, &cfg, true),
                             json_branches(&score.branches), cfg.eval_all_branches)
                     } else { String::new() };
-                    let (verdict, nodes, splits, ticks) = (score.verdict(), score.nodes, score.splits, score.ticks());
+                    let (verdict, nodes, splits, cost) = (score.verdict(), score.nodes, score.splits, score.cost());
                     let details = score.details();
                     let wall = wall_ns as f64 / 1_000_000.;
                     let command_wall_ms = command_wall_ns as f64 / 1_000_000.;
                     if cfg.json_mode {
-                        let _ = writeln!(out, r#"{{"event":"{event}","selector_ns":{selector_ns},"command_selector_ns":{command_selector_ns},"wall_ns":{wall_ns},"command_wall_ns":{command_wall_ns},"command_wall_ms":{command_wall_ms:.3},"total_ticks":{total_ticks},"expanded":{expanded},"exploratory":{exploratory},"steps":{},"profile":"{bprof}","verdict":"{verdict}","nodes":{nodes},"splits":{splits},"cache_ticks":{ticks},"solver_ticks":{ticks},{details},"wall_ms":{wall:.3}{extra}{stats}}}"#,
+                        let _ = writeln!(out, r#"{{"event":"{event}","selector_ns":{selector_ns},"command_selector_ns":{command_selector_ns},"wall_ns":{wall_ns},"command_wall_ns":{command_wall_ns},"command_wall_ms":{command_wall_ms:.3},"total_cost":{total_cost},"logical_cost":{total_cost},"replay_cost":{replay},"physical_total_cost":{physical_total_cost},"expanded":{expanded},"exploratory":{exploratory},"steps":{},"profile":"{bprof}","verdict":"{verdict}","nodes":{nodes},"splits":{splits},"mem_cost":{cost},"solver_cost":{cost},{details},"wall_ms":{wall:.3}{extra}{stats}}}"#,
                             json_str_slice(&step_labels));
                     } else {
-                        let _ = writeln!(out, "eval-seq [{}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} CacheTicks={ticks:11} Wall={wall:.1}ms",
+                        let _ = writeln!(out, "eval-seq [{}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
                             step_labels.join(" ; "));
-                        let _ = writeln!(out, "  SelectorTicks={selector_ticks} TotalTicks={total_ticks} CommandWall={command_wall_ms:.3}ms SelectorNs={selector_ns} CommandSelectorNs={command_selector_ns} by_depth={telemetry} profile={profile}");
+                        let _ = writeln!(out, "  SelectorCost={selector_cost} TotalCost={total_cost} ReplayCost={replay} PhysicalTotalCost={physical_total_cost} CommandWall={command_wall_ms:.3}ms SelectorNs={selector_ns} CommandSelectorNs={command_selector_ns} by_depth={telemetry} profile={profile}");
                         let _ = writeln!(out, "  {}", score.leaf.summary());
                         if let Some(ref res) = score.residual {
                             let reason = score.stop_reason.unwrap_or("incomplete");
                             let _ = writeln!(out, "  incomplete reason={reason} open_branches={} {}", score.open_branches, res.summary());
                         }
                         for (label, v, _, _, cost) in &score.branches {
-                            let _ = writeln!(out, "  {label} -> {v} ({cost} ticks)");
+                            let _ = writeln!(out, "  {label} -> {v} ({cost} cost)");
                         }
                     }
                     break 'cmd;
@@ -1035,13 +1065,13 @@ impl ReplSession {
                     if cfg.json_mode {
                         let _ = writeln!(
                             out,
-                            "{{\"event\":\"seq\",\"steps\":{},\"outcome\":\"{v}\",\"ticks\":{},\"cum_ticks\":{}}}",
+                            "{{\"event\":\"seq\",\"steps\":{},\"outcome\":\"{v}\",\"cost\":{},\"cum_cost\":{}}}",
                             json_str_slice(&step_labels),
-                            acc_work.cache_ticks(),
-                            total_work.cache_ticks()
+                            acc_work.cost(),
+                            total_work.cost()
                         );
                     } else {
-                        let _ = writeln!(out, "seq [{}] -> {v}! (ticks={})", step_labels.join(" ; "), acc_work.cache_ticks());
+                        let _ = writeln!(out, "seq [{}] -> {v}! (cost={})", step_labels.join(" ; "), acc_work.cost());
                     }
                     stack.push(PilotFrame {
                         formula: cur_f,
@@ -1056,13 +1086,13 @@ impl ReplSession {
                     if cfg.json_mode {
                         let _ = writeln!(
                             out,
-                            "{{\"event\":\"seq\",\"steps\":{},\"ticks\":{},\"cum_ticks\":{}}}",
+                            "{{\"event\":\"seq\",\"steps\":{},\"cost\":{},\"cum_cost\":{}}}",
                             json_str_slice(&step_labels),
-                            acc_work.cache_ticks(),
-                            total_work.cache_ticks()
+                            acc_work.cost(),
+                            total_work.cost()
                         );
                     } else {
-                        let _ = writeln!(out, "seq [{}] | ticks={}", step_labels.join(" ; "), acc_work.cache_ticks());
+                        let _ = writeln!(out, "seq [{}] | cost={}", step_labels.join(" ; "), acc_work.cost());
                     }
                     stack.push(PilotFrame {
                         formula: cur_f,
@@ -1118,14 +1148,14 @@ impl ReplSession {
                         }
                     }
                 }
-                let eff = cutoff.resolve(active_baseline_ticks);
-                let base_hash = active_baseline_ticks.map(|_| &hash[..12]);
+                let eff = cutoff.resolve(active_baseline_cost);
+                let base_hash = active_baseline_cost.map(|_| &hash[..12]);
                 if cfg.json_mode {
                     let eff_str = match eff {
                         Some(v) => v.to_string(),
                         None => "null".to_string(),
                     };
-                    let base_str = match active_baseline_ticks {
+                    let base_str = match active_baseline_cost {
                         Some(v) => v.to_string(),
                         None => "null".to_string(),
                     };
@@ -1135,22 +1165,22 @@ impl ReplSession {
                     };
                     let _ = writeln!(
                         out,
-                        "{{\"event\":\"cutoff\",\"spec\":\"{}\",\"effective_ticks\":{},\"baseline_ticks\":{},\"baseline_hash\":{}}}",
+                        "{{\"event\":\"cutoff\",\"spec\":\"{}\",\"effective_cost\":{},\"baseline_cost\":{},\"baseline_hash\":{}}}",
                         json_escape(&cutoff.display()), eff_str, base_str, hash_str
                     );
                 } else {
-                    match (active_baseline_ticks, base_hash) {
+                    match (active_baseline_cost, base_hash) {
                         (Some(b), Some(h)) => {
                             let _ = writeln!(
                                 out,
-                                "*cutoff ={} (effective_ticks={:?}, baseline={} [hash={}])",
+                                "*cutoff ={} (effective_cost={:?}, baseline={} [hash={}])",
                                 cutoff.display(), eff, b, h
                             );
                         }
                         _ => {
                             let _ = writeln!(
                                 out,
-                                "*cutoff ={} (effective_ticks={:?}, baseline=none)",
+                                "*cutoff ={} (effective_cost={:?}, baseline=none)",
                                 cutoff.display(), eff
                             );
                         }
@@ -1182,14 +1212,14 @@ impl ReplSession {
                 let f = &cur_frame.formula;
                 let t0 = Instant::now();
                 let lim = match *cutoff {
-                    PilotCutoff::Ticks(t) => Some(t),
+                    PilotCutoff::Cost(t) => Some(t),
                     _ => None,
                 };
                 let bprof = effective_profile_label(cur_frame, &cfg, false);
                 let acfg = make_rfs_cfg(cur_frame, &cfg, false, lim);
                 let (out_res, stats, _) = solve_rfs_parallel_obs(f, acfg, 1, None);
                 let wall = t0.elapsed().as_secs_f64() * 1000.0;
-                let tk = stats.work.cache_ticks();
+                let tk = stats.work.cost();
                 let verdict = match out_res {
                     SolveOutcome::Sat(_) => "SAT",
                     SolveOutcome::Unsat => "UNSAT",
@@ -1201,13 +1231,13 @@ impl ReplSession {
                 if cfg.json_mode {
                     let _ = writeln!(
                         out,
-                        "{{\"event\":\"autopilot\",\"verdict\":\"{}\",\"logical_verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{},\"solver_ticks\":{},\"selector_ticks\":0,\"total_ticks\":{},\"split\":\"{}\",\"profile\":\"{bprof}\",\"wall_ms\":{:.3},\"root_leaf\":{},\"leaf\":{},\"accounting_version\":\"{}\"}}",
+                        "{{\"event\":\"autopilot\",\"verdict\":\"{}\",\"logical_verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},\"solver_cost\":{},\"selector_cost\":0,\"total_cost\":{},\"split\":\"{}\",\"profile\":\"{bprof}\",\"wall_ms\":{:.3},\"root_leaf\":{},\"leaf\":{},\"accounting_version\":\"{}\"}}",
                         verdict, verdict, stats.nodes, stats.splits, tk, tk, tk, json_escape(cfg.split_rule.name()), wall, cfg.root_leaf, stats.leaf_stats.json(), crate::work::ACCOUNTING_VERSION
                     );
                 } else {
                     let _ = writeln!(
                         out,
-                        "autopilot({}) -> {} | prof={bprof} | Nodes={:4} Splits={:4} CacheTicks={:11} Wall={:.1}ms",
+                        "autopilot({}) -> {} | prof={bprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms",
                         cfg.split_rule.name(), verdict, stats.nodes, stats.splits, tk, wall
                     );
                     let _ = writeln!(out, "  {}", stats.leaf_stats.summary());
@@ -1264,7 +1294,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
         }
 
         let cmd_start = Instant::now();
-        let (hash, state_key, active_baseline_ticks) = {
+        let (hash, state_key, active_baseline_cost) = {
             let frame = session.stack.last().unwrap();
             let hash = formula_fingerprint(&frame.formula);
             let state_key = format!(
@@ -1306,13 +1336,13 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 | "eval-subst"
                 | "eval-xor"
                 | "eval-card"
-        ) && session.cutoff.resolve(active_baseline_ticks) == Some(0)
+        ) && session.cutoff.resolve(active_baseline_cost) == Some(0)
         {
             if session.cfg.json_mode {
                 let event = cmd.replace('-', "_");
-                let _ = writeln!(out, r#"{{"event":"{event}","verdict":"CUTOFF","nodes":0,"splits":0,"cache_ticks":0,"move_ticks":0,"downstream_ticks":0,"complete":false,"logical_verdict":"UNKNOWN","wall_ms":0}}"#);
+                let _ = writeln!(out, r#"{{"event":"{event}","verdict":"CUTOFF","nodes":0,"splits":0,"mem_cost":0,"move_cost":0,"downstream_cost":0,"complete":false,"logical_verdict":"UNKNOWN","wall_ms":0}}"#);
             } else {
-                let _ = writeln!(out, "{cmd} -> CUTOFF (0 ticks)");
+                let _ = writeln!(out, "{cmd} -> CUTOFF (0 cost)");
             }
         } else {
             let handled = session.dispatch_core(
@@ -1324,7 +1354,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 cmd_start,
                 &hash,
                 &state_key,
-                active_baseline_ticks,
+                active_baseline_cost,
             ) || session.dispatch_inspect(
                 &mut out,
                 &cmd,
@@ -1332,7 +1362,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 cmd_start,
                 &hash,
                 &state_key,
-                active_baseline_ticks,
+                active_baseline_cost,
             ) || session.dispatch_move(
                 &mut out,
                 &cmd,
@@ -1340,7 +1370,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 cmd_start,
                 &hash,
                 &state_key,
-                active_baseline_ticks,
+                active_baseline_cost,
             ) || session.dispatch_eval(
                 &mut out,
                 &cmd,
@@ -1348,7 +1378,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 cmd_start,
                 &hash,
                 &state_key,
-                active_baseline_ticks,
+                active_baseline_cost,
             );
             if !handled {
                 emit_error(

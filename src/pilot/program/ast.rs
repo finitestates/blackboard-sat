@@ -24,24 +24,57 @@ pub(super) struct SplitSpec {
 }
 
 #[derive(Clone, Debug)]
+pub(super) enum ModelSource {
+    Scratch,
+    Table(String),
+}
+
+#[derive(Clone, Debug)]
 pub(super) enum Stmt {
+    Extra(String, String),
     Interpolated(String),
     ParamCall(String),
-    Set { args: String },
+    Set {
+        args: String,
+    },
     ClearScratch,
-    Int { name: String, expr: String },
+    Int {
+        name: String,
+        expr: String,
+    },
     For {
         name: String,
         lo: String,
         hi: String,
         body: Vec<Stmt>,
     },
-    SymChain { args: String },
-    Solve { leaf: bool },
+    SymChain {
+        args: String,
+    },
+    Solve {
+        leaf: bool,
+    },
+    Solve2Sat,
+    SolveHorn,
+    Probe(Vec<Stmt>),
+    TryModel {
+        source: ModelSource,
+        range: String,
+    },
+    Restart,
     Split(SplitSpec),
-    Repeat { count: usize, body: Vec<Stmt> },
-    Let { name: String, expr: String },
-    Try { primary: Vec<Stmt>, fallback: Vec<Stmt> },
+    Repeat {
+        count: usize,
+        body: Vec<Stmt>,
+    },
+    Let {
+        name: String,
+        expr: String,
+    },
+    Try {
+        primary: Vec<Stmt>,
+        fallback: Vec<Stmt>,
+    },
     Noop,
     While {
         bound: usize,
@@ -241,7 +274,7 @@ pub(super) fn parse_step(
     }
     let head = step.split_whitespace().next().unwrap();
     // Defer parsing of steps that require runtime `{expr}` interpolation before dispatch.
-    if step.contains('{') && !matches!(head, "for" | "if" | "try" | "while" | "repeat") {
+    if step.contains('{') && !matches!(head, "for" | "if" | "try" | "while" | "repeat" | "probe") {
         return Ok(Stmt::Interpolated(step.to_owned()));
     }
     if let Some((head_name, rest)) = step.split_once('(') {
@@ -265,6 +298,9 @@ pub(super) fn parse_step(
         "set" => Ok(Stmt::Set {
             args: args.to_owned(),
         }),
+        "candidate-init" | "candidate-flip" | "candidate-verify" | "decay" => {
+            Ok(Stmt::Extra(op, args.to_string()))
+        }
         "clear" => {
             if args != "scratch" {
                 return Err("Expected clear scratch".into());
@@ -292,11 +328,18 @@ pub(super) fn parse_step(
             if !control::identifier(name) {
                 return Err("Invalid integer name".into());
             }
-            let (do_start, do_end) = find_top_level_word(expr, "do")?
-                .ok_or("Expected for NAME = LOW..HIGH do STEP")?;
+            let (do_start, do_end) =
+                find_top_level_word(expr, "do")?.ok_or("Expected for NAME = LOW..HIGH do STEP")?;
             let range = expr[..do_start].trim();
             let body_src = expr[do_end..].trim();
-            let (lo, hi) = range.split_once("..").ok_or("Expected LOW..HIGH")?;
+            let (lo, hi) = if range == "active" {
+                ("", "")
+            } else {
+                range
+                    .split_once("..")
+                    .filter(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty())
+                    .ok_or("Expected LOW..HIGH")?
+            };
             let mut body_locals = locals.clone();
             body_locals.insert(name.to_owned());
             let body = parse_seq_depth(body_src, depth + 1, &mut body_locals)?;
@@ -315,11 +358,101 @@ pub(super) fn parse_step(
                 leaf: op == "solve-leaf",
             })
         }
-        "choicesplit" | "split" | "eqsplit" | "xorsplit" | "clausesplit" => {
+        "solve-2sat" => {
+            if !args.is_empty() {
+                return Err("solve-2sat takes no arguments".into());
+            }
+            Ok(Stmt::Solve2Sat)
+        }
+        "solve-horn" => {
+            if !args.is_empty() {
+                return Err("solve-horn takes no arguments".into());
+            }
+            Ok(Stmt::SolveHorn)
+        }
+        "probe" => {
+            if args.is_empty() {
+                return Err("Expected probe { STEPS }".into());
+            }
+            let body_src = strip_outer_braces(args)?.unwrap_or(args);
+            if body_src.is_empty() {
+                return Err("Expected at least one step inside probe { ... }".into());
+            }
+            let body = parse_seq_depth(body_src, depth + 1, locals)?;
+            Ok(Stmt::Probe(body))
+        }
+        "try-model" => {
+            let (kind, rest) = args
+                .split_once(char::is_whitespace)
+                .ok_or("Expected try-model scratch LO..HI or try-model table NAME LO..HI")?;
+            let rest = rest.trim();
+            if kind == "scratch" {
+                if !rest.contains("..") {
+                    return Err("Expected try-model scratch LO..HI".into());
+                }
+                Ok(Stmt::TryModel {
+                    source: ModelSource::Scratch,
+                    range: rest.to_owned(),
+                })
+            } else if kind == "table" {
+                let (tname, range) = rest
+                    .split_once(char::is_whitespace)
+                    .ok_or("Expected try-model table NAME LO..HI")?;
+                memory::table_name(tname)?;
+                let range = range.trim();
+                if !range.contains("..") {
+                    return Err("Expected try-model table NAME LO..HI".into());
+                }
+                Ok(Stmt::TryModel {
+                    source: ModelSource::Table(tname.to_owned()),
+                    range: range.to_owned(),
+                })
+            } else {
+                Err("Expected try-model scratch LO..HI or try-model table NAME LO..HI".into())
+            }
+        }
+        "restart" => {
+            if !args.is_empty() {
+                return Err("restart takes no arguments".into());
+            }
+            Ok(Stmt::Restart)
+        }
+        "factor" => {
+            let usage = "Expected factor [compact] recurse NAME [after HOOK]";
+            let (compact, args) = args
+                .strip_prefix("compact ")
+                .map_or((false, args), |rest| (true, rest.trim()));
+            let parts: Vec<_> = args.split_whitespace().collect();
+            let after = if parts.len() == 4 && parts[0] == "recurse" && parts[2] == "after" {
+                Some(parts[3].to_owned())
+            } else if parts.len() == 2 && parts[0] == "recurse" {
+                None
+            } else {
+                return Err(usage.into());
+            };
+            Ok(Stmt::Split(SplitSpec {
+                op,
+                usage,
+                first_arg: if compact {
+                    "compact".into()
+                } else {
+                    String::new()
+                },
+                raw_args_pre: String::new(),
+                pos: 0,
+                order_token: None,
+                target: parts[1].to_owned(),
+                after,
+            }))
+        }
+        "choicesplit" | "split" | "eqsplit" | "xorsplit" | "clausesplit" | "cubesplit" => {
             let usage = match op.as_str() {
                 "split" => "Expected split LITERAL recurse NAME",
                 "eqsplit" => "Expected eqsplit V1 V2 recurse NAME",
                 "xorsplit" => "Expected xorsplit V1 V2 [V3 ...] recurse NAME",
+                "cubesplit" => {
+                    "Expected cubesplit (@split:<rule> | CUBE1 | CUBE2 ...) recurse NAME"
+                }
                 _ => "Expected clausesplit L1 [L2 ...] recurse NAME",
             };
             let parts: Vec<_> = args.split_whitespace().collect();
@@ -390,7 +523,9 @@ pub(super) fn parse_step(
             let primary_src = args[..else_start].trim();
             let fallback_src = args[else_end..].trim();
             if primary_src.is_empty() || fallback_src.is_empty() {
-                return Err("Expected non-empty STEP and FALLBACK in try STEP else FALLBACK".into());
+                return Err(
+                    "Expected non-empty STEP and FALLBACK in try STEP else FALLBACK".into(),
+                );
             }
             if strip_outer_braces(primary_src)?.is_none() {
                 let first = primary_src.split_whitespace().next().unwrap_or("");
@@ -465,9 +600,7 @@ pub(super) fn parse_step(
             }
             if strip_outer_braces(yes_src)?.is_none() {
                 let first = yes_src.split_whitespace().next().unwrap_or("");
-                if matches!(first, "if" | "try")
-                    || has_top_level_word(yes_src, &["then", "try"])?
-                {
+                if matches!(first, "if" | "try") || has_top_level_word(yes_src, &["then", "try"])? {
                     return Err(
                         "Wrap nested if/try in { ... } or use named macros for nested conditionals"
                             .into(),

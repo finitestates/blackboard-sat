@@ -47,18 +47,18 @@ impl LeafStats {
         format!(concat!(
             r#"{{"calls":{},"sat":{},"unsat":{},"tiers":[{},{},{}],"possible_blocks":{},"tested_blocks":{},"sieved_blocks":{},"unvisited_blocks":{},"#,
             r#""top_visited":{},"mid_survivors":{},"partition_checks":{},"clause_checks":{},"mask_unions":{},"intersections":{},"early_breaks":{},"#,
-            r#""word_ops":{},"cache_ticks":{},"legacy_ticks":{},"work":{}}}"#),
+            r#""ticks":{},"mem_cost":{},"legacy_cost":{},"work":{}}}"#),
             self.calls, self.sat, self.calls-self.sat, self.tiers[0], self.tiers[1], self.tiers[2],
             self.possible_blocks, self.tested_blocks, self.sieved_blocks, self.unvisited(),
             self.top_visited, self.mid_survivors, self.partition_checks, self.clause_checks,
-            self.mask_unions, self.intersections, self.early_breaks, self.work.word_ops, self.work.cache_ticks(),
-            self.legacy.cache_ticks(), self.work.to_json_object())
+            self.mask_unions, self.intersections, self.early_breaks, self.work.ticks, self.work.cost(),
+            self.legacy.cost(), self.work.to_json_object())
     }
 
     pub fn summary(&self) -> String {
-        format!("leaf calls={} tiers={:?} tested={}/{} sieved={} unvisited={} checks={} breaks={} ticks={} legacy={}",
+        format!("leaf calls={} tiers={:?} tested={}/{} sieved={} unvisited={} checks={} breaks={} ticks={}",
             self.calls, self.tiers, self.tested_blocks, self.possible_blocks, self.sieved_blocks,
-            self.unvisited(), self.clause_checks, self.early_breaks, self.work.cache_ticks(), self.legacy.cache_ticks())
+            self.unvisited(), self.clause_checks, self.early_breaks, self.work.ticks)
     }
 }
 
@@ -71,14 +71,13 @@ pub fn measured_leaf(f: &Formula) -> (Option<Vec<u8>>, LeafStats) {
     if model.is_none() {
         s.sieved_blocks = s.possible_blocks - s.tested_blocks;
     }
-    // `partition_checks` streams contiguous 8-byte `(u32, u32)` tuples out of L1 and is
-    // billed per 64-byte cache line via `bytes_copied` inside `partition_leaf_vars_greedy`.
-    // `clause_checks` tests packed 24-32B predicate structs (1 word_op per 4 checks);
-    // actual 128-bit `&=` intersections, u128 mask unions, and set-bit extractions bill 1:1.
-    // Early-exited / skipped blocks stop incrementing both counters naturally.
-    s.work.word_ops += (s.clause_checks + 3) / 4
-        + s.mask_unions + s.intersections
-        + s.top_visited + s.tested_blocks.saturating_sub(s.tiers[0])
-        + u64::from(model.is_some() && s.tested_blocks > 0);
+    s.work.tick(
+        (s.clause_checks + 3) / 4
+            + s.mask_unions
+            + s.intersections
+            + s.top_visited
+            + s.tested_blocks.saturating_sub(s.tiers[0])
+            + u64::from(model.is_some() && s.tested_blocks > 0),
+    );
     (model, s)
 }

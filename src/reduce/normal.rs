@@ -28,8 +28,7 @@ pub(super) fn prepare_reduction<'a>(
     }
 
     for &u in &original.unit_lits {
-        stats.work.literal_reads += 1;
-        stats.work.word_ops += 1;
+        stats.work.tick(1);
         if bb.publish_unit(u) == PublishRes::GlobalUnsat {
             stats.solved_by = Some("init_unit_unsat");
             finalize_reduce_stats(
@@ -47,7 +46,7 @@ pub(super) fn prepare_reduction<'a>(
     scratch.eliminated_var[..=original.num_vars].fill(false);
     scratch.fl_probe.clear_cache();
 
-    stats.work.bytes_copied += original.payload_bytes() + 2 * (original.num_vars as u64 + 1);
+    stats.work.tick(original.input_lits() as u64 + original.num_clauses() as u64 + 1);
     Ok(ReduceCtx {
         cur: original.clone(),
         orig_vars: original.num_vars,
@@ -62,8 +61,7 @@ pub(super) fn prepare_reduction<'a>(
 }
 
 fn lift_cost(stats: &mut ReduceStats, n: usize, undo: &UndoStack) {
-    stats.work.word_ops += n as u64 + undo.ops.len() as u64;
-    stats.work.bytes_copied += n as u64 + 1;
+    stats.work.tick(n as u64 + undo.ops.len() as u64);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -92,10 +90,10 @@ impl ResidualCounts {
                 3 => self.m3 += 1,
                 _ => self.long += 1,
             }
-            w.word_ops += 2;
+            w.tick(1);
         } else if self.binary {
             self.mixed |= c.len() != 2;
-            w.word_ops += 2;
+            w.tick(1);
         }
         if !self.active {
             return;
@@ -136,16 +134,10 @@ impl ReduceCtx<'_> {
             ..
         } = self;
         stats.t0_runs += 1;
-        stats.work.word_ops += 2; // read and test the epoch
+        stats.work.tick(1);
         if let Some(c) = counts.as_deref_mut() {
-            if c.lengths {
-                stats.work.bytes_copied += 24;
-            } else if c.binary {
-                stats.work.bytes_copied += 1;
-            }
             if c.active {
                 c.seen.resize(original_num_vars + 1, false);
-                stats.work.bytes_copied += original_num_vars as u64 + 1 + 8;
             }
         }
         match unit_and_equiv_reduce(cur, bb, scratch, stats, resolve, counts) {
@@ -156,10 +148,8 @@ impl ReduceCtx<'_> {
                 return Tier0Step::Unsat;
             }
         }
-        let before = undo.ops.len();
         record_new_bb_elims(bb, original_num_vars, &mut scratch.recorded_bb, undo);
-        stats.work.word_ops += original_num_vars as u64;
-        stats.work.bytes_copied += 9 * (undo.ops.len() - before) as u64;
+        stats.work.tick(original_num_vars as u64);
         if cur.num_clauses() == 0 && cur.unit_lits.is_empty() {
             let mut model = vec![0u8; original_num_vars + 1];
             lift_cost(stats, original_num_vars, undo);
@@ -180,27 +170,29 @@ impl ReduceCtx<'_> {
             undo,
             ..
         } = self;
-        stats.work.word_ops += 2;
+        stats.work.tick(1);
         if mode == SccMode::Solve {
-            stats.work.word_ops += 1;
             if !all_binary.unwrap_or_else(|| {
-                (0..cur.num_clauses()).all(|i| {
-                    stats.work.clause_visits += 1;
-                    cur.clause(i).len() == 2
-                })
+                stats.work.tick(cur.num_clauses() as u64);
+                (0..cur.num_clauses()).all(|i| cur.clause(i).len() == 2)
             }) {
                 return Tier0Step::Continue;
             }
         }
-        if !(0..cur.num_clauses()).any(|i| {
-            stats.work.clause_visits += 1;
-            cur.clause(i).len() == 2
-        }) {
+        let mut has_bin = false;
+        for i in 0..cur.num_clauses() {
+            if cur.clause(i).len() == 2 {
+                has_bin = true;
+                break;
+            }
+        }
+        stats.work.tick(cur.num_clauses() as u64);
+        if !has_bin {
             return Tier0Step::Continue;
         }
 
         if !scratch.trail.lits.is_empty() {
-            stats.work.trail_pops += scratch.trail.lits.len() as u64;
+            stats.work.tick(scratch.trail.lits.len() as u64);
             for &l in &scratch.trail.lits {
                 let v = lit_var(l);
                 scratch.trail.vals[v] = 0;
@@ -210,19 +202,10 @@ impl ReduceCtx<'_> {
             scratch.trail.lits.clear();
         }
         let mut bin = BinaryGraph::from_formula(cur);
-        // Graph construction inspects every header and both endpoints of
-        // each binary. With an empty trail the dynamic scan reads precisely
-        // three literals of each longer clause. No second accounting scan.
         let edges = bin.static_edges as u64;
         let clauses = cur.num_clauses() as u64;
         let n = original_num_vars as u64;
-        stats.work.clause_visits += 2 * clauses;
-        stats.work.literal_reads += edges + 3 * (clauses - edges / 2);
-        stats.work.literal_writes += edges;
-        // Per sign: adjacency descriptor (24), four u32 arrays, on_stack
-        // (1); resetting index, component and on_stack touches 9 more bytes.
-        stats.work.bytes_copied += 2 * (n + 1) * 41 + 2 * n * 9;
-        stats.work.word_ops += edges + 2 * n;
+        stats.work.tick(clauses + edges + n);
         let result = bin.scc_mode(
             &mut scratch.trail,
             &cur.lit_slab,
@@ -231,9 +214,7 @@ impl ReduceCtx<'_> {
             mode != SccMode::Solve,
             mode != SccMode::Equiv,
         );
-        stats.work.scc_vertices += bin.scc_vertices;
-        stats.work.scc_edges += bin.scc_edges;
-        stats.work.trail_pushes += scratch.trail.lits.len() as u64;
+        stats.work.tick(bin.scc_vertices + bin.scc_edges + scratch.trail.lits.len() as u64);
         match result {
             PropResult::Conflict => {
                 bb.mark_unsat();
@@ -241,8 +222,7 @@ impl ReduceCtx<'_> {
                 return Tier0Step::Unsat;
             }
             PropResult::SatModel(mut m) => {
-                stats.work.word_ops += n;
-                stats.work.bytes_copied += n + 1;
+                stats.work.tick(n);
                 lift_cost(stats, original_num_vars, undo);
                 undo.reconstruct(bb, original_num_vars, &mut m);
                 stats.solved_by = Some("t0_2sat_sat");
@@ -262,14 +242,16 @@ impl ReduceCtx<'_> {
     }
     // Observe the actual native loop only during an explicitly traced Pilot pass.
     fn native_step(&mut self, scc: bool) -> Tier0Step {
-        let snapshot = crate::pilot::trace::native_position()
-            .map(|pos| (pos, self.normal_work(), self.publications()));
+        let snapshot = crate::pilot::trace::native_position().map(|pos| {
+            let has_bin = scc && (0..self.cur.num_clauses()).any(|i| self.cur.clause(i).len() == 2);
+            (pos, self.normal_work(), self.publications(), has_bin)
+        });
         let result = if scc {
             self.scc_once(SccMode::Full, None)
         } else {
             self.compact_once(true, None)
         };
-        if let Some(((node, depth), before, (u, e))) = snapshot {
+        if let Some(((node, depth), before, (u, e), has_bin)) = snapshot {
             let now = self.normal_work();
             let (nu, ne) = self.publications();
             let action = if scc { "scc" } else { "compact" };
@@ -277,7 +259,7 @@ impl ReduceCtx<'_> {
                 node,
                 depth,
                 action,
-                now.cache_ticks() - before.cache_ticks(),
+                now.cost().saturating_sub(before.cost()),
                 nu - u,
                 ne - e,
                 self.cur.num_clauses(),
@@ -286,7 +268,7 @@ impl ReduceCtx<'_> {
                 let key = match result {
                     Tier0Step::Sat(_) => "models",
                     Tier0Step::Unsat => "conflicts",
-                    _ if now.scc_vertices == before.scc_vertices => "skipped",
+                    _ if !has_bin => "skipped",
                     _ if nu == u && ne == e => "idle",
                     _ => "productive",
                 };

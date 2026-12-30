@@ -88,7 +88,7 @@ impl Cnf2WL {
             while i < wlen {
                 let w = self.watches[false_lit as usize][i];
                 i += 1;
-                self.work.watch_visits += 1;
+                self.work.tick(1);
 
                 // Fast path: blocker literal is already true -> clause is satisfied!
                 if trail.eval(w.blocker) > 0 {
@@ -97,7 +97,6 @@ impl Cnf2WL {
                     continue;
                 }
 
-                self.work.clause_visits += 1;
                 let cid = w.cid as usize;
                 let s = self.clause_offs[cid] as usize;
                 let e = self.clause_offs[cid + 1] as usize;
@@ -116,8 +115,9 @@ impl Cnf2WL {
 
                 // Scan tail `s+2 .. e` for a non-false replacement watch.
                 let mut found = false;
+                let mut scanned = 0u64;
                 for k in (s + 2)..e {
-                    self.work.literal_reads += 1;
+                    scanned += 1;
                     let cand = self.lit_slab[k];
                     if trail.eval(cand) >= 0 {
                         self.lit_slab.swap(s + 1, k);
@@ -126,6 +126,7 @@ impl Cnf2WL {
                         break;
                     }
                 }
+                self.work.tick(scanned);
                 if found {
                     continue;
                 }

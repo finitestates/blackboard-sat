@@ -11,7 +11,7 @@ impl ReplSession {
         cmd_start: Instant,
         hash: &str,
         state_key: &str,
-        active_baseline_ticks: Option<u64>,
+        active_baseline_cost: Option<u64>,
     ) -> bool {
         let ReplSession {
             cfg,
@@ -256,7 +256,7 @@ impl ReplSession {
                 let (sn0, _, a2_0, _, _, _) =
                     formula_metrics(f, cfg.fl_fss_reach, cfg.fl_fss_metric);
                 let (status, maybe_rf, work) = run_t0_probe(f, &lits);
-                let ticks = work.cache_ticks();
+                let cost = work.cost();
                 match maybe_rf {
                     Some(rf) => {
                         let (sn1, _, a2_1, def1, fl_open, _) =
@@ -267,7 +267,7 @@ impl ReplSession {
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"probe\",\"lits\":{},\"status\":\"UNDECIDED\",\"n\":{},\"dn\":{},\"m2\":{},\"dm2\":{},\"a2\":{:.4},\"da2\":{:.4},\"fss_deficit\":{:.2},\"fl_gate\":\"{}\",\"ticks\":{}}}",
+                                "{{\"event\":\"probe\",\"lits\":{},\"status\":\"UNDECIDED\",\"n\":{},\"dn\":{},\"m2\":{},\"dm2\":{},\"a2\":{:.4},\"da2\":{:.4},\"fss_deficit\":{:.2},\"fl_gate\":\"{}\",\"cost\":{}}}",
                                 json_lits(&lits),
                                 sn1.vars,
                                 dn,
@@ -277,12 +277,12 @@ impl ReplSession {
                                 da2,
                                 def1,
                                 if fl_open { "OPEN" } else { "CLOSED" },
-                                ticks
+                                cost
                             );
                         } else {
                             let _ = writeln!(
                                 out,
-                                "probe {} -> UNDECIDED: n={} ({:+}) m2={} ({:+}) a2={:.3} ({:+.3}) fss_def={:.1} (fl={}) ticks={}",
+                                "probe {} -> UNDECIDED: n={} ({:+}) m2={} ({:+}) a2={:.3} ({:+.3}) fss_def={:.1} (fl={}) cost={}",
                                 format_cube(&lits),
                                 sn1.vars,
                                 dn,
@@ -292,7 +292,7 @@ impl ReplSession {
                                 da2,
                                 def1,
                                 if fl_open { "OPEN" } else { "CLOSED" },
-                                ticks
+                                cost
                             );
                         }
                     }
@@ -300,13 +300,13 @@ impl ReplSession {
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                "{{\"event\":\"probe\",\"lits\":{},\"status\":\"{}\",\"ticks\":{}}}",
+                                "{{\"event\":\"probe\",\"lits\":{},\"status\":\"{}\",\"cost\":{}}}",
                                 json_lits(&lits),
                                 json_escape(&status),
-                                ticks
+                                cost
                             );
                         } else {
-                            let _ = writeln!(out, "probe {} -> {} (ticks={})", format_cube(&lits), status, ticks);
+                            let _ = writeln!(out, "probe {} -> {} (cost={})", format_cube(&lits), status, cost);
                         }
                     }
                 }
@@ -424,11 +424,11 @@ impl ReplSession {
                     for (i, e) in entries.iter().enumerate() {
                         if i > 0 { arr.push(','); }
                         arr.push_str(&format!(
-                            "{{\"var\":{},\"pos_status\":\"{}\",\"neg_status\":\"{}\",\"pos_fl_gate\":\"{}\",\"neg_fl_gate\":\"{}\",\"pos_deficit\":{:.2},\"neg_deficit\":{:.2},\"worst_deficit\":{:.2},\"d_worst_deficit\":{:.2},\"both_open\":{},\"ticks\":{}}}",
+                            "{{\"var\":{},\"pos_status\":\"{}\",\"neg_status\":\"{}\",\"pos_fl_gate\":\"{}\",\"neg_fl_gate\":\"{}\",\"pos_deficit\":{:.2},\"neg_deficit\":{:.2},\"worst_deficit\":{:.2},\"d_worst_deficit\":{:.2},\"both_open\":{},\"cost\":{}}}",
                             e.var, json_escape(&e.pos_status), json_escape(&e.neg_status),
                             if e.pos_fl_open { "OPEN" } else { "CLOSED" },
                             if e.neg_fl_open { "OPEN" } else { "CLOSED" },
-                            e.pos_def, e.neg_def, e.worst_def, e.d_worst_def, e.both_open, e.ticks
+                            e.pos_def, e.neg_def, e.worst_def, e.d_worst_def, e.both_open, e.cost
                         ));
                     }
                     arr.push(']');
@@ -455,11 +455,11 @@ impl ReplSession {
                     for (i, e) in entries.iter().enumerate() {
                         if i > 0 { arr.push(','); }
                         arr.push_str(&format!(
-                            "{{\"var\":{},\"pos_status\":\"{}\",\"neg_status\":\"{}\",\"pos_fl_gate\":\"{}\",\"neg_fl_gate\":\"{}\",\"pos_deficit\":{:.2},\"neg_deficit\":{:.2},\"worst_deficit\":{:.2},\"d_worst_deficit\":{:.2},\"both_open\":{},\"ticks\":{}}}",
+                            "{{\"var\":{},\"pos_status\":\"{}\",\"neg_status\":\"{}\",\"pos_fl_gate\":\"{}\",\"neg_fl_gate\":\"{}\",\"pos_deficit\":{:.2},\"neg_deficit\":{:.2},\"worst_deficit\":{:.2},\"d_worst_deficit\":{:.2},\"both_open\":{},\"cost\":{}}}",
                             e.var, json_escape(&e.pos_status), json_escape(&e.neg_status),
                             if e.pos_fl_open { "OPEN" } else { "CLOSED" },
                             if e.neg_fl_open { "OPEN" } else { "CLOSED" },
-                            e.pos_def, e.neg_def, e.worst_def, e.d_worst_def, e.both_open, e.ticks
+                            e.pos_def, e.neg_def, e.worst_def, e.d_worst_def, e.both_open, e.cost
                         ));
                     }
                     arr.push(']');
@@ -706,17 +706,17 @@ impl ReplSession {
                     };
                     let before = analyze_components(f);
                     let (status, maybe_rf, work) = run_t0_probe(f, &lits);
-                let ticks = work.cache_ticks();
+                let cost = work.cost();
                     match maybe_rf {
                         None => {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                     out,
-                                    "{{\"event\":\"cut_check\",\"mode\":\"t0\",\"lits\":{},\"status\":\"{}\",\"before_components\":{},\"after_components\":0,\"splits_graph\":true,\"ticks\":{ticks}}}",
+                                    "{{\"event\":\"cut_check\",\"mode\":\"t0\",\"lits\":{},\"status\":\"{}\",\"before_components\":{},\"after_components\":0,\"splits_graph\":true,\"cost\":{cost}}}",
                                     json_lits(&lits), json_escape(&status), before.num_components
                                 );
                             } else {
-                                let _ = writeln!(out, "cut-check --t0 {} -> {status} (ticks={ticks})", format_cube(&lits));
+                                let _ = writeln!(out, "cut-check --t0 {} -> {status} (cost={cost})", format_cube(&lits));
                             }
                         }
                         Some(rf) => {
@@ -726,14 +726,14 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                     out,
-                                    "{{\"event\":\"cut_check\",\"mode\":\"t0\",\"lits\":{},\"status\":\"UNDECIDED\",\"before_components\":{},\"after_components\":{},\"splits_graph\":{splits},\"largest_var_frac_before\":{:.4},\"largest_var_frac_after\":{:.4},\"component_sizes\":{},\"ticks\":{ticks}}}",
+                                    "{{\"event\":\"cut_check\",\"mode\":\"t0\",\"lits\":{},\"status\":\"UNDECIDED\",\"before_components\":{},\"after_components\":{},\"splits_graph\":{splits},\"largest_var_frac_before\":{:.4},\"largest_var_frac_after\":{:.4},\"component_sizes\":{},\"cost\":{cost}}}",
                                     json_lits(&lits), before.num_components, after.num_components,
                                     before.largest_var_frac, after.largest_var_frac, json_usize_slice(&sizes)
                                 );
                             } else {
                                 let _ = writeln!(
                                     out,
-                                    "cut-check --t0 {} -> components {}->{} (splits={splits}) | largest_frac {:.3}->{:.3} | sizes={:?} | ticks={ticks}",
+                                    "cut-check --t0 {} -> components {}->{} (splits={splits}) | largest_frac {:.3}->{:.3} | sizes={:?} | cost={cost}",
                                     format_cube(&lits), before.num_components, after.num_components,
                                     before.largest_var_frac, after.largest_var_frac, sizes
                                 );
@@ -780,7 +780,7 @@ impl ReplSession {
                             arr.push(',');
                         }
                         arr.push_str(&format!(
-                            "{{\"lit\":{},\"status\":\"{}\",\"n\":{},\"dn\":{},\"m2\":{},\"dm2\":{},\"fss_deficit\":{:.2},\"d_deficit\":{:.2},\"fl_gate\":\"{}\",\"ticks\":{}}}",
+                            "{{\"lit\":{},\"status\":\"{}\",\"n\":{},\"dn\":{},\"m2\":{},\"dm2\":{},\"fss_deficit\":{:.2},\"d_deficit\":{:.2},\"fl_gate\":\"{}\",\"cost\":{}}}",
                             e.lit,
                             json_escape(&e.status),
                             e.n,
@@ -790,7 +790,7 @@ impl ReplSession {
                             e.fss_deficit,
                             e.d_deficit,
                             if e.fl_open { "OPEN" } else { "CLOSED" },
-                            e.ticks
+                            e.cost
                         ));
                     }
                     arr.push(']');
@@ -812,7 +812,7 @@ impl ReplSession {
                                 if e.fl_open { "OPEN" } else { "CLOSED" }
                             );
                         } else {
-                            let _ = writeln!(out, "  lit={:5} -> {} (ticks={})", e.lit, e.status, e.ticks);
+                            let _ = writeln!(out, "  lit={:5} -> {} (cost={})", e.lit, e.status, e.cost);
                         }
                     }
                 }
@@ -979,7 +979,7 @@ impl ReplSession {
                     }
                 };
 
-                let base_lim = match *cutoff { PilotCutoff::Ticks(t) => Some(t), _ => None };
+                let base_lim = match *cutoff { PilotCutoff::Cost(t) => Some(t), _ => None };
                 let base_sum = match explain_move_run(f, cur_frame, &cfg, &ExplainMove::Autopilot, base_lim) {
                     Ok(s) => s,
                     Err(e) => { emit_error(&mut out, cfg.json_mode, "explain", &e); break 'cmd; }
@@ -988,7 +988,7 @@ impl ReplSession {
                 let move_sum = if is_auto_only {
                     None
                 } else {
-                    let mlim = cutoff.resolve(Some(base_sum.total_ticks));
+                    let mlim = cutoff.resolve(Some(base_sum.total_cost));
                     match explain_move_run(f, cur_frame, &cfg, &target_move, mlim) {
                         Ok(s) => Some(s),
                         Err(e) => { emit_error(&mut out, cfg.json_mode, "explain", &e); break 'cmd; }
@@ -997,13 +997,13 @@ impl ReplSession {
                 let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
 
                 if let Some(ms) = move_sum {
-                    let mut all_passes: BTreeSet<String> = base_sum.pass_ticks.keys().cloned().collect();
-                    all_passes.extend(ms.pass_ticks.keys().cloned());
+                    let mut all_passes: BTreeSet<String> = base_sum.pass_cost.keys().cloned().collect();
+                    all_passes.extend(ms.pass_cost.keys().cloned());
                     let mut diffs: Vec<(String, u64, u64, i128)> = all_passes
                         .into_iter()
                         .map(|p| {
-                            let bt = base_sum.pass_ticks.get(&p).map_or(0, |x| x.1);
-                            let mt = ms.pass_ticks.get(&p).map_or(0, |x| x.1);
+                            let bt = base_sum.pass_cost.get(&p).map_or(0, |x| x.1);
+                            let mt = ms.pass_cost.get(&p).map_or(0, |x| x.1);
                             (p, bt, mt, mt as i128 - bt as i128)
                         })
                         .collect();
@@ -1011,13 +1011,13 @@ impl ReplSession {
                     // Partial work is a lower bound. Exhaustive SAT and
                     // single-slice runs are different experiments from autopilot.
                     let comparable = matches!(base_sum.verdict, "SAT" | "UNSAT")
-                        && base_sum.verdict == ms.verdict && base_sum.total_ticks > 0
+                        && base_sum.verdict == ms.verdict && base_sum.total_cost > 0
                         && !(cfg.eval_all_branches && ms.verdict == "SAT" && !ms.branches.is_empty())
                         && !matches!(target_move, ExplainMove::Assume(_) | ExplainMove::Subst(..)
                             | ExplainMove::AddClause(_, false) | ExplainMove::DelClause(_, false));
                     let (delta, percent, comparison) = if comparable {
-                        let d = ms.total_ticks as i128 - base_sum.total_ticks as i128;
-                        let pct = -100.0 * d as f64 / base_sum.total_ticks as f64;
+                        let d = ms.total_cost as i128 - base_sum.total_cost as i128;
+                        let pct = -100.0 * d as f64 / base_sum.total_cost as f64;
                         (d.to_string(), format!("{pct:.2}"), format!("delta={d:+} ({pct:+.2}% saved)"))
                     } else {
                         ("null".into(), "null".into(), "comparison unavailable".to_owned())
@@ -1025,26 +1025,26 @@ impl ReplSession {
                     if cfg.json_mode {
                         let branches_json = ms.branches.iter().map(|b| {
                             format!(
-                                "{{\"branch\":\"{}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{},\"decisive\":{}}}",
-                                json_escape(&b.label), b.verdict, b.nodes, b.splits, b.ticks, format_decisive_json(&b.decisive)
+                                "{{\"branch\":\"{}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},\"decisive\":{}}}",
+                                json_escape(&b.label), b.verdict, b.nodes, b.splits, b.cost, format_decisive_json(&b.decisive)
                             )
                         }).collect::<Vec<_>>().join(",");
                         let diffs_json = diffs.iter().map(|(p, bt, mt, dt)| {
-                            format!("{{\"pass\":\"{}\",\"baseline_ticks\":{bt},\"move_ticks\":{mt},\"delta_ticks\":{dt}}}", json_escape(p))
+                            format!("{{\"pass\":\"{}\",\"baseline_cost\":{bt},\"move_cost\":{mt},\"delta_cost\":{dt}}}", json_escape(p))
                         }).collect::<Vec<_>>().join(",");
                         let _ = writeln!(
                             out,
-                            "{{\"event\":\"explain\",\"move\":\"{}\",\"baseline_profile\":\"{}\",\"move_profile\":\"{}\",\"baseline_verdict\":\"{}\",\"move_verdict\":\"{}\",\"baseline_ticks\":{},\"move_ticks\":{},\"opening_ticks\":{},\"comparable\":{comparable},\"delta_ticks\":{delta},\"saved_percent\":{percent},\"baseline_decisive\":{},\"move_decisive\":{},\"branches\":[{branches_json}],\"pass_diffs\":[{diffs_json}],\"wall_ms\":{wall:.3}}}",
+                            "{{\"event\":\"explain\",\"move\":\"{}\",\"baseline_profile\":\"{}\",\"move_profile\":\"{}\",\"baseline_verdict\":\"{}\",\"move_verdict\":\"{}\",\"baseline_cost\":{},\"move_cost\":{},\"opening_cost\":{},\"comparable\":{comparable},\"delta_cost\":{delta},\"saved_percent\":{percent},\"baseline_decisive\":{},\"move_decisive\":{},\"branches\":[{branches_json}],\"pass_diffs\":[{diffs_json}],\"wall_ms\":{wall:.3}}}",
                             json_escape(&move_label), base_sum.profile, ms.profile, base_sum.verdict, ms.verdict,
-                            base_sum.total_ticks, ms.total_ticks, ms.opening_ticks,
+                            base_sum.total_cost, ms.total_cost, ms.opening_cost,
                             format_decisive_json(&base_sum.decisive), format_decisive_json(&ms.decisive)
                         );
                     } else {
                         let _ = writeln!(
                             out,
                             "explain {} vs autopilot({}) | base={} ({}, prof={}) -> move={} ({}, prof={}) | {comparison} | wall={:.1}ms",
-                            move_label, cfg.split_rule.name(), base_sum.total_ticks, base_sum.verdict, base_sum.profile,
-                            ms.total_ticks, ms.verdict, ms.profile, wall
+                            move_label, cfg.split_rule.name(), base_sum.total_cost, base_sum.verdict, base_sum.profile,
+                            ms.total_cost, ms.verdict, ms.profile, wall
                         );
                         let _ = writeln!(out, "  Baseline decisive: {}", format_decisive_text(&base_sum.decisive));
                         let _ = writeln!(out, "  Move     decisive: {}", format_decisive_text(&ms.decisive));
@@ -1053,43 +1053,43 @@ impl ReplSession {
                             for b in &ms.branches {
                                 let _ = writeln!(
                                     out,
-                                    "    {:22} -> {:6} | Nodes={:4} Splits={:4} CacheTicks={:11} | decisive: {}",
-                                    b.label, b.verdict, b.nodes, b.splits, b.ticks, format_decisive_text(&b.decisive)
+                                    "    {:22} -> {:6} | Nodes={:4} Splits={:4} MemCost={:11} | decisive: {}",
+                                    b.label, b.verdict, b.nodes, b.splits, b.cost, format_decisive_text(&b.decisive)
                                 );
                             }
                         }
-                        let _ = writeln!(out, "  Pass cost diff (CacheTicks):");
+                        let _ = writeln!(out, "  Pass cost diff (MemCost):");
                         for (p, bt, mt, dt) in diffs {
                             let _ = writeln!(out, "    {:16} base={:11} move={:11} delta={:+11}", p, bt, mt, dt);
                         }
                     }
                 } else {
                     let mut rows: Vec<(String, u64, u64, u64)> = base_sum
-                        .pass_ticks
+                        .pass_cost
                         .iter()
                         .map(|(p, &(c, t, d))| (p.clone(), c, t, d))
                         .collect();
                     rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
                     if cfg.json_mode {
                         let passes_json = rows.iter().map(|(p, c, t, d)| {
-                            format!("{{\"pass\":\"{}\",\"calls\":{c},\"ticks\":{t},\"perm_deductions\":{d}}}", json_escape(p))
+                            format!("{{\"pass\":\"{}\",\"calls\":{c},\"cost\":{t},\"perm_deductions\":{d}}}", json_escape(p))
                         }).collect::<Vec<_>>().join(",");
                         let _ = writeln!(
                             out,
-                            "{{\"event\":\"explain\",\"move\":\"{}\",\"profile\":\"{}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"cache_ticks\":{},\"decisive\":{},\"passes\":[{passes_json}],\"wall_ms\":{wall:.3}}}",
-                            json_escape(&move_label), base_sum.profile, base_sum.verdict, base_sum.nodes, base_sum.splits, base_sum.total_ticks,
+                            "{{\"event\":\"explain\",\"move\":\"{}\",\"profile\":\"{}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},\"decisive\":{},\"passes\":[{passes_json}],\"wall_ms\":{wall:.3}}}",
+                            json_escape(&move_label), base_sum.profile, base_sum.verdict, base_sum.nodes, base_sum.splits, base_sum.total_cost,
                             format_decisive_json(&base_sum.decisive)
                         );
                     } else {
                         let _ = writeln!(
                             out,
-                            "explain {} -> {} | prof={} | Nodes={:4} Splits={:4} CacheTicks={:11} | wall={:.1}ms",
-                            move_label, base_sum.verdict, base_sum.profile, base_sum.nodes, base_sum.splits, base_sum.total_ticks, wall
+                            "explain {} -> {} | prof={} | Nodes={:4} Splits={:4} MemCost={:11} | wall={:.1}ms",
+                            move_label, base_sum.verdict, base_sum.profile, base_sum.nodes, base_sum.splits, base_sum.total_cost, wall
                         );
                         let _ = writeln!(out, "  Decisive: {}", format_decisive_text(&base_sum.decisive));
                         for (p, c, t, d) in rows {
-                            let share = if base_sum.total_ticks > 0 { 100.0 * t as f64 / base_sum.total_ticks as f64 } else { 0.0 };
-                            let _ = writeln!(out, "    {:16} calls={:4} ticks={:11} ({:5.1}%) perm_ded={}", p, c, t, share, d);
+                            let share = if base_sum.total_cost > 0 { 100.0 * t as f64 / base_sum.total_cost as f64 } else { 0.0 };
+                            let _ = writeln!(out, "    {:16} calls={:4} cost={:11} ({:5.1}%) perm_ded={}", p, c, t, share, d);
                         }
                     }
                 }

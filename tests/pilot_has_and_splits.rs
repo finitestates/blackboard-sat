@@ -117,7 +117,7 @@ p cnf 4 7
 
 #[test]
 fn has_selector_caches_on_unchanged_formula_without_double_counting() {
-    // 1. Positive `if has @top-bva then bva @top-bva` must bill identical selector_ticks and cache_ticks
+    // 1. Positive `if has @top-bva then bva @top-bva` must bill identical selector_cost and mem_cost
     //    as direct `bva @top-bva` (no double counting!).
     let cmds = "\
 macro direct = bva @top-bva ; solve-leaf
@@ -129,26 +129,26 @@ eval-seq guarded
     assert!(events(&log, "error").is_empty(), "{log}");
     let evals = events(&log, "eval_seq");
     assert_eq!(evals.len(), 2, "{log}");
-    let bva_direct = count(evals[0], "selector_ticks");
-    let bva_guarded = count(evals[1], "selector_ticks");
+    let bva_direct = count(evals[0], "selector_cost");
+    let bva_guarded = count(evals[1], "selector_cost");
     // work-v5: cache hit pays streaming cost (word_ops=1 + payload bytes_copied), not 0 and not a full rescan.
     assert!(
         bva_guarded > bva_direct && bva_guarded < bva_direct * 2,
         "has @top-bva + bva @top-bva expected small cache-hit cost (direct={bva_direct}, guarded={bva_guarded})"
     );
-    assert!(count(evals[1], "selector_ticks") > 0, "{log}");
+    assert!(count(evals[1], "selector_cost") > 0, "{log}");
     assert_eq!(
-        count(evals[0], "cache_ticks"),
-        count(evals[1], "cache_ticks"),
+        count(evals[0], "mem_cost"),
+        count(evals[1], "mem_cost"),
         "{log}"
     );
     assert_eq!(
-        count(evals[1], "total_ticks"),
-        count(evals[1], "cache_ticks") + count(evals[1], "selector_ticks")
+        count(evals[1], "total_cost"),
+        count(evals[1], "mem_cost") + count(evals[1], "selector_cost")
     );
 
     // 2. Polarity flip after `has`: `if has @top-wave then split -@top-wave recurse ...`
-    //    must also hit the cache and bill identical selector_ticks to `split -@top-wave recurse ...`.
+    //    must also hit the cache and bill identical selector_cost to `split -@top-wave recurse ...`.
     let wave_cmds = "\
 macro leaf = solve-leaf
 macro w_direct = split -@top-wave recurse leaf
@@ -160,13 +160,13 @@ eval-seq w_guarded
     assert!(events(&wlog, "error").is_empty(), "{wlog}");
     let wevals = events(&wlog, "eval_seq");
     assert_eq!(wevals.len(), 2, "{wlog}");
-    let w_direct = count(wevals[0], "selector_ticks");
-    let w_guarded = count(wevals[1], "selector_ticks");
+    let w_direct = count(wevals[0], "selector_cost");
+    let w_guarded = count(wevals[1], "selector_cost");
     assert!(
         w_guarded > w_direct && w_guarded < w_direct * 2,
         "polarity-flipped split after has @top-wave expected small cache-hit cost (direct={w_direct}, guarded={w_guarded})"
     );
-    assert!(count(wevals[1], "selector_ticks") > 0);
+    assert!(count(wevals[1], "selector_cost") > 0);
 
     // 3. `!has @top-er` taking the `else` arm into `def-xor @top-er` must also reuse the cached ErPair.
     let er_cmds = "\
@@ -179,18 +179,18 @@ eval-seq er_inv
     assert!(events(&erlog, "error").is_empty(), "{erlog}");
     let erevals = events(&erlog, "eval_seq");
     assert_eq!(erevals.len(), 2, "{erlog}");
-    let er_direct = count(erevals[0], "selector_ticks");
-    let er_guarded = count(erevals[1], "selector_ticks");
+    let er_direct = count(erevals[0], "selector_cost");
+    let er_guarded = count(erevals[1], "selector_cost");
     assert!(
         er_guarded > er_direct && er_guarded < er_direct * 2,
         "!has @top-er else def-xor @top-er expected small cache-hit cost (direct={er_direct}, guarded={er_guarded})"
     );
-    assert!(count(erevals[1], "selector_ticks") > 0);
+    assert!(count(erevals[1], "selector_cost") > 0);
 }
 
 #[test]
 fn has_selector_never_zero_counts_and_invalidates_cache_after_mutation() {
-    // 1. Failed `has @top-bva` probe must still bill non-zero selector_ticks and take the else arm.
+    // 1. Failed `has @top-bva` probe must still bill non-zero selector_cost and take the else arm.
     let log = run_solo(
         NO_BVA_UNIT_CNF,
         "expand-seq if has @top-bva then bva @top-bva else pass t0\n",
@@ -198,13 +198,13 @@ fn has_selector_never_zero_counts_and_invalidates_cache_after_mutation() {
     assert!(events(&log, "error").is_empty(), "{log}");
     let exp = events(&log, "expand_seq")[0];
     assert!(
-        count(exp, "selector_ticks") > 0,
+        count(exp, "selector_cost") > 0,
         "negative has @top-bva probe was zero-counted: {exp}"
     );
     assert!(exp.contains("pass:t0"), "else arm did not run: {exp}");
 
     // 2. After `pass t0` mutates the formula (eliminating unit 5), a second `has @top-var`
-    //    must miss the cache and bill additional selector_ticks.
+    //    must miss the cache and bill additional selector_cost.
     let cmds = "\
 expand-seq if has @top-var then pass t0
 expand-seq if has @top-var then pass t0 ; if has @top-var then pass t0
@@ -213,8 +213,8 @@ expand-seq if has @top-var then pass t0 ; if has @top-var then pass t0
     assert!(events(&mlog, "error").is_empty(), "{mlog}");
     let exps = events(&mlog, "expand_seq");
     assert_eq!(exps.len(), 2, "{mlog}");
-    let once = count(exps[0], "selector_ticks");
-    let twice = count(exps[1], "selector_ticks");
+    let once = count(exps[0], "selector_cost");
+    let twice = count(exps[1], "selector_cost");
     assert!(once > 0, "{mlog}");
     assert!(
         twice > once,
@@ -233,8 +233,8 @@ eval-seq if has @top-wave then split @top-wave recurse leaf else pass t0
     assert!(ceval.contains(r#""verdict":"CUTOFF""#), "{ceval}");
     assert!(ceval.contains(r#""stop_reason":"selector_cutoff""#), "{ceval}");
     assert_eq!(count(ceval, "policy_splits"), 0, "{ceval}");
-    assert_eq!(count(ceval, "cache_ticks"), 0, "{ceval}");
-    assert!(count(ceval, "selector_ticks") > 0, "{ceval}");
+    assert_eq!(count(ceval, "mem_cost"), 0, "{ceval}");
+    assert!(count(ceval, "selector_cost") > 0, "{ceval}");
 }
 
 #[test]
@@ -253,11 +253,11 @@ verify-model
     assert!(ev.contains("eq(1==2)") && ev.contains("eq(1!=2)"), "{ev}");
     assert_eq!(count(ev, "native_calls"), 0, "{ev}");
     assert_eq!(count(ev, "policy_splits"), 1, "{ev}");
-    assert!(count(ev, "cache_ticks") > 0, "{ev}");
+    assert!(count(ev, "mem_cost") > 0, "{ev}");
     assert_eq!(
-        count(ev, "cache_ticks"),
-        count(ev, "move_ticks") + count(ev, "downstream_ticks"),
-        "move + downstream must equal cache_ticks: {ev}"
+        count(ev, "mem_cost"),
+        count(ev, "move_cost") + count(ev, "downstream_cost"),
+        "move + downstream must equal mem_cost: {ev}"
     );
     assert!(events(&log, "verify_model")[0].contains("verified"), "{log}");
 
@@ -272,10 +272,10 @@ eval-seq er_eq
     let uev = events(&ulog, "eval_seq")[0];
     assert!(uev.contains(r#""verdict":"UNSAT""#), "{uev}");
     assert_eq!(count(uev, "native_calls"), 0, "{uev}");
-    assert!(count(uev, "cache_ticks") > 0 && count(uev, "selector_ticks") > 0, "{uev}");
+    assert!(count(uev, "mem_cost") > 0 && count(uev, "selector_cost") > 0, "{uev}");
     assert_eq!(
-        count(uev, "cache_ticks"),
-        count(uev, "move_ticks") + count(uev, "downstream_ticks"),
+        count(uev, "mem_cost"),
+        count(uev, "move_cost") + count(uev, "downstream_cost"),
         "{uev}"
     );
 
@@ -289,10 +289,10 @@ eval-seq er_eq
         let xev = events(&xlog, "eval_seq")[0];
         assert!(xev.contains(r#""verdict":"SAT""#), "{split_cmd}: {xev}");
         assert_eq!(count(xev, "native_calls"), 0, "{xev}");
-        assert!(count(xev, "cache_ticks") > 0, "{xev}");
+        assert!(count(xev, "mem_cost") > 0, "{xev}");
         assert_eq!(
-            count(xev, "cache_ticks"),
-            count(xev, "move_ticks") + count(xev, "downstream_ticks"),
+            count(xev, "mem_cost"),
+            count(xev, "move_cost") + count(xev, "downstream_cost"),
             "{xev}"
         );
         assert!(
@@ -315,17 +315,17 @@ verify-model
     assert!(cev.contains(r#""verdict":"SAT""#), "{cev}");
     assert!(cev.contains("clause") && cev.contains("clause_neg"), "{cev}");
     assert_eq!(count(cev, "native_calls"), 0, "{cev}");
-    assert!(count(cev, "cache_ticks") > 0, "{cev}");
+    assert!(count(cev, "mem_cost") > 0, "{cev}");
     assert_eq!(
-        count(cev, "cache_ticks"),
-        count(cev, "move_ticks") + count(cev, "downstream_ticks"),
+        count(cev, "mem_cost"),
+        count(cev, "move_cost") + count(cev, "downstream_cost"),
         "{cev}"
     );
     assert!(events(&clog, "verify_model")[0].contains("verified"), "{clog}");
 }
 
 #[test]
-fn structural_split_checkpoint_round_trip_matches_uninterrupted_ticks() {
+fn structural_split_checkpoint_round_trip_matches_uninterrupted_cost() {
     let path = std::env::temp_dir().join(format!(
         "pilot-structural-cp-{}.pilotcp",
         std::process::id()
@@ -360,8 +360,8 @@ macro go = eqsplit 1 2 recurse fin
     assert!(events(&res_log, "error").is_empty(), "{res_log}");
     let res = events(&res_log, "resume")[0];
     assert!(res.contains(r#""verdict":"SAT""#), "{res}");
-    assert_eq!(count(res, "cache_ticks"), count(base, "cache_ticks"), "{res}\n{base}");
-    assert_eq!(count(res, "selector_ticks"), count(base, "selector_ticks"), "{res}\n{base}");
+    assert_eq!(count(res, "mem_cost"), count(base, "mem_cost"), "{res}\n{base}");
+    assert_eq!(count(res, "selector_cost"), count(base, "selector_cost"), "{res}\n{base}");
     assert_eq!(count(res, "policy_nodes"), count(base, "policy_nodes"), "{res}\n{base}");
     assert_eq!(count(res, "policy_splits"), count(base, "policy_splits"), "{res}\n{base}");
     assert!(events(&res_log, "verify_model")[0].contains("verified"), "{res_log}");

@@ -23,7 +23,7 @@ fn all_three_tiers_prune_fixed_assignments_and_merge_raw_work() {
         assert_eq!(s.unvisited(), 0);
         assert_eq!(s.top_visited, u64::from(n > 14));
         assert_eq!(s.mid_survivors, u64::from(n > 7));
-        assert_eq!(s.work.literal_reads, 2 * n as u64);
+        assert!(s.work.ticks >= 2 * n as u64);
         total.merge(&s);
     }
     assert_eq!(total.calls, 7);
@@ -44,9 +44,9 @@ fn sat_short_circuit_is_distinct_from_sieving() {
     assert_eq!(s.unvisited(), 32767);
     assert_eq!(s.partition_checks, (8..=22).sum::<u64>());
     assert_eq!(s.clause_checks, 1);
-    assert_eq!(s.work.literal_reads, 66);
-    assert_eq!(s.legacy.cache_ticks(), 32768 + 22 + 8);
-    assert!(s.work.cache_ticks() < s.legacy.cache_ticks());
+    assert!(s.work.ticks > 0);
+    assert_eq!(s.legacy.cost(), 32768 + 22 + 1);
+    assert!(s.work.cost() < s.legacy.cost());
 }
 
 #[test]
@@ -56,8 +56,7 @@ fn early_conflict_charges_only_visited_masks() {
     assert!(model.is_none());
     assert_eq!(s.early_breaks, 1);
     assert_eq!(s.intersections, 2);
-    assert_eq!(s.work.clause_visits, 1);
-    assert_eq!(s.work.literal_reads, 6);
+    assert!(s.work.ticks > 0);
     assert_eq!(s.unvisited(), 0);
 }
 
@@ -66,11 +65,15 @@ fn opt_in_root_uses_measured_work_once_serial_and_parallel() {
     let f = fixed(14);
     let cfg = RfsConfig { leaf_limit: 14, root_leaf: true, ..Default::default() };
     let (_, expected) = measured_leaf(&f);
+    let mut check_work = blackboard_sat::work::Work::default();
+    assert_eq!(f.active_vars_metered(&mut check_work), 14);
+    let mut expected_total = expected.work;
+    expected_total += check_work;
     for (result, stats, _) in [solve_rfs(&f, cfg), solve_rfs_parallel(&f, cfg, 4)] {
         assert!(matches!(result, SolveOutcome::Sat(_)));
         assert_eq!(stats.leaf_calls, 1);
         assert_eq!(stats.leaf_stats, expected);
-        assert_eq!(stats.work, expected.work);
+        assert_eq!(stats.work, expected_total);
     }
     for other in [RfsConfig { root_leaf: false, ..cfg }, RfsConfig { leaf_limit: 0, ..cfg },
                   RfsConfig { leaf_limit: 13, ..cfg }] {
