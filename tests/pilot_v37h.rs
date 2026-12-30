@@ -66,7 +66,7 @@ fn reconcile(row: &str) {
     let w = section(profile(row), "policy_work");
     let cost = count(w, "lit_r")
         + 2 * count(w, "lit_w")
-        + 8 * count(w, "cl_v")
+        + 2 * count(w, "cl_s") + 8 * count(w, "cl_j") + 4 * count(w, "map_p")
         + count(w, "bin_e")
         + 2 * (count(w, "scc_v") + count(w, "scc_e"))
         + count(w, "wops")
@@ -110,7 +110,7 @@ fn eo_discovery_is_shared_across_ranked_lookups() {
     for k in ["@smallest-eo#2", "@top-eo-var#1"] {
         assert_eq!(count(section(profile(row), k), "cache_hits"), 1);
     }
-    assert_eq!(count(section(profile(row), "policy_work"), "cl_v"), 18);
+    assert_eq!(count(section(profile(row), "policy_work"), "cl_s"), 18);
     assert_eq!(count(row, "leaf_calls"), 1);
     reconcile(row);
 }

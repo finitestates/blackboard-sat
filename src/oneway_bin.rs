@@ -132,7 +132,7 @@ pub fn oneway_big_failed_literals(
     let m = f.num_clauses();
     let mut bin_count = 0usize;
     scratch.work.word_ops += 1;
-    scratch.work.clause_visits += m as u64;
+    scratch.work.word_ops += m as u64;
     for cid in 0..m {
         if f.clause(cid).len() == 2 {
             bin_count += 1;
@@ -149,8 +149,11 @@ pub fn oneway_big_failed_literals(
         scratch.adj[l].clear();
     }
     for cid in 0..m {
+        scratch.work.word_ops += 1;
         let cl = f.clause(cid);
         if cl.len() == 2 {
+            scratch.work.clause_scans += 1;
+            scratch.work.literal_reads += 2;
             let (a, b) = (cl[0], cl[1]);
             scratch.adj[lit_neg(a) as usize].push(b);
             scratch.adj[lit_neg(b) as usize].push(a);
@@ -272,7 +275,7 @@ pub fn oneway_binary_implication_reduce(
     let mut bin_count = 0usize;
     let mut long_count = 0usize;
     scratch.work.word_ops += 1;
-    scratch.work.clause_visits += m as u64;
+    scratch.work.clause_scans += m as u64;
     scratch.work.literal_reads += f.input_lits() as u64;
     for cid in 0..m {
         match f.clause(cid).len() {
@@ -462,7 +465,7 @@ pub fn oneway_binary_implication_reduce(
             if scratch.deleted[cid] {
                 continue;
             }
-            scratch.work.clause_visits += 1;
+            scratch.work.clause_jumps += 1;
             let cl: &[Lit] = if scratch.mod_idx[cid] != u32::MAX {
                 &scratch.mod_clauses[scratch.mod_idx[cid] as usize]
             } else {
@@ -494,7 +497,7 @@ pub fn oneway_binary_implication_reduce(
                 };
                 cl.contains(&s) && cl.iter().any(|&v| v != s && scratch.visited[v as usize] == ep)
             };
-            scratch.work.clause_visits += 1;
+            scratch.work.clause_jumps += 1;
             if can_drop {
                 scratch.work.literal_writes += 1;
                 let mi = if scratch.mod_idx[cid] != u32::MAX {

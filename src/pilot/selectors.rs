@@ -72,10 +72,11 @@ fn pairs(
         }
     }
     for cid in 0..f.num_clauses() {
-        cost.clause_visits += 1;
+        cost.word_ops += 1;
         check!();
         let cl = f.clause(cid);
         if bridge && cl.len() == 2 {
+            cost.clause_scans += 1;
             cost.literal_reads += 2;
             let (u, v) = (lit_var(cl[0]), lit_var(cl[1]));
             if u != v && u <= f.num_vars && v <= f.num_vars {
@@ -87,6 +88,7 @@ fn pairs(
                 }
             }
         } else if co && (3..=6).contains(&cl.len()) {
+            cost.clause_scans += 1;
             let w = 60 / (cl.len() - 1);
             let mut lits = [0i32; 6];
             cost.literal_reads += cl.len() as u64;
@@ -228,13 +230,13 @@ fn motifs(
     };
 
     for cid in 0..f.num_clauses() {
-        cost.clause_visits += 1;
         if cap.reached(*cost) {
             return (vec![], 0, 0);
         }
         let cl = f.clause(cid);
         cost.word_ops += 1;
         if graph && cl.len() == 2 {
+            cost.clause_scans += 1;
             cost.literal_reads += 2;
             let v1 = lit_var(cl[0]);
             let v2 = lit_var(cl[1]);
@@ -249,6 +251,7 @@ fn motifs(
                 }
             }
         } else if cl.len() == 3 {
+            cost.clause_scans += 1;
             cost.literal_reads += 3;
             let mut vs = [lit_var(cl[0]), lit_var(cl[1]), lit_var(cl[2])];
             vs.sort_unstable();
@@ -385,7 +388,7 @@ fn preview_metrics(
     w: &mut Work,
 ) -> (FormulaSnap, f64, f64, f64, bool, f64) {
     let snap = FormulaSnap::of(f);
-    w.clause_visits += f.num_clauses() as u64;
+    w.clause_scans += f.num_clauses() as u64;
     w.literal_reads += f.input_lits() as u64;
     w.bytes_copied += (f.num_vars + 1 + snap.vars) as u64;
     w.word_ops += (f.input_lits() + f.num_vars + f.num_clauses() + 6) as u64;
@@ -655,7 +658,7 @@ pub(super) fn discover_bva_previews(
     let (base_snap, _, _, base_def, _, _) = preview_metrics(f, reach, metric, cost);
     let mut by_rem: BTreeMap<Vec<Lit>, Vec<Lit>> = BTreeMap::new();
     for cid in 0..f.num_clauses() {
-        cost.clause_visits += 1;
+        cost.word_ops += 1;
         if cap.reached(*cost) {
             return vec![];
         }
@@ -663,6 +666,7 @@ pub(super) fn discover_bva_previews(
         if cl.len() < 2 || cl.len() > 6 {
             continue;
         }
+        cost.clause_scans += 1;
         for i in 0..cl.len() {
             let l = cl[i];
             let mut rem: Vec<Lit> = Vec::with_capacity(cl.len() - 1);
@@ -678,8 +682,7 @@ pub(super) fn discover_bva_previews(
             rem.sort_unstable();
             rem.dedup();
             let rem_bytes = 4 * rem.len() as u64;
-            cost.tree_access(by_rem.len());
-            cost.word_ops += rem.len() as u64;
+            cost.tree_access_slice(by_rem.len(), rem.len() as u64);
             let entry = by_rem.entry(rem).or_insert_with(|| {
                 cost.bytes_copied += 48 + rem_bytes;
                 Vec::new()
@@ -1227,7 +1230,7 @@ pub(super) fn discover_sim_eq(
     let mut xor3_masks: BTreeMap<[usize; 3], u8> = BTreeMap::new();
 
     for cid in 0..f.num_clauses() {
-        cost.clause_visits += 1;
+        cost.clause_scans += 1;
         if cap.reached(*cost) {
             return Vec::new();
         }
@@ -1530,7 +1533,7 @@ pub(super) fn discover_cut_vars(
     cost.bytes_copied += 8 * total as u64;
     let mut seen_cl = Vec::new();
     for cid in 0..m {
-        cost.clause_visits += 1;
+        cost.clause_scans += 1;
         if cap.reached(*cost) {
             return Vec::new();
         }

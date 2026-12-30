@@ -70,7 +70,7 @@ fn peel_maximal_autarky(
     work.bytes_copied += 9 * m as u64;
 
     for cid in 0..m {
-        work.clause_visits += 1;
+        work.clause_scans += 1;
         let mut sc = 0u32;
         let mut fc = 0u32;
         let cl = f.clause(cid);
@@ -104,7 +104,7 @@ fn peel_maximal_autarky(
         if scratch.sat_cnt[cid] > 0 || scratch.fal_cnt[cid] == 0 {
             continue;
         }
-        work.clause_visits += 1;
+        work.clause_jumps += 1;
         let cl = f.clause(cid);
         work.literal_reads += cl.len() as u64;
         for &l in cl {
@@ -178,7 +178,7 @@ pub fn polarity_autarky_elim(
         neg_occ[v].clear();
     }
     for cid in 0..m {
-        work.clause_visits += 1;
+        work.clause_scans += 1;
         let cl = f.clause(cid);
         work.literal_reads += cl.len() as u64;
         for &l in cl {
@@ -238,7 +238,7 @@ pub fn polarity_autarky_elim(
     let mut clause_offs = Vec::with_capacity(m + 1);
     clause_offs.push(0);
     for cid in 0..m {
-        work.clause_visits += 1;
+        work.clause_scans += 1;
         let cl = f.clause(cid);
         let mut touched = false;
         for &l in cl {

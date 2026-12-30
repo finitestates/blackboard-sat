@@ -40,7 +40,7 @@ pub(crate) fn split_connected_components(
     }
 
     for cid in 0..m {
-        w.clause_visits += 1;
+        w.clause_scans += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             continue;
@@ -99,7 +99,7 @@ pub(crate) fn split_connected_components(
     let mut comp_offs: Vec<Vec<u32>> = vec![vec![0]; k];
 
     for cid in 0..m {
-        w.clause_visits += 1;
+        w.clause_scans += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             continue;
@@ -181,7 +181,7 @@ pub(crate) fn split_connected_components_orig(
         }
     }
     for cid in 0..m {
-        w.clause_visits += 1;
+        w.clause_scans += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             return None;
@@ -254,7 +254,7 @@ pub(crate) fn split_connected_components_orig(
             continue;
         }
         let comp_idx = var_to_comp[lit_var(cl[0])];
-        w.clause_visits += 1;
+        w.clause_scans += 1;
         w.literal_reads += cl.len() as u64;
         w.word_ops += 2;
         let slab = &mut comp_slabs[comp_idx];

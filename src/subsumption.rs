@@ -144,7 +144,7 @@ pub fn forward_subsumption_and_ssr(
     scratch.mod_clauses.clear();
     scratch.order.clear();
 
-    scratch.work.clause_visits += m as u64;
+    scratch.work.clause_scans += m as u64;
     scratch.work.literal_reads += f.input_lits() as u64;
     for cid in 0..m {
         let cl = f.clause(cid);
@@ -255,7 +255,7 @@ pub fn forward_subsumption_and_ssr(
                     if c1.len() > c2.len() {
                         continue;
                     }
-                    scratch.work.clause_visits += 1;
+                    scratch.work.clause_jumps += 2;
                     scratch.work.literal_reads += (c1.len() + c2.len()) as u64;
                     (c2.len(), classify_subsumption(c1, c2))
                 };

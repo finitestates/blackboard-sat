@@ -45,7 +45,7 @@ fn sat_short_circuit_is_distinct_from_sieving() {
     assert_eq!(s.partition_checks, (8..=22).sum::<u64>());
     assert_eq!(s.clause_checks, 1);
     assert_eq!(s.work.literal_reads, 66);
-    assert_eq!(s.legacy.mem_cost(), 32768 + 22 + 8);
+    assert_eq!(s.legacy.mem_cost(), 32768 + 22 + 2);
     assert!(s.work.mem_cost() < s.legacy.mem_cost());
 }
 
@@ -56,7 +56,7 @@ fn early_conflict_charges_only_visited_masks() {
     assert!(model.is_none());
     assert_eq!(s.early_breaks, 1);
     assert_eq!(s.intersections, 2);
-    assert_eq!(s.work.clause_visits, 1);
+    assert_eq!(s.work.clause_scans, 1);
     assert_eq!(s.work.literal_reads, 6);
     assert_eq!(s.unvisited(), 0);
 }

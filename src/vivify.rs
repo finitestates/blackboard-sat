@@ -127,7 +127,7 @@ impl VivifyScratch {
                     continue;
                 }
 
-                self.work.clause_visits += 1;
+                self.work.clause_jumps += 1;
                 let cl: &[Lit] = if self.mod_idx[cid] != u32::MAX {
                     &self.mod_clauses[self.mod_idx[cid] as usize]
                 } else {
@@ -264,7 +264,7 @@ pub fn vivify_clauses(
     }
 
     let mut target_cnt = 0usize;
-    scratch.work.clause_visits += m as u64;
+    scratch.work.word_ops += m as u64;
     for cid in 0..m {
         let len = f.clause(cid).len();
         if (3..=MAX_VIVIFY_LEN).contains(&len) {
@@ -301,6 +301,8 @@ pub fn vivify_clauses(
     scratch.mod_clauses.clear();
 
     for cid in 0..m {
+        scratch.work.clause_scans += 1;
+        scratch.work.literal_reads += 2;
         let cl = f.clause(cid);
         if cl.len() == 2 {
             let (a, b) = (cl[0], cl[1]);
@@ -330,11 +332,13 @@ pub fn vivify_clauses(
         if scratch.deleted[cid] {
             continue;
         }
+        scratch.work.word_ops += 1;
         let orig_len = f.clause(cid).len();
         if !(3..=MAX_VIVIFY_LEN).contains(&orig_len) {
             continue;
         }
 
+        scratch.work.clause_scans += 1;
         let cl = f.clause(cid);
         let bin_touch = if orig_len == 3 {
             (scratch.has_bin[lit_var(cl[0])] as u8)

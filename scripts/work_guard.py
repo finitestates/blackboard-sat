@@ -139,6 +139,34 @@ def main():
             print(f"=== {label} calibration: median={round(mid,2)} cost/ms, spread={round(hi/max(lo,1e-9),2)}x (min={round(lo,2)}, max={round(hi,2)}) ===")
             for op,r in sorted(ratios.items(),key=lambda kv:kv[1]):
                 print(op,round(r,2),'cost/ms','inspect' if r>10*mid or r<mid/10 else '')
+        # Keep selectors on ternaries. Seed passes with binaries so FL builds watches.
+        large = [[x*rng.choice([-1,1]) for x in rng.sample(range(1,11751),3)] for _ in range(50000)]
+        for cs in (rand_cs, large):
+            mixed = [c[:2] if i % 10 == 0 else c for i, c in enumerate(cs)]
+            rates = {}
+            for op in ("@split:vanilla-ms", "@top-eq", "@top-var", "@top-er", "@top-bva", "@top-xor3", "pass fl1", "pass vivify", "pass ssr"):
+                cmd = f"eval-seq if has {op} then noop" if op.startswith("@") else f"eval-seq {op}"
+                workload = cs if op.startswith("@") else mixed
+                samples = [run(args.binary, workload, cmd) for _ in range(3)]
+                if not args.legacy:
+                    w = samples[0]["total_work"]
+                    assert all(r["total_work"] == w for r in samples)
+                    assert eval_cost(w, "MemCost", "work-v12") == samples[0][key]
+                    if op in ("pass fl1", "pass vivify"):
+                        assert w["watch_v"] > 0 and w["cl_j"] > 0
+                    elif op == "pass ssr":
+                        assert w["cl_j"] > 0
+                    elif op == "@top-eq":
+                        assert w["cl_s"] == w["cl_j"] == w["lit_r"] == 0
+                    elif op == "@split:vanilla-ms":
+                        assert w["cl_s"] == 0 and w["cl_j"] == 1
+                    elif op in ("@top-bva", "@top-er", "@top-xor3"):
+                        assert w["map_p"] > 0
+                assert all(r[key] == samples[0][key] for r in samples)
+                clock = "selector_ns" if op.startswith("@") else "wall_ns"
+                rates[op] = statistics.median(r[key]*1e6/max(r[clock],1) for r in samples)
+                print(len(cs), op, round(rates[op]), "cost/ms")
+            print(len(cs), "spread", round(max(rates.values())/max(min(rates.values()),1e-9),2))
         # Both policies compute the number of clauses falsified by all-false.
         # Interpreter and indexing overhead are deliberately visible.
         native=run(args.binary,rand_cs,'eval-seq try try-model scratch 1..num_vars else set search.bad = model_unsat')

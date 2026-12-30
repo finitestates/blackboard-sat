@@ -1,8 +1,8 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v41-b)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v42)
 
 Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
 
-## Pilot v41-b and work-v11-b
+## Pilot v42 and work-v12
 
 ### Run a budgeted experiment
 
@@ -21,7 +21,7 @@ Use `cutoff-cost` alone to inspect the setting and `cutoff-cost off` to clear it
 
 | Field | Meaning |
 | --- | --- |
-| `accounting_version`, `cost_model` | `work-v11-b` and `MemCost` for policy evaluation |
+| `accounting_version`, `cost_model` | `work-v12` and `MemCost` for policy evaluation |
 | `total_work` | Eleven additive counters across the solver and policy, plus the projected `cost` |
 | `solver_cost`, `mem_cost` | The solver contribution. Includes restrictions and downstream solves |
 | `selector_cost` | Discovery, policy computation, hook work and any final shared line |
@@ -38,11 +38,11 @@ Use `remaining_total_cost` to steer a policy. The old solver and selector remain
 * Scalar operations are atomic. Native reductions, leaf calls and several discovery and rewrite kernels also finish their current operation before the next budget check. Overshoot is measured. A cap controls admission of a result and does not enforce a wall-time limit.
 * `sum` and active array reductions check compute fuel per element. Node-level `decay` processes up to 64 entries between budget checks, with one compute unit per entry. Hooks have their own bounded operation allowance.
 * Solo keeps completed search progress where a frontier is available. It replays an interrupted node from its input. An interrupted opening or final return without a frontier can rerun from the root. Scratch, an array cursor and partially executed updates do not form a continuation. A resumed cost describes the logical run. Timing also includes replay overhead.
-* Use `checkpoint a`, `save-checkpoint a FILE`, `load-checkpoint a FILE` and `resume a EXTRA_COST`. Raise fuel first for a fuel stop. The file header is `Pilot-v41-b-work-v11-b`. Files from older binaries require their original reader.
+* Use `checkpoint a`, `save-checkpoint a FILE`, `load-checkpoint a FILE` and `resume a EXTRA_COST`. Raise fuel first for a fuel stop. The file header is `Pilot-v42-work-v12`. Files from older binaries require their original reader.
 
 ### Reading child work and replay overhead
 
-In a completed child's return hook, read any of the eleven counters with the prefix `last_child_work_`. The suffixes are `literal_reads`, `literal_writes`, `binary_edges`, `watch_visits`, `clause_visits`, `scc_vertices`, `scc_edges`, `trail_pushes`, `trail_pops`, `word_ops` and `bytes_copied`. For example, run this on a formula with active variable 1 and leaf-sized children.
+In a completed child's return hook, read any of the thirteen counters with the prefix `last_child_work_`. The suffixes are `literal_reads`, `literal_writes`, `binary_edges`, `watch_visits`, `clause_scans`, `clause_jumps`, `map_probes`, `scc_vertices`, `scc_edges`, `trail_pushes`, `trail_pops`, `word_ops` and `bytes_copied`. For example, run this on a formula with active variable 1 and leaf-sized children.
 
 ```text
 macro child = solve-leaf
@@ -59,9 +59,11 @@ Discovery selectors (`@top-er`, `@top-eq`, `@top-bridge`, `@top-xor3`, `@top-xor
 
 ### Policy migration
 
+Replace `last_child_work_clause_visits` with the scan and jump registers. Use their sum for total body accesses. Read `last_child_work_map_probes` separately. Header checks contribute to `last_child_work_word_ops`.
+
 Rename scalar fields ending in `_ticks` to `_cost`, including hook feedback. Replace `cache_ticks` with `mem_cost`. For policy comparisons use `total_cost`. Both `try-model` and `candidate-init` require exactly one entry per variable. `try-model` counts all falsified constraints. `candidate-verify` stops at the first failure. A strict RUP refusal stops after propagation. Exploratory checks may still request stronger T0 evidence.
 
-The following versioned chapters retain earlier examples and historical measurements. Recompute numeric thresholds under v41-b. See the [archived v10 evidence](baselines/work-v10/README.md) and [accounting guide](WORK_V11.md).
+The following versioned chapters retain earlier examples and historical measurements. Recompute numeric thresholds under v42. See the [archived v10 evidence](baselines/work-v10/README.md) and [accounting guide](WORK_V12.md).
 
 ## Pilot v40-a
 
@@ -104,7 +106,7 @@ resume low 100000
 audit-work
 ```
 
-Fuel exhaustion reports `STOPPED` with `control_fuel` or `compute_fuel`. Solo can save this point just like a cost cutoff. Resume uses the larger of the saved and current allowances for each pool. It re-executes the interrupted node from its input. Loop counters, scratch and candidate state inside an interrupted instruction are not serialized. Raise the exhausted limit before resuming. Checkpoint files require `Pilot-v41-b-work-v11-b`.
+Fuel exhaustion reports `STOPPED` with `control_fuel` or `compute_fuel`. Solo can save this point just like a cost cutoff. Resume uses the larger of the saved and current allowances for each pool. It re-executes the interrupted node from its input. Loop counters, scratch and candidate state inside an interrupted instruction are not serialized. Raise the exhausted limit before resuming. Checkpoint files require `Pilot-v42-work-v12`.
 
 ### Active variables and table operations
 
@@ -166,9 +168,9 @@ audit-work
 * **Portfolio replay.** With `portfolio --keep-tables --keep=2:pick first:100 second:200`, a cutoff in attempt two saves the registers and tables it inherited. Both `resume` and disk replay can rerun an interrupted opening with those initial values. The retained checkpoint covers the selected attempt. It does not rerun the preceding portfolio.
 * **Candidate bounds.** Both endpoints of a `try-model` slice must be valid array indices in 0–1,048,575. Reversed ranges and overflowing inclusive lengths fail before allocation.
 
-### Comparing work-v11-b runs
+### Comparing work-v12 runs
 
-Use the same cost model and version. The [v41-b guide](#pilot-v41-b-and-work-v11-b) defines checkpoint compatibility.
+Use the same cost model and version. The [v42 guide](#pilot-v42-and-work-v12) defines checkpoint compatibility.
 
 | Operation | What the work counters include |
 |---|---|

@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v41-b-work-v11-b";
+const VERSION: &str = "Pilot-v42-work-v12";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -184,7 +184,9 @@ fields!(
     literal_writes,
     binary_edges,
     watch_visits,
-    clause_visits,
+    clause_scans,
+    clause_jumps,
+    map_probes,
     scc_vertices,
     scc_edges,
     trail_pushes,

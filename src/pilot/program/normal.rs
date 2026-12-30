@@ -802,7 +802,7 @@ pub(super) fn operand(
         vec![]
     };
     for i in 0..count {
-        w.clause_visits += 1;
+        w.word_ops += 1;
         let c = f.clause(i);
         if c.len() != 2 {
             continue;
@@ -810,6 +810,7 @@ pub(super) fn operand(
         bins += 1;
         w.word_ops += 1;
         if graph {
+            w.clause_scans += 1;
             for &l in c {
                 w.literal_reads += 1;
                 w.word_ops += 4;

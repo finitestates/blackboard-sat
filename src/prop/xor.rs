@@ -58,7 +58,9 @@ impl WatchedXor {
 
         for cid in 0..num_clauses {
             let cl = f.clause(cid);
-            work.clause_visits += 1;
+            work.word_ops += 1;
+            if !matches!(cl.len(), 3 | 4) { continue; }
+            work.clause_scans += 1;
             work.literal_reads += cl.len() as u64;
             if cl.len() == 3 {
                 let mut vs = [lit_var(cl[0]) as u32, lit_var(cl[1]) as u32, lit_var(cl[2]) as u32];
@@ -561,10 +563,11 @@ impl WatchedXor {
         let num_clauses = cnf_offs.len().saturating_sub(1);
         let mut all_covered = true;
         for cid in 0..num_clauses {
-            self.work.clause_visits += 1;
+            self.work.word_ops += 1;
             if self.clause_covered[cid] {
                 continue;
             }
+            self.work.clause_scans += 1;
             let s = cnf_offs[cid] as usize;
             let e = cnf_offs[cid + 1] as usize;
             let mut sat = false;

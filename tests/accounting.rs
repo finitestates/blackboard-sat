@@ -406,10 +406,10 @@ fn tier0_up_scc_does_not_double_count_clause_scan() {
     // Compaction, existence test, adjacency construction and dynamic
     // scan. A fourth full scan from the fallback would add 3 visits.
     assert_eq!(stats.t0_runs, 1);
-    assert_eq!(stats.work.clause_visits, 3 + 1 + 3 + 3);
+    assert_eq!(stats.work.clause_scans, 3 + 3 + 3);
     assert_eq!(stats.work.literal_reads, 6 + 6);
     assert_eq!(stats.work.literal_writes, 6 + 6);
-    assert_eq!(stats.work.mem_cost(), 228);
+    assert_eq!(stats.work.mem_cost(), 227);
     assert_eq!(stats.work.scc_vertices, 8);
     assert_eq!(stats.work.scc_edges, 6);
 }
@@ -432,8 +432,8 @@ fn swar_leaf_early_exit_and_partition_checks_bill_fairly() {
     assert!(s.work.bytes_copied >= s.partition_checks * 8);
     assert!(s.work.word_ops < s.partition_checks);
     assert!(s.work.mem_cost() < s.legacy.mem_cost());
-    // Cold clause_visits should be billed only once (11 clauses), not 3x (33).
-    assert_eq!(s.work.clause_visits, 11);
+    // Cold clause_scans should be billed only once (11 clauses), not 3x (33).
+    assert_eq!(s.work.clause_scans, 11);
 }
 
 #[test]
@@ -449,7 +449,7 @@ fn oneway_bin_and_subsumption_charge_proportional_work() {
             .unwrap();
     assert!(ow_res.subsumed + ow_res.strengthened > 0);
     assert!(ow_scratch.work.binary_edges > 0);
-    assert!(ow_scratch.work.clause_visits >= f_ow.num_clauses() as u64);
+    assert!(ow_scratch.work.clause_scans >= f_ow.num_clauses() as u64);
     assert!(ow_scratch.work.mem_cost() > 0);
 
     // Subsumption + SSR formula: (1 2) subsumes (1 2 3)
@@ -466,7 +466,7 @@ fn oneway_bin_and_subsumption_charge_proportional_work() {
     );
     assert_eq!(sub_res.subsumed, 1);
     assert!(sub_scratch.work.word_ops > 0);
-    assert!(sub_scratch.work.clause_visits >= f_sub.num_clauses() as u64);
+    assert!(sub_scratch.work.clause_scans >= f_sub.num_clauses() as u64);
     assert!(sub_scratch.work.mem_cost() > 0);
 }
 
@@ -482,7 +482,7 @@ fn tier1_xor_bills_from_formula_clause_scan() {
     let (_, st, rs) = solve_rfs(&f, cfg);
     assert_eq!(rs.solved_by, Some("t1_xor_sat"));
     assert!(st.work.word_ops > 0);
-    assert!(st.work.clause_visits >= f.num_clauses() as u64);
+    assert!(st.work.clause_scans >= f.num_clauses() as u64);
     assert!(st.work.literal_reads >= f.input_lits() as u64);
 }
 
@@ -519,7 +519,7 @@ fn dl_early_exit_does_not_trigger_fallback_scan() {
     let _ = fl_probe_double_lookahead(&f, &bb, &mut scratch);
     let delta = scratch.work.delta(&before);
     assert_eq!(delta.word_ops, 1);
-    assert_eq!(delta.clause_visits, 0);
+    assert_eq!(delta.clause_scans, 0);
     assert_eq!(delta.literal_reads, 0);
 }
 
@@ -533,7 +533,7 @@ fn fl_local_bills_two_watchlist_build_scans() {
         .filter(|l| l.contains("\"event\":\"status\""))
         .last()
         .unwrap();
-    // 2 * m = 6 clause_visits (48 cost) + 2 * L = 14 literal_reads (14 cost) + neighborhood + probe.
+    // 2 * m = 6 clause_scans (12 cost) + 2 * L = 14 literal_reads (14 cost) + neighborhood + probe.
     assert!(!log.contains("\"event\":\"error\""), "unexpected error: {log}");
     let cum_cost: u64 = status
         .split_once("\"cum_cost\":")
@@ -549,12 +549,12 @@ fn fl_local_bills_two_watchlist_build_scans() {
 
 #[test]
 fn work_v10_version_and_checkpoint_header() {
-    assert_eq!(blackboard_sat::work::ACCOUNTING_VERSION, "work-v11-b");
+    assert_eq!(blackboard_sat::work::ACCOUNTING_VERSION, "work-v12");
     let f = parse("p cnf 3 1\n1 2 3 0\n");
     let log = pilot(f, "solo on\neval-seq noop\n");
     assert!(
-        log.contains("\"accounting_version\":\"work-v11-b\""),
-        "expected work-v11-b in eval_seq JSON: {log}"
+        log.contains("\"accounting_version\":\"work-v12\""),
+        "expected work-v12 in eval_seq JSON: {log}"
     );
     let path = std::env::temp_dir().join(format!("v40-{}.pilotcp", std::process::id()));
     let log = pilot(parse("p cnf 3 2\n1 2 0\n2 3 0\n"), &format!(
@@ -562,7 +562,7 @@ fn work_v10_version_and_checkpoint_header() {
     assert!(!log.contains(r#""event":"error""#), "{log}");
     let bytes = std::fs::read(&path).unwrap();
     std::fs::remove_file(path).unwrap();
-    assert!(bytes.starts_with(b"Pilot-v41-b-work-v11-b\n"));
+    assert!(bytes.starts_with(b"Pilot-v42-work-v12\n"));
 }
 
 #[test]

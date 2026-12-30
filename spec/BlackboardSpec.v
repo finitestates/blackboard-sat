@@ -4832,7 +4832,7 @@ Proof.
 Qed.
 
 (* ========================================================================= *)
-(* 30. Machine-Independent Work Accounting (`work-v11`, `src/work.rs`,       *)
+(* 30. Machine-Independent Work Accounting (`work-v12`, `src/work.rs`,       *)
 (*     `src/pilot/flight.rs::Profile::bill`): Streaming-Carry Conservation   *)
 (* ========================================================================= *)
 
@@ -4841,7 +4841,9 @@ Record WorkVec := mkWork {
   w_lit_w   : nat;
   w_bin_e   : nat;
   w_watch_v : nat;
-  w_cl_v    : nat;
+  w_cl_s    : nat;
+  w_cl_j    : nat;
+  w_map_p   : nat;
   w_scc_v   : nat;
   w_scc_e   : nat;
   w_t_push  : nat;
@@ -4850,14 +4852,16 @@ Record WorkVec := mkWork {
   w_bytes   : nat;
 }.
 
-Definition work_zero : WorkVec := mkWork 0 0 0 0 0 0 0 0 0 0 0.
+Definition work_zero : WorkVec := mkWork 0 0 0 0 0 0 0 0 0 0 0 0 0.
 
 Definition work_add (a b : WorkVec) : WorkVec :=
   mkWork (w_lit_r a + w_lit_r b)
          (w_lit_w a + w_lit_w b)
          (w_bin_e a + w_bin_e b)
          (w_watch_v a + w_watch_v b)
-         (w_cl_v a + w_cl_v b)
+         (w_cl_s a + w_cl_s b)
+         (w_cl_j a + w_cl_j b)
+         (w_map_p a + w_map_p b)
          (w_scc_v a + w_scc_v b)
          (w_scc_e a + w_scc_e b)
          (w_t_push a + w_t_push b)
@@ -4866,7 +4870,7 @@ Definition work_add (a b : WorkVec) : WorkVec :=
          (w_bytes a + w_bytes b).
 
 Definition non_byte_mem_cost (w : WorkVec) : nat :=
-  8 * w_cl_v w + 4 * w_watch_v w + w_lit_r w + 2 * w_lit_w w + w_bin_e w
+  2 * w_cl_s w + 8 * w_cl_j w + 4 * w_map_p w + 4 * w_watch_v w + w_lit_r w + 2 * w_lit_w w + w_bin_e w
   + 2 * w_scc_v w + 2 * w_scc_e w + w_t_push w + w_t_pop w + w_wops w.
 
 Definition mem_cost (w : WorkVec) : nat :=
@@ -4923,7 +4927,7 @@ Proof.
     destruct (IH ((carry + w_bytes w) mod 64) Hmod) as [IH1 IH2].
     rewrite Etr in IH1, IH2. cbn [fst snd] in *.
     destruct (div_mod_64_chain (carry + w_bytes w) (w_bytes (work_sum rest))) as [Hd Hm].
-    unfold non_byte_mem_cost, work_add in *. cbn [w_lit_r w_lit_w w_bin_e w_watch_v w_cl_v w_scc_v w_scc_e w_t_push w_t_pop w_wops w_bytes] in *.
+    unfold non_byte_mem_cost, work_add in *. cbn [w_lit_r w_lit_w w_bin_e w_watch_v w_cl_s w_cl_j w_map_p w_scc_v w_scc_e w_t_push w_t_pop w_wops w_bytes] in *.
     split.
     + rewrite IH1. rewrite <- Nat.add_assoc in Hd. lia.
     + rewrite IH2, Hm, Nat.add_assoc. reflexivity.
@@ -4957,7 +4961,7 @@ Proof.
     rewrite IH. f_equal. lia.
 Qed.
 
-(* 30c. work-v11. A logical transition emits one WorkVec. Attribution
+(* 30c. work-v12. A logical transition emits one WorkVec. Attribution
    (solver, selector, hook) does not change the shared byte stream.
    These results concern the semantics. Rust event coverage is tested separately. *)
 Definition commit_cost {A : Type} (budget : nat) (ws : list WorkVec)

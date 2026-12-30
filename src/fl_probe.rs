@@ -353,7 +353,7 @@ impl FlProbeScratch {
                 if !self.assign(q, false) {
                     self.work.binary_edges += bin_e;
                     self.work.watch_visits += w_vis;
-                    self.work.clause_visits += cl_vis;
+                    self.work.clause_jumps += cl_vis;
                     self.work.literal_reads += lit_r;
                     return false;
                 }
@@ -426,7 +426,7 @@ impl FlProbeScratch {
                     if !self.assign(other_w, true) {
                         self.work.binary_edges += bin_e;
                         self.work.watch_visits += w_vis;
-                        self.work.clause_visits += cl_vis;
+                        self.work.clause_jumps += cl_vis;
                         self.work.literal_reads += lit_r;
                         return false;
                     }
@@ -435,7 +435,7 @@ impl FlProbeScratch {
         }
         self.work.binary_edges += bin_e;
         self.work.watch_visits += w_vis;
-        self.work.clause_visits += cl_vis;
+        self.work.clause_jumps += cl_vis;
         self.work.literal_reads += lit_r;
         true
     }
@@ -1095,10 +1095,10 @@ pub fn fl_probe_depth1_with_cands(
     // Fast O(m) scan: only build watchlists if binary clauses exist.
     let mut bin_count = 0usize;
     for cid in 0..m {
-        scratch.work.clause_visits += 1;
         let cl = f.clause(cid);
         scratch.work.word_ops += 1;
         if cl.len() == 2 {
+            scratch.work.clause_scans += 1;
             scratch.work.literal_reads += 2;
             bin_count += 1;
             let v0 = lit_var(cl[0]);
@@ -1166,7 +1166,7 @@ pub fn fl_probe_depth1_with_cands(
     scratch.work.bytes_copied += (8 * m + 12 * num_lits + n + 1) as u64;
 
     for cid in 0..m {
-        scratch.work.clause_visits += 1;
+        scratch.work.clause_scans += 1;
         let cl = f.clause(cid);
         if cl.len() == 2 {
             scratch.work.literal_reads += 2;
@@ -2371,7 +2371,7 @@ pub fn cpr_emit_one_pr_binary(
         scratch.lit_occ[l].clear();
     }
     for cid in 0..m {
-        scratch.work.clause_visits += 1;
+        scratch.work.clause_scans += 1;
         let cl = f.clause(cid);
         scratch.work.literal_reads += cl.len() as u64;
         for &l in cl {
@@ -2432,7 +2432,7 @@ pub fn cpr_emit_one_pr_binary(
             let mut all_covered = true;
             for oi in 0..occ_len {
                 let cid = scratch.lit_occ[q as usize][oi];
-                scratch.work.clause_visits += 1;
+                scratch.work.clause_jumps += 1;
                 let cl = f.clause(cid);
                 let mut covered = false;
                 for &l in cl {

@@ -153,7 +153,7 @@ pub(crate) fn metered_define_bva(
             });
             rem.dedup();
             meter.bytes_copied += 4 * rem.len() as u64;
-            meter.tree_access(by_rem.len());
+            meter.tree_access_slice(by_rem.len(), rem.len() as u64);
             let slots = by_rem.entry(rem).or_insert_with(|| {
                 meter.bytes_copied += 24 + 24 * p as u64;
                 vec![Vec::new(); p]
@@ -314,6 +314,7 @@ pub(crate) fn metered_define_ite(
                     a.cmp(b)
                 });
                 rem.dedup();
+                meter.tree_access_slice(by_rem.len(), rem.len() as u64);
                 let entry = by_rem.entry(rem).or_insert([None; 4]);
                 if entry[slot].is_none() {
                     entry[slot] = Some(cid);
@@ -482,9 +483,11 @@ fn rup_mode(f: &Formula, lits: &[Lit], strict: bool) -> RupCheckResult {
         if lit_var(l) == 0 || lit_var(l) > f.num_vars {
             return RupCheckResult::new(RupStatus::Unverified, "INVALID", validation);
         }
+        validation.tree_access(seen.len());
         if seen.contains(&lit_neg(l)) {
             return RupCheckResult::new(RupStatus::Tautology, "TAUTOLOGY", validation);
         }
+        validation.tree_access(seen.len());
         seen.insert(l);
     }
     let neg: Vec<_> = seen.into_iter().map(lit_neg).collect();
@@ -504,7 +507,7 @@ fn rup_mode(f: &Formula, lits: &[Lit], strict: bool) -> RupCheckResult {
             conflict = matches!(cnf.propagate(&mut trail), PropResult::Conflict);
             work += cnf.work;
             work.literal_reads += rf.lit_slab.len() as u64;
-            work.clause_visits += rf.num_clauses() as u64;
+            work.clause_scans += rf.num_clauses() as u64;
             work.bytes_copied += rf.payload_bytes();
         }
         work.trail_pushes += trail.len() as u64;
@@ -571,6 +574,15 @@ pub fn resolve_clause_pair(
     cid1: usize,
     cid2: usize,
 ) -> Result<Option<(Formula, usize, Vec<Lit>, bool)>, String> {
+    metered_resolve_clause_pair(f, cid1, cid2, &mut Work::default())
+}
+
+pub(crate) fn metered_resolve_clause_pair(
+    f: &Formula,
+    cid1: usize,
+    cid2: usize,
+    meter: &mut Work,
+) -> Result<Option<(Formula, usize, Vec<Lit>, bool)>, String> {
     if f.unsat_on_load {
         return Ok(None);
     }
@@ -591,6 +603,8 @@ pub fn resolve_clause_pair(
     }
     let cl1 = f.clause(cid1);
     let cl2 = f.clause(cid2);
+    meter.clause_jumps += 2;
+    meter.literal_reads += (cl1.len() + cl2.len()) as u64;
 
     let mut pivot: Option<Lit> = None;
     for &l in cl1 {
@@ -637,7 +651,10 @@ pub fn resolve_clause_pair(
         let mut found = false;
         for cid in 0..f.num_clauses() {
             let cl = f.clause(cid);
+            meter.word_ops += 1;
             if cl.len() == resolvent.len() {
+                meter.clause_scans += 1;
+                meter.literal_reads += cl.len() as u64;
                 let mut sorted = cl.to_vec();
                 sorted.sort_unstable();
                 if sorted == resolvent {
@@ -660,18 +677,25 @@ pub fn resolve_clause_pair(
 
 /// Build literal-indexed binary adjacency sets and packed binary clause set.
 /// `bin_by_lit[l]` contains all literals `u` such that `(l \/ u)` is a binary clause.
-fn build_bin_adj_and_set(f: &Formula) -> (Vec<BTreeSet<Lit>>, BTreeSet<u64>) {
+fn build_bin_adj_and_set(f: &Formula, meter: &mut Work) -> (Vec<BTreeSet<Lit>>, BTreeSet<u64>) {
     let mut bin_by_lit: Vec<BTreeSet<Lit>> = vec![BTreeSet::new(); 2 * (f.num_vars + 1)];
     let mut existing_bins: BTreeSet<u64> = BTreeSet::new();
     for cid in 0..f.num_clauses() {
         let cl = f.clause(cid);
-        if cl.len() == 2 && lit_var(cl[0]) != lit_var(cl[1]) {
+        meter.word_ops += 1;
+        if cl.len() != 2 { continue; }
+        meter.clause_scans += 1;
+        meter.literal_reads += 2;
+        if lit_var(cl[0]) != lit_var(cl[1]) {
             let (a, b) = (cl[0], cl[1]);
             let ai = a as usize;
             let bi = b as usize;
             if ai < bin_by_lit.len() && bi < bin_by_lit.len() {
+                meter.tree_access(bin_by_lit[ai].len());
                 bin_by_lit[ai].insert(b);
+                meter.tree_access(bin_by_lit[bi].len());
                 bin_by_lit[bi].insert(a);
+                meter.tree_access(existing_bins.len());
                 existing_bins.insert(pack_bin(a, b));
             }
         }
@@ -728,6 +752,15 @@ pub fn apply_hbr_pair(
     l1: Lit,
     l2: Lit,
 ) -> Result<Option<(Formula, usize, usize)>, String> {
+    metered_apply_hbr_pair(f, l1, l2, &mut Work::default())
+}
+
+pub(crate) fn metered_apply_hbr_pair(
+    f: &Formula,
+    l1: Lit,
+    l2: Lit,
+    meter: &mut Work,
+) -> Result<Option<(Formula, usize, usize)>, String> {
     if f.unsat_on_load {
         return Ok(None);
     }
@@ -736,17 +769,22 @@ pub fn apply_hbr_pair(
     if v1 == 0 || v2 == 0 || v1 > f.num_vars || v2 > f.num_vars || v1 == v2 {
         return Err("HBR requires two literals on distinct valid variables".to_string());
     }
-    let (bin_by_lit, mut existing_bins) = build_bin_adj_and_set(f);
+    let (bin_by_lit, mut existing_bins) = build_bin_adj_and_set(f, meter);
     let nl1 = lit_neg(l1) as usize;
     let nl2 = lit_neg(l2) as usize;
 
     let mut w_set: BTreeSet<Lit> = BTreeSet::new();
     for cid in 0..f.num_clauses() {
         let cl = f.clause(cid);
-        if cl.len() == 3 && cl.contains(&l1) && cl.contains(&l2) {
+        meter.word_ops += 1;
+        if cl.len() != 3 { continue; }
+        meter.clause_scans += 1;
+        meter.literal_reads += 3;
+        if cl.contains(&l1) && cl.contains(&l2) {
             for &x in cl {
                 let vx = lit_var(x);
                 if vx != v1 && vx != v2 {
+                    meter.tree_access(w_set.len());
                     w_set.insert(x);
                 }
             }
@@ -775,6 +813,7 @@ pub fn apply_hbr_pair(
                 }
             } else {
                 let packed = pack_bin(w, u);
+                meter.tree_access(existing_bins.len());
                 if existing_bins.insert(packed) {
                     new_bins.push([w, u]);
                 }
@@ -818,7 +857,7 @@ pub(crate) fn metered_apply_hbr_all(
     if f.unsat_on_load {
         return None;
     }
-    let (bin_by_lit, mut existing_bins) = build_bin_adj_and_set(f);
+    let (bin_by_lit, mut existing_bins) = build_bin_adj_and_set(f, meter);
     let (mut unit_signs, mut unit_lits) = init_unit_signs(f)?;
     let mut new_bins: Vec<[Lit; 2]> = Vec::new();
     let mut added_units = 0usize;
@@ -854,6 +893,7 @@ pub(crate) fn metered_apply_hbr_all(
                         .into_iter()
                         .filter(|u| {
                             meter.binary_edges += 1;
+                            meter.tree_access(adj.len());
                             adj.contains(u)
                         })
                         .collect(),
@@ -878,6 +918,7 @@ pub(crate) fn metered_apply_hbr_all(
                         }
                     } else {
                         let packed = pack_bin(w, u);
+                        meter.tree_access(existing_bins.len());
                         if existing_bins.insert(packed) {
                             new_bins.push([w, u]);
                         }
@@ -949,6 +990,10 @@ pub enum BridgeResult {
 ///   rewriting every clause containing `{l1, l2}` to `(z v R)` and appending
 ///   `(~z v l1 v l2)` plus `(~z v u)` for each `u in U`.
 pub fn apply_bridge(f: &Formula, l1: Lit, l2: Lit) -> Result<Option<BridgeResult>, String> {
+    metered_apply_bridge(f, l1, l2, &mut Work::default())
+}
+
+pub(crate) fn metered_apply_bridge(f: &Formula, l1: Lit, l2: Lit, meter: &mut Work) -> Result<Option<BridgeResult>, String> {
     if f.unsat_on_load {
         return Ok(None);
     }
@@ -957,14 +1002,19 @@ pub fn apply_bridge(f: &Formula, l1: Lit, l2: Lit) -> Result<Option<BridgeResult
     if v1 == 0 || v2 == 0 || v1 > f.num_vars || v2 > f.num_vars || v1 == v2 {
         return Err("bridge requires two literals on distinct valid variables".to_string());
     }
-    let (bin_by_lit, _) = build_bin_adj_and_set(f);
+    let (bin_by_lit, _) = build_bin_adj_and_set(f, meter);
     let mut w_set: BTreeSet<Lit> = BTreeSet::new();
     for cid in 0..f.num_clauses() {
         let cl = f.clause(cid);
-        if cl.len() == 3 && cl.contains(&l1) && cl.contains(&l2) {
+        meter.word_ops += 1;
+        if cl.len() != 3 { continue; }
+        meter.clause_scans += 1;
+        meter.literal_reads += 3;
+        if cl.contains(&l1) && cl.contains(&l2) {
             for &x in cl {
                 let vx = lit_var(x);
                 if vx != v1 && vx != v2 {
+                    meter.tree_access(w_set.len());
                     w_set.insert(x);
                 }
             }
@@ -981,7 +1031,7 @@ pub fn apply_bridge(f: &Formula, l1: Lit, l2: Lit) -> Result<Option<BridgeResult
         return Err("No bipolar bridge for pair (requires c_+ >= 1 and c_- >= 1)".to_string());
     }
     if c_pos * c_neg <= c_pos + c_neg {
-        match apply_hbr_pair(f, l1, l2)? {
+        match metered_apply_hbr_pair(f, l1, l2, meter)? {
             None => Ok(None),
             Some((formula, added_bins, added_units)) => Ok(Some(BridgeResult::Hbr {
                 formula,
@@ -1031,7 +1081,7 @@ pub(crate) fn metered_bridges(
             return Vec::new();
         }
         let mut view = crate::lit::MeteredFormula::new(f, w);
-        let mut cl = view.clause(cid);
+        let mut cl = view.scan_clause(cid);
         let mut len = 0usize;
         let mut l0 = 0;
         let mut l1 = 0;
@@ -1077,7 +1127,7 @@ pub(crate) fn metered_bridges(
         let mut len = 0usize;
         {
             let mut view = crate::lit::MeteredFormula::new(f, w);
-            let mut cl = view.clause(cid);
+            let mut cl = view.scan_clause(cid);
             for l in cl.iter() {
                 if len < 3 {
                     lits[len] = l;
@@ -1617,7 +1667,7 @@ fn analyze_components_with_mask(
         }
     }
     for cid in 0..f.num_clauses() {
-        meter.clause_visits += 1;
+        meter.clause_scans += 1;
         let cl = f.clause(cid);
         let mut first_v: Option<usize> = None;
         for &l in cl {
@@ -1641,6 +1691,7 @@ fn analyze_components_with_mask(
         if active[v] {
             active_vars += 1;
             let r = dsu.find(v);
+            meter.tree_access(comp_vars.len());
             comp_vars.entry(r).or_default().push(v);
         }
     }
@@ -1654,12 +1705,13 @@ fn analyze_components_with_mask(
         let v = lit_var(u);
         if v >= 1 && v <= n && !excluded[v] {
             let r = dsu.find(v);
+            meter.tree_access(comp_clauses.len());
             *comp_clauses.entry(r).or_insert(0) += 1;
             total_clauses += 1;
         }
     }
     for cid in 0..f.num_clauses() {
-        meter.clause_visits += 1;
+        meter.clause_scans += 1;
         let cl = f.clause(cid);
         if let Some(&l) = cl.iter().find(|&&l| {
             meter.literal_reads += 1;
@@ -1668,12 +1720,14 @@ fn analyze_components_with_mask(
             v >= 1 && v <= n && !excluded[v]
         }) {
             let r = dsu.find(lit_var(l));
+            meter.tree_access(comp_clauses.len());
             *comp_clauses.entry(r).or_insert(0) += 1;
             total_clauses += 1;
             if cl.len() == 2 {
                 let v0 = lit_var(cl[0]);
                 let v1 = lit_var(cl[1]);
                 if v0 >= 1 && v0 <= n && v1 >= 1 && v1 <= n && !excluded[v0] && !excluded[v1] {
+                    meter.tree_access(comp_bins.len());
                     *comp_bins.entry(r).or_insert(0) += 1;
                 }
             }
@@ -1686,6 +1740,8 @@ fn analyze_components_with_mask(
             vars.sort_unstable();
             let vcount = vars.len();
             vars.truncate(8);
+            meter.tree_access(comp_clauses.len());
+            meter.tree_access(comp_bins.len());
             ComponentInfo {
                 id: 0,
                 vars: vcount,

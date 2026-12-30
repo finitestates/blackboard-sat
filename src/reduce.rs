@@ -539,7 +539,7 @@ pub struct ReduceStats {
     pub t4_horn_runs: usize,
     pub final_has_xor: bool,
     pub final_has_amo: bool,
-    /// Machine-independent computational work vector (`work-v11-b`).
+    /// Machine-independent computational work vector (`work-v12`).
     pub work: Work,
 }
 
@@ -1007,7 +1007,7 @@ impl FlFssMetric {
 /// This changes the heuristic only, never the CNF or the propagation graph.
 pub fn effective_binary_count(f: &Formula) -> f64 { metered_binary_count(f,&mut Work::default()) }
 pub(crate) fn metered_binary_count(f:&Formula,w:&mut Work)->f64{
-    if !(0..f.num_clauses()).any(|cid| {w.clause_visits+=1;w.word_ops+=1;f.clause(cid).len()==2}) {
+    if !(0..f.num_clauses()).any(|cid| {w.word_ops+=1;f.clause(cid).len()==2}) {
         return 0.0;
     }
     w.bytes_copied+=24*(f.num_vars+1) as u64;
@@ -1017,18 +1017,19 @@ pub(crate) fn metered_binary_count(f:&Formula,w:&mut Work)->f64{
     for &l in f.unit_lits.iter().chain(&f.lit_slab) {
         w.literal_reads+=1;w.word_ops+=1;w.bytes_copied+=8;occurrences[lit_var(l)] += 1;
     }
-    for cid in 0..f.num_clauses() {w.clause_visits+=1;
-        if let &[a, b] = f.clause(cid) {w.literal_reads+=2;w.word_ops+=3;
+    for cid in 0..f.num_clauses() {w.word_ops+=1;
+        if let &[a, b] = f.clause(cid) {w.clause_scans+=1;w.literal_reads+=2;w.word_ops+=3;
             if lit_var(a) != lit_var(b) {
                 degree[a as usize] += 1;
                 degree[b as usize] += 1;
+                w.hash_probe(1);
                 binaries.insert(pack_bin(a, b));
             }
         }
     }
     let mut excluded = HashSet::new();
-    for cid in 0..f.num_clauses() {w.clause_visits+=1;
-        if let &[a, b, c] = f.clause(cid) {w.literal_reads+=3;
+    for cid in 0..f.num_clauses() {w.word_ops+=1;
+        if let &[a, b, c] = f.clause(cid) {w.clause_scans+=1;w.literal_reads+=3;
             for (nz, x, y) in [(a, b, c), (b, c, a), (c, a, b)] {
                 w.word_ops+=4;let z = lit_neg(nz);
                 if degree[nz as usize] != 0 || degree[z as usize] < 2 || lit_var(x) == lit_var(y) {
@@ -1037,7 +1038,10 @@ pub(crate) fn metered_binary_count(f:&Formula,w:&mut Work)->f64{
                 // (~z OR x OR y), (z OR ~x), (z OR ~y)
                 let left = pack_bin(z, lit_neg(x));
                 let right = pack_bin(z, lit_neg(y));
-                if binaries.contains(&left) && binaries.contains(&right) {
+                w.hash_probe(1);
+                if binaries.contains(&left) && { w.hash_probe(1); binaries.contains(&right) } {
+                    w.hash_probe(1);
+                    w.hash_probe(1);
                     excluded.extend([left, right]);
                     // A fresh unused output occurs only in this definition.
                     if occurrences[lit_var(z)] == 3 {
@@ -1048,11 +1052,12 @@ pub(crate) fn metered_binary_count(f:&Formula,w:&mut Work)->f64{
         }
     }
     let mut m2 = 0usize;
-    for cid in 0..f.num_clauses() {w.clause_visits+=1;
-        if let &[a, b] = f.clause(cid) {w.literal_reads+=2;w.word_ops+=3;
+    for cid in 0..f.num_clauses() {w.word_ops+=1;
+        if let &[a, b] = f.clause(cid) {w.clause_scans+=1;w.literal_reads+=2;w.word_ops+=3;
             if lit_var(a) == lit_var(b) {
                 continue;
             }
+            w.hash_probe(1);
             if excluded.contains(&pack_bin(a, b)) {
                 degree[a as usize] -= 1;
                 degree[b as usize] -= 1;
@@ -1090,7 +1095,6 @@ pub(crate) fn fl_passes_fss_gate_metered(
         FlFssMetric::Raw => {
             let mut m2 = 0usize;
             for cid in 0..f.num_clauses() {
-                w.clause_visits += 1;
                 w.word_ops += 1;
                 if f.clause(cid).len() == 2 {
                     m2 += 1;
@@ -2329,7 +2333,7 @@ pub fn reduce_with_config_scratch_obs(
 #[inline]
 fn has_binary_clauses(f: &Formula, work: &mut Work) -> bool {
     for cid in 0..f.num_clauses() {
-        work.clause_visits += 1;
+        work.word_ops += 1;
         if f.clause(cid).len() == 2 {
             return true;
         }
@@ -2380,7 +2384,7 @@ fn pure_literal_elim(
     work.bytes_copied += (2 * (n + 1)) as u64;
     for cid in 0..f.num_clauses() {
         let cl = f.clause(cid);
-        work.clause_visits += 1;
+        work.clause_scans += 1;
         work.literal_reads += cl.len() as u64;
         for &l in cl {
             let v = lit_var(l);
@@ -2417,7 +2421,7 @@ fn pure_literal_elim(
     clause_offs.push(0);
     for cid in 0..f.num_clauses() {
         let cl = f.clause(cid);
-        work.clause_visits += 1;
+        work.clause_scans += 1;
         let mut sat = false;
         for &l in cl {
             work.literal_reads += 1;
@@ -2476,7 +2480,7 @@ fn mass_bounded_var_elim(
     }
     for cid in 0..m {
         let cl = f.clause(cid);
-        work.clause_visits += 1;
+        work.clause_scans += 1;
         work.literal_reads += cl.len() as u64;
         for &l in cl {
             let v = lit_var(l);
@@ -2555,7 +2559,7 @@ fn mass_bounded_var_elim(
         }
 
         let old_clauses = scratch.pos_live.len() + scratch.neg_live.len();
-        work.clause_visits += old_clauses as u64;
+        work.word_ops += old_clauses as u64;
         let old_lits: usize = scratch.pos_live.iter().map(|&c| f.clause(c).len()).sum::<usize>()
             + scratch.neg_live.iter().map(|&c| f.clause(c).len()).sum::<usize>();
 
@@ -2566,7 +2570,7 @@ fn mass_bounded_var_elim(
         let mut try_resolve_pair = |pc: usize, nc: usize, res_buf: &mut Vec<Lit>, work: &mut Work| -> Result<bool, ()> {
             let pcl = f.clause(pc);
             let ncl = f.clause(nc);
-            work.clause_visits += 2;
+            work.clause_jumps += 2;
             work.literal_reads += (pcl.len() + ncl.len()) as u64;
             res_buf.clear();
             for &l in pcl {
@@ -2657,7 +2661,7 @@ fn mass_bounded_var_elim(
             };
             let mut without_v = if save_for_undo { Vec::new() } else { Vec::new() };
             let cl = f.clause(pc);
-            work.clause_visits += 1;
+            work.clause_jumps += 1;
             work.literal_reads += cl.len() as u64;
             for &l in cl {
                 let lv = lit_var(l);
@@ -2678,7 +2682,7 @@ fn mass_bounded_var_elim(
             let nc = scratch.neg_live[ni];
             scratch.deleted[nc] = true;
             let cl = f.clause(nc);
-            work.clause_visits += 1;
+            work.clause_jumps += 1;
             work.literal_reads += cl.len() as u64;
             for &l in cl {
                 scratch.touched_var[lit_var(l)] = true;
@@ -2715,7 +2719,7 @@ fn mass_bounded_var_elim(
     for cid in 0..m {
         if !scratch.deleted[cid] {
             let cl = f.clause(cid);
-            work.clause_visits += 1;
+            work.clause_scans += 1;
             work.literal_reads += cl.len() as u64;
             work.literal_writes += cl.len() as u64;
             work.bytes_copied += 4;
@@ -2755,7 +2759,7 @@ fn blocked_clause_elim(f: &Formula, undo: &mut UndoStack, work: &mut Work) -> (F
     let mut occ: Vec<Vec<usize>> = vec![Vec::new(); num_lits];
     for cid in 0..m {
         let cl = f.clause(cid);
-        work.clause_visits += 1;
+        work.clause_scans += 1;
         work.literal_reads += cl.len() as u64;
         for &l in cl {
             work.bytes_copied += 8;
@@ -2774,7 +2778,7 @@ fn blocked_clause_elim(f: &Formula, undo: &mut UndoStack, work: &mut Work) -> (F
             continue;
         }
         let cl = f.clause(cid);
-        work.clause_visits += 1;
+        work.clause_scans += 1;
         work.literal_reads += cl.len() as u64;
         if cl.len() < 2 {
             continue;
@@ -2797,7 +2801,7 @@ fn blocked_clause_elim(f: &Formula, undo: &mut UndoStack, work: &mut Work) -> (F
                     continue;
                 }
                 let ocl = f.clause(other_cid);
-                work.clause_visits += 1;
+                work.clause_jumps += 1;
                 let mut has_comp = false;
                 for &ol in ocl {
                     work.literal_reads += 1;
@@ -2838,7 +2842,7 @@ fn blocked_clause_elim(f: &Formula, undo: &mut UndoStack, work: &mut Work) -> (F
     for cid in 0..m {
         if !deleted[cid] {
             let cl = f.clause(cid);
-            work.clause_visits += 1;
+            work.clause_scans += 1;
             work.literal_reads += cl.len() as u64;
             work.literal_writes += cl.len() as u64;
             work.bytes_copied += 4;
@@ -2877,11 +2881,13 @@ fn run_tier2_cross_algebra(
     let mut bins: Vec<(Lit, Lit)> = Vec::new();
     for cid in 0..f.num_clauses() {
         let cl = f.clause(cid);
-        stats.work.clause_visits += 1;
-        stats.work.literal_reads += cl.len() as u64;
+        stats.work.word_ops += 1;
         if cl.len() == 2 {
+            stats.work.clause_scans += 1;
+            stats.work.literal_reads += cl.len() as u64;
             let p = pack_bin(cl[0], cl[1]);
             stats.work.word_ops += 2;
+            stats.work.hash_probe(1);
             if bin_set.insert(p) {
                 stats.work.bytes_copied += 8;
                 bins.push((cl[0], cl[1]));
@@ -2893,15 +2899,17 @@ fn run_tier2_cross_algebra(
     if !bins.is_empty() {
         for cid in 0..f.num_clauses() {
             let cl = f.clause(cid);
-            stats.work.clause_visits += 1;
-            stats.work.literal_reads += cl.len() as u64;
+            stats.work.word_ops += 1;
             if cl.len() < 3 || cl.len() > 8 {
                 continue;
             }
+            stats.work.clause_scans += 1;
+            stats.work.literal_reads += cl.len() as u64;
             let mut is_eo = true;
             'pairs: for i in 0..cl.len() {
                 for j in (i + 1)..cl.len() {
                     stats.work.word_ops += 2;
+                    stats.work.hash_probe(1);
                     if !amo.has_static_excl(cl[i], cl[j]) {
                         is_eo = false;
                         break 'pairs;
@@ -2971,6 +2979,7 @@ fn run_tier2_cross_algebra(
                 for &la in &la_opts {
                     for &lb in &lb_opts {
                         stats.work.word_ops += 2;
+                        stats.work.hash_probe(1);
                         if !bin_set.contains(&pack_bin(la, lb)) {
                             continue;
                         }
@@ -2983,6 +2992,7 @@ fn run_tier2_cross_algebra(
                         for &(x, y) in &[(c_star, la), (c_star, lb)] {
                             stats.work.word_ops += 2;
                             let p = pack_bin(x, y);
+                            stats.work.hash_probe(1);
                             if !bin_set.contains(&p) {
                                 match bb.publish_bin(x, y) {
                                     PublishRes::GlobalUnsat => return Err(()),
@@ -3300,6 +3310,7 @@ fn run_tier2_cross_algebra(
                         if w1.saturating_add(w2) > cap {
                             let p = pack_bin(lit_neg(l1), lit_neg(l2));
                             stats.work.word_ops += 2;
+                            stats.work.hash_probe(1);
                             if !bin_set.contains(&p) {
                                 match bb.publish_bin(lit_neg(l1), lit_neg(l2)) {
                                     PublishRes::GlobalUnsat => return Err(()),
@@ -3416,16 +3427,18 @@ fn probe_hbr_level0(
     let mut existing_bins: HashSet<u64> = HashSet::new();
     for cid in 0..f.num_clauses() {
         let cl = f.clause(cid);
-        stats.work.clause_visits += 1;
-        stats.work.literal_reads += cl.len() as u64;
+        stats.work.word_ops += 1;
         if cl.len() == 2 {
+            stats.work.clause_scans += 1;
+            stats.work.literal_reads += cl.len() as u64;
             stats.work.word_ops += 2;
+            stats.work.hash_probe(1);
             existing_bins.insert(pack_bin(cl[0], cl[1]));
         }
     }
 
     let mut cands: Vec<Lit> = Vec::with_capacity(64);
-    stats.work.clause_visits += solver.cnf.num_clauses() as u64;
+    stats.work.clause_scans += solver.cnf.num_clauses() as u64;
     stats.work.literal_reads += f.input_lits() as u64;
     stats.work.sort_work(n, 16);
     solver.brancher.top_k_candidates(
@@ -3551,12 +3564,14 @@ fn probe_hbr_level0(
             }
             stats.work.word_ops += 2;
             let p = pack_bin(ln, u);
+            stats.work.hash_probe(1);
             if existing_bins.contains(&p) {
                 continue;
             }
             match bb.publish_bin(ln, u) {
                 PublishRes::GlobalUnsat => return Err(()),
                 PublishRes::Published => {
+                    stats.work.hash_probe(1);
                     existing_bins.insert(p);
                     stats.t3_probe_bins += 1;
                     added += 1;
@@ -3570,12 +3585,14 @@ fn probe_hbr_level0(
             }
             stats.work.word_ops += 2;
             let p = pack_bin(lp, u);
+            stats.work.hash_probe(1);
             if existing_bins.contains(&p) {
                 continue;
             }
             match bb.publish_bin(lp, u) {
                 PublishRes::GlobalUnsat => return Err(()),
                 PublishRes::Published => {
+                    stats.work.hash_probe(1);
                     existing_bins.insert(p);
                     stats.t3_probe_bins += 1;
                     added += 1;
@@ -3600,10 +3617,12 @@ fn binary_hyper_subsumption(
 
     for cid in 0..num_clauses {
         let cl = f.clause(cid);
-        work.clause_visits += 1;
-        work.literal_reads += cl.len() as u64;
+        work.word_ops += 1;
         if cl.len() == 2 {
+            work.clause_scans += 1;
+            work.literal_reads += cl.len() as u64;
             work.word_ops += 2;
+            work.hash_probe(1);
             bin_set.insert(pack_bin(cl[0], cl[1]));
         }
     }
@@ -3611,11 +3630,12 @@ fn binary_hyper_subsumption(
     let mut by_rest: BTreeMap<Vec<Lit>, Vec<(Lit, usize)>> = BTreeMap::new();
     for cid in 0..num_clauses {
         let cl = f.clause(cid);
-        work.clause_visits += 1;
-        work.literal_reads += cl.len() as u64;
+        work.word_ops += 1;
         if cl.len() < 3 || cl.len() > 6 {
             continue;
         }
+        work.clause_scans += 1;
+        work.literal_reads += cl.len() as u64;
         for i in 0..cl.len() {
             let l = cl[i];
             let mut rest = Vec::with_capacity(cl.len() - 1);
@@ -3624,7 +3644,7 @@ fn binary_hyper_subsumption(
                     rest.push(x);
                 }
             }
-            work.tree_access(by_rest.len());
+            work.tree_access_slice(by_rest.len(), rest.len() as u64);
             work.bytes_copied += ((cl.len() - 1) * 4 + 12) as u64;
             by_rest.entry(rest).or_default().push((l, cid));
         }
@@ -3653,7 +3673,7 @@ fn binary_hyper_subsumption(
                 }
                 work.word_ops += 2;
                 let need_bin = pack_bin(lit_neg(l1), lit_neg(l2));
-                if l1 == lit_neg(l2) || bin_set.contains(&need_bin) {
+                if l1 == lit_neg(l2) || { work.hash_probe(1); bin_set.contains(&need_bin) } {
                     matched_pair = Some((cid1, cid2));
                     break 'outer;
                 }
@@ -3673,6 +3693,7 @@ fn binary_hyper_subsumption(
                 2 => {
                     let p = pack_bin(rest[0], rest[1]);
                     work.word_ops += 2;
+                    work.hash_probe(1);
                     if !bin_set.contains(&p)
                         && bb.publish_bin(rest[0], rest[1]) == PublishRes::GlobalUnsat
                     {
@@ -3697,7 +3718,7 @@ fn binary_hyper_subsumption(
             continue;
         }
         let cl = f.clause(cid);
-        work.clause_visits += 1;
+        work.clause_scans += 1;
         work.literal_reads += cl.len() as u64;
         work.literal_writes += cl.len() as u64;
         work.bytes_copied += 4;
@@ -3743,7 +3764,7 @@ fn unit_and_equiv_reduce(
     let eliminated_var = &scratch.eliminated_var;
 
     for cid in 0..f.num_clauses() {
-        stats.work.clause_visits += 1;
+        stats.work.clause_scans += 1;
         let cl = f.clause(cid);
 
         buf.clear();
@@ -3793,20 +3814,24 @@ fn unit_and_equiv_reduce(
                 let (a, b) = (buf[0], buf[1]);
                 let p = pack_bin(a, b);
                 stats.work.word_ops += 2;
+                stats.work.hash_probe(1);
                 if seen_bins.insert(p) {
                     stats.work.bytes_copied += 8;
                     if resolve {
                         stats.work.word_ops += 3;
+                        stats.work.hash_probe(1);
                         if seen_bins.contains(&pack_bin(lit_neg(a), lit_neg(b)))
                             && bb.publish_equiv(a, lit_neg(b)) == PublishRes::GlobalUnsat
                         {
                             return Err(());
                         }
+                        stats.work.hash_probe(1);
                         if seen_bins.contains(&pack_bin(a, lit_neg(b)))
                             && bb.publish_unit(a) == PublishRes::GlobalUnsat
                         {
                             return Err(());
                         }
+                        stats.work.hash_probe(1);
                         if seen_bins.contains(&pack_bin(lit_neg(a), b))
                             && bb.publish_unit(b) == PublishRes::GlobalUnsat
                         {
@@ -3874,20 +3899,24 @@ fn unit_and_equiv_reduce(
         }
         let p = pack_bin(a, b);
         stats.work.word_ops += 2;
+        stats.work.hash_probe(1);
         if seen_bins.insert(p) {
             stats.work.bytes_copied += 8;
             if resolve {
                 stats.work.word_ops += 3;
+                stats.work.hash_probe(1);
                 if seen_bins.contains(&pack_bin(lit_neg(a), lit_neg(b)))
                     && bb.publish_equiv(a, lit_neg(b)) == PublishRes::GlobalUnsat
                 {
                     return Err(());
                 }
+                stats.work.hash_probe(1);
                 if seen_bins.contains(&pack_bin(a, lit_neg(b)))
                     && bb.publish_unit(a) == PublishRes::GlobalUnsat
                 {
                     return Err(());
                 }
+                stats.work.hash_probe(1);
                 if seen_bins.contains(&pack_bin(lit_neg(a), b))
                     && bb.publish_unit(b) == PublishRes::GlobalUnsat
                 {

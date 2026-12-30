@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Blackboard-SAT Observatory Analyzer (`obs-v1` / `work-v2` through `work-v11`).
+Blackboard-SAT Observatory Analyzer (`obs-v1` / `work-v2` through `work-v12`).
 Zero-dependency Python 3 (stdlib only) offline analyzer for JSONL traces emitted by
 `blackboard_sat --observe <trace.jsonl> [--obs-level nodes|passes]`.
 
@@ -17,13 +17,13 @@ import json
 from typing import Any, Dict, List, Optional, Tuple
 
 
-JOURNAL_VERSIONS = ("work-v2", "work-v3", "work-v4", "work-v5", "work-v6", "work-v7", "work-v8", "work-v9", "work-v10", "work-v11", "work-v11-a", "work-v11-b")
+JOURNAL_VERSIONS = ("work-v2", "work-v3", "work-v4", "work-v5", "work-v6", "work-v7", "work-v8", "work-v9", "work-v10", "work-v11", "work-v11-a", "work-v11-b", "work-v12")
 WORK_KEYS = (
     "lit_r",
     "lit_w",
     "bin_e",
     "watch_v",
-    "cl_v",
+    "cl_s", "cl_j", "map_p",
     "scc_v",
     "scc_e",
     "t_push",
@@ -33,21 +33,26 @@ WORK_KEYS = (
 )
 
 
-def zero_work() -> Dict[str, int]:
-    return {k: 0 for k in WORK_KEYS}
+LEGACY_KEYS = tuple(k for k in WORK_KEYS if k not in ("cl_s", "cl_j", "map_p")) + ("cl_v",)
+
+
+def zero_work(version="work-v12") -> Dict[str, int]:
+    return dict.fromkeys(WORK_KEYS if version == "work-v12" else LEGACY_KEYS, 0)
 
 
 def add_work(acc: Dict[str, int], delta: Dict[str, Any]) -> None:
-    for k in WORK_KEYS:
+    for k in LEGACY_KEYS if "cl_v" in acc else WORK_KEYS:
         acc[k] += int(delta.get(k, 0))
 
 
-def eval_cost(w: Dict[str, Any], model: str) -> int:
+def eval_cost(w: Dict[str, Any], model: str, version=None) -> int:
     lit_r = int(w.get("lit_r", 0))
     lit_w = int(w.get("lit_w", 0))
     bin_e = int(w.get("bin_e", 0))
     watch_v = int(w.get("watch_v", 0))
-    cl_v = int(w.get("cl_v", 0))
+    modern = version == "work-v12" if version else "cl_v" not in w
+    cl_v = 0 if modern else int(w.get("cl_v", 0))
+    scans, jumps, probes = (int(w.get(k, 0)) if modern else 0 for k in ("cl_s", "cl_j", "map_p"))
     scc_v = int(w.get("scc_v", 0))
     scc_e = int(w.get("scc_e", 0))
     t_push = int(w.get("t_push", 0))
@@ -61,7 +66,7 @@ def eval_cost(w: Dict[str, Any], model: str) -> int:
             + lit_w
             + bin_e
             + watch_v
-            + cl_v
+            + cl_v + scans + jumps + probes
             + scc_v
             + scc_e
             + t_push
@@ -71,7 +76,7 @@ def eval_cost(w: Dict[str, Any], model: str) -> int:
         )
     if model == "MemCost":
         return (
-            cl_v * 8
+            cl_v * 8 + scans * 2 + jumps * 8 + probes * 4
             + watch_v * 4
             + lit_r
             + lit_w * 2
@@ -89,7 +94,7 @@ def eval_cost(w: Dict[str, Any], model: str) -> int:
             + lit_w * 2
             + bin_e * 2
             + watch_v * 2
-            + cl_v * 2
+            + cl_v * 2 + scans * 2 + jumps * 4 + probes * 2
             + scc_v * 2
             + scc_e * 2
             + t_push * 2
@@ -133,16 +138,21 @@ def load_trace(path: str) -> Dict[str, Any]:
         raise SystemExit(f"Trace {path} is missing a run_header record.")
     if header.get("accounting_version") in JOURNAL_VERSIONS:
         # Include worker, reduction, restriction and rod work in append order.
-        running = zero_work()
+        version = header["accounting_version"]
+        excluded = {"cl_v"} if version == "work-v12" else {"cl_s", "cl_j", "map_p"}
+        running = zero_work(version)
+        keys = running.keys()
         for index, event in enumerate(events):
             if event.get("step") != index:
                 raise SystemExit(f"Nonconsecutive journal step in {path} at event {index}")
+            if excluded.intersection(event.get("work_delta", {})):
+                raise SystemExit(f"Mixed accounting versions at step {index}")
             add_work(running, event.get("work_delta", {}))
             for key in ("cum_work", "total_work"):
                 if key in event:
                     vector = event[key]
-                    if (any(vector.get(k) != running[k] for k in WORK_KEYS)
-                            or vector.get("cost", vector.get("ticks") if not header["accounting_version"].startswith("work-v11") else None) != eval_cost(running, "MemCost")):
+                    if (excluded.intersection(vector) or any(vector.get(k) != running[k] for k in keys)
+                            or vector.get("cost", vector.get("ticks") if not header["accounting_version"].startswith(("work-v11", "work-v12")) else None) != eval_cost(running, "MemCost", version)):
                         raise SystemExit(f"Work mismatch in {path} at step {index} ({key})")
     return {"path": path, "header": header, "footer": footer, "events": events}
 
@@ -159,7 +169,7 @@ def summarize_passes(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "pass": pname,
                 "calls": 0,
                 "changed_calls": 0,
-                "work": zero_work(),
+                "work": zero_work("work-v11" if "cl_v" in ev.get("work_delta", {}) else "work-v12"),
                 "lits_elim": 0,
                 "vars_elim": 0,
                 "perm_deductions": 0,
@@ -366,7 +376,7 @@ def print_single_report(trace: Dict[str, Any], max_clock_rows: int = 12) -> None
         print(f"  {model:<12}: {eval_cost(total_work, model):>14,}")
     print(
         "  Raw counters: "
-        + ", ".join(f"{k}={int(total_work.get(k, 0)):,}" for k in WORK_KEYS)
+        + ", ".join(f"{k}={int(total_work.get(k, 0)):,}" for k in (*WORK_KEYS, "cl_v") if k in total_work)
     )
 
     if host:
@@ -497,7 +507,9 @@ def print_comparison(trace_a: Dict[str, Any], trace_b: Dict[str, Any]) -> None:
     for model in ("Uniform", "MemCost", "BusTraffic"):
         row(f"Work ({model})", eval_cost(wa, model), eval_cost(wb, model))
     row("Literal reads", wa.get("lit_r", 0), wb.get("lit_r", 0))
-    row("Clause visits", wa.get("cl_v", 0), wb.get("cl_v", 0))
+    for key, name in (("cl_v", "Legacy visits"), ("cl_s", "Clause scans"), ("cl_j", "Clause jumps"), ("map_p", "Map probes")):
+        if key in wa or key in wb:
+            row(name, wa.get(key, 0), wb.get(key, 0))
     row("Binary edges", wa.get("bin_e", 0), wb.get("bin_e", 0))
     row("Trail pushes", wa.get("t_push", 0), wb.get("t_push", 0))
     row("Word ops", wa.get("wops", 0), wb.get("wops", 0))

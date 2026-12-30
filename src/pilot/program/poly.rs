@@ -26,7 +26,7 @@ impl OccCache {
         let mut is_horn = true;
 
         for cid in 0..m {
-            w.clause_visits += 1;
+            w.clause_scans += 1;
             let cl = f.clause(cid);
             if cl.len() > 2 {
                 is_2sat = false;
@@ -79,7 +79,7 @@ pub(super) fn solve_2sat_formula(
     let n = f.num_vars;
     let m = f.num_clauses();
     for cid in 0..m {
-        w.clause_visits += 1;
+        w.word_ops += 1;
         let cl = f.clause(cid);
         if cl.len() > 2 {
             return Err("not_2sat");
@@ -106,7 +106,7 @@ pub(super) fn solve_2sat_formula(
         w.bytes_copied += 4;
     }
     for cid in 0..m {
-        w.clause_visits += 1;
+        w.clause_scans += 1;
         let cl = f.clause(cid);
         w.literal_reads += cl.len() as u64;
         if cl.len() == 1 {
@@ -258,7 +258,7 @@ pub(super) fn solve_horn_formula(
     }
 
     for cid in 0..m {
-        w.clause_visits += 1;
+        w.clause_scans += 1;
         let cl = f.clause(cid);
         if cl.is_empty() {
             return Ok(None);
@@ -383,7 +383,7 @@ pub(super) fn check_candidate_model(
         }
     }
     for cid in 0..f.num_clauses() {
-        w.clause_visits += 1;
+        w.clause_scans += 1;
         let cl = f.clause(cid);
         let mut sat = false;
         for &l in cl {

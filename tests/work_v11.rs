@@ -43,20 +43,20 @@ fn verification_and_iterator_only_charge_consumed_prefixes() {
         let f = Formula::parse_dimacs(&format!("p cnf 3 {n}\n{}", "1 2 3 0\n".repeat(n))).unwrap();
         let mut w = Work::default();
         assert!(!MeteredFormula::new(&f, &mut w).verify(&[0; 4]));
-        assert_eq!((w.clause_visits, w.literal_reads), (1, 3));
+        assert_eq!((w.clause_scans, w.literal_reads), (1, 3));
         let mut w = Work::default();
         assert!(MeteredFormula::new(&f, &mut w).verify(&[1; 4]));
-        assert_eq!((w.clause_visits, w.literal_reads), (n as u64, n as u64));
+        assert_eq!((w.clause_scans, w.literal_reads), (n as u64, n as u64));
         let mut w = Work::default();
         assert_eq!(
             MeteredFormula::new(&f, &mut w)
-                .clause(0)
+                .scan_clause(0)
                 .iter()
                 .take(2)
                 .count(),
             2
         );
-        assert_eq!((w.clause_visits, w.literal_reads), (1, 2));
+        assert_eq!((w.clause_scans, w.literal_reads), (1, 2));
     }
 }
 
@@ -181,7 +181,7 @@ fn every_reduce_pass_meters_real_work_without_linear_fallback() {
         cfg_horn,
     );
     assert!(
-        stats_horn.work.scc_vertices > 0 && stats_horn.work.clause_visits > ren_horn.num_clauses() as u64,
+        stats_horn.work.scc_vertices > 0 && stats_horn.work.clause_scans > ren_horn.num_clauses() as u64,
         "expected Aspvall SCC + fixpoint work in Horn pass, got {:?}",
         stats_horn.work
     );
@@ -208,8 +208,8 @@ fn articulation_scratch_meters_clause_scan_and_tarjan_dfs() {
     let mut w_large = Work::default();
     let _ = art.compute_cut_balance(&larger, &mut w_large);
 
-    assert_eq!(w_small.clause_visits, small.num_clauses() as u64);
-    assert_eq!(w_large.clause_visits, larger.num_clauses() as u64);
+    assert_eq!(w_small.clause_scans, small.num_clauses() as u64);
+    assert_eq!(w_large.clause_scans, larger.num_clauses() as u64);
     assert!(w_small.scc_vertices >= 5 && w_small.scc_edges > 0 && w_small.bytes_copied > 0);
     assert!(w_large.scc_vertices > w_small.scc_vertices);
     assert!(w_large.scc_edges > w_small.scc_edges);
@@ -297,8 +297,8 @@ fn eo_selectors_do_not_double_bill_zero_binary_formulas() {
             .unwrap();
         let total_work = ev.split_once("\"total_work\":").unwrap().1;
         // With empty-binary short-circuit and no redundant transform_work wrapper,
-        // clause_visits must be 1x (40), not 2x (80).
-        let cl_v = json_u64(total_work, "cl_v");
+        // clause_scans must be 1x (40), not 2x (80).
+        let cl_v = json_u64(total_work, "cl_s");
         assert_eq!(
             cl_v, 40,
             "{sel} should visit each clause once on 0-binary formula, got cl_v={cl_v} in {ev}"
@@ -367,4 +367,38 @@ fn selector_cutoff_does_not_cache_partial_discovery_and_er_tiebreaks_determinist
     assert!(log.contains("\"consistent\":true"), "{log}");
     assert!(!log.contains("\"event\":\"error\""), "{log}");
     assert!(log.contains("def-or -1 -2"), "expected (-1, -2) tie-break in {log}");
+}
+
+#[test]
+fn metadata_scan_and_jump_have_independent_prices() {
+    let f = Formula::parse_dimacs("p cnf 3 2\n1 2 3 0\n-1 2 0\n").unwrap();
+    let mut w = Work::default();
+    let mut view = MeteredFormula::new(&f, &mut w);
+    for id in 0..2 {
+        if view.clause_len(id) == 2 {
+            assert_eq!(view.scan_clause(id).iter().count(), 2);
+        }
+    }
+    assert_eq!(w.mem_cost(), 6);
+    let _ = MeteredFormula::new(&f, &mut w).clause_jump(0).read(1);
+    assert_eq!((w.clause_scans, w.clause_jumps, w.literal_reads, w.word_ops), (1, 1, 3, 2));
+    assert_eq!(w.mem_cost(), 15);
+}
+
+#[test]
+fn watch_blocker_avoids_the_body_jump() {
+    use blackboard_sat::{prop::cnf_2wl::Cnf2WL, trail::Trail};
+    let f = Formula::parse_dimacs("p cnf 3 1\n1 2 3 0\n").unwrap();
+    for blocked in [true, false] {
+        let mut cnf = Cnf2WL::from_formula(&f);
+        let mut trail = Trail::new(3);
+        if blocked {
+            trail.enqueue(lit_from_dimacs(2)).unwrap();
+        }
+        trail.enqueue(lit_from_dimacs(-1)).unwrap();
+        let _ = cnf.propagate(&mut trail);
+        assert_eq!(cnf.work.watch_visits, 1);
+        assert_eq!(cnf.work.clause_jumps, u64::from(!blocked));
+        assert_eq!(cnf.work.clause_scans, 0);
+    }
 }

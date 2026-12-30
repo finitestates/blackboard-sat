@@ -66,13 +66,14 @@ pub fn extract_amk_counters(
     let mut tern_out: HashMap<(Lit, Lit), Vec<Lit>> = HashMap::new();
 
     for cid in 0..m {
-        work.clause_visits += 1;
         let cl = f.clause(cid);
         work.word_ops += 1;
+        if matches!(cl.len(), 2 | 3) { work.clause_scans += 1; }
         if cl.len() == 2 {
             work.literal_reads += 2;
             let a = cl[0];
             let b = cl[1];
+            work.hash_probe(1);
             if bin_set.insert(pack_bin(a, b)) {
                 work.bytes_copied += 24;
                 // (a \/ b) means (~a -> b) and (~b -> a)
@@ -96,6 +97,7 @@ pub fn extract_amk_counters(
             ] {
                 work.word_ops += 3;
                 work.bytes_copied += 12;
+                work.hash_probe(2);
                 tern_out.entry(canon_pair(p, q)).or_default().push(r);
             }
         }
@@ -111,6 +113,7 @@ pub fn extract_amk_counters(
 
     for &src in impl_out.keys() {
         work.word_ops += 2;
+        work.hash_probe(1);
         if !by_first_out.contains_key(&src) {
             let id = nodes.len();
             nodes.push(UnaryNode {
@@ -118,6 +121,7 @@ pub fn extract_amk_counters(
                 out: vec![src],
                 capped_k: None,
             });
+            work.hash_probe(1);
             by_first_out.insert(src, id);
             work.bytes_copied += 32;
         }
@@ -151,6 +155,7 @@ pub fn extract_amk_counters(
                         out: vec![s],
                         capped_k: None,
                     });
+                    work.hash_probe(1);
                     by_first_out.insert(s, id);
                     work.bytes_copied += 32;
                 }
@@ -201,11 +206,13 @@ pub fn extract_amk_counters(
             let mut merged_c1 = false;
             'pair_search: for ii in 0..ins.len() {
                 work.word_ops += 1;
+                work.hash_probe(1);
                 let Some(&id_a) = by_first_out.get(&ins[ii]) else {
                     continue;
                 };
                 for jj in (ii + 1)..ins.len() {
                     work.word_ops += 3;
+                    work.hash_probe(1);
                     let Some(&id_b) = by_first_out.get(&ins[jj]) else {
                         continue;
                     };
@@ -213,12 +220,14 @@ pub fn extract_amk_counters(
                         continue;
                     }
                     let key = if id_a < id_b { (id_a, id_b) } else { (id_b, id_a) };
+                    work.hash_probe(2);
                     if seen_merges.contains(&key) {
                         continue;
                     }
                     let node_a = &nodes[id_a];
                     let node_b = &nodes[id_b];
                     let total_in = node_a.inputs.len() + node_b.inputs.len();
+                    work.hash_probe(1);
                     let prev_len = by_first_out.get(&c1).map_or(0, |&id| nodes[id].inputs.len());
                     work.word_ops += (node_a.inputs.len() * node_b.inputs.len()) as u64;
                     if total_in <= prev_len || total_in > MAX_INPUTS || !inputs_disjoint(&node_a.inputs, &node_b.inputs) {
@@ -253,6 +262,7 @@ pub fn extract_amk_counters(
                         if seed_i == 0 || seed_j == 0 || seed_j > node_b.out.len() {
                             break;
                         }
+                        work.hash_probe(2);
                         let Some(cands) = tern_out.get(&canon_pair(
                             node_a.out[seed_i - 1],
                             node_b.out[seed_j - 1],
@@ -268,12 +278,14 @@ pub fn extract_amk_counters(
                             }
                             if t <= node_a.out.len() {
                                 work.binary_edges += 1;
+                                work.hash_probe(1);
                                 if !bin_set.contains(&pack_bin(lit_neg(node_a.out[t - 1]), ct)) {
                                     continue;
                                 }
                             }
                             if t <= node_b.out.len() {
                                 work.binary_edges += 1;
+                                work.hash_probe(1);
                                 if !bin_set.contains(&pack_bin(lit_neg(node_b.out[t - 1]), ct)) {
                                     continue;
                                 }
@@ -319,6 +331,7 @@ pub fn extract_amk_counters(
                             let j = k + 1 - i;
                             if j >= 1 && j <= node_b.inputs.len().min(k) {
                                 work.binary_edges += 1;
+                                work.hash_probe(1);
                                 if !bin_set.contains(&pack_bin(
                                     lit_neg(node_a.out[i - 1]),
                                     lit_neg(node_b.out[j - 1]),
@@ -334,6 +347,7 @@ pub fn extract_amk_counters(
                         continue;
                     }
 
+                    work.hash_probe(2);
                     seen_merges.insert(key);
                     let mut combined_inputs = Vec::with_capacity(total_in);
                     combined_inputs.extend_from_slice(&node_a.inputs);
@@ -350,6 +364,7 @@ pub fn extract_amk_counters(
                         out: out_c,
                         capped_k: if is_capped { Some(k) } else { None },
                     });
+                    work.hash_probe(1);
                     by_first_out.insert(c1, new_id);
                     added_any = true;
                     merged_c1 = true;
@@ -434,6 +449,7 @@ pub fn extract_amk_counters(
                     if j >= 1 && j <= node_b.inputs.len().min(k) {
                         pairs_checked += 1;
                         work.binary_edges += 1;
+                        work.hash_probe(1);
                         if !bin_set.contains(&pack_bin(
                             lit_neg(node_a.out[i - 1]),
                             lit_neg(node_b.out[j - 1]),

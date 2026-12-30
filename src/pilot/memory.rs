@@ -62,7 +62,9 @@ pub(super) fn feedback(x: &str) -> bool {
             | "last_child_work_literal_writes"
             | "last_child_work_binary_edges"
             | "last_child_work_watch_visits"
-            | "last_child_work_clause_visits"
+            | "last_child_work_clause_scans"
+            | "last_child_work_clause_jumps"
+            | "last_child_work_map_probes"
             | "last_child_work_scc_vertices"
             | "last_child_work_scc_edges"
             | "last_child_work_trail_pushes"
@@ -322,7 +324,9 @@ impl Memory {
             "last_child_work_literal_writes" => c.work.literal_writes,
             "last_child_work_binary_edges" => c.work.binary_edges,
             "last_child_work_watch_visits" => c.work.watch_visits,
-            "last_child_work_clause_visits" => c.work.clause_visits,
+            "last_child_work_clause_scans" => c.work.clause_scans,
+            "last_child_work_clause_jumps" => c.work.clause_jumps,
+            "last_child_work_map_probes" => c.work.map_probes,
             "last_child_work_scc_vertices" => c.work.scc_vertices,
             "last_child_work_scc_edges" => c.work.scc_edges,
             "last_child_work_trail_pushes" => c.work.trail_pushes,

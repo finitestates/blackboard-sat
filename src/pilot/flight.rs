@@ -136,7 +136,7 @@ pub(super) fn group(
             return None;
         }
         let mut view = crate::lit::MeteredFormula::new(f, work);
-        let mut cl = view.clause(id);
+        let mut cl = view.scan_clause(id);
         let mut len = 0usize;
         let mut first = 0;
         let mut second = 0;
@@ -214,7 +214,7 @@ pub(super) fn group(
         let mut is_eo = true;
         {
             let mut view = crate::lit::MeteredFormula::new(f, work);
-            let mut cl = view.clause(id);
+            let mut cl = view.scan_clause(id);
             for a in cl.iter() {
                 let mut ok = true;
                 for &b in &buf {
@@ -510,9 +510,10 @@ pub(super) fn neighborhood(
     if spec.mode == FlLocalMode::Cands && spec.hops == 0 {
         for cid in 0..m {
             let cl = cur.clause(cid);
-            work.clause_visits += 1;
-            work.literal_reads += cl.len() as u64;
+            work.word_ops += 1;
             if cl.len() == 2 {
+                work.clause_scans += 1;
+                work.literal_reads += 2;
                 let v0 = lit_var(cl[0]);
                 let v1 = lit_var(cl[1]);
                 if v0 <= n {
@@ -531,7 +532,7 @@ pub(super) fn neighborhood(
             let frontier_max = hop as u8;
             for cid in 0..m {
                 let cl = cur.clause(cid);
-                work.clause_visits += 1;
+                work.clause_scans += 1;
                 work.literal_reads += cl.len() as u64;
                 if hop == 0 && cl.len() == 2 {
                     let v0 = lit_var(cl[0]);
@@ -589,7 +590,7 @@ pub(super) fn cone_counts(
                 continue;
             }
             let cl = cur.clause(cid);
-            work.clause_visits += 1;
+            work.clause_scans += 1;
             work.literal_reads += cl.len() as u64;
             if !cl.is_empty()
                 && cl.iter().all(|&l| {
@@ -608,7 +609,7 @@ pub(super) fn cone_counts(
     for cid in 0..m {
         if clause_in_cone[cid] {
             cone_clauses += 1;
-            work.clause_visits += 1;
+            work.clause_scans += 1;
             work.literal_reads += cur.clause(cid).len() as u64;
             for &l in cur.clause(cid) {
                 let v = lit_var(l);

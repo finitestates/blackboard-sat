@@ -97,7 +97,7 @@ impl Cnf2WL {
                     continue;
                 }
 
-                self.work.clause_visits += 1;
+                self.work.clause_jumps += 1;
                 let cid = w.cid as usize;
                 let s = self.clause_offs[cid] as usize;
                 let e = self.clause_offs[cid + 1] as usize;

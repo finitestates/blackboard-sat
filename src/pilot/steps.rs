@@ -309,7 +309,7 @@ pub(super) fn run_fl_local(
                 }
                 // Separate the remapping scan from compact payload storage
                 // and from the two FL setup scans over the finished cone.
-                work.clause_visits += 1;
+                work.clause_scans += 1;
                 let cl = cur.clause(cid);
                 if cl.len() < 2 {
                     continue;
@@ -550,7 +550,7 @@ pub(super) fn apply_seq_step(
             }
             let c1 = toks[0].parse::<usize>().map_err(|_| "Invalid cid1 in res-pair".to_string())?;
             let c2 = toks[1].parse::<usize>().map_err(|_| "Invalid cid2 in res-pair".to_string())?;
-            match resolve_clause_pair(cur, c1, c2)? {
+            match crate::pilot_ops::metered_resolve_clause_pair(cur, c1, c2, meter)? {
                 None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), format!("res-pair({c1},{c2}):unsat"))),
                 Some((nf, pv, _, _)) => {
                     let w = transform_work(cur, Some(&nf));
@@ -574,7 +574,7 @@ pub(super) fn apply_seq_step(
                 if lits.len() != 2 {
                     return Err("Usage in seq: hbr [<l1> <l2> | all [limit]]".to_string());
                 }
-                match apply_hbr_pair(cur, lits[0], lits[1])? {
+                match crate::pilot_ops::metered_apply_hbr_pair(cur, lits[0], lits[1], meter)? {
                     None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), "hbr:unsat".to_string())),
                     Some((nf, ab, au)) => {
                         let w = transform_work(cur, Some(&nf));
@@ -588,7 +588,7 @@ pub(super) fn apply_seq_step(
             if lits.len() != 2 {
                 return Err("Usage in seq: bridge <l1> <l2>".to_string());
             }
-            match apply_bridge(cur, lits[0], lits[1])? {
+            match crate::pilot_ops::metered_apply_bridge(cur, lits[0], lits[1], meter)? {
                 None => Ok(SeqStepOutcome::Terminal("UNSAT", transform_work(cur, None), "bridge:unsat".to_string())),
                 Some(BridgeResult::Hbr { formula, added_bins, added_units, .. }) => {
                     let w = transform_work(cur, Some(&formula));
@@ -666,7 +666,7 @@ pub(super) fn apply_seq_step(
                     let mut pos_clauses=Vec::new();
                     let mut view=crate::lit::MeteredFormula::new(cur,meter);
                     for i in 0..cur.num_clauses(){
-                        let mut clause=view.clause(i);
+                        let mut clause=view.scan_clause(i);
                         if clause.iter().any(|l|l==lit_pos(v)){
                             pos_clauses.push(clause.iter().filter(|&l|l!=lit_pos(v)).collect());
                         }

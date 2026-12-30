@@ -185,7 +185,7 @@ impl ReduceCtx<'_> {
             stats.work.word_ops += 1;
             if !all_binary.unwrap_or_else(|| {
                 (0..cur.num_clauses()).all(|i| {
-                    stats.work.clause_visits += 1;
+                    stats.work.word_ops += 1;
                     cur.clause(i).len() == 2
                 })
             }) {
@@ -193,7 +193,7 @@ impl ReduceCtx<'_> {
             }
         }
         if !(0..cur.num_clauses()).any(|i| {
-            stats.work.clause_visits += 1;
+            stats.work.word_ops += 1;
             cur.clause(i).len() == 2
         }) {
             return Tier0Step::Continue;
@@ -216,7 +216,7 @@ impl ReduceCtx<'_> {
         let edges = bin.static_edges as u64;
         let clauses = cur.num_clauses() as u64;
         let n = original_num_vars as u64;
-        stats.work.clause_visits += 2 * clauses;
+        stats.work.clause_scans += 2 * clauses;
         stats.work.literal_reads += edges + 3 * (clauses - edges / 2);
         stats.work.literal_writes += edges;
         // Per sign: adjacency descriptor (24), four u32 arrays, on_stack

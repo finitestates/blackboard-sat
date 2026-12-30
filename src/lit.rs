@@ -3,7 +3,7 @@
 /// Variables are 1-indexed (`1..=num_vars`); `0` is reserved as invalid/sentinel.
 pub type Lit = u32;
 
-/// Shared work-v11-b price for each inspected occurrence and first bitmap mark.
+/// Shared work-v12 price for each inspected occurrence and first bitmap mark.
 pub(crate) fn mark_active(lit: Lit, seen: &mut [bool], w: &mut crate::work::Work) -> bool {
     w.literal_reads += 1;
     w.word_ops += 2;
@@ -171,7 +171,7 @@ impl Formula {
             }
         }
         for cid in 0..self.num_clauses() {
-            w.clause_visits += 1;
+            w.clause_scans += 1;
             for &l in self.clause(cid) {
                 if mark_active(l, &mut seen, w) {
                     count += 1;
@@ -488,7 +488,7 @@ impl ArticulationScratch {
 
         for cid in 0..m {
             let mut view = MeteredFormula::new(f, work);
-            let mut cl = view.clause(cid);
+            let mut cl = view.scan_clause(cid);
             let mut lits = [0u32; 8];
             let mut len = 0usize;
             let mut overflow: Vec<Lit> = Vec::new();
@@ -629,8 +629,16 @@ impl<'a> MeteredFormula<'a> {
     pub fn new(formula: &'a Formula, work: &'a mut crate::work::Work) -> Self {
         Self { formula, work }
     }
-    pub fn clause(&mut self, id: usize) -> MeteredClause<'_> {
-        self.work.clause_visits += 1;
+    pub fn clause_len(&mut self, id: usize) -> usize {
+        self.work.word_ops += 1;
+        (self.formula.clause_offs[id + 1] - self.formula.clause_offs[id]) as usize
+    }
+    pub fn clause_jump(&mut self, id: usize) -> MeteredClause<'_> {
+        self.work.clause_jumps += 1;
+        MeteredClause { lits: self.formula.clause(id), work: self.work }
+    }
+    pub fn scan_clause(&mut self, id: usize) -> MeteredClause<'_> {
+        self.work.clause_scans += 1;
         MeteredClause {
             lits: self.formula.clause(id),
             work: self.work,
@@ -641,7 +649,7 @@ impl<'a> MeteredFormula<'a> {
             mark_active(l, seen, self.work);
         }
         for id in 0..self.formula.num_clauses() {
-            let c = self.clause(id);
+            let c = self.scan_clause(id);
             for &l in c.lits {
                 mark_active(l, seen, c.work);
             }
@@ -666,7 +674,7 @@ impl<'a> MeteredFormula<'a> {
             }
         }
         for id in 0..self.formula.num_clauses() {
-            let mut clause = self.clause(id);
+            let mut clause = self.scan_clause(id);
             let mut ok = false;
             for i in 0..clause.lits.len() {
                 let l = clause.read(i);

@@ -562,9 +562,8 @@ impl Expr<'_, '_> {
                     if cid < 0 || cid as usize >= f.num_clauses() {
                         return Err("Clause index out of range".into());
                     }
-                    self.work.clause_visits += 1;
-                    self.work.word_ops += 2;
-                    f.clause(cid as usize).len() as i64
+                    self.work.word_ops += 1;
+                    crate::lit::MeteredFormula::new(f, &mut self.work).clause_len(cid as usize) as i64
                 }
             } else if word == "clause_lit" && self.tail.starts_with('(') {
                 if self.hook_mode {
@@ -586,6 +585,7 @@ impl Expr<'_, '_> {
                     if pos < 0 || pos as usize >= cl.len() {
                         return Err("Clause literal index out of range".into());
                     }
+                    self.work.clause_jumps += 1;
                     self.work.literal_reads += 1;
                     self.work.word_ops += 3;
                     lit_to_dimacs(cl[pos as usize]) as i64

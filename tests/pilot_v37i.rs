@@ -59,7 +59,7 @@ fn recursive_depth_reports_do_not_rebill_inherited_carry() {
     let p = after(&r, "policy_profile");
     // Three 21-byte masks, 58 marks and 58 ordered 8-byte IDs.
     assert_eq!(val(after(p, "policy_work"), "bytes"), 121+58*8);
-    assert_eq!(val(&r, "selector_cost"), 919);
+    assert_eq!(val(&r, "selector_cost"), 589);
     assert_eq!(
         val(after(p, "macro:a"), "cost") + val(after(p, "macro:leaf"), "cost"),
         val(&r, "total_cost")
@@ -101,8 +101,8 @@ fn all_wave_trials_stream_bytes_before_cutoff() {
     // Ten probes plus metered degree setup, ranking sort (10 literal entries vs 5 var entries),
     // and survivor metrics share the stream.
     for (sel, cut, base, bytes) in [
-        ("@top-wave", 2575, 2457, 7631),
-        ("@top-wave-var", 2545, 2432, 7351),
+        ("@top-wave", 2212, 2094, 7631),
+        ("@top-wave-var", 2182, 2069, 7351),
     ] {
         let r = run(
             &chain(5),
@@ -124,7 +124,7 @@ fn all_wave_trials_stream_bytes_before_cutoff() {
 fn compact_cone_charges_remap_once_even_without_candidates() {
     let r = run("p cnf 6 2\n1 2 3 0\n4 5 6 0\n", "fl-local cone hops=0 1\n");
     assert_eq!(val(&r, "cands_selected"), 0);
-    // Neighborhood, membership and index work: 57. Logical copies: 259 bytes.
+    // Neighborhood, membership and index work: 39. Logical copies: 259 bytes.
     // Remap one clause with three reads and three writes, without watch setup.
-    assert_eq!(val(&r, "cost"), 57 + 259 / 64 + 8 + 3 + 2 * 3);
+    assert_eq!(val(&r, "cost"), 39 + 259 / 64 + 2 + 3 + 2 * 3);
 }

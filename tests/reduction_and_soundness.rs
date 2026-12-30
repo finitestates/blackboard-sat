@@ -1930,7 +1930,7 @@ fn test_articulation_scratch_cut_balance() {
     let mut art = ArticulationScratch::new(16);
     let mut art_work = blackboard_sat::work::Work::default();
     let ms = art.compute_cut_balance(&f_root, &mut art_work);
-    assert!(art_work.clause_visits > 0 && art_work.scc_vertices > 0 && art_work.scc_edges > 0);
+    assert!(art_work.clause_scans > 0 && art_work.scc_vertices > 0 && art_work.scc_edges > 0);
     assert_eq!(ms[1], 4, "DFS root cut-vertex 1 must have min_side=4, got {:?}", ms);
     for v in 2..=9 {
         assert_eq!(ms[v], 0, "Non-cut var {v} must have min_side=0, got {:?}", ms);
@@ -3010,8 +3010,8 @@ fn test_v33_work_accounting_nonzero_and_cost_models() {
         "Expected non-zero Work vector after RFS solve"
     );
     assert!(
-        rfs_stats.work.literal_reads > 0 || rfs_stats.work.clause_visits > 0,
-        "Expected literal_reads or clause_visits > 0, got {:?}",
+        rfs_stats.work.literal_reads > 0 || rfs_stats.work.clause_scans > 0,
+        "Expected literal_reads or clause_scans > 0, got {:?}",
         rfs_stats.work
     );
     assert!(

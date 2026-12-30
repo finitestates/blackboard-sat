@@ -132,7 +132,7 @@ impl Candidate {
             } else {
                 std::slice::from_ref(&f.unit_lits[c - state.clauses])
             };
-            w.clause_visits += 1;
+            w.clause_scans += 1;
             for &l in clause {
                 let v = lit_var(l);
                 let list = &mut state.occ[v];

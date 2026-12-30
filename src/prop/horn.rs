@@ -112,7 +112,7 @@ impl HornExit {
         let mut active_3plus = 0usize;
 
         for cid in 0..num_clauses {
-            self.work.clause_visits += 1;
+            self.work.clause_scans += 1;
             let s = cnf_offs[cid] as usize;
             let e = cnf_offs[cid + 1] as usize;
             let mut pos_cnt = 0usize;
@@ -299,7 +299,7 @@ impl HornExit {
         let num_clauses = cnf_offs.len().saturating_sub(1);
 
         for cid in 0..num_clauses {
-            self.work.clause_visits += 1;
+            self.work.clause_scans += 1;
             let s = cnf_offs[cid] as usize;
             let e = cnf_offs[cid + 1] as usize;
             self.cl_buf.clear();
@@ -475,7 +475,7 @@ fn solve_renamed_horn_inner(
     loop {
         let mut changed = false;
         for cid in 0..num_clauses {
-            work.clause_visits += 1;
+            work.clause_scans += 1;
             let s = cnf_offs[cid] as usize;
             let e = cnf_offs[cid + 1] as usize;
             let mut sat = false;
@@ -531,7 +531,7 @@ fn compute_best_renaming_metered(formula: &Formula, work: &mut Work) -> Vec<u8> 
     let mut neg_occ: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
     for cid in 0..m {
         let cl = formula.clause(cid);
-        work.clause_visits += 1;
+        work.clause_scans += 1;
         work.literal_reads += cl.len() as u64;
         for &l in cl {
             let v = lit_var(l);
@@ -561,7 +561,7 @@ fn compute_best_renaming_metered(formula: &Formula, work: &mut Work) -> Vec<u8> 
         let mut viol = 0usize;
         for cid in 0..m {
             let cl = formula.clause(cid);
-            work.clause_visits += 1;
+            work.clause_scans += 1;
             work.literal_reads += cl.len() as u64;
             let mut cnt = 0u32;
             for &l in cl {

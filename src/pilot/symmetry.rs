@@ -95,7 +95,7 @@ fn build_original_and_sigs(
         .map(|id| f.clause(id))
         .chain(f.unit_lits.iter().map(std::slice::from_ref))
     {
-        w.clause_visits += 1;
+        w.clause_scans += 1;
         let mut a = row.to_vec();
         let len = row.len();
         for &l in row {
@@ -130,7 +130,7 @@ fn build_original_and_sigs(
     for id in 0..f.num_clauses() {
         let row = f.clause(id);
         if let &[a, b] = row {
-            w.clause_visits += 1;
+            w.clause_scans += 1;
             w.literal_reads += 2;
             w.word_ops += 6;
             let (va, vb) = (lit_var(a), lit_var(b));
@@ -178,7 +178,7 @@ fn has_binary_exclusion(original: &[Vec<Lit>], x: Lit, y: Lit, w: &mut Work) -> 
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         w.word_ops += 4;
-        w.clause_visits += 1;
+        w.clause_jumps += 1;
         match clause(&original[mid], &exclusion, w) {
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
@@ -215,7 +215,7 @@ fn verify_cycles(
         .map(|id| f.clause(id))
         .chain(f.unit_lits.iter().map(std::slice::from_ref))
     {
-        w.clause_visits += 1;
+        w.clause_scans += 1;
         let mut b = Vec::with_capacity(row.len());
         for &l in row {
             let v = lit_var(l);
@@ -235,7 +235,7 @@ fn verify_cycles(
     }
     sort(&mut image, 24, |a, b, w| clause(a, b, w), w);
     for (a, b) in original.iter().zip(&image) {
-        w.clause_visits += 2;
+        w.clause_jumps += 2;
         if !clause(a, b, w).is_eq() {
             return false;
         }
@@ -346,7 +346,7 @@ fn discover_symmetry(
         w.word_ops += touched.len() as u64 * 2;
         for id in touched {
             let row = f.clause(id);
-            w.clause_visits += 1;
+            w.clause_scans += 1;
             let mut a = row.to_vec();
             let mut b = Vec::with_capacity(row.len());
             for &l in row {
@@ -841,7 +841,7 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
             .map(|id| f.clause(id))
             .chain(f.unit_lits.iter().map(std::slice::from_ref))
         {
-            w.clause_visits += 1;
+            w.clause_scans += 1;
             let mut a = row.to_vec();
             let mut b = Vec::with_capacity(row.len());
             for &l in row {
@@ -874,7 +874,7 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
             sort(rows, 24, |a, b, w| clause(a, b, w), w);
         }
         for (a, b) in original.iter().zip(&image) {
-            w.clause_visits += 2;
+            w.clause_jumps += 2;
             if !clause(a, b, w).is_eq() {
                 return Err(StepError::Target(
                     "permutation",
@@ -917,7 +917,7 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
                 w.word_ops += 4;
-                w.clause_visits += 1;
+                w.clause_jumps += 1;
                 match clause(&original[mid], &exclusion, w) {
                     Ordering::Less => lo = mid + 1,
                     Ordering::Greater => hi = mid,

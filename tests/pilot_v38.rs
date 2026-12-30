@@ -74,8 +74,8 @@ fn outer_and_recipe_m2_have_identical_header_scan_work() {
         "outer m2 ({outer_sel}) != recipe m2 ({recipe_sel})\nouter={}\nrecipe={}",
         evals[0], evals[1]
     );
-    // 4 clause_visits (32) + 2 bin word_ops + 2 operand word_ops + 1 cmp word_op = 37 cost.
-    assert_eq!(outer_sel, 37, "unexpected m2 scan cost: {}", evals[0]);
+    // 4 header reads (4) + 2 bin word_ops + 2 operand word_ops + 1 cmp word_op = 9 cost.
+    assert_eq!(outer_sel, 9, "unexpected m2 scan cost: {}", evals[0]);
     assert_audit_ok(&log);
 }
 

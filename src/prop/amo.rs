@@ -40,14 +40,16 @@ impl WatchedAmo {
 
         for cid in 0..f.num_clauses() {
             let cl = f.clause(cid);
-            work.clause_visits += 1;
-            work.literal_reads += cl.len() as u64;
+            work.word_ops += 1;
             if cl.len() == 2 {
+                work.clause_scans += 1;
+                work.literal_reads += 2;
                 let x = lit_neg(cl[0]);
                 let y = lit_neg(cl[1]);
                 if x != y {
                     let key = if x < y { (x, y) } else { (y, x) };
                     work.word_ops += 2;
+                    work.hash_probe(1);
                     if neg_edges.insert(key) {
                         work.binary_edges += 1;
                         work.bytes_copied += 8;
@@ -89,6 +91,7 @@ impl WatchedAmo {
                 for &m in &clique {
                     work.word_ops += 2;
                     let key = if cand < m { (cand, m) } else { (m, cand) };
+                    work.hash_probe(1);
                     if !neg_edges.contains(&key) {
                         connected_to_all = false;
                         break;
@@ -198,7 +201,7 @@ impl WatchedAmo {
             let mut dyn_bin_cnt = 0usize;
             let mut long_cnt = 0usize;
             for cid in 0..num_clauses {
-                self.work.clause_visits += 1;
+                self.work.clause_scans += 1;
                 let s = cnf_offs[cid] as usize;
                 let e = cnf_offs[cid + 1] as usize;
                 if e - s < 3 {
@@ -247,7 +250,7 @@ impl WatchedAmo {
         let mut active: Vec<Lit> = Vec::with_capacity(16);
 
         for cid in 0..num_clauses {
-            self.work.clause_visits += 1;
+            self.work.clause_scans += 1;
             let s = cnf_offs[cid] as usize;
             let e = cnf_offs[cid + 1] as usize;
             if e - s < 2 {
@@ -260,6 +263,7 @@ impl WatchedAmo {
                     let l1 = cnf_lit_slab[s + 1];
                     if trail.eval(l0) == 0 && trail.eval(l1) == 0 {
                         self.work.word_ops += 2;
+                        self.work.hash_probe(1);
                         if self.has_static_excl(l0, l1) {
                             self.work.bytes_copied += 8;
                             eo_clauses.push(vec![l0, l1]);
@@ -303,6 +307,7 @@ impl WatchedAmo {
                     'eo: for i in 0..active.len() {
                         for j in (i + 1)..active.len() {
                             self.work.word_ops += 2;
+                            self.work.hash_probe(1);
                             if !self.has_static_excl(active[i], active[j]) {
                                 is_eo = false;
                                 break 'eo;
@@ -331,6 +336,7 @@ impl WatchedAmo {
                 for &l in cl {
                     self.work.word_ops += 2;
                     self.work.bytes_copied += 8;
+                    self.work.hash_probe(1);
                     lit_to_eo.entry(l).or_default().push(ci);
                 }
             }
@@ -419,6 +425,7 @@ impl WatchedAmo {
                 for &l in cl {
                     self.work.word_ops += 2;
                     self.work.bytes_copied += 8;
+                    self.work.hash_probe(1);
                     lit_to_cs.entry(l).or_default().push(ci);
                 }
             }
@@ -442,6 +449,7 @@ impl WatchedAmo {
                     let first_q = primary[cl[0] as usize] as usize;
                     for &l in cl {
                         work.word_ops += 2;
+                        work.hash_probe(1);
                         touched_lit.insert(l);
                         let q = primary[l as usize] as usize;
                         let ra = find(&mut parent, first_q, work);
@@ -479,7 +487,7 @@ impl WatchedAmo {
                         for &l in &cliques[q] {
                             work.literal_reads += 1;
                             work.word_ops += 2;
-                            if trail.eval(l) == 0 && !touched_lit.contains(&l) {
+                            if trail.eval(l) == 0 && { work.hash_probe(1); !touched_lit.contains(&l) } {
                                 forced.push(lit_neg(l));
                             }
                         }
@@ -563,6 +571,7 @@ impl WatchedAmo {
                 let mut dyn_excl: HashSet<(Lit, Lit)> = HashSet::with_capacity(dyn_bins.len() * 2);
                 self.work.word_ops += (dyn_bins.len() * 2) as u64;
                 for &key in &dyn_bins {
+                    self.work.hash_probe(1);
                     dyn_excl.insert(key);
                 }
 
@@ -607,7 +616,8 @@ impl WatchedAmo {
                                     }
                                     self.work.word_ops += 2;
                                     let key = if a < b { (a, b) } else { (b, a) };
-                                    if !self.static_excl.contains(&key) && !dyn_excl.contains(&key) {
+                                    self.work.hash_probe(1);
+                                    if !self.static_excl.contains(&key) && { self.work.hash_probe(1); !dyn_excl.contains(&key) } {
                                         all_excl = false;
                                         break 'pair;
                                     }
@@ -656,10 +666,13 @@ impl WatchedAmo {
             let mut dyn_excl: HashSet<(Lit, Lit)> = HashSet::with_capacity(dyn_bins.len() * 2);
             for &(a, b) in &dyn_bins {
                 self.work.word_ops += 2;
+                self.work.hash_probe(1);
                 if dyn_excl.insert((a, b)) {
                     self.work.binary_edges += 1;
                     self.work.bytes_copied += 8;
+                    self.work.hash_probe(1);
                     dyn_adj.entry(a).or_default().push(b);
+                    self.work.hash_probe(1);
                     dyn_adj.entry(b).or_default().push(a);
                 }
             }
@@ -670,8 +683,14 @@ impl WatchedAmo {
             let mut dyn_lits: Vec<Lit> = Vec::new();
             for cl in &other_long {
                 self.work.word_ops += (cl.len() * 2) as u64;
-                if cl.iter().all(|l| dyn_adj.contains_key(l) && !used_lit.contains(l)) {
+                if cl.iter().all(|l| {
+                    self.work.hash_probe(1);
+                    if !dyn_adj.contains_key(l) { return false; }
+                    self.work.hash_probe(1);
+                    !used_lit.contains(l)
+                }) {
                     for &l in cl {
+                        self.work.hash_probe(1);
                         used_lit.insert(l);
                         dyn_lits.push(l);
                     }
@@ -701,12 +720,15 @@ impl WatchedAmo {
 
                     for &seed in &sub_lits {
                         self.work.word_ops += 1;
+                        self.work.hash_probe(1);
                         if covered_lit.contains(&seed) {
                             continue;
                         }
                         let mut clq = vec![seed];
+                        self.work.hash_probe(1);
                         covered_lit.insert(seed);
                         for &cand in &sub_lits {
+                            self.work.hash_probe(1);
                             if covered_lit.contains(&cand) {
                                 continue;
                             }
@@ -714,13 +736,15 @@ impl WatchedAmo {
                             for &m in &clq {
                                 self.work.word_ops += 2;
                                 let key = if cand < m { (cand, m) } else { (m, cand) };
-                                if !dyn_excl.contains(&key) && !self.static_excl.contains(&key) {
+                                self.work.hash_probe(1);
+                                if !dyn_excl.contains(&key) && { self.work.hash_probe(1); !self.static_excl.contains(&key) } {
                                     ok = false;
                                     break;
                                 }
                             }
                             if ok {
                                 clq.push(cand);
+                                self.work.hash_probe(1);
                                 covered_lit.insert(cand);
                             }
                         }

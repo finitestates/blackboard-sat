@@ -364,12 +364,13 @@ fn clause_present(f: &Formula, target: &[Lit], w: &mut Work) -> bool {
     w.word_ops += k as u64 * (1 + k.max(1).ilog2() as u64);
     let mut buf = Vec::with_capacity(k);
     for id in 0..f.num_clauses() {
-        w.clause_visits += 1;
+        w.word_ops += 1;
         let cl = f.clause(id);
         if cl.len() != k {
             w.word_ops += 1;
             continue;
         }
+        w.clause_scans += 1;
         buf.clear();
         buf.extend_from_slice(cl);
         w.literal_reads += k as u64;
@@ -1445,7 +1446,7 @@ impl Program {
                         let m_after = self.formula.num_clauses() + self.formula.unit_lits.len();
                         let mut m2_after = 0usize;
                         for cid in 0..self.formula.num_clauses() {
-                            mw.clause_visits += 1;
+                            mw.word_ops += 1;
                             if self.formula.clause(cid).len() == 2 {
                                 m2_after += 1;
                                 mw.word_ops += 1;
@@ -3063,7 +3064,7 @@ fn eval_metric_fields(
                     bill.word_ops += 1;
                 }
                 for cid in 0..count {
-                    bill.clause_visits += 1;
+                    bill.word_ops += 1;
                     let len = f.clause(cid).len();
                     match metric {
                         "m2" if len == 2 => {

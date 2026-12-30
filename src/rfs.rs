@@ -206,7 +206,7 @@ pub struct RfsStats {
     pub peak_queue_len: usize,
     /// Aggregated pass counters across all descendant (`depth > 0`) reductions.
     pub tree_reduce: ReduceStats,
-    /// Total machine-independent computational work vector (`work-v11-b`).
+    /// Total machine-independent computational work vector (`work-v12`).
     pub work: Work,
 }
 
@@ -463,7 +463,7 @@ impl GraphScratch {
         }
 
         for cid in 0..m {
-            w.clause_visits += 1;
+            w.clause_scans += 1;
             let cl = formula.clause(cid);
             if cl.is_empty() {
                 continue;
@@ -673,7 +673,7 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
         }
     }
     for cid in 0..formula.num_clauses() {
-        stats.work.clause_visits += 1;
+        stats.work.clause_scans += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             stats.legacy = estimate_leaf_work(formula, formula.active_vars());
@@ -740,7 +740,7 @@ fn bit_leaf_inner(formula: &Formula, stats: &mut LeafStats) -> Option<Vec<u8>> {
         }
 
         for cid in 0..formula.num_clauses() {
-            stats.work.clause_visits += 1;
+            stats.work.clause_scans += 1;
             let mut cmask = 0u128;
             for &l in formula.clause(cid) {
                 stats.work.literal_reads += 1;
@@ -1226,7 +1226,7 @@ fn compact_active_vars(
 /// An immediate conflict still incurs the input scan.
 pub(crate) fn transform_work(parent: &Formula, child: Option<&Formula>) -> Work {
     Work {
-        clause_visits: (parent.num_clauses() + parent.unit_lits.len()) as u64,
+        clause_scans: (parent.num_clauses() + parent.unit_lits.len()) as u64,
         literal_reads: parent.input_lits() as u64,
         literal_writes: child.map_or(0, |f| f.input_lits() as u64),
         bytes_copied: child.map_or(0, Formula::payload_bytes),
@@ -1527,11 +1527,9 @@ fn pick_split_vanilla_ms(formula: &Formula,scratch:&mut SplitScratch) -> Option<
     let mut best_cid: Option<usize> = None;
     let mut min_len = usize::MAX;
     for cid in 0..m {
-        scratch.work.word_ops += 1;
-        scratch.work.clause_visits += 1;
-        let cl = formula.clause(cid);
-        if !cl.is_empty() && cl.len() < min_len {
-            min_len = cl.len();
+        let len = crate::lit::MeteredFormula::new(formula, &mut scratch.work).clause_len(cid);
+        if len != 0 && len < min_len {
+            min_len = len;
             best_cid = Some(cid);
             if min_len == 2 {
                 break;
@@ -1539,7 +1537,7 @@ fn pick_split_vanilla_ms(formula: &Formula,scratch:&mut SplitScratch) -> Option<
         }
     }
     let cid = best_cid?;
-    scratch.work.clause_visits += 1; scratch.work.literal_reads += formula.clause(cid).len() as u64;
+    scratch.work.clause_jumps += 1; scratch.work.literal_reads += formula.clause(cid).len() as u64;
     Some(emit_ms_plan(formula.clause(cid)))
 }
 
@@ -1570,7 +1568,7 @@ fn pick_split_ms_weighted(
     let mut min_len = usize::MAX;
     for cid in 0..m {
         scratch.work.word_ops += 1;
-        scratch.work.clause_visits += 1;
+        scratch.work.clause_scans += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             continue;
@@ -1597,11 +1595,11 @@ fn pick_split_ms_weighted(
     let mut best_flip2 = false;
     for cid in 0..m {
         scratch.work.word_ops += 1;
-        scratch.work.clause_visits += 1;
         let cl = formula.clause(cid);
         if cl.len() != min_len {
             continue;
         }
+        scratch.work.clause_scans += 1;
         if use_asymm_2cl && min_len == 2 {
             // Exact asymmetric MS two-branch perturbation product (`BlackboardSpec.v` Sec 17d):
             // Branch 1 `[a]` falsifies `~a`; Branch 2 `[~a, b]` falsifies both `a` and `~b`.
@@ -1683,7 +1681,7 @@ fn pick_split_big_ms(
     let mut min_len = usize::MAX;
     for cid in 0..m {
         scratch.work.word_ops += 1;
-        scratch.work.clause_visits += 1;
+        scratch.work.clause_scans += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             continue;
@@ -1756,9 +1754,9 @@ fn pick_split_big_ms(
         scratch.long_deg[..num_lits].fill(0);
         for cid in 0..m {
             scratch.work.word_ops += 1;
-            scratch.work.clause_visits += 1;
             let cl = formula.clause(cid);
             if cl.len() == 3 {
+                scratch.work.clause_scans += 1;
                 let (a, b, c) = (cl[0], cl[1], cl[2]);
                 let da = scratch.lit_deg[lit_neg(a) as usize];
                 let db = scratch.lit_deg[lit_neg(b) as usize];
@@ -1855,11 +1853,11 @@ fn pick_split_big_ms(
         let mut found = false;
         for cid in 0..m {
             scratch.work.word_ops += 1;
-            scratch.work.clause_visits += 1;
             let cl = formula.clause(cid);
             if cl.len() != 3 {
                 continue;
             }
+            scratch.work.clause_scans += 1;
             let (l0, l1, l2) = (cl[0], cl[1], cl[2]);
             let perms: [[Lit; 3]; 6] = [
                 [l0, l1, l2],
@@ -1948,7 +1946,7 @@ fn eval_up_readonly(formula: &Formula, start: Lit, scratch: &mut SplitScratch) -
         for j in 0..olen {
             scratch.work.word_ops += 1;
             let cid = scratch.occ3[neg_u][j] as usize;
-            scratch.work.clause_visits += 1;
+            scratch.work.clause_jumps += 1;
             let cl = formula.clause(cid);
             let mut sat = false;
             let mut unass = 0u32;
@@ -2044,7 +2042,7 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
     let mut min_len = usize::MAX;
     for cid in 0..m {
         scratch.work.word_ops += 1;
-        scratch.work.clause_visits += 1;
+        scratch.work.clause_scans += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             continue;
@@ -2157,9 +2155,9 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
     // Static O(L) 2-hop percolation weights for top-32 candidate pre-filtering.
     for cid in 0..m {
         scratch.work.word_ops += 1;
-        scratch.work.clause_visits += 1;
         let cl = formula.clause(cid);
         if cl.len() == 3 {
+            scratch.work.clause_scans += 1;
             let (a, b, c) = (cl[0], cl[1], cl[2]);
             let da = scratch.lit_deg[lit_neg(a) as usize];
             let db = scratch.lit_deg[lit_neg(b) as usize];
@@ -2233,9 +2231,9 @@ fn pick_split_up_big(formula: &Formula, scratch: &mut SplitScratch) -> Option<Sp
     }
     for cid in 0..m {
         scratch.work.word_ops += 1;
-        scratch.work.clause_visits += 1;
         let cl = formula.clause(cid);
         if cl.len() >= 3 {
+            scratch.work.clause_scans += 1;
             let c32 = cid as u32;
             for &l in cl {
                 scratch.work.word_ops += 1; scratch.work.literal_reads += 1;
@@ -2397,7 +2395,7 @@ fn prep_percolation_scratch(
     let mut m2 = 0usize;
     for cid in 0..m {
         scratch.work.word_ops += 1;
-        scratch.work.clause_visits += 1;
+        scratch.work.clause_scans += 1;
         let cl = formula.clause(cid);
         if cl.is_empty() {
             continue;
@@ -2742,7 +2740,7 @@ fn eval_up_dilemma2(
         for j in 0..olen {
             scratch.work.word_ops += 1;
             let cid = scratch.occ3[neg_u][j] as usize;
-            scratch.work.clause_visits += 1;
+            scratch.work.clause_jumps += 1;
             let cl = formula.clause(cid);
             let mut sat = false;
             let mut unass = 0u32;
@@ -2897,9 +2895,9 @@ fn pick_split_beam2_tau4(formula: &Formula, scratch: &mut SplitScratch) -> Optio
     scratch.long_deg[..num_lits].fill(0);
     for cid in 0..m {
         scratch.work.word_ops += 1;
-        scratch.work.clause_visits += 1;
         let cl = formula.clause(cid);
         if cl.len() == 3 {
+            scratch.work.clause_scans += 1;
             let (a, b, c) = (cl[0], cl[1], cl[2]);
             let da = scratch.lit_deg[lit_neg(a) as usize];
             let db = scratch.lit_deg[lit_neg(b) as usize];
@@ -3220,7 +3218,7 @@ fn run_survey_prop(formula: &Formula, scratch: &mut SplitScratch, iters: usize, 
     // Deterministic symmetry-breaking positive initialization (`eta = 0` is a trivial fixed point).
     for cid in 0..m {
         scratch.work.word_ops += 1;
-        scratch.work.clause_visits += 1;
+        scratch.work.clause_scans += 1;
         let s = formula.clause_offs[cid] as usize;
         let e = formula.clause_offs[cid + 1] as usize;
         let len = e.saturating_sub(s);
@@ -3256,7 +3254,7 @@ fn run_survey_prop(formula: &Formula, scratch: &mut SplitScratch, iters: usize, 
         }
         for cid in 0..m {
             scratch.work.word_ops += 1;
-            scratch.work.clause_visits += 1;
+            scratch.work.clause_scans += 1;
             let s = formula.clause_offs[cid] as usize;
             let e = formula.clause_offs[cid + 1] as usize;
             let len = e.saturating_sub(s);
@@ -3351,9 +3349,9 @@ fn run_survey_prop(formula: &Formula, scratch: &mut SplitScratch, iters: usize, 
 
     for cid in 0..m {
         scratch.work.word_ops += 1;
-        scratch.work.clause_visits += 1;
         let cl = formula.clause(cid);
         if cl.len() == 2 {
+            scratch.work.clause_scans += 1;
             let (a, b) = (cl[0], cl[1]);
             scratch.sp_chi[a as usize] += 3.0 * (1.0 + scratch.sp_w[lit_neg(b) as usize]);
             scratch.sp_chi[b as usize] += 3.0 * (1.0 + scratch.sp_w[lit_neg(a) as usize]);
@@ -3476,7 +3474,7 @@ fn eval_sp_up_beam(
         for j in 0..olen {
             scratch.work.word_ops += 1;
             let cid = scratch.occ3[neg_u][j] as usize;
-            scratch.work.clause_visits += 1;
+            scratch.work.clause_jumps += 1;
             let cl = formula.clause(cid);
             let mut sat = false;
             let mut unass = 0u32;
@@ -3978,7 +3976,7 @@ fn estimate_leaf_work(f: &Formula, k: usize) -> Work {
     let k = k.min(MAX_LEAF_LIMIT);
     let inner_words = if k <= 7 { 1u64 } else { 1u64 << (k - 7) };
     Work {
-        clause_visits: f.num_clauses() as u64,
+        clause_scans: f.num_clauses() as u64,
         literal_reads: f.input_lits() as u64,
         word_ops: inner_words.saturating_mul((f.num_clauses() as u64).max(1)),
         ..Work::default()
