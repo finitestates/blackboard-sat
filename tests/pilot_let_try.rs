@@ -286,11 +286,16 @@ fn rejected(body: &str) {
 }
 #[test]
 fn recovery_preserves_completed_macro_writes() {
-    let log = flight("macro bad = set search.tried = 1 ; solve-horn
+    let log = flight(
+        "macro bad = set search.tried = 1 ; solve-horn
 eval-seq try bad else set search.recovered = 1
-registers");
+registers",
+    );
     assert!(!log.contains(r#""event":"error""#), "{log}");
-    assert!(log.contains(r#""tried":1"#) && log.contains(r#""recovered":1"#), "{log}");
+    assert!(
+        log.contains(r#""tried":1"#) && log.contains(r#""recovered":1"#),
+        "{log}"
+    );
     assert_audit_ok(&log);
 }
 #[test]

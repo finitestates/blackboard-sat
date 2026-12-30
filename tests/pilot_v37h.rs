@@ -260,7 +260,7 @@ fn child_order_is_charged_before_any_restriction() {
     );
     let r = events(&log, "expand_seq")[0];
     let cost = count(r, "selector_cost");
-    let limit=cost-1;
+    let limit = cost - 1;
     let log=solo(EO,&format!("{POLICY}cutoff-selector {limit}\neval-seq choicesplit @smallest-eo order=degree recurse p\n"));
     let r = events(&log, "eval_seq")[0];
     assert!(r.contains("CUTOFF"));

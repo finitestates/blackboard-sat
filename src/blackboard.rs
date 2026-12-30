@@ -2,7 +2,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, pack_bin, unpack_bin, CardStab, Lit, XorCut};
+use crate::lit::{
+    lit_is_neg, lit_neg, lit_pos, lit_var, pack_bin, unpack_bin, CardStab, Lit, XorCut,
+};
 
 pub const BB_BIN_CAP: usize = 512;
 pub const BB_STAB_CAP: usize = 32;
@@ -165,7 +167,11 @@ impl GlobalBlackboard {
             return 0;
         }
         let is_pos = val == 1;
-        if is_pos != lit_is_neg(rep) { 1 } else { -1 }
+        if is_pos != lit_is_neg(rep) {
+            1
+        } else {
+            -1
+        }
     }
 
     /// Publishes a globally entailed unit literal `lit`.
@@ -242,11 +248,16 @@ impl GlobalBlackboard {
                 let target = if eb > 0 { a } else { lit_neg(a) };
                 return self.publish_unit(target);
             }
-            let (hi, lo) = if lit_var(a) > lit_var(b) { (a, b) } else { (b, a) };
+            let (hi, lo) = if lit_var(a) > lit_var(b) {
+                (a, b)
+            } else {
+                (b, a)
+            };
             let v = lit_var(hi);
             let rep = if lit_is_neg(hi) { lit_neg(lo) } else { lo };
             let encoded = rep + 1;
-            match self.equiv_rep[v].compare_exchange(0, encoded, Ordering::SeqCst, Ordering::SeqCst) {
+            match self.equiv_rep[v].compare_exchange(0, encoded, Ordering::SeqCst, Ordering::SeqCst)
+            {
                 Ok(_) => {
                     let idx = self.equiv_log_len.fetch_add(1, Ordering::AcqRel);
                     if idx < self.equiv_log.len() {
@@ -382,7 +393,11 @@ impl GlobalBlackboard {
             }
             1 => {
                 let v = norm.vars[0] as usize;
-                let u = if norm.rhs != 0 { lit_pos(v) } else { lit_neg(lit_pos(v)) };
+                let u = if norm.rhs != 0 {
+                    lit_pos(v)
+                } else {
+                    lit_neg(lit_pos(v))
+                };
                 self.publish_unit(u)
             }
             2 => {
@@ -424,7 +439,10 @@ impl GlobalBlackboard {
     }
 
     pub fn read_units_since(&self, cursor: &mut usize, out: &mut Vec<Lit>) {
-        let len = self.unit_log_len.load(Ordering::Acquire).min(self.unit_log.len());
+        let len = self
+            .unit_log_len
+            .load(Ordering::Acquire)
+            .min(self.unit_log.len());
         while *cursor < len {
             let l = self.unit_log[*cursor].load(Ordering::Acquire);
             if l == 0 {
@@ -448,7 +466,10 @@ impl GlobalBlackboard {
     }
 
     pub fn read_equivs_since(&self, cursor: &mut usize, out: &mut Vec<(Lit, Lit)>) {
-        let len = self.equiv_log_len.load(Ordering::Acquire).min(self.equiv_log.len());
+        let len = self
+            .equiv_log_len
+            .load(Ordering::Acquire)
+            .min(self.equiv_log.len());
         while *cursor < len {
             let p = self.equiv_log[*cursor].load(Ordering::Acquire);
             if p == 0 {
@@ -485,9 +506,13 @@ impl GlobalBlackboard {
 
     pub fn stats_summary(&self) -> (usize, usize, usize, usize, usize) {
         (
-            self.unit_log_len.load(Ordering::Relaxed).min(self.unit_log.len()),
+            self.unit_log_len
+                .load(Ordering::Relaxed)
+                .min(self.unit_log.len()),
             self.bin_log_len.load(Ordering::Relaxed).min(BB_BIN_CAP),
-            self.equiv_log_len.load(Ordering::Relaxed).min(self.equiv_log.len()),
+            self.equiv_log_len
+                .load(Ordering::Relaxed)
+                .min(self.equiv_log.len()),
             self.xor_len.load(Ordering::Relaxed),
             self.stab_len.load(Ordering::Relaxed),
         )

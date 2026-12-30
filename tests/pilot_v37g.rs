@@ -195,12 +195,7 @@ fn restore_choice_frontier_preserves_profile() {
     std::fs::remove_file(path).unwrap();
     let a = events(&log, "eval_seq")[0];
     let b = events(&resumed, "resume")[0];
-    for key in [
-        "total_cost",
-        "policy_nodes",
-        "selector_cost",
-        "leaf_calls",
-    ] {
+    for key in ["total_cost", "policy_nodes", "selector_cost", "leaf_calls"] {
         assert_eq!(count(a, key), count(b, key));
     }
     assert_eq!(

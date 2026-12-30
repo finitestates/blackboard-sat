@@ -116,13 +116,22 @@ impl Trail {
     #[inline(always)]
     pub fn eval(&self, lit: Lit) -> i8 {
         let v = self.vals[lit_var(lit)];
-        if lit_is_neg(lit) { -v } else { v }
+        if lit_is_neg(lit) {
+            -v
+        } else {
+            v
+        }
     }
 
     /// Assigns `lit` to true at the current decision level with an explicit `Reason` and exact `dep_mask`.
     /// Returns `Ok(true)` if newly assigned, `Ok(false)` if already true, `Err(())` on conflict.
     #[inline(always)]
-    pub fn enqueue_with_dep(&mut self, lit: Lit, reason: Reason, dep_mask: u128) -> Result<bool, ()> {
+    pub fn enqueue_with_dep(
+        &mut self,
+        lit: Lit,
+        reason: Reason,
+        dep_mask: u128,
+    ) -> Result<bool, ()> {
         let v = lit_var(lit);
         let s = lit_sign_i8(lit);
         let cur = self.vals[v];
@@ -175,7 +184,8 @@ impl Trail {
         } else {
             1u128 << lvl
         };
-        self.enqueue_with_dep(lit, Reason::Decision, mask).map(|_| ())
+        self.enqueue_with_dep(lit, Reason::Decision, mask)
+            .map(|_| ())
     }
 
     /// Rewinds the trail back to `target_level`, saving unassigned phases and returning new length.

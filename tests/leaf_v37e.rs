@@ -35,7 +35,10 @@ fn all_three_tiers_prune_fixed_assignments_and_merge_raw_work() {
 
 #[test]
 fn sat_short_circuit_is_distinct_from_sieving() {
-    let clause = (1..=22).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
+    let clause = (1..=22)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
     let f = Formula::parse_dimacs(&format!("p cnf 22 1\n{clause} 0\n")).unwrap();
     let (model, s) = measured_leaf(&f);
     assert!(model.is_some());
@@ -63,7 +66,11 @@ fn early_conflict_charges_only_visited_masks() {
 #[test]
 fn opt_in_root_uses_measured_work_once_serial_and_parallel() {
     let f = fixed(14);
-    let cfg = RfsConfig { leaf_limit: 14, root_leaf: true, ..Default::default() };
+    let cfg = RfsConfig {
+        leaf_limit: 14,
+        root_leaf: true,
+        ..Default::default()
+    };
     let (_, expected) = measured_leaf(&f);
     let mut check_work = blackboard_sat::work::Work::default();
     assert_eq!(f.active_vars_metered(&mut check_work), 14);
@@ -75,8 +82,20 @@ fn opt_in_root_uses_measured_work_once_serial_and_parallel() {
         assert_eq!(stats.leaf_stats, expected);
         assert_eq!(stats.work, expected_total);
     }
-    for other in [RfsConfig { root_leaf: false, ..cfg }, RfsConfig { leaf_limit: 0, ..cfg },
-                  RfsConfig { leaf_limit: 13, ..cfg }] {
+    for other in [
+        RfsConfig {
+            root_leaf: false,
+            ..cfg
+        },
+        RfsConfig {
+            leaf_limit: 0,
+            ..cfg
+        },
+        RfsConfig {
+            leaf_limit: 13,
+            ..cfg
+        },
+    ] {
         assert_eq!(solve_rfs(&f, other).1.leaf_calls, 0);
     }
 }

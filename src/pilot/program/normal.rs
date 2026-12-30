@@ -136,11 +136,7 @@ impl Runner<'_> {
         self.cost = cost;
         self.stopped = self
             .limits
-            .stop(
-                self.limit,
-                cost,
-                self.prior.saturating_add(*self.selectors),
-            )
+            .stop(self.limit, cost, self.prior.saturating_add(*self.selectors))
             .is_some();
     }
     fn bill(&mut self, label: &str, owner: &str, w: Work) {
@@ -464,7 +460,10 @@ impl Program {
                 after += work;
                 if !self.check_budget(ctx, &after) {
                     if !ctx.config.solo {
-                        return Err(format!("Sequence exceeded {} instructions",ctx.config.flight.control));
+                        return Err(format!(
+                            "Sequence exceeded {} instructions",
+                            ctx.config.flight.control
+                        ));
                     }
                     self.stopped = true;
                     self.stop_reason = Some("control_fuel");
@@ -791,7 +790,7 @@ pub(super) fn operand(
         return (count + f.unit_lits.len()) as f64;
     }
     if x == "n" {
-        return extra::Extra::default().active(f,w).len() as f64;
+        return extra::Extra::default().active(f, w).len() as f64;
     }
     let graph = x != "m2";
     let mut bins = 0;

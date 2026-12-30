@@ -110,8 +110,8 @@ impl Sha256 {
     fn new() -> Self {
         Self {
             h: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-                0x1f83d9ab, 0x5be0cd19,
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
             ],
             buf: [0u8; 64],
             buf_len: 0,
@@ -286,15 +286,19 @@ impl Journal {
 
 impl Observatory {
     pub fn from_file(path: &str, level: ObsLevel) -> Result<Self, String> {
-        let file =
-            File::create(path).map_err(|e| format!("Failed to create observatory file {path}: {e}"))?;
+        let file = File::create(path)
+            .map_err(|e| format!("Failed to create observatory file {path}: {e}"))?;
         Ok(Self::from_writer(Box::new(BufWriter::new(file)), level))
     }
 
     pub fn from_writer(writer: Box<dyn Write + Send>, level: ObsLevel) -> Self {
         Self {
             level,
-            journal: Mutex::new(Journal { step: 0, work: Work::default(), writer }),
+            journal: Mutex::new(Journal {
+                step: 0,
+                work: Work::default(),
+                writer,
+            }),
         }
     }
 
@@ -308,7 +312,9 @@ impl Observatory {
     }
 
     pub(crate) fn emit_work(&self, path: &str, op: &str, delta: &Work) {
-        if delta.is_zero() { return; }
+        if delta.is_zero() {
+            return;
+        }
         let mut journal = self.journal.lock().unwrap();
         let step = journal.advance(*delta);
         let line = format!(
@@ -318,7 +324,15 @@ impl Observatory {
         journal.write_line(&line);
     }
 
-    pub(crate) fn emit_rod(&self, mode: &str, parallel: bool, hit: bool, visits: usize, fl: usize, delta: Work) {
+    pub(crate) fn emit_rod(
+        &self,
+        mode: &str,
+        parallel: bool,
+        hit: bool,
+        visits: usize,
+        fl: usize,
+        delta: Work,
+    ) {
         let mut journal = self.journal.lock().unwrap();
         let step = journal.advance(delta);
         let line = format!(
@@ -341,8 +355,17 @@ impl Observatory {
         threads: usize,
         fl_reach: Option<f64>,
     ) {
-        self.emit_run_header_with_root(formula_hash, snap, seed, split_rule, ladder_spec,
-                                       leaf_limit, false, threads, fl_reach);
+        self.emit_run_header_with_root(
+            formula_hash,
+            snap,
+            seed,
+            split_rule,
+            ladder_spec,
+            leaf_limit,
+            false,
+            threads,
+            fl_reach,
+        );
     }
 
     pub fn emit_run_header_with_root(
@@ -454,12 +477,7 @@ impl Observatory {
         journal.write_line(&line);
     }
 
-    pub fn emit_factor_split(
-        &self,
-        node_path: &str,
-        depth: usize,
-        comp_sizes: &[(usize, usize)],
-    ) {
+    pub fn emit_factor_split(&self, node_path: &str, depth: usize, comp_sizes: &[(usize, usize)]) {
         let mut journal = self.journal.lock().unwrap();
         let step = journal.advance(Work::default());
         let mut arr = String::from("[");
@@ -674,7 +692,9 @@ fn extract_json_f64(line: &str, key: &str) -> Option<f64> {
         return None;
     }
     let end = rest
-        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E'))
+        .find(|c: char| {
+            !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E')
+        })
         .unwrap_or(rest.len());
     rest[..end].parse::<f64>().ok()
 }
@@ -776,8 +796,8 @@ impl ParsedTrace {
                     saw_header = true;
                     trace.formula_hash = extract_json_string(line, "formula_hash")
                         .ok_or_else(|| "run_header missing formula_hash".to_string())?;
-                    trace.split_rule =
-                        extract_json_string(line, "split").unwrap_or_else(|| "sp-cube4".to_string());
+                    trace.split_rule = extract_json_string(line, "split")
+                        .unwrap_or_else(|| "sp-cube4".to_string());
                     trace.ladder_spec = extract_json_string(line, "ladder");
                     trace.leaf_limit = extract_json_usize(line, "leaf_limit").unwrap_or(12);
                     trace.fl_reach = extract_json_f64(line, "fl_reach");
@@ -791,9 +811,10 @@ impl ParsedTrace {
                     }
                 }
                 "branch_split" => {
-                    if let (Some(np), Some(cubes)) =
-                        (extract_json_string(line, "node_path"), extract_json_cubes(line))
-                    {
+                    if let (Some(np), Some(cubes)) = (
+                        extract_json_string(line, "node_path"),
+                        extract_json_cubes(line),
+                    ) {
                         trace.split_cubes.insert(np, cubes);
                     }
                 }

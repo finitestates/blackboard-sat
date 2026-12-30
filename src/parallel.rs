@@ -169,7 +169,8 @@ pub(crate) fn split_connected_components_orig(
         }
     }
 
-    let mut root_to_cid: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    let mut root_to_cid: std::collections::BTreeMap<usize, usize> =
+        std::collections::BTreeMap::new();
     let mut comp_vars: Vec<Vec<usize>> = Vec::new();
     let mut var_to_comp: Vec<usize> = vec![usize::MAX; n + 1];
 
@@ -265,14 +266,17 @@ pub fn solve_parallel(
 pub fn solve_parallel_detailed(
     formula: &Formula,
     threads: usize,
-) -> (SolveOutcome, SolverStats, ReduceStats, Arc<GlobalBlackboard>) {
+) -> (
+    SolveOutcome,
+    SolverStats,
+    ReduceStats,
+    Arc<GlobalBlackboard>,
+) {
     let bb = Arc::new(GlobalBlackboard::new(formula.num_vars));
 
     // Step 0 (Regime I): Restart-to-Top Fixpoint Reduction Ladder (Tiers 0–4).
     let (reduced, undo, mut rstats) = match reduce_root_to_fixpoint(formula, &bb) {
-        (ReduceOutcome::Unsat, rs) => {
-            return (SolveOutcome::Unsat, SolverStats::default(), rs, bb)
-        }
+        (ReduceOutcome::Unsat, rs) => return (SolveOutcome::Unsat, SolverStats::default(), rs, bb),
         (ReduceOutcome::Sat(m), rs) => {
             return (SolveOutcome::Sat(m), SolverStats::default(), rs, bb)
         }
@@ -313,7 +317,14 @@ pub fn solve_parallel_detailed(
     } else {
         bb
     };
-    solve_connected_core(&reduced, &undo, formula.num_vars, bb_search, rstats, threads)
+    solve_connected_core(
+        &reduced,
+        &undo,
+        formula.num_vars,
+        bb_search,
+        rstats,
+        threads,
+    )
 }
 
 fn solve_connected_core(
@@ -323,7 +334,12 @@ fn solve_connected_core(
     bb: Arc<GlobalBlackboard>,
     rstats: ReduceStats,
     threads: usize,
-) -> (SolveOutcome, SolverStats, ReduceStats, Arc<GlobalBlackboard>) {
+) -> (
+    SolveOutcome,
+    SolverStats,
+    ReduceStats,
+    Arc<GlobalBlackboard>,
+) {
     let stop = Arc::new(AtomicBool::new(false));
 
     if threads <= 1 {

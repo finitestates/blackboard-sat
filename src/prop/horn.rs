@@ -216,9 +216,8 @@ impl HornExit {
         // - Run whenever the cached renaming is close to Horn (<= 3 violations)
         // - Otherwise sample periodically (every 64 quiescence calls) to catch deep islands cheaply.
         self.aspvall_calls += 1;
-        let should_run_aspvall = trail.decision_level() == 0
-            || ren_violations <= 3
-            || (self.aspvall_calls & 63) == 0;
+        let should_run_aspvall =
+            trail.decision_level() == 0 || ren_violations <= 3 || (self.aspvall_calls & 63) == 0;
 
         if should_run_aspvall && self.find_aspvall_renaming(trail, cnf_lit_slab, cnf_offs) {
             self.best_flip.copy_from_slice(&self.cand_flip);

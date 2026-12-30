@@ -53,10 +53,7 @@ pub(super) fn apply_with_work(
 
 type VarSig = (u32, u32, u32, u32, u32, u32, u64, u64, u64, u64);
 
-fn build_original_and_sigs(
-    f: &Formula,
-    w: &mut Work,
-) -> (Vec<Vec<Lit>>, Vec<bool>, Vec<VarSig>) {
+fn build_original_and_sigs(f: &Formula, w: &mut Work) -> (Vec<Vec<Lit>>, Vec<bool>, Vec<VarSig>) {
     let n = f.num_vars;
     let mut active = vec![false; n + 1];
     let mut pos_cnt = vec![0u32; n + 1];
@@ -159,12 +156,7 @@ fn has_binary_exclusion(original: &[Vec<Lit>], x: Lit, y: Lit, w: &mut Work) -> 
     false
 }
 
-fn verify_cycles(
-    f: &Formula,
-    original: &[Vec<Lit>],
-    cycles: &[Vec<usize>],
-    w: &mut Work,
-) -> bool {
+fn verify_cycles(f: &Formula, original: &[Vec<Lit>], cycles: &[Vec<usize>], w: &mut Work) -> bool {
     let mut perm = vec![0usize; f.num_vars + 1];
     w.tick(perm.len() as u64);
     for cyc in cycles {
@@ -236,50 +228,52 @@ fn discover_symmetry(
 
     let mut tried: BTreeSet<Vec<Vec<usize>>> = BTreeSet::new();
     let mut checks = 0usize;
-    let mut test_cycles =
-        |raw_cycles: Vec<Vec<usize>>, checks: &mut usize, w: &mut Work| -> Option<Vec<(Lit, Lit)>> {
-            if raw_cycles.is_empty() || *checks >= limit {
+    let mut test_cycles = |raw_cycles: Vec<Vec<usize>>,
+                           checks: &mut usize,
+                           w: &mut Work|
+     -> Option<Vec<(Lit, Lit)>> {
+        if raw_cycles.is_empty() || *checks >= limit {
+            return None;
+        }
+        let mut norm: Vec<Vec<usize>> = raw_cycles
+            .into_iter()
+            .filter(|c| c.len() >= 2)
+            .map(|mut c| {
+                if c.len() == 2 && c[0] > c[1] {
+                    c.swap(0, 1);
+                }
+                c
+            })
+            .collect();
+        norm.sort_unstable();
+        if norm.is_empty() || !tried.insert(norm.clone()) {
+            return None;
+        }
+        let pairs: Vec<(Lit, Lit)> = norm
+            .iter()
+            .flat_map(|c| c.windows(2).map(|p| (lit_pos(p[0]), lit_pos(p[1]))))
+            .collect();
+        if let Some(k) = prefix_len {
+            if k > pairs.len() || (compact && k > 8) {
                 return None;
             }
-            let mut norm: Vec<Vec<usize>> = raw_cycles
-                .into_iter()
-                .filter(|c| c.len() >= 2)
-                .map(|mut c| {
-                    if c.len() == 2 && c[0] > c[1] {
-                        c.swap(0, 1);
-                    }
-                    c
-                })
-                .collect();
-            norm.sort_unstable();
-            if norm.is_empty() || !tried.insert(norm.clone()) {
-                return None;
-            }
-            let pairs: Vec<(Lit, Lit)> = norm
+        }
+        if compact {
+            let check_n = prefix_len.unwrap_or_else(|| pairs.len().min(8));
+            if !pairs[..check_n]
                 .iter()
-                .flat_map(|c| c.windows(2).map(|p| (lit_pos(p[0]), lit_pos(p[1]))))
-                .collect();
-            if let Some(k) = prefix_len {
-                if k > pairs.len() || (compact && k > 8) {
-                    return None;
-                }
+                .all(|&(x, y)| has_binary_exclusion(&original, x, y, w))
+            {
+                return None;
             }
-            if compact {
-                let check_n = prefix_len.unwrap_or_else(|| pairs.len().min(8));
-                if !pairs[..check_n]
-                    .iter()
-                    .all(|&(x, y)| has_binary_exclusion(&original, x, y, w))
-                {
-                    return None;
-                }
-            }
-            *checks += 1;
-            if verify_cycles(f, &original, &norm, w) {
-                Some(pairs)
-            } else {
-                None
-            }
-        };
+        }
+        *checks += 1;
+        if verify_cycles(f, &original, &norm, w) {
+            Some(pairs)
+        } else {
+            None
+        }
+    };
 
     // Build compact per-variable incidence lists so direct 2-variable transpositions
     // can be checked in O(deg(u) log deg(u)) without starving Pass 2/3 block checks.

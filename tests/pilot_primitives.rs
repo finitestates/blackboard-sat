@@ -15,13 +15,14 @@ use blackboard_sat::rfs::{
 use blackboard_sat::scheduler::SolveOutcome;
 
 fn make_formula(num_vars: usize, clauses: &[&[i32]]) -> Formula {
-    let mut input=format!("p cnf {num_vars} {}\n",clauses.len());
-    for clause in clauses{
-        for d in *clause{input.push_str(&format!("{d} "));}
+    let mut input = format!("p cnf {num_vars} {}\n", clauses.len());
+    for clause in clauses {
+        for d in *clause {
+            input.push_str(&format!("{d} "));
+        }
         input.push_str("0\n");
     }
     Formula::parse_dimacs(&input).unwrap()
-
 }
 
 fn is_sat(f: &Formula) -> bool {
@@ -39,7 +40,11 @@ fn eval_formula_under_assignment(f: &Formula, base_vars: usize, mask: usize) -> 
         let sat_lit = |l: u32| -> bool {
             let v = lit_var(l) - 1;
             let val = ((full >> v) & 1) != 0;
-            if lit_is_neg(l) { !val } else { val }
+            if lit_is_neg(l) {
+                !val
+            } else {
+                val
+            }
         };
         let units_ok = f.raw_parts().2.iter().all(|&u| sat_lit(u));
         let cls_ok = (0..f.num_clauses()).all(|cid| f.raw_clause(cid).iter().any(|&l| sat_lit(l)));
@@ -109,11 +114,16 @@ fn define_bva_biclique_compression_and_duplicates() {
     let f_dup_lit = make_formula(
         4,
         &[
-            &[1, 1, 3, 4], &[2, 3, 4],
-            &[1, -3, 4], &[2, -3, 4],
-            &[1, 3, -4], &[2, 3, -4],
-            &[1, -3, -4], &[2, -3, -4],
-            &[-1], &[-2],
+            &[1, 1, 3, 4],
+            &[2, 3, 4],
+            &[1, -3, 4],
+            &[2, -3, 4],
+            &[1, 3, -4],
+            &[2, 3, -4],
+            &[1, -3, -4],
+            &[2, -3, -4],
+            &[-1],
+            &[-2],
         ],
     );
     assert!(!is_sat(&f_dup_lit));
@@ -151,10 +161,7 @@ fn define_ite_compression_and_soundness() {
     assert_eq!(pairs, 4);
     assert!(!is_sat(&nf), "define_ite must preserve UNSAT");
 
-    let f_sat = make_formula(
-        4,
-        &[&[-1, 2, 4], &[1, 3, 4], &[-1, -2, -4], &[1, -3, -4]],
-    );
+    let f_sat = make_formula(4, &[&[-1, 2, 4], &[1, 3, 4], &[-1, -2, -4], &[1, -3, -4]]);
     assert!(is_sat(&f_sat));
     let (nf_s, _, pairs_s) = define_ite(
         &f_sat,
@@ -193,14 +200,18 @@ fn effective_binary_count_resists_def_or_spoofing() {
             &[1, 2, 6],
         ],
     );
-    let m2_before = (0..f.num_clauses()).filter(|&i| f.raw_clause(i).len() == 2).count();
+    let m2_before = (0..f.num_clauses())
+        .filter(|&i| f.raw_clause(i).len() == 2)
+        .count();
     let eff_before = effective_binary_count(&f);
     assert_eq!(m2_before, 6);
     assert!(eff_before > 0.0);
 
     let (nf, _z, rew) = define_or(&f, lit_from_dimacs(1), lit_from_dimacs(2)).unwrap();
     assert_eq!(rew, 3);
-    let m2_after = (0..nf.num_clauses()).filter(|&i| nf.raw_clause(i).len() == 2).count();
+    let m2_after = (0..nf.num_clauses())
+        .filter(|&i| nf.raw_clause(i).len() == 2)
+        .count();
     let eff_after = effective_binary_count(&nf);
     assert_eq!(m2_after, m2_before + 5);
     assert!(
@@ -209,8 +220,16 @@ fn effective_binary_count_resists_def_or_spoofing() {
     );
     // Gate check under tight reach must distinguish Raw vs Effective
     let reach = 0.85 * (nf.active_vars() as f64) - (m2_after as f64) + 0.1;
-    assert!(fl_passes_fss_gate_with_metric(&nf, Some(reach), FlFssMetric::Raw));
-    assert!(!fl_passes_fss_gate_with_metric(&nf, Some(reach), FlFssMetric::Effective));
+    assert!(fl_passes_fss_gate_with_metric(
+        &nf,
+        Some(reach),
+        FlFssMetric::Raw
+    ));
+    assert!(!fl_passes_fss_gate_with_metric(
+        &nf,
+        Some(reach),
+        FlFssMetric::Effective
+    ));
 }
 
 #[test]
@@ -229,7 +248,8 @@ fn add_lemma_clause_rup_and_delete_clause() {
     assert_eq!(nf_del.num_clauses(), f.num_clauses());
 
     // Tautology is tagged TAUTOLOGY and accepted under --rup
-    let (_, taut_rup) = add_lemma_clause(&f, &[lit_from_dimacs(1), lit_from_dimacs(-1)], true).unwrap();
+    let (_, taut_rup) =
+        add_lemma_clause(&f, &[lit_from_dimacs(1), lit_from_dimacs(-1)], true).unwrap();
     assert_eq!(taut_rup.status, RupStatus::Tautology);
 
     // Non-implied clause (1) is UNVERIFIED and refused under --rup
@@ -276,8 +296,16 @@ fn res_pair_hbr_and_bipolar_bridge_soundness() {
     let cands = discover_bridges(&f_hbr, 4);
     assert!(!cands.is_empty());
     assert!(!cands[0].use_factorize);
-    match apply_bridge(&f_hbr, lit_from_dimacs(1), lit_from_dimacs(2)).unwrap().unwrap() {
-        BridgeResult::Hbr { added_bins, c_pos, c_neg, .. } => {
+    match apply_bridge(&f_hbr, lit_from_dimacs(1), lit_from_dimacs(2))
+        .unwrap()
+        .unwrap()
+    {
+        BridgeResult::Hbr {
+            added_bins,
+            c_pos,
+            c_neg,
+            ..
+        } => {
             assert_eq!(c_pos, 1);
             assert_eq!(c_neg, 1);
             assert_eq!(added_bins, 1);
@@ -289,15 +317,29 @@ fn res_pair_hbr_and_bipolar_bridge_soundness() {
     let f_fac = make_formula(
         8,
         &[
-            &[1, 2, 3], &[1, 2, 4], &[1, 2, 5],
-            &[-1, 6], &[-2, 6],
-            &[-1, 7], &[-2, 7],
-            &[-1, 8], &[-2, 8],
+            &[1, 2, 3],
+            &[1, 2, 4],
+            &[1, 2, 5],
+            &[-1, 6],
+            &[-2, 6],
+            &[-1, 7],
+            &[-2, 7],
+            &[-1, 8],
+            &[-2, 8],
         ],
     );
     let eff_before = effective_binary_count(&f_fac);
-    match apply_bridge(&f_fac, lit_from_dimacs(1), lit_from_dimacs(2)).unwrap().unwrap() {
-        BridgeResult::Factorized { formula, z, rewritten, c_pos, c_neg } => {
+    match apply_bridge(&f_fac, lit_from_dimacs(1), lit_from_dimacs(2))
+        .unwrap()
+        .unwrap()
+    {
+        BridgeResult::Factorized {
+            formula,
+            z,
+            rewritten,
+            c_pos,
+            c_neg,
+        } => {
             assert_eq!(z, 9);
             assert_eq!(rewritten, 3);
             assert_eq!(c_pos, 3);
@@ -359,10 +401,7 @@ fn cardinality_exhaustive_truth_table() {
             let (ge, _, _) = add_at_least_k(&base, &lits, bound + 1).unwrap().unwrap();
             if bound == 0 {
                 // bound == 0 restricts all lits to false; verify equivalence against a full-coverage formula
-                let test_f = make_formula(
-                    k,
-                    &[&(1..=k as i32).collect::<Vec<_>>()],
-                );
+                let test_f = make_formula(k, &[&(1..=k as i32).collect::<Vec<_>>()]);
                 let le_res = add_at_most_k(&test_f, &lits, 0).unwrap();
                 assert!(
                     le_res.is_none() || !is_sat(&le_res.unwrap().0),
@@ -454,41 +493,81 @@ quit
     let text = String::from_utf8(out).unwrap();
     let lines: Vec<&str> = text.lines().collect();
 
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"preview_bva\"") && l.contains("\"matched_clauses\":6")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"eval_bva\"") && l.contains("\"verdict\":\"SAT\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"eval_def_or1\"") && l.contains("\"verdict\":\"SAT\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"eval_def_ite\"") && l.contains("\"verdict\":\"SAT\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"eval_seq\"") && l.contains("def-or1:z6")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"seq\"") && l.contains("def-or1:z6")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"set_split\"") && l.contains("\"split\":\"up-big\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"autopilot\"") && l.contains("\"split\":\"up-big\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"set_fl_reach\"") && l.contains("\"fl_reach\":null")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"set_fl_reach\"") && l.contains("\"fl_reach\":75.00")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"set_fl_metric\"") && l.contains("\"fl_metric\":\"effective\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"status\"") && l.contains("\"fl_metric\":\"effective\"") && l.contains("\"m2_eff\":")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"set_fl_metric\"") && l.contains("\"fl_metric\":\"raw\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"set_ladder\"") && l.contains("\"ladder\":\"xor,amo\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"set_ladder\"") && l.contains("\"ladder\":\"default\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"set_leaf_limit\"") && l.contains("\"leaf_limit\":10")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"eval_seq\"") && l.contains("\"verdict\":\"CUTOFF\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"eval_bva\"") && l.contains("\"verdict\":\"CUTOFF\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"eval_add_clause\"") && l.contains("\"verdict\":\"CUTOFF\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"eval_card\"") && l.contains("\"verdict\":\"CUTOFF\"")));
-    assert!(lines.iter().filter(|l| l.contains("\"event\":\"ready\"")).count() >= 20);
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"preview_bva\"") && l.contains("\"matched_clauses\":6")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"eval_bva\"") && l.contains("\"verdict\":\"SAT\"")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"eval_def_or1\"") && l.contains("\"verdict\":\"SAT\"")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"eval_def_ite\"") && l.contains("\"verdict\":\"SAT\"")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"eval_seq\"") && l.contains("def-or1:z6")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"seq\"") && l.contains("def-or1:z6")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"set_split\"") && l.contains("\"split\":\"up-big\"")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"autopilot\"") && l.contains("\"split\":\"up-big\"")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"set_fl_reach\"") && l.contains("\"fl_reach\":null")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"set_fl_reach\"") && l.contains("\"fl_reach\":75.00")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"set_fl_metric\"")
+            && l.contains("\"fl_metric\":\"effective\"")));
+    assert!(lines.iter().any(|l| l.contains("\"event\":\"status\"")
+        && l.contains("\"fl_metric\":\"effective\"")
+        && l.contains("\"m2_eff\":")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"set_fl_metric\"") && l.contains("\"fl_metric\":\"raw\"")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"set_ladder\"") && l.contains("\"ladder\":\"xor,amo\"")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"set_ladder\"") && l.contains("\"ladder\":\"default\"")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"set_leaf_limit\"") && l.contains("\"leaf_limit\":10")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"eval_seq\"") && l.contains("\"verdict\":\"CUTOFF\"")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"eval_bva\"") && l.contains("\"verdict\":\"CUTOFF\"")));
+    assert!(lines.iter().any(
+        |l| l.contains("\"event\":\"eval_add_clause\"") && l.contains("\"verdict\":\"CUTOFF\"")
+    ));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"eval_card\"") && l.contains("\"verdict\":\"CUTOFF\"")));
+    assert!(
+        lines
+            .iter()
+            .filter(|l| l.contains("\"event\":\"ready\""))
+            .count()
+            >= 20
+    );
 }
 
 #[test]
 fn pilot_json_all_new_operators_and_selectors() {
     let f = make_formula(
         6,
-        &[
-            &[1, 2, 3],
-            &[-1, 4],
-            &[-2, 4],
-            &[3, 5],
-            &[5, 6],
-            &[-4, -5],
-        ],
+        &[&[1, 2, 3], &[-1, 4], &[-2, 4], &[3, 5], &[5, 6], &[-4, -5]],
     );
     let script = "\
 clauses --len 2
@@ -529,23 +608,55 @@ quit
 
     assert!(lines.iter().any(|l| l.contains("\"event\":\"clauses\"")));
     assert!(lines.iter().any(|l| l.contains("\"event\":\"components\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"cut_check\"") && l.contains("\"mode\":\"structural\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"cut_check\"") && l.contains("\"mode\":\"t0\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"preview_bridge\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"inspect\"") && l.contains("\"pos_long_cids\":")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"eval_add_clause\"") && l.contains("\"proof\":\"RUP\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"error\"") && l.contains("eval-add-clause")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"eval_res_pair\"")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"cut_check\"") && l.contains("\"mode\":\"structural\"")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"cut_check\"") && l.contains("\"mode\":\"t0\"")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"preview_bridge\"")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"inspect\"") && l.contains("\"pos_long_cids\":")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"eval_add_clause\"") && l.contains("\"proof\":\"RUP\"")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"error\"") && l.contains("eval-add-clause")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"eval_res_pair\"")));
     assert!(lines.iter().any(|l| l.contains("\"event\":\"eval_hbr\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"eval_bridge\"") && l.contains("\"mode\":\"hbr\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"eval_del_clause\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"eval_assume\"") && l.contains("\"autarky\":true")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"eval_bridge\"") && l.contains("\"mode\":\"hbr\"")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"eval_del_clause\"")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"eval_assume\"") && l.contains("\"autarky\":true")));
     assert!(lines.iter().any(|l| l.contains("\"event\":\"eval_subst\"")));
     assert!(lines.iter().any(|l| l.contains("\"event\":\"eval_xor\"")));
     assert!(lines.iter().any(|l| l.contains("\"event\":\"eval_card\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"xorsplit\"") && l.contains("\"aux_vars\":0")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"xorsplit\"") && l.contains("\"aux_vars\":0")));
     assert!(lines.iter().any(|l| l.contains("\"event\":\"card_split\"")));
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"eval_seq\"") && l.contains("bridge:hbr")));
-    assert!(lines.iter().filter(|l| l.contains("\"event\":\"explain\"")).count() == 4);
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"help\"") && l.contains("card-split") && l.contains("set-ladder")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"eval_seq\"") && l.contains("bridge:hbr")));
+    assert!(
+        lines
+            .iter()
+            .filter(|l| l.contains("\"event\":\"explain\""))
+            .count()
+            == 4
+    );
+    assert!(lines.iter().any(|l| l.contains("\"event\":\"help\"")
+        && l.contains("card-split")
+        && l.contains("set-ladder")));
 }

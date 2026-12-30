@@ -103,13 +103,19 @@ pub(super) fn begin(node: u64, depth: usize, formula: &Formula, work: &Work, sel
         let clauses = formula.num_clauses();
         let units = formula.unit_lits.len();
         let lits = formula.input_lits();
-        let bins = (0..clauses).filter(|&i| formula.clause(i).len() == 2).count();
+        let bins = (0..clauses)
+            .filter(|&i| formula.clause(i).len() == 2)
+            .count();
         record_with_data(
             node,
             depth,
             "node_enter",
             0,
-            || format!(r#"{{"vars":{vars},"clauses":{clauses},"units":{units},"lits":{lits},"bins":{bins}}}"#),
+            || {
+                format!(
+                    r#"{{"vars":{vars},"clauses":{clauses},"units":{units},"lits":{lits},"bins":{bins}}}"#
+                )
+            },
             || format!("vars={vars} clauses={clauses} lits={lits} bins={bins}"),
         );
     }
@@ -235,7 +241,15 @@ pub(crate) fn record(
     cost: u64,
     detail: impl FnOnce() -> String,
 ) {
-    record_inner(node, depth, kind, cost, false, None::<fn() -> String>, detail);
+    record_inner(
+        node,
+        depth,
+        kind,
+        cost,
+        false,
+        None::<fn() -> String>,
+        detail,
+    );
 }
 
 pub(crate) fn record_guard(
@@ -246,7 +260,15 @@ pub(crate) fn record_guard(
     in_loop: bool,
     detail: impl FnOnce() -> String,
 ) {
-    record_inner(node, depth, kind, cost, in_loop, None::<fn() -> String>, detail);
+    record_inner(
+        node,
+        depth,
+        kind,
+        cost,
+        in_loop,
+        None::<fn() -> String>,
+        detail,
+    );
 }
 
 pub(crate) fn record_with_data(

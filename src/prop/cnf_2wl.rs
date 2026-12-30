@@ -37,8 +37,14 @@ impl Cnf2WL {
             if e - s >= 2 {
                 let l0 = f.lit_slab[s];
                 let l1 = f.lit_slab[s + 1];
-                watches[l0 as usize].push(Watch { blocker: l1, cid: cid as u32 });
-                watches[l1 as usize].push(Watch { blocker: l0, cid: cid as u32 });
+                watches[l0 as usize].push(Watch {
+                    blocker: l1,
+                    cid: cid as u32,
+                });
+                watches[l1 as usize].push(Watch {
+                    blocker: l0,
+                    cid: cid as u32,
+                });
             }
         }
 
@@ -108,7 +114,10 @@ impl Cnf2WL {
                 let first = self.lit_slab[s];
                 if trail.eval(first) > 0 {
                     // Clause satisfied by the other watched literal; update blocker.
-                    self.watches[false_lit as usize][j] = Watch { blocker: first, cid: w.cid };
+                    self.watches[false_lit as usize][j] = Watch {
+                        blocker: first,
+                        cid: w.cid,
+                    };
                     j += 1;
                     continue;
                 }
@@ -121,7 +130,10 @@ impl Cnf2WL {
                     let cand = self.lit_slab[k];
                     if trail.eval(cand) >= 0 {
                         self.lit_slab.swap(s + 1, k);
-                        self.watches[cand as usize].push(Watch { blocker: first, cid: w.cid });
+                        self.watches[cand as usize].push(Watch {
+                            blocker: first,
+                            cid: w.cid,
+                        });
                         found = true;
                         break;
                     }
@@ -132,7 +144,10 @@ impl Cnf2WL {
                 }
 
                 // No replacement watch: keep this watch and propagate/conflict on `first`.
-                self.watches[false_lit as usize][j] = Watch { blocker: first, cid: w.cid };
+                self.watches[false_lit as usize][j] = Watch {
+                    blocker: first,
+                    cid: w.cid,
+                };
                 j += 1;
 
                 if trail.eval(first) < 0 {

@@ -35,7 +35,10 @@ fn pilot_solo(f: Formula, script: &str) -> String {
         &mut buf,
     );
     let log = String::from_utf8(buf).unwrap();
-    assert!(!log.contains(r#""event":"error""#), "unexpected pilot error:\n{log}");
+    assert!(
+        !log.contains(r#""event":"error""#),
+        "unexpected pilot error:\n{log}"
+    );
     log
 }
 
@@ -195,7 +198,10 @@ fn fuel_v1_checkpoint_and_replay_conservation() {
         .lines()
         .find(|l| l.contains(r#""event":"audit_work""#))
         .unwrap();
-    assert!(resumed_audit.contains(r#""consistent":true"#), "{resumed_audit}");
+    assert!(
+        resumed_audit.contains(r#""consistent":true"#),
+        "{resumed_audit}"
+    );
     assert!(resumed.contains(r#""verdict":"UNSAT""#), "{resumed}");
     assert_eq!(extract_u64(resumed, "total_cost"), unsplit_cost);
     assert_eq!(extract_u64(resumed, "logical_cost"), unsplit_cost);

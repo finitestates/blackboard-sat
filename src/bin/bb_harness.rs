@@ -6,7 +6,11 @@ use blackboard_sat::lit::{lit_from_dimacs, lit_is_neg, lit_pos, lit_var, Lit, Xo
 fn eval_lit_mask(mask: u64, lit: Lit) -> bool {
     let v = lit_var(lit) - 1;
     let b = ((mask >> v) & 1) != 0;
-    if lit_is_neg(lit) { !b } else { b }
+    if lit_is_neg(lit) {
+        !b
+    } else {
+        b
+    }
 }
 
 fn eval_xor_mask(mask: u64, xc: &XorCut) -> bool {

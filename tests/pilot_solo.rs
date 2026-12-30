@@ -81,7 +81,10 @@ fn solo_non_recursive_eval_var_stops_at_boundary() {
         .expect("missing eval_seq event");
     assert!(line.contains("\"verdict\":\"INCOMPLETE\""), "{line}");
     assert!(line.contains("\"logical_verdict\":\"UNKNOWN\""), "{line}");
-    assert!(line.contains("\"stop_reason\":\"eval_var_boundary\""), "{line}");
+    assert!(
+        line.contains("\"stop_reason\":\"eval_var_boundary\""),
+        "{line}"
+    );
     assert!(line.contains("\"residual\":{"), "{line}");
 }
 
@@ -103,14 +106,18 @@ fn solo_cutoff_limit_reports_cutoff_unknown_and_residual() {
 #[test]
 fn solo_complete_recursive_macro_with_solve_leaf_returns_sat_and_unsat() {
     let sat_f = parse("p cnf 4 3\n1 2 3 0\n-1 2 4 0\n-2 -3 -4 0\n");
-    let script = "macro leaf = pass t0 ; solve-leaf\nmacro go = split 1 recurse leaf\neval-seq go\n";
+    let script =
+        "macro leaf = pass t0 ; solve-leaf\nmacro go = split 1 recurse leaf\neval-seq go\n";
     let sat_log = run_solo(sat_f, script);
     let sat_line = sat_log
         .lines()
         .find(|l| l.contains("\"event\":\"eval_seq\""))
         .expect("missing sat eval_seq");
     assert!(sat_line.contains("\"verdict\":\"SAT\""), "{sat_line}");
-    assert!(sat_line.contains("\"logical_verdict\":\"SAT\""), "{sat_line}");
+    assert!(
+        sat_line.contains("\"logical_verdict\":\"SAT\""),
+        "{sat_line}"
+    );
     assert!(sat_line.contains("\"complete\":true"), "{sat_line}");
     assert!(sat_line.contains("\"native_calls\":0"), "{sat_line}");
 
@@ -121,7 +128,10 @@ fn solo_complete_recursive_macro_with_solve_leaf_returns_sat_and_unsat() {
         .find(|l| l.contains("\"event\":\"eval_seq\""))
         .expect("missing unsat eval_seq");
     assert!(unsat_line.contains("\"verdict\":\"UNSAT\""), "{unsat_line}");
-    assert!(unsat_line.contains("\"logical_verdict\":\"UNSAT\""), "{unsat_line}");
+    assert!(
+        unsat_line.contains("\"logical_verdict\":\"UNSAT\""),
+        "{unsat_line}"
+    );
     assert!(unsat_line.contains("\"complete\":true"), "{unsat_line}");
     assert!(unsat_line.contains("\"native_calls\":0"), "{unsat_line}");
 }
@@ -144,22 +154,40 @@ fn solo_repl_toggle_switches_mode() {
 
 #[test]
 fn solo_blocks_native_scoring_and_restores_it_on_exit() {
-    let log = run_solo(parse("p cnf 3 1\n1 2 3 0\n"),
-        "eval-pass t0\nsweep 1\nsweep-ops 1\nexplain auto\neval-eq 1 2\nsolo off\neval-pass t0\n");
-    assert_eq!(log.matches("Native scoring is disabled").count(), 5, "{log}");
+    let log = run_solo(
+        parse("p cnf 3 1\n1 2 3 0\n"),
+        "eval-pass t0\nsweep 1\nsweep-ops 1\nexplain auto\neval-eq 1 2\nsolo off\neval-pass t0\n",
+    );
+    assert_eq!(
+        log.matches("Native scoring is disabled").count(),
+        5,
+        "{log}"
+    );
     assert_eq!(log.matches(r#""event":"eval_pass""#).count(), 1);
     assert_eq!(log.matches(r#""event":"ready""#).count(), 8);
 }
 
 #[test]
 fn both_solo_var_forms_charge_the_satisfied_child_and_stop() {
-    let log = run_solo(parse("p cnf 3 1\n1 2 3 0\n"),
-        "eval-var 1\neval-seq eval-var 1\neval-all on\neval-var 1\n");
-    let rows: Vec<_> = log.lines().filter(|l| l.contains(r#""event":"eval_var""#)
-        || l.contains(r#""event":"eval_seq""#)).collect();
+    let log = run_solo(
+        parse("p cnf 3 1\n1 2 3 0\n"),
+        "eval-var 1\neval-seq eval-var 1\neval-all on\neval-var 1\n",
+    );
+    let rows: Vec<_> = log
+        .lines()
+        .filter(|l| l.contains(r#""event":"eval_var""#) || l.contains(r#""event":"eval_seq""#))
+        .collect();
     assert_eq!(rows.len(), 3, "{log}");
-    let cost = |row: &str| row.split_once(r#""mem_cost":"#).unwrap().1
-        .split(',').next().unwrap().parse::<u64>().unwrap();
+    let cost = |row: &str| {
+        row.split_once(r#""mem_cost":"#)
+            .unwrap()
+            .1
+            .split(',')
+            .next()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
     for row in &rows {
         assert!(row.contains(r#""logical_verdict":"SAT""#), "{row}");
         assert!(row.contains(r#""native_calls":0"#));
@@ -175,19 +203,26 @@ fn both_solo_var_forms_charge_the_satisfied_child_and_stop() {
 
 #[test]
 fn solo_incomplete_child_does_not_contaminate_refuted_sibling() {
-    let log = run_solo(parse("p cnf 4 2\n1 0\n-1 2 3 4 0\n"),
-        "macro p = pass t0\neval-seq split 1 recurse p\neval-seq split -1 recurse p\n");
-    for field in [r#""label":"[+1]","verdict":"INCOMPLETE""#,
-                  r#""label":"[-1]","verdict":"UNSAT""#,
-                  r#""logical_verdict":"UNKNOWN""#, r#""open_branches":1"#] {
+    let log = run_solo(
+        parse("p cnf 4 2\n1 0\n-1 2 3 4 0\n"),
+        "macro p = pass t0\neval-seq split 1 recurse p\neval-seq split -1 recurse p\n",
+    );
+    for field in [
+        r#""label":"[+1]","verdict":"INCOMPLETE""#,
+        r#""label":"[-1]","verdict":"UNSAT""#,
+        r#""logical_verdict":"UNKNOWN""#,
+        r#""open_branches":1"#,
+    ] {
         assert_eq!(log.matches(field).count(), 2, "{log}");
     }
 }
 
 #[test]
 fn solo_limits_stop_before_the_next_restriction() {
-    let log = run_solo(parse("p cnf 4 2\n1 2 3 0\n-1 2 4 0\n"),
-        "cutoff 1\neval-seq eval-var 1\n");
+    let log = run_solo(
+        parse("p cnf 4 2\n1 2 3 0\n-1 2 4 0\n"),
+        "cutoff 1\neval-seq eval-var 1\n",
+    );
     assert!(log.contains(r#""verdict":"CUTOFF""#), "{log}");
     assert!(log.contains(r#""stop_reason":"cutoff""#));
     assert!(log.contains(r#""open_branches":1"#));

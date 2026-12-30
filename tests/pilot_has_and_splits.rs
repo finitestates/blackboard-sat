@@ -231,7 +231,10 @@ eval-seq if has @top-wave then split @top-wave recurse leaf else pass t0
     assert!(events(&clog, "error").is_empty(), "{clog}");
     let ceval = events(&clog, "eval_seq")[0];
     assert!(ceval.contains(r#""verdict":"CUTOFF""#), "{ceval}");
-    assert!(ceval.contains(r#""stop_reason":"selector_cutoff""#), "{ceval}");
+    assert!(
+        ceval.contains(r#""stop_reason":"selector_cutoff""#),
+        "{ceval}"
+    );
     assert_eq!(count(ceval, "policy_splits"), 0, "{ceval}");
     assert_eq!(count(ceval, "mem_cost"), 0, "{ceval}");
     assert!(count(ceval, "selector_cost") > 0, "{ceval}");
@@ -259,7 +262,10 @@ verify-model
         count(ev, "move_cost") + count(ev, "downstream_cost"),
         "move + downstream must equal mem_cost: {ev}"
     );
-    assert!(events(&log, "verify_model")[0].contains("verified"), "{log}");
+    assert!(
+        events(&log, "verify_model")[0].contains("verified"),
+        "{log}"
+    );
 
     // 2. eqsplit with @top-er selector on UNSAT_4 -> UNSAT, native_calls=0, positive billing.
     let eq_unsat_cmds = "\
@@ -272,7 +278,10 @@ eval-seq er_eq
     let uev = events(&ulog, "eval_seq")[0];
     assert!(uev.contains(r#""verdict":"UNSAT""#), "{uev}");
     assert_eq!(count(uev, "native_calls"), 0, "{uev}");
-    assert!(count(uev, "mem_cost") > 0 && count(uev, "selector_cost") > 0, "{uev}");
+    assert!(
+        count(uev, "mem_cost") > 0 && count(uev, "selector_cost") > 0,
+        "{uev}"
+    );
     assert_eq!(
         count(uev, "mem_cost"),
         count(uev, "move_cost") + count(uev, "downstream_cost"),
@@ -280,7 +289,10 @@ eval-seq er_eq
     );
 
     // 3. xorsplit k=3 and k=5 (with Tseitin aux vars) on XOR_ODD_ONLY_SAT -> SAT + verified 5-var witness.
-    for split_cmd in ["xorsplit 1 2 3 recurse fin", "xorsplit 1 2 3 4 5 recurse fin"] {
+    for split_cmd in [
+        "xorsplit 1 2 3 recurse fin",
+        "xorsplit 1 2 3 4 5 recurse fin",
+    ] {
         let cmds = format!(
             "macro fin = pass t0 ; solve-leaf\nmacro go = {split_cmd}\neval-seq --model go\nverify-model\n"
         );
@@ -313,7 +325,10 @@ verify-model
     assert!(events(&clog, "error").is_empty(), "{clog}");
     let cev = events(&clog, "eval_seq")[0];
     assert!(cev.contains(r#""verdict":"SAT""#), "{cev}");
-    assert!(cev.contains("clause") && cev.contains("clause_neg"), "{cev}");
+    assert!(
+        cev.contains("clause") && cev.contains("clause_neg"),
+        "{cev}"
+    );
     assert_eq!(count(cev, "native_calls"), 0, "{cev}");
     assert!(count(cev, "mem_cost") > 0, "{cev}");
     assert_eq!(
@@ -321,7 +336,10 @@ verify-model
         count(cev, "move_cost") + count(cev, "downstream_cost"),
         "{cev}"
     );
-    assert!(events(&clog, "verify_model")[0].contains("verified"), "{clog}");
+    assert!(
+        events(&clog, "verify_model")[0].contains("verified"),
+        "{clog}"
+    );
 }
 
 #[test]
@@ -336,7 +354,10 @@ macro fin = pass t0 ; if n <= 2 then solve-leaf else split @top-var recurse fin
 macro go = eqsplit 1 2 recurse fin
 ";
     // Baseline uninterrupted run
-    let base_log = run_solo(EQ_NEQ_ONLY_SAT, &format!("{policy}eval-seq --model go\nverify-model\n"));
+    let base_log = run_solo(
+        EQ_NEQ_ONLY_SAT,
+        &format!("{policy}eval-seq --model go\nverify-model\n"),
+    );
     assert!(events(&base_log, "error").is_empty(), "{base_log}");
     let base = events(&base_log, "eval_seq")[0];
     assert!(base.contains(r#""verdict":"SAT""#), "{base}");
@@ -344,12 +365,13 @@ macro go = eqsplit 1 2 recurse fin
     // Interrupted run with tight solver cutoff -> save checkpoint to disk
     let cut_log = run_solo(
         EQ_NEQ_ONLY_SAT,
-        &format!(
-            "{policy}cutoff 1\neval-seq go\ncheckpoint mid\nsave-checkpoint mid {ps}\n"
-        ),
+        &format!("{policy}cutoff 1\neval-seq go\ncheckpoint mid\nsave-checkpoint mid {ps}\n"),
     );
     assert!(events(&cut_log, "error").is_empty(), "{cut_log}");
-    assert!(events(&cut_log, "eval_seq")[0].contains(r#""verdict":"CUTOFF""#), "{cut_log}");
+    assert!(
+        events(&cut_log, "eval_seq")[0].contains(r#""verdict":"CUTOFF""#),
+        "{cut_log}"
+    );
 
     // Fresh process loads checkpoint, resumes to completion, verifies model
     let res_log = run_solo(
@@ -360,11 +382,30 @@ macro go = eqsplit 1 2 recurse fin
     assert!(events(&res_log, "error").is_empty(), "{res_log}");
     let res = events(&res_log, "resume")[0];
     assert!(res.contains(r#""verdict":"SAT""#), "{res}");
-    assert_eq!(count(res, "mem_cost"), count(base, "mem_cost"), "{res}\n{base}");
-    assert_eq!(count(res, "selector_cost"), count(base, "selector_cost"), "{res}\n{base}");
-    assert_eq!(count(res, "policy_nodes"), count(base, "policy_nodes"), "{res}\n{base}");
-    assert_eq!(count(res, "policy_splits"), count(base, "policy_splits"), "{res}\n{base}");
-    assert!(events(&res_log, "verify_model")[0].contains("verified"), "{res_log}");
+    assert_eq!(
+        count(res, "mem_cost"),
+        count(base, "mem_cost"),
+        "{res}\n{base}"
+    );
+    assert_eq!(
+        count(res, "selector_cost"),
+        count(base, "selector_cost"),
+        "{res}\n{base}"
+    );
+    assert_eq!(
+        count(res, "policy_nodes"),
+        count(base, "policy_nodes"),
+        "{res}\n{base}"
+    );
+    assert_eq!(
+        count(res, "policy_splits"),
+        count(base, "policy_splits"),
+        "{res}\n{base}"
+    );
+    assert!(
+        events(&res_log, "verify_model")[0].contains("verified"),
+        "{res_log}"
+    );
 }
 
 #[test]

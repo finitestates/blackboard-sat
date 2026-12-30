@@ -10,7 +10,9 @@ use crate::prop::cnf_2wl::Cnf2WL;
 use crate::prop::horn::HornExit;
 use crate::prop::xor::WatchedXor;
 use crate::prop::PropResult;
-use crate::trail::{all_levels_mask, mask_highest_level, ConflictInfo, Reason, Trail, DEP_OVERFLOW};
+use crate::trail::{
+    all_levels_mask, mask_highest_level, ConflictInfo, Reason, Trail, DEP_OVERFLOW,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct SolverStats {
@@ -180,9 +182,7 @@ impl Solver {
                 }
                 m
             }
-            ConflictInfo::Binary(a, b) => {
-                self.trail.deps[lit_var(a)] | self.trail.deps[lit_var(b)]
-            }
+            ConflictInfo::Binary(a, b) => self.trail.deps[lit_var(a)] | self.trail.deps[lit_var(b)],
             ConflictInfo::XorRow(rid) => {
                 let mut m = 0u128;
                 for &v in self.xor.row_vars(rid) {
@@ -210,7 +210,8 @@ impl Solver {
         let mut changed = false;
 
         self.scratch_units.clear();
-        self.bb.read_units_since(&mut self.bb_unit_cur, &mut self.scratch_units);
+        self.bb
+            .read_units_since(&mut self.bb_unit_cur, &mut self.scratch_units);
         for &u in &self.scratch_units {
             // Globally entailed level-0 unit has exact dependency mask `0`.
             if self.trail.enqueue_with_dep(u, Reason::DepMask, 0)? {
@@ -219,7 +220,8 @@ impl Solver {
         }
 
         self.scratch_pairs.clear();
-        self.bb.read_bins_since(&mut self.bb_bin_cur, &mut self.scratch_pairs);
+        self.bb
+            .read_bins_since(&mut self.bb_bin_cur, &mut self.scratch_pairs);
         for &(a, b) in &self.scratch_pairs {
             self.bin.add_binary(a, b);
             if self.trail.eval(a) < 0 {
@@ -242,7 +244,8 @@ impl Solver {
         }
 
         self.scratch_pairs.clear();
-        self.bb.read_equivs_since(&mut self.bb_equiv_cur, &mut self.scratch_pairs);
+        self.bb
+            .read_equivs_since(&mut self.bb_equiv_cur, &mut self.scratch_pairs);
         for &(a, b) in &self.scratch_pairs {
             self.bin.add_equiv(a, b);
             let ea = self.trail.eval(a);
@@ -271,7 +274,8 @@ impl Solver {
         }
 
         self.scratch_xors.clear();
-        self.bb.read_xors_since(&mut self.bb_xor_cur, &mut self.scratch_xors);
+        self.bb
+            .read_xors_since(&mut self.bb_xor_cur, &mut self.scratch_xors);
         for &xc in &self.scratch_xors {
             self.xor.add_xor_cut(xc);
             changed = true;
@@ -340,7 +344,10 @@ impl Solver {
                 || (self.tier3_calls & 31) == 0;
 
             if run_heavy_t3 {
-                match self.horn.run_exit(&self.trail, &self.cnf.lit_slab, &self.cnf.clause_offs) {
+                match self
+                    .horn
+                    .run_exit(&self.trail, &self.cnf.lit_slab, &self.cnf.clause_offs)
+                {
                     PropResult::Conflict => {
                         self.trail.last_conflict = ConflictInfo::AllDecisions;
                         return PropResult::Conflict;
@@ -718,13 +725,21 @@ impl Solver {
                 }
                 if base_level == 0 {
                     self.backtrack_to(0);
-                    if self.trail.enqueue_with_dep(uip_lit, Reason::Decision, 0).is_err() {
+                    if self
+                        .trail
+                        .enqueue_with_dep(uip_lit, Reason::Decision, 0)
+                        .is_err()
+                    {
                         self.bb.mark_unsat();
                         return Err(());
                     }
                 } else {
                     self.backtrack_to(base_level);
-                    if self.trail.enqueue_with_dep(uip_lit, Reason::DepMask, 0).is_err() {
+                    if self
+                        .trail
+                        .enqueue_with_dep(uip_lit, Reason::DepMask, 0)
+                        .is_err()
+                    {
                         self.backtrack_to(0);
                         return Err(());
                     }
@@ -755,7 +770,11 @@ impl Solver {
                 } else {
                     Reason::DepMask
                 };
-                if self.trail.enqueue_with_dep(uip_lit, reason, uip_deps).is_err() {
+                if self
+                    .trail
+                    .enqueue_with_dep(uip_lit, reason, uip_deps)
+                    .is_err()
+                {
                     continue;
                 }
             } else if (uip_deps & DEP_OVERFLOW) == 0 && uip_deps.count_ones() == 1 {
@@ -794,7 +813,11 @@ impl Solver {
                     self.backjumps += 1;
                 }
                 self.backtrack_to(target);
-                if self.trail.enqueue_with_dep(uip_lit, Reason::DepMask, uip_deps).is_err() {
+                if self
+                    .trail
+                    .enqueue_with_dep(uip_lit, Reason::DepMask, uip_deps)
+                    .is_err()
+                {
                     continue;
                 }
             }
@@ -830,7 +853,11 @@ impl Solver {
 
         let base_level = self.trail.decision_level();
         let probe_lvl = base_level + 1;
-        let probe_bit = if probe_lvl < 128 { 1u128 << probe_lvl } else { 0u128 };
+        let probe_bit = if probe_lvl < 128 {
+            1u128 << probe_lvl
+        } else {
+            0u128
+        };
         let base_len = self.trail.len();
 
         let mut best_lit = self.probe_cands[0];
@@ -891,10 +918,16 @@ impl Solver {
                 if pos_fail_dep == 0 {
                     let _ = self.bb.publish_unit(forced);
                 } else if (pos_fail_dep & DEP_OVERFLOW) == 0 && pos_fail_dep.count_ones() == 1 {
-                    let dl = self.trail.decision_lit(pos_fail_dep.trailing_zeros() as usize);
+                    let dl = self
+                        .trail
+                        .decision_lit(pos_fail_dep.trailing_zeros() as usize);
                     let _ = self.bb.publish_bin(lit_neg(dl), forced);
                 }
-                if self.trail.enqueue_with_dep(forced, Reason::DepMask, pos_fail_dep).is_err() {
+                if self
+                    .trail
+                    .enqueue_with_dep(forced, Reason::DepMask, pos_fail_dep)
+                    .is_err()
+                {
                     self.trail.last_conflict = ConflictInfo::AllDecisions;
                     return ProbeResult::Conflict;
                 }
@@ -932,7 +965,8 @@ impl Solver {
                                 } else {
                                     DEP_OVERFLOW
                                 };
-                                self.probe_backbone.push((l, self.probe_pos_dep[l as usize] | nd));
+                                self.probe_backbone
+                                    .push((l, self.probe_pos_dep[l as usize] | nd));
                             }
                         }
                     }
@@ -945,10 +979,16 @@ impl Solver {
                 if neg_fail_dep == 0 {
                     let _ = self.bb.publish_unit(cand);
                 } else if (neg_fail_dep & DEP_OVERFLOW) == 0 && neg_fail_dep.count_ones() == 1 {
-                    let dl = self.trail.decision_lit(neg_fail_dep.trailing_zeros() as usize);
+                    let dl = self
+                        .trail
+                        .decision_lit(neg_fail_dep.trailing_zeros() as usize);
                     let _ = self.bb.publish_bin(lit_neg(dl), cand);
                 }
-                if self.trail.enqueue_with_dep(cand, Reason::DepMask, neg_fail_dep).is_err() {
+                if self
+                    .trail
+                    .enqueue_with_dep(cand, Reason::DepMask, neg_fail_dep)
+                    .is_err()
+                {
                     self.trail.last_conflict = ConflictInfo::AllDecisions;
                     return ProbeResult::Conflict;
                 }
@@ -965,7 +1005,11 @@ impl Solver {
                         let dl = self.trail.decision_lit(udep.trailing_zeros() as usize);
                         let _ = self.bb.publish_bin(lit_neg(dl), u);
                     }
-                    if self.trail.enqueue_with_dep(u, Reason::DepMask, udep).is_err() {
+                    if self
+                        .trail
+                        .enqueue_with_dep(u, Reason::DepMask, udep)
+                        .is_err()
+                    {
                         self.trail.last_conflict = ConflictInfo::AllDecisions;
                         return ProbeResult::Conflict;
                     }
@@ -976,7 +1020,11 @@ impl Solver {
             let score = pos_delta * neg_delta * 4 + pos_delta + neg_delta + 1;
             if score > best_score {
                 best_score = score;
-                best_lit = if pos_delta >= neg_delta { cand } else { neg_cand };
+                best_lit = if pos_delta >= neg_delta {
+                    cand
+                } else {
+                    neg_cand
+                };
             }
         }
 

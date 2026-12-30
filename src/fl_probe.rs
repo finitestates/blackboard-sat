@@ -306,7 +306,8 @@ impl FlProbeScratch {
     fn store_implied(&mut self, lit: Lit, start_idx: usize) {
         let off = self.imp_slab.len() as u32;
         let end_idx = self.trail.len().min(start_idx + MAX_STORE_IMP);
-        self.imp_slab.extend_from_slice(&self.trail[start_idx..end_idx]);
+        self.imp_slab
+            .extend_from_slice(&self.trail[start_idx..end_idx]);
         self.imp_off[lit as usize] = off;
         self.imp_len[lit as usize] = (end_idx - start_idx) as u32;
     }
@@ -462,7 +463,15 @@ impl FlProbeScratch {
             self.scc_low[start_l] = timer;
             self.scc_on_stack[start_l] = 1;
             self.scc_stack.push(start);
-            self.scc_dfs.push((start, !use_static, if use_static { 0 } else { self.scc_dyn_head[start_l] }));
+            self.scc_dfs.push((
+                start,
+                !use_static,
+                if use_static {
+                    0
+                } else {
+                    self.scc_dyn_head[start_l]
+                },
+            ));
 
             while let Some((u, in_dyn, cursor)) = self.scc_dfs.pop() {
                 let ui = u as usize;
@@ -473,13 +482,15 @@ impl FlProbeScratch {
                         Some(self.bin_adj[ui][cursor as usize])
                     } else if use_dyn && self.scc_dyn_head[ui] != u32::MAX {
                         let head = self.scc_dyn_head[ui];
-                        self.scc_dfs.push((u, true, self.scc_dyn_next[head as usize]));
+                        self.scc_dfs
+                            .push((u, true, self.scc_dyn_next[head as usize]));
                         Some(self.scc_dyn_to[head as usize])
                     } else {
                         None
                     }
                 } else if cursor != u32::MAX {
-                    self.scc_dfs.push((u, true, self.scc_dyn_next[cursor as usize]));
+                    self.scc_dfs
+                        .push((u, true, self.scc_dyn_next[cursor as usize]));
                     Some(self.scc_dyn_to[cursor as usize])
                 } else {
                     None
@@ -635,7 +646,11 @@ impl FlProbeScratch {
                 let cn = self.scc_comp[ln as usize];
                 let pos_true = cp < cn;
                 model[v] = if invert_unassigned {
-                    if pos_true { 0 } else { 1 }
+                    if pos_true {
+                        0
+                    } else {
+                        1
+                    }
                 } else if pos_true {
                     1
                 } else {
@@ -712,7 +727,11 @@ impl FlProbeScratch {
         false
     }
 
-    fn run_residual_2sat_scc_counted(&mut self, f: &Formula, update_frontier: bool) -> (bool, usize) {
+    fn run_residual_2sat_scc_counted(
+        &mut self,
+        f: &Formula,
+        update_frontier: bool,
+    ) -> (bool, usize) {
         let n = f.num_vars;
         let m = f.num_clauses();
         self.clear_scc_dyn();
@@ -839,7 +858,9 @@ impl FlProbeScratch {
             let sc = self.dl_frontier_deg[v] * 4 + self.bin_deg[v];
             if count < cap {
                 let mut pos = count;
-                while pos > 0 && (sc > scores[pos - 1] || (sc == scores[pos - 1] && v < out[pos - 1])) {
+                while pos > 0
+                    && (sc > scores[pos - 1] || (sc == scores[pos - 1] && v < out[pos - 1]))
+                {
                     scores[pos] = scores[pos - 1];
                     out[pos] = out[pos - 1];
                     pos -= 1;
@@ -847,9 +868,13 @@ impl FlProbeScratch {
                 scores[pos] = sc;
                 out[pos] = v;
                 count += 1;
-            } else if cap > 0 && (sc > scores[cap - 1] || (sc == scores[cap - 1] && v < out[cap - 1])) {
+            } else if cap > 0
+                && (sc > scores[cap - 1] || (sc == scores[cap - 1] && v < out[cap - 1]))
+            {
                 let mut pos = cap - 1;
-                while pos > 0 && (sc > scores[pos - 1] || (sc == scores[pos - 1] && v < out[pos - 1])) {
+                while pos > 0
+                    && (sc > scores[pos - 1] || (sc == scores[pos - 1] && v < out[pos - 1]))
+                {
                     scores[pos] = scores[pos - 1];
                     out[pos] = out[pos - 1];
                     pos -= 1;
@@ -1370,9 +1395,7 @@ pub fn fl_probe_depth1_with_cands(
     }
 
     // Harvest any UNSAT or zero-bloat equivalences formed by transient HBR + C3 binary edges.
-    if res.hbr_bins + res.c3_bins > 0
-        && scratch.run_transient_bin_scc(n, bb, &mut res).is_err()
-    {
+    if res.hbr_bins + res.c3_bins > 0 && scratch.run_transient_bin_scc(n, bb, &mut res).is_err() {
         res.unsat = true;
         scratch.backtrack_to(0);
         return res;
@@ -1662,7 +1685,8 @@ pub fn fl_probe_double_lookahead(
         }
         FlCacheState::Empty => {
             let d1 = fl_probe_depth1(f, bb, scratch);
-            if d1.unsat || d1.sat_model.is_some() || scratch.cache_state != FlCacheState::ReadyForDl {
+            if d1.unsat || d1.sat_model.is_some() || scratch.cache_state != FlCacheState::ReadyForDl
+            {
                 return d1;
             }
             d1
@@ -1904,8 +1928,7 @@ pub fn fl_probe_double_lookahead(
                         break;
                     }
                     let pre_retain = level1_end;
-                    if !scratch.assign(u, false)
-                        || !scratch.propagate(f, level1_end, &mut dl_props)
+                    if !scratch.assign(u, false) || !scratch.propagate(f, level1_end, &mut dl_props)
                     {
                         x_refuted = true;
                         break;
@@ -2410,7 +2433,10 @@ pub fn cpr_emit_one_pr_binary(
                 checks += cl.len() as u64;
                 let mut covered = false;
                 for &l in cl {
-                    if lit_var(l) != vq && (l as usize) < num_lits && scratch.pos_mark[l as usize] == ep {
+                    if lit_var(l) != vq
+                        && (l as usize) < num_lits
+                        && scratch.pos_mark[l as usize] == ep
+                    {
                         covered = true;
                         break;
                     }
@@ -2439,7 +2465,6 @@ pub fn cpr_emit_one_pr_binary(
     Ok(0)
 }
 
-
 #[test]
 fn epoch_wrap_after_shrink_does_not_publish_a_false_unit() {
     let f = Formula::parse_dimacs("p cnf 5 3\n1 2 0\n1 5 0\n3 4 0\n").unwrap();
@@ -2457,7 +2482,7 @@ fn epoch_wrap_after_shrink_does_not_publish_a_false_unit() {
     let fresh = GlobalBlackboard::new(5);
     fl_probe_depth1(&f, &bb, &mut s);
     fl_probe_depth1(&f, &fresh, &mut FlProbeScratch::new(5));
-    assert!(f.verify_model(&[0,1,0,1,0,0]));
+    assert!(f.verify_model(&[0, 1, 0, 1, 0, 0]));
     assert_eq!(bb.eval_lit(lit), 0);
     assert_eq!(fresh.eval_lit(lit), 0);
 }

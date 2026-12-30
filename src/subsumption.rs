@@ -172,7 +172,9 @@ pub fn forward_subsumption_and_ssr(
     }
 
     // Process shorter clauses first (2-clauses, then 3-clauses, ..., up to `MAX_SUBSUMER_LEN`).
-    scratch.order.sort_unstable_by_key(|&cid| f.clause(cid).len());
+    scratch
+        .order
+        .sort_unstable_by_key(|&cid| f.clause(cid).len());
 
     let mut subsumed = 0usize;
     let mut ssr_lits = 0usize;

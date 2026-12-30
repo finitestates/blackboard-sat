@@ -662,7 +662,9 @@ fn build_bin_adj_and_set(f: &Formula, meter: &mut Work) -> (Vec<BTreeSet<Lit>>, 
     for cid in 0..f.num_clauses() {
         let cl = f.clause(cid);
         scanned += 1;
-        if cl.len() != 2 { continue; }
+        if cl.len() != 2 {
+            continue;
+        }
         scanned += 2;
         if lit_var(cl[0]) != lit_var(cl[1]) {
             let (a, b) = (cl[0], cl[1]);
@@ -754,7 +756,9 @@ pub(crate) fn metered_apply_hbr_pair(
     for cid in 0..f.num_clauses() {
         let cl = f.clause(cid);
         scanned += 1;
-        if cl.len() != 3 { continue; }
+        if cl.len() != 3 {
+            continue;
+        }
         scanned += 3;
         if cl.contains(&l1) && cl.contains(&l2) {
             for &x in cl {
@@ -963,7 +967,12 @@ pub fn apply_bridge(f: &Formula, l1: Lit, l2: Lit) -> Result<Option<BridgeResult
     metered_apply_bridge(f, l1, l2, &mut Work::default())
 }
 
-pub(crate) fn metered_apply_bridge(f: &Formula, l1: Lit, l2: Lit, meter: &mut Work) -> Result<Option<BridgeResult>, String> {
+pub(crate) fn metered_apply_bridge(
+    f: &Formula,
+    l1: Lit,
+    l2: Lit,
+    meter: &mut Work,
+) -> Result<Option<BridgeResult>, String> {
     if f.unsat_on_load {
         return Ok(None);
     }
@@ -978,7 +987,9 @@ pub(crate) fn metered_apply_bridge(f: &Formula, l1: Lit, l2: Lit, meter: &mut Wo
     for cid in 0..f.num_clauses() {
         let cl = f.clause(cid);
         scanned += 1;
-        if cl.len() != 3 { continue; }
+        if cl.len() != 3 {
+            continue;
+        }
         scanned += 3;
         if cl.contains(&l1) && cl.contains(&l2) {
             for &x in cl {
