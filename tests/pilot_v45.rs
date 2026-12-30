@@ -274,7 +274,9 @@ fn transformation_misses_are_recoverable_and_atomic() {
         let log = run(&format!("eval-seq try {{ {op} }} else set search.fallback = 1 ; solve-leaf\nfallbacks\naudit-work\nregisters\nquit\n"));
         assert!(!log.contains(r#""event":"error""#), "{op}: {log}");
         assert!(
-            log.contains(r#""reason:no_match""#) || log.contains(r#""no_match":1"#),
+            log.contains(r#""reason:no_match":{"calls":1"#)
+                && log.contains(r#""try:fallback":{"calls":1"#)
+                && log.contains(r#""no_match":1"#),
             "{op}: {log}"
         );
         assert!(
@@ -358,4 +360,46 @@ fn captured_values_are_frozen_and_scratch_is_fresh() {
         assert_eq!(bank.get(key), Some(&value), "{log}");
     }
     assert_eq!(bank.get("bad").copied().unwrap_or(0), 0);
+}
+
+#[test]
+fn probe_exits_and_hook_predicates() {
+    for exit in ["break", "continue", "return"] {
+        let log = run(&format!(
+            "eval-seq loop {{ probe {{ {exit} }} ; break }}\nquit\n"
+        ));
+        assert!(log.contains(r#""event":"error""#), "{exit}: {log}");
+    }
+    let log = run("macro pred = { if is_node == 1 then set scratch[0] = 1 else if is_probe == 1 then set scratch[0] = 2 else set scratch[0] = 3 }\nmacro h = { pred ; set search.h = scratch[0] ; if is_hook == 1 or clause_len(0) > 0 then set search.short = 1 }\nmacro child = solve-leaf\neval-seq pred ; set search.n = scratch[0] ; probe { pred } ; set search.p = scratch[0] ; split 1 recurse child after h\nregisters\nquit\n");
+    assert!(!log.contains(r#""event":"error""#), "{log}");
+    let bank = search_bank(&log);
+    for (key, value) in [("n", 1), ("p", 2), ("h", 3), ("short", 1)] {
+        assert_eq!(bank.get(key), Some(&value), "{log}");
+    }
+    let log = run("macro h = if is_node == 1 or clause_len(0) > 0 then noop\nmacro child = solve-leaf\neval-seq split 1 recurse child after h\nquit\n");
+    assert!(log.contains(r#""event":"error""#), "{log}");
+}
+
+#[test]
+fn capture_limits_and_failures() {
+    let names = (0..16).map(|i| format!("v{i}")).collect::<Vec<_>>();
+    let values = (0..16).map(|i| i.to_string()).collect::<Vec<_>>();
+    let log = run(&format!("macro h({}) = set search.last = v15\nmacro child = solve-leaf\neval-seq split 1 recurse child after h({})\nregisters\nquit\n", names.join(","), values.join(",")));
+    assert_eq!(search_bank(&log).get("last"), Some(&15), "{log}");
+    for call in [
+        format!("h({},{})", values.join(","), "16"),
+        "h(1)".into(),
+        "two(7,1 / 0)".into(),
+    ] {
+        let log = run(&format!("macro h({}) = set search.bad = 1\nmacro two(a,b) = set search.bad = 1\nmacro child = solve-leaf\neval-seq split 1 recurse child after {call}\nregisters\nquit\n", names.join(",")));
+        assert!(log.contains(r#""event":"error""#), "{call}: {log}");
+        assert!(
+            log.contains("Run eval-seq or resume first"),
+            "{call}: {log}"
+        );
+    }
+    let log = run("macro h(a,b) = { set search.a = a ; set search.b = b }\nmacro child = solve-leaf\neval-seq int lo = -9223372036854775807 - 1 ; int hi = 9223372036854775807 ; split 1 recurse child after h(lo,hi)\nregisters\nquit\n");
+    let bank = search_bank(&log);
+    assert_eq!(bank.get("a"), Some(&i64::MIN), "{log}");
+    assert_eq!(bank.get("b"), Some(&i64::MAX), "{log}");
 }
