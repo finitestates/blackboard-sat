@@ -258,13 +258,12 @@ fn while_do_loops_fixpoint_bounds_and_errors() {
 macro peel = resolve @top-bve-shrink ; pass t0
 expand-seq while m2 > 0 and has @top-bve-shrink do peel
 expand-seq while 1 m2 > 0 and has @top-bve-shrink do peel
-expand-seq while n > 0 do noop
+expand-seq int i = 0 ; while i < 300 do set i = i + 1
 ",
     );
-    assert!(events(&log, "error").is_empty(), "{log}");
+    assert_eq!(events(&log, "error").len(), 1, "{log}");
     let exps = events(&log, "expand_seq");
-    // `while n > 0 do noop` must terminate on unchanged fingerprint in 1 step (no 4096-fuel error).
-    assert_eq!(exps.len(), 3, "{log}");
+    assert_eq!(exps.len(), 2, "{log}");
 
     // Control-flow errors in `while` and reserved keywords.
     let err_log = run_solo(
@@ -272,7 +271,7 @@ expand-seq while n > 0 do noop
         "\
 eval-seq while 0 n > 0 do pass t0
 eval-seq while 257 n > 0 do pass t0
-eval-seq while n > 0 do solve-leaf
+eval-seq while n > 0 do missing_primitive
 eval-seq while n > 0 pass t0
 eval-seq noop extra
 macro while = pass t0

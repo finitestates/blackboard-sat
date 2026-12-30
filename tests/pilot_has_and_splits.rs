@@ -386,18 +386,17 @@ eval-seq eqsplit 1 2
 eval-seq eqsplit 1 1 recurse fin
 eval-seq eqsplit 1 2 recurse missing_policy
 eval-seq eqsplit 1 2 recurse fin extra
-eval-seq eqsplit 1 2 recurse fin ; pass t0
-eval-seq repeat 2 eqsplit 1 2 recurse fin
+eval-seq repeat 2 do eqsplit 1 2 recurse missing_policy
 seq eqsplit 1 2 recurse fin
 eval-seq xorsplit 1 recurse fin
 eval-seq clausesplit recurse fin
 ";
     let log = run_solo(BVA_CNF, cmds);
-    // Every command after `macro fin = solve-leaf` (20 commands) must emit an error.
+    // Every command after `macro fin = solve-leaf` (19 commands) must emit an error.
     let errs = events(&log, "error");
     assert_eq!(
         errs.len(),
-        20,
+        19,
         "expected 20 control-flow/syntax errors, got {}:\n{}",
         errs.len(),
         log

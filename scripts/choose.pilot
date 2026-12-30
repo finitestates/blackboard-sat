@@ -1,7 +1,7 @@
 # Feed this file to blackboard_sat --pilot problem.cnf
 macro clean = pass t0
 macro pick = if m2 > 0 then eval-var @top-wave-var else eval-var @top-var
-macro play = repeat 4 clean ; pick
+macro play = repeat 4 do clean ; pick
 expand-seq play
 auto
 eval-seq play

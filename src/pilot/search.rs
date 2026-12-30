@@ -161,7 +161,9 @@ impl Search {
     fn raw_work(&self) -> Work {
         let mut w = self.score.opening;
         w += self.score.downstream;
-        for d in self.depths.values() { w += d.profile.metered; }
+        for d in self.depths.values() {
+            w += d.profile.metered;
+        }
         w
     }
     fn prior(&self, limits: FlightLimits, solver_limit: Option<u64>) -> History {
@@ -371,7 +373,9 @@ impl Search {
         let (trace_kind, trace_data, trace_detail) = match &choice {
             SplitKind::Factor(_, compact) => (
                 "factor",
-                format!(r#"{{"split_kind":"factor","branches":{branch_count},"compact":{compact}}}"#),
+                format!(
+                    r#"{{"split_kind":"factor","branches":{branch_count},"compact":{compact}}}"#
+                ),
                 format!("factor compact={compact} components={branch_count}"),
             ),
             SplitKind::Lit(lit) => {
@@ -606,11 +610,10 @@ impl Search {
                 || format!("restart #{restart_num} discarded={discarded}"),
             );
 
-            if let Some(reason) = cfg.flight.stop(
-                limit,
-                self.score.cost(),
-                self.selector_cost,
-            ) {
+            if let Some(reason) = cfg
+                .flight
+                .stop(limit, self.score.cost(), self.selector_cost)
+            {
                 self.score.stopped = true;
                 self.incomplete(&frame.formula, reason, frame.depth, 1);
                 return Ok(false);
@@ -666,11 +669,10 @@ impl Search {
                 );
                 return Ok(true);
             }
-            if let Some(reason) = cfg.flight.stop(
-                limit,
-                self.score.cost(),
-                self.selector_cost,
-            ) {
+            if let Some(reason) = cfg
+                .flight
+                .stop(limit, self.score.cost(), self.selector_cost)
+            {
                 self.score.stopped = true;
                 self.incomplete(&new_root.formula, reason, frame.depth, 1);
                 return Ok(false);
@@ -726,11 +728,8 @@ impl Search {
         let reason = partial
             .and_then(|p| p.stop_reason)
             .or_else(|| {
-                cfg.flight.stop(
-                    limit,
-                    self.score.cost(),
-                    self.selector_cost,
-                )
+                cfg.flight
+                    .stop(limit, self.score.cost(), self.selector_cost)
             })
             .unwrap_or("cutoff");
         if cfg.solo && (reason.ends_with("cutoff") || reason.ends_with("_fuel")) {
@@ -868,11 +867,10 @@ impl Search {
     // passes here before it can become a published result.
     fn commit_outcome(&mut self, cfg: &PilotConfig, limit: Option<u64>) -> bool {
         if !self.score.stopped {
-            if let Some(reason) = cfg.flight.stop(
-                limit,
-                self.score.cost(),
-                self.selector_cost,
-            ) {
+            if let Some(reason) = cfg
+                .flight
+                .stop(limit, self.score.cost(), self.selector_cost)
+            {
                 self.score.stopped = true;
                 self.score.stop_reason = Some(reason);
                 self.score.sat = false;
@@ -900,11 +898,7 @@ impl Search {
             let d = edge.depth;
             if cfg
                 .flight
-                .stop(
-                    limit,
-                    self.score.cost(),
-                    self.selector_cost,
-                )
+                .stop(limit, self.score.cost(), self.selector_cost)
                 .is_some()
             {
                 self.pause(edge, frame, cfg, None, limit);
@@ -1022,11 +1016,7 @@ impl Search {
                     self.incomplete(&formula, "eval_var_boundary", frame.depth + d, 1);
                 } else if cfg
                     .flight
-                    .stop(
-                        limit,
-                        self.score.cost(),
-                        self.selector_cost,
-                    )
+                    .stop(limit, self.score.cost(), self.selector_cost)
                     .is_some()
                 {
                     edge.ready = Some(formula);
@@ -1181,15 +1171,16 @@ impl Search {
                     if let Some(name) = v.after {
                         let start = Instant::now();
                         let mut w = Work::new(1);
-                        let body = macros.get(&name).ok_or("Missing hook")?;
-                        let writes = memory::hook(&mut self.memory, body, &mut w)?;
+                        let writes =
+                            super::program::run_hook(&mut self.memory, macros, &name, &mut w)?;
+                        let hook_name = name.split('(').next().unwrap_or(&name);
                         let profile = &mut self
                             .depths
                             .get_mut(&depth)
                             .ok_or("Invalid hook depth")?
                             .profile;
-                        profile.bill("after", &name, w, &mut self.selector_cost, false);
-                        *profile.invocations.entry(name.clone()).or_default() += 1;
+                        profile.bill("after", hook_name, w, &mut self.selector_cost, false);
+                        *profile.invocations.entry(hook_name.to_owned()).or_default() += 1;
                         self.last = "after".into();
                         self.last_cost = profile.last_cost;
                         self.last_depth = depth;
@@ -1204,7 +1195,7 @@ impl Search {
                             || {
                                 format!(
                                     r#"{{"hook":"{}","child":{child_json},"writes":{}}}"#,
-                                    json_escape(&name),
+                                    json_escape(hook_name),
                                     json_str_slice(&writes)
                                 )
                             },

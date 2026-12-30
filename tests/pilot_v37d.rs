@@ -85,11 +85,11 @@ fn exhaustive_unsat_by_decisions_alone() {
 #[test]
 fn native_exit_uses_current_child_and_unknown_or_unsafe_policies_fail() {
     let log = run(FORCED, "macro fallback = solve\neval-seq split -1 recurse fallback\neval-seq split 1 recurse missing\nmacro unsafe = assume @top-var\neval-seq split -1 recurse unsafe\nseq split 1 recurse fallback\neval-seq solve-leaf ; pass t0\n");
-    assert_eq!(scores(&log).len(), 1, "{log}");
+    assert_eq!(scores(&log).len(), 2, "{log}");
     assert_eq!(count(scores(&log)[0], "native_calls"), 1);
     assert!(log.contains("Unknown recursive policy"));
     assert!(log.contains("non-preserving move"));
-    assert_eq!(log.matches("\"event\":\"error\"").count(), 4);
+    assert_eq!(log.matches("\"event\":\"error\"").count(), 3);
 }
 
 #[test]

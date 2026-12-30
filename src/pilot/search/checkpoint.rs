@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v43-fuel-v1";
+const VERSION: &str = "Pilot-v45-captures-v1";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {

@@ -116,7 +116,7 @@ class CollectionTests(unittest.TestCase):
 
     def test_named_conditional_cannot_hide_a_restriction(self):
         report = self.batch("--macro", "pick = if n > 2 then assume @top-var",
-                            "--policy", "repeat 2 pick", self.small)
+                            "--policy", "repeat 2 do pick", self.small)
         row = report["rows"][0]
         self.assertEqual(row["status"], "exploratory")
         self.assertIsNone(row["ratio"])
@@ -499,7 +499,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         path = self.cnf.with_suffix(".checkpoint")
         self.fly(f"cutoff-cost 1\neval-seq solve-leaf\ncheckpoint c\nsave-checkpoint c {path}")
         data = path.read_bytes()
-        self.assertTrue(data.startswith(b"Pilot-v43-fuel-v1\n"))
+        self.assertTrue(data.startswith(b"Pilot-v45-captures-v1\n"))
         import hashlib
         prior = b"Pilot-v42-work-v12-a\n"
         path.write_bytes(prior + hashlib.sha256(prior).digest())
@@ -571,7 +571,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
                         "eval-seq try split 9 recurse child else noop\n"
                         "eval-seq try bva 1 2 else solve-leaf\n"
                         "eval-seq measure-cut 2\n"
-                        "eval-seq repeat 20 noop\n"
+                        "eval-seq repeat 20 do noop\n"
                         "eval-seq noop")["eval_seq"]
         for row in rows[:3]:
             self.assertGreater(row["total_work"]["ticks"], 0)
@@ -686,7 +686,6 @@ class PilotDiagnosticsTests(unittest.TestCase):
             ("set search.x = get(path,-2)", "non-negative"),
             ("set search.x = clamp(5,9,1)", "bounds"),
             ("set search.x = max(0,9223372036854775807 + 1)", "overflow"),
-            ("split 1 recurse child after bad", "only update search"),
         ]:
             out = subprocess.check_output([BINARY, "--pilot-solo", "--json", self.cnf],
                 input="macro child = solve-leaf\nmacro bad = if 1 == 1 then set search.x = 0 "
@@ -694,6 +693,16 @@ class PilotDiagnosticsTests(unittest.TestCase):
             errors = [e["message"] for e in map(json.loads,out.splitlines()) if e["event"] == "error"]
             self.assertEqual(len(errors),1,body)
             self.assertIn(error,errors[0])
+        log = self.fly("macro child = solve-leaf\n"
+                       "macro safe = if 1 == 1 then set search.x = 0 else set path[1] = 1\n"
+                       "eval-seq split 1 recurse child after safe")
+        self.assertTrue(log["eval_seq"][0]["complete"])
+        out = subprocess.check_output([BINARY, "--pilot-solo", "--json", self.cnf],
+            input="macro child = solve-leaf\nmacro bad = set path[1] = 1\n"
+                  "eval-seq split 1 recurse child after bad\n", text=True)
+        errors = [e["message"] for e in map(json.loads, out.splitlines()) if e["event"] == "error"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("only update search", errors[0])
 
     def test_inspect_learning_cost_neutral_and_filtered(self):
         log = self.fly(self.learning_problem() + "eval-seq main\n"
@@ -777,7 +786,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
             ("set search.n = 9223372036854775807 ; set search.n = get(search.n) + 1", "overflow"),
             ("set search.n = 4 / 0", "division by zero"),
             ("set search.x = 9007199254740993 ; if get(search.x) > 1 then noop", "exact guard"),
-            ("split 1 recurse child after bad", "Hook requires"),
+            ("split 1 recurse child after bad", "unavailable in Hook"),
             ("split 1 recurse child after leak", "only update search"),
         ]:
             out = subprocess.check_output([BINARY, "--pilot-solo", "--json", self.cnf],
@@ -1203,8 +1212,8 @@ class PilotDiagnosticsTests(unittest.TestCase):
         self.assertTrue(all(a["consistent"] for a in rows["audit_work"]))
 
     def test_integer_loop_targets_and_metering(self):
-        rows = self.fly("macro add = set sum = sum + i * 2\n"
-                        "eval-seq int sum = 0 ; for i = 1..2 do add ; "
+        rows = self.fly("macro add(v) = set scratch[0] = scratch[0] + v * 2\n"
+                        "eval-seq for i = 1..2 do add({i}) ; int sum = scratch[0] ; "
                         "if {sum} == 6 then def-or {sum-1} {sum} ; solve-leaf\naudit-work")
         e = rows["eval_seq"][0]
         self.assertIn("def-or 5 6", e["expanded"])
@@ -1212,7 +1221,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         costs = e["policy_profile"]["costs"]
         self.assertNotIn("interpolate", costs)
         self.assertEqual(costs["int"]["cost"], 0)
-        self.assertEqual(costs["set"]["cost"], 0)
+        self.assertGreater(costs["set"]["cost"], 0)
         for key in ("for", "integer"):
             self.assertGreater(costs[key]["cost"], 0)
         self.assertEqual(costs["int"]["calls"], 1)

@@ -435,38 +435,21 @@ fn v39_true_integer_ucb1_bandit_with_isqrt() {
 }
 
 #[test]
-fn v39_hook_safety_and_eager_validation() {
+fn v39_hook_capabilities_are_checked_when_reached() {
     let cnf = "p cnf 3 2\n1 2 0\n2 3 0\n";
     for bad_hook in [
-        "set scratch[0] = 1",
+        "set path.x = 1",
         "set search.x = clause_len(0)",
         "set search.x = clause_lit(0, 0)",
         "set search.x = var_active(1)",
         "set search.x = num_vars",
-        "set search.x = get(scratch, 0)",
         "for i = 0..2 do { int i = 5 }",
     ] {
-        let log = run_log(
-            cnf,
-            &format!(
-                "macro leaf = solve-leaf\n\
-                 macro bad = {bad_hook}\n\
-                 eval-seq split 1 recurse leaf after bad\n"
-            ),
-        );
-        assert!(
-            log.contains(r#""event":"error""#),
-            "expected hook validation/runtime error for `{bad_hook}`: {log}"
-        );
+        let log = run_log(cnf, &format!("macro leaf = solve-leaf\nmacro bad = {bad_hook}\neval-seq split 1 recurse leaf after bad\n"));
+        assert!(log.contains(r#""event":"error""#), "{bad_hook}: {log}");
     }
-    // Direct bracket read of scratch inside hook must also be rejected eagerly.
-    let bad_bracket = run_log(
-        cnf,
-        "macro leaf = solve-leaf\n\
-         macro bad = set search.x = scratch[0]\n\
-         eval-seq split 1 recurse leaf after bad\n",
-    );
-    assert!(bad_bracket.contains(r#""event":"error""#), "{bad_bracket}");
+    let log = run_log(cnf, "macro leaf = solve-leaf\nmacro good = { set scratch[0] = 1 ; if is_hook == 1 then set search.x = get(scratch, 0) else set path.y = 2 }\neval-seq split 1 recurse leaf after good\nregisters\n");
+    assert!(!log.contains(r#""event":"error""#) && log.contains(r#""x":1"#), "{log}");
 }
 
 #[test]
@@ -475,14 +458,14 @@ fn v39_both_arms_if_else_locals_and_cross_macro_int_visibility() {
     // Declare before `if` and update via `set` in both arms; caller `x` is visible in subsequent guards and macros.
     let log = run_log(
         cnf,
-        "macro check = if x == 7 then set search.from_macro = x else set search.from_macro = -1\n\
+        "macro check(v) = if v == 7 then set search.from_macro = v else set search.from_macro = -1\n\
          macro hook = int h = 0 ; if last_child_conflict == 1 then set h = 11 else set h = 22 ; set search.h = h\n\
          macro leaf = solve-leaf\n\
          macro go = \
            int x = 0 ; \
            if 1 == 1 then set x = 7 else set x = 9 ; \
            if x == 7 then set search.ok = 1 else set search.ok = 0 ; \
-           check ; \
+           check({x}) ; \
            split 1 recurse leaf after hook\n\
          eval-seq go\n\
          registers\n\

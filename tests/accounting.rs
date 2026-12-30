@@ -175,7 +175,7 @@ fn fuel_v1_checkpoint_and_replay_conservation() {
 
     let bytes = std::fs::read(&cp).unwrap();
     assert!(
-        bytes.starts_with(b"Pilot-v43-fuel-v1\n"),
+        bytes.starts_with(b"Pilot-v45-captures-v1\n"),
         "unexpected checkpoint header"
     );
 

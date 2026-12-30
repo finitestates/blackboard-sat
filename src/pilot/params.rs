@@ -14,11 +14,98 @@ pub fn signature(text: &str) -> Result<(&str, Vec<&str>), String> {
         Ok((text, vec![]))
     }
 }
+/// Split expressions without splitting function calls or array indices.
+pub(super) fn expressions(text: &str) -> Result<Vec<&str>, String> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stack = Vec::new();
+    let mut start = 0;
+    let mut out = Vec::new();
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => stack.push(')'),
+            '[' => stack.push(']'),
+            ')' | ']' => {
+                if stack.pop() != Some(c) {
+                    return Err("Unbalanced hook arguments".into());
+                }
+            }
+            ',' if stack.is_empty() => {
+                out.push(text[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if !stack.is_empty() {
+        return Err("Unbalanced hook arguments".into());
+    }
+    out.push(text[start..].trim());
+    if out.iter().any(|s| s.is_empty()) {
+        return Err("Empty hook argument".into());
+    }
+    Ok(out)
+}
+
+pub(super) fn hook_call<'a>(
+    call: &'a str,
+    macros: &'a Macros,
+) -> Result<(&'a str, Vec<&'a str>, &'a str), String> {
+    let (name, args) = match call.split_once('(') {
+        Some((name, rest)) => (
+            name.trim(),
+            expressions(
+                rest.strip_suffix(')')
+                    .ok_or("Expected closing ')' in hook")?,
+            )?,
+        ),
+        None => (call.trim(), Vec::new()),
+    };
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("Invalid hook name".into());
+    }
+    let (formals, body) = definition(macros, name)?;
+    if formals.len() != args.len() {
+        return Err(format!("Hook '{name}' expects {} captures", formals.len()));
+    }
+    validate(&formals)?;
+    Ok((name, args, body))
+}
+
+pub(super) fn hook_formals<'a>(macros: &'a Macros, name: &str) -> Result<Vec<&'a str>, String> {
+    Ok(definition(macros, name)?.0)
+}
+
 pub fn validate(fields: &[&str]) -> Result<(), String> {
     if fields.len() > 16
         || fields.iter().collect::<BTreeSet<_>>().len() != fields.len()
         || fields.iter().any(|s| {
-            !s.starts_with(|c: char| c.is_ascii_alphabetic())
+            matches!(
+                *s,
+                "is_node"
+                    | "is_probe"
+                    | "is_hook"
+                    | "if"
+                    | "else"
+                    | "then"
+                    | "for"
+                    | "while"
+                    | "repeat"
+                    | "loop"
+                    | "break"
+                    | "continue"
+                    | "return"
+                    | "probe"
+                    | "try"
+                    | "int"
+                    | "set"
+                    | "do"
+            ) || !s.starts_with(|c: char| c.is_ascii_alphabetic())
                 || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
     {

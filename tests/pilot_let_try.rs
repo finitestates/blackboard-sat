@@ -285,12 +285,13 @@ fn rejected(body: &str) {
     );
 }
 #[test]
-fn no_recovery_after_macro_commit() {
-    for step in ["def-or 1 2", "let p = 2"] {
-        rejected(&format!(
-            "macro bad = {step} ; split 99 recurse leaf\neval-seq try bad else solve-leaf"
-        ));
-    }
+fn recovery_preserves_completed_macro_writes() {
+    let log = flight("macro bad = set search.tried = 1 ; solve-horn
+eval-seq try bad else set search.recovered = 1
+registers");
+    assert!(!log.contains(r#""event":"error""#), "{log}");
+    assert!(log.contains(r#""tried":1"#) && log.contains(r#""recovered":1"#), "{log}");
+    assert_audit_ok(&log);
 }
 #[test]
 fn impossible_block_count_is_rejected_before_expansion() {
@@ -404,11 +405,11 @@ fn integer_controls_reject_overflow_and_unbounded_expansion() {
 
 #[test]
 fn loop_uses_enclosing_integer_and_releases_index() {
-    let log = flight("macro mark = set last = i * width - 1\neval-seq int width = 2 ; int last = 0 ; for i = 1..2 do mark ; for i = 1..1 do def-or {i} {last} ; solve-leaf");
+    let log = flight("macro mark(v) = set search.last = v\neval-seq int width = 2 ; for i = 1..2 do mark({i * width - 1}) ; for i = 1..1 do def-or {i} {get(search.last)} ; solve-leaf\nregisters");
     assert!(log.contains("def-or 1 3"), "{log}");
+    assert!(log.contains(r#""last":3"#), "{log}");
     assert_audit_ok(&log);
 }
-
 #[test]
 fn compact_chain_never_skips_verification() {
     let log = flight("eval-seq try sym-chain blocks=1x4 1..4 else solve-leaf\nfallbacks");

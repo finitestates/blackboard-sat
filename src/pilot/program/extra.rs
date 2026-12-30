@@ -346,7 +346,6 @@ impl Program {
             }
             _ => unreachable!(),
         }
-        self.binding_writes += 1;
         self.bill_work(ctx, op, w);
         Ok(())
     }

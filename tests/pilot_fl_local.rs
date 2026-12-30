@@ -254,7 +254,7 @@ p cnf 10 12
 ";
     let cmds = "\
 eval-seq fl-local cone hops=1 limit=8 @top-big-var ; solve-leaf
-eval-seq while 3 m2 > 0 and has @top-big-var do fl-local cands hops=1 limit=8 @top-big-var ; solve-leaf
+eval-seq repeat 3 do if m2 > 0 and has @top-big-var then fl-local cands hops=1 limit=8 @top-big-var ; solve-leaf
 eval-seq pass fl1,dl ; solve-leaf
 ";
     let log = run_pilot(cnf, true, cmds);

@@ -142,12 +142,9 @@ fn bound_eo_choicesplit_succeeds_when_alo_clause_survives_mutation() {
 fn eager_hook_validation_rejects_bad_expressions_at_split_time() {
     let cnf = "p cnf 3 2\n1 2 0\n2 3 0\n";
     for bad_hook in [
-        "set search.x = unknown_var + 1",
         "set search.x = 1 +",
         "if bogus_cond then set search.x = 1",
         "if (1 == 1 or 2 == 2 then set search.x = 1",
-        "if 1 == 1 then { set search.x = 1 ; set path.y = 2 }",
-        "set search[bad_idx] = 1",
         "set search.x = get(bogus, 0)",
     ] {
         let log = run_log(

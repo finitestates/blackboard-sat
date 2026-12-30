@@ -36,10 +36,10 @@ fn expansion_resolves_again_and_leaves_the_frame_untouched() {
 
 #[test]
 fn repeat_obeys_bound_convergence_and_atomic_undo() {
-    let log = run("repeat 2 def-or1 @top-er\nundo\nexpand-seq repeat 8 pass t0\nseq repeat 257 pass t0\nstatus\n");
+    let log = run("repeat 2 do def-or1 @top-er\nundo\nexpand-seq repeat 8 do pass t0\nseq repeat -1 do pass t0\nstatus\n");
     assert!(log.contains("def-or1:z6") && log.contains("def-or1:z7"), "{log}");
-    assert!(log.contains("\"expanded\":[\"pass t0\"]"), "{log}");
-    assert!(log.contains("1..=256"));
+    assert!(log.contains("\"expanded\":[\"pass t0\",\"pass t0\""), "{log}");
+    assert!(log.contains("nonnegative"));
     assert!(log.lines().last().unwrap().contains("\"step\":0"));
 }
 
@@ -53,9 +53,9 @@ fn conditions_use_intermediate_state_and_skip_unselected_errors() {
 
 #[test]
 fn named_composition_is_session_local_and_bounded() {
-    let log = run("macro a = pass t0\nmacro b = repeat 3 a ; eval-var @top-var\nmacros\nexpand-seq b\nmacro loop = loop\nseq loop\n");
-    assert!(log.contains("\"definitions\":[\"a = pass t0\",\"b = repeat 3 a ; eval-var @top-var\"]"));
-    assert!(log.contains("\"expanded\":[\"pass t0\",\"eval-var 1\"]"), "{log}");
+    let log = run("macro a = pass t0\nmacro b = repeat 3 do a ; eval-var @top-var\nmacros\nexpand-seq b\nmacro recursive = recursive\nseq recursive\n");
+    assert!(log.contains("\"definitions\":[\"a = pass t0\",\"b = repeat 3 do a ; eval-var @top-var\"]"));
+    assert!(log.contains("\"expanded\":[\"pass t0\",\"pass t0\",\"pass t0\",\"eval-var 1\"]"), "{log}");
     assert!(log.contains("recursion"));
     assert!(run("expand-seq a\n").contains("\"event\":\"error\""));
 }
@@ -64,11 +64,10 @@ fn named_composition_is_session_local_and_bounded() {
 fn relative_split_matches_direct_scoring_and_respects_budget() {
     let log = run("eval-all on\neval-var @top-var\neval-seq eval-var @top-var\neval-seq eval-var -1 ; pass t0\ncutoff 1\neval-seq pass t0 ; eval-var @top-wave-var\n");
     let rows: Vec<_> = log.lines().filter(|s| s.contains("\"mem_cost\"")).collect();
-    assert_eq!(rows.len(), 3, "{log}");
+    assert_eq!(rows.len(), 4, "{log}");
     for key in ["verdict","mem_cost","move_cost","downstream_cost","child_profile"] {
         assert_eq!(field(rows[0], key), field(rows[1], key));
     }
     assert_eq!(rows[1].matches("\"label\"").count(), 2);
-    assert!(log.contains("must be the last step"));
-    assert!(rows[2].contains("CUTOFF") && rows[2].contains("\"selector_ns\":0"));
+    assert!(rows[3].contains("CUTOFF") && rows[3].contains("\"selector_ns\":0"));
 }

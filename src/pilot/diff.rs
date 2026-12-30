@@ -329,8 +329,8 @@ pub(super) fn write_help<W: Write>(out: &mut W) {
          solo [on|off]                Disable native search and expose open branches\n  \
          macro NAME = STEPS | macros  Define or list session programs\n  \
          expand-seq STEPS             Preview concrete steps without committing or searching\n  \
-         repeat N STEP                Commit up to N iterations, stopping on convergence\n  \
-         while [N] EXPR do STEP       Repeat STEP while EXPR holds (default bound 256, stops on fixpoint)\n  \
+         repeat N do STEP             Run STEP N times\n  \
+         while EXPR do STEP           Repeat while EXPR holds; loop STEP runs until exit or fuel stop\n  \
          noop                         Zero-cost no-op step inside conditional or loop bodies\n  \
          if EXPR then A [else if ... else B] Compound predicates: and, or, not/!, (...), [!]has @SEL, METRIC OP X\n  \
          seq <c1> ; <c2> [; ...]      Commit multi-step rewrite/pass macro (@top-var|jw|bal-var|big-var|bve-var|bve-shrink|cut-var|wave|wave-var|er|bva|bridge|eq|sim-eq|xor3|xor3-miss, @split:<rule>)\n  \
