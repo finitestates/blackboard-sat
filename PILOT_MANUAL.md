@@ -1,4 +1,4 @@
-# Pilot language specification · exp/v43
+# Pilot language specification · exp/v44
 
 Pilot programs inspect a CNF, transform it and decide how to search its residual formula. This reference describes the `fuel-v1` interpreter. See [Pilot changelog](PILOT_CHANGELOG.md) for release notes, migration guidance and the original experiments.
 
@@ -40,7 +40,7 @@ For a machine-readable transcript add `--json`. To start at a recorded node use 
 
 | Command | Effect |
 |---|---|
-| `macro NAME = STEPS` | Define or replace a session macro. Separate steps with semicolons on one line. |
+| `macro NAME = STEPS` | Define or replace a session macro. Separate steps with semicolons; wrap multi-line blocks in `{ ... }` or end lines with `\`. |
 | `macros` | List names and bodies in name order. |
 | `expand-seq STEPS` | Run the reached transforms on a scratch formula, showing concrete instructions without launching downstream search. |
 | `seq STEPS` | Commit one undoable frame for the whole program. A command error discards pending changes. |
@@ -79,7 +79,7 @@ predicate  = ("not" | "!") predicate | "(" condition ")"
            | expression COMPARATOR expression ;
 ```
 
-Use a name as a complete step, as in `seq clean ; clean`. Names are case-sensitive, start with an ASCII letter and continue with ASCII letters, digits, underscores or hyphens. Avoid command names. Bodies resolve at invocation, so redefining a helper changes callers. The session retains definitions across undo and bookmark jumps. To reuse them in a new process, save the command lines in a text file like the supplied example. Use one definition per line and put comments on separate lines starting with #.
+Use a name as a complete step, as in `seq clean ; clean`. Names are case-sensitive, start with an ASCII letter and continue with ASCII letters, digits, underscores or hyphens. Avoid command names. Bodies resolve at invocation, so redefining a helper changes callers. The session retains definitions across undo and bookmark jumps. To reuse them in a new process, save the commands in a text file and pipe it to `--pilot` or `--pilot-solo`. Multi-line commands are supported in both the REPL and piped files whenever `{ ... }` braces remain open across lines or a line ends with `\`; blank lines and full-line `#` comments are skipped even inside multi-line blocks (while mid-line `#` remains part of selector rank tokens like `@top-var#2`).
 
 Integer, loop and `let` names begin with an ASCII letter and continue with letters, digits or underscores. Reserve hyphens for macro names. Avoid keywords as binding names. `active` also accepts a numeric variable ID. `active-at-most` takes a nonnegative integer bound.
 
@@ -91,11 +91,15 @@ A call binds up to 16 distinct, case-sensitive names to finite numbers, identifi
 
 ```text
 macro choose(SEL) = split SEL recurse fly
-macro fly = if active-at-most 14 then solve-leaf else choose(@top-var)
+macro fly = {
+  # solve small residuals directly, otherwise branch via choose
+  if active-at-most 14 then solve-leaf
+  else choose(@top-var)
+}
 eval-seq fly
 ```
 
-`SEL` is substituted on invocation. By contrast `{k}` inserts the decimal value of a node integer into instruction text at execution. Use bare `k` in arithmetic. A selector rank such as `@top-var#2` is part of the token. Use a separate line for comments.
+`SEL` is substituted on invocation. By contrast `{k}` inserts the decimal value of a node integer into instruction text at execution. Use bare `k` in arithmetic. A selector rank such as `@top-var#2` is part of the token. Put comments on separate lines starting with `#`.
 
 ## Values and storage
 
@@ -108,7 +112,7 @@ Variable IDs are positive and DIMACS literals are signed. Zero is reserved. Clau
 | `set scratch[i] = k` | Dense node array. Read `scratch[i]` or `get(scratch,i)`. Inspect `scratch_len` or reset with `clear scratch`. |
 | `set path.k = 1` | Inherited by descendants. Restored on backtracking. Read `get(path.k)`. |
 | `set search.k = 1` | Shared across the search, including siblings. Read `get(search.k)`. |
-| `set table.score[i] = k` | Dense search array. Read `table.score[i]` or `get(table.score,i)`. Inspect `table_len(score)`. |
+| `set table.score[i] = k` | Dense search array. Read `table.score[i]` or `get(table.score,i)`. Inspect `table_len(score)` inside macros, or `tables` / `table NAME [LO..HI] [--nonzero] [--top N]` after `eval-seq` or `resume`. |
 
 Use nonnegative indices with `set search[i] = value` and `get(search,i)`, or the equivalent path forms. Use `path[i]` and `search[i]` for indexed register slots. Unwritten registers read as zero. The named banks have no fixed 16-name limit. Scratch and each of up to 64 named tables hold at most 1,048,576 elements. A valid index beyond allocated storage reads zero. Writes grow storage and consume ticks. Negative indices and indices at or above the hard limit fail.
 
@@ -730,6 +734,9 @@ Use `help` for the session command list. `mark NAME` records a frame, `marks` li
 | `cands [K]` | Show what `sp-cube4`, `sp-tau4`, `up-big`, and `big-ms` propose right now, plus the top-$K$ degree variables (default 8) with 1-step `T0` previews for both `+v` and `-v`. |
 | `inspect <var>` | List binary neighbors and long-clause counts for `+<var>` and `-<var>`. |
 | `probe <l1> [l2 ...]` | Dry-run assuming literals `l1, l2, ...` followed by `T0` (UP + 2-SAT SCC + ELS) **without** changing state; prints `UNDECIDED`/`SAT`/`UNSAT`, `Δn`, `Δm2`, `Δa2`, new `fss_deficit`, and `fl=OPEN/CLOSED`. |
+| `registers` | Print the final `path`, `search`, `tables` lengths, and `last_child` summary from the last `eval-seq` or `resume`. |
+| `tables` | List every dense `table.NAME[]` populated by the last `eval-seq` or `resume`, with length and non-zero entry count. |
+| `table <NAME> [LO..HI] [--nonzero] [--top N]` | Inspect entries of dense table `NAME` from the last `eval-seq` or `resume` (optional inclusive range, `--nonzero` filter, and `--top N` sorted descending by value, `1..=256`). |
 
 ### Step Forward / Rewind
 | Command | What it does |

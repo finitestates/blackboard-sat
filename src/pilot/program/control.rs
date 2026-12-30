@@ -1167,7 +1167,7 @@ impl Program {
         expr: &str,
     ) -> Result<(), StepError> {
         if self.loop_vars.contains(name) {
-            return Err("Cannot overwrite active loop variable".into());
+            return Err(format!("Cannot overwrite active loop variable '{name}'").into());
         }
         let x = self.integer(ctx, expr)?;
         if self.stopped {
@@ -1192,8 +1192,14 @@ impl Program {
         body: &[ast::Stmt],
         depth: usize,
     ) -> Result<(), StepError> {
-        if self.integers.contains_key(name) || self.loop_vars.contains(name) {
-            return Err("Loop variable already bound".into());
+        if self.loop_vars.contains(name) {
+            return Err(format!("Loop variable '{name}' already bound by an enclosing loop").into());
+        }
+        if self.integers.contains_key(name) {
+            return Err(format!(
+                "Loop variable '{name}' already bound by a node-local int (node ints share one scope across blocks)"
+            )
+            .into());
         }
         let active;
         let iter: Box<dyn Iterator<Item = i64> + '_> = if lo.is_empty() && hi.is_empty() {

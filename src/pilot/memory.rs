@@ -842,7 +842,7 @@ fn exec_hook_stmts(
             }
             HookStmt::Int { name, expr } => {
                 if locked.contains(name) {
-                    return Err("Cannot overwrite active loop variable in hook".into());
+                    return Err(format!("Cannot overwrite active loop variable '{name}' in hook"));
                 }
                 let v = program::control::value(expr, vars, mem, w)?;
                 vars.insert(name.clone(), v);
@@ -857,7 +857,7 @@ fn exec_hook_stmts(
             }
             HookStmt::For { var, lo, hi, body } => {
                 if locked.contains(var) {
-                    return Err("Loop variable already bound in hook".into());
+                    return Err(format!("Loop variable '{var}' already bound in hook"));
                 }
                 let lo = program::control::value(lo, vars, mem, w)?;
                 let hi = program::control::value(hi, vars, mem, w)?;

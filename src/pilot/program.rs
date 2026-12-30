@@ -234,12 +234,36 @@ impl BranchStep {
     }
 }
 
+fn strip_outer_macro_braces(s: &str) -> &str {
+    let s = s.trim();
+    if !(s.starts_with('{') && s.ends_with('}')) {
+        return s;
+    }
+    let mut depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if idx + ch.len_utf8() == s.len() {
+                        return s[1..s.len() - 1].trim();
+                    }
+                    return s;
+                }
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
 pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> {
     let (name, body) = text.split_once('=').ok_or("Expected macro NAME = STEPS")?;
     let signature = name.trim();
     let (name, fields) = params::signature(signature)?;
     params::validate(&fields)?;
-    let body = body.trim();
+    let body = strip_outer_macro_braces(body.trim());
     if !name.starts_with(|c: char| c.is_ascii_alphabetic())
         || !name
             .chars()
@@ -415,6 +439,7 @@ pub(super) struct Program {
     convergence_depth: usize,
     pub selector_cache: SelectorCache,
     pub owner: String,
+    last_error_owner: Option<String>,
     pub metrics: BTreeMap<String, f64>,
     bindings: BTreeMap<String, Binding>,
     binding_writes: u64,
@@ -456,7 +481,10 @@ impl Context<'_> {
         let Some(body) = self.macros.get(name) else {
             return Ok(None);
         };
-        let parsed = Arc::new(ast::parse_seq_with_locals(body, locals)?);
+        let parsed = Arc::new(
+            ast::parse_seq_with_locals(body, locals)
+                .map_err(|e| format!("in macro '{name}': {e}"))?,
+        );
         self.compiled.borrow_mut().insert(key, parsed.clone());
         Ok(Some(parsed))
     }
@@ -553,6 +581,7 @@ impl Program {
                 ..Default::default()
             },
             owner: "root".into(),
+            last_error_owner: None,
             metrics: Default::default(),
             bindings: Default::default(),
             binding_writes: 0,
@@ -580,7 +609,17 @@ impl Program {
             &ctx.prior.work,
             ctx.prior.selectors,
         );
-        state.execute(&ctx, text, 0)?;
+        if let Err(err) = state.execute(&ctx, text, 0) {
+            let msg: String = err.into();
+            return Err(match state.last_error_owner {
+                Some(owner)
+                    if owner != "root" && !msg.contains(&format!("in macro '{owner}'")) =>
+                {
+                    format!("in macro '{owner}': {msg}")
+                }
+                _ => msg,
+            });
+        }
         let profile = &mut state.selector_cache.profile;
         profile.control_used = (config.flight.control - state.fuel) as u64;
         profile.compute_used = (config.flight.compute - state.compute_fuel) as u64;
@@ -1178,6 +1217,9 @@ impl Program {
                     let result = self.execute_stmts(ctx, &body_ast, depth + 1);
                     self.selector_cache.owner = prior;
                     if result.is_err() {
+                        if self.last_error_owner.is_none() {
+                            self.last_error_owner = Some(raw.clone());
+                        }
                         self.owner.clone_from(&self.selector_cache.owner);
                     }
                     return result;
@@ -1196,6 +1238,9 @@ impl Program {
             let result = self.execute(ctx, &body, depth + 1);
             self.selector_cache.owner = prior;
             if result.is_err() {
+                if self.last_error_owner.is_none() {
+                    self.last_error_owner = Some(call.clone());
+                }
                 self.owner.clone_from(&self.selector_cache.owner);
             }
             return result;
@@ -2041,16 +2086,33 @@ impl Program {
                 if let Err(err) = result {
                     // A completed move, binding or search decision commits
                     // the primary. Never hide its effects behind a fallback.
-                    if !matches!(err, StepError::Target(..))
-                        || self.steps.len() != saved_steps
-                        || self.binding_writes != writes
-                        || self.branch.is_some()
-                        || self.finish.is_some()
-                        || self.restart
-                        || self.terminal.is_some()
-                    {
+                    if !matches!(err, StepError::Target(..)) {
                         return Err(err);
                     }
+                    let commit_reason = if self.steps.len() != saved_steps {
+                        Some("prior formula step")
+                    } else if self.binding_writes != writes {
+                        Some("prior binding/register/table write")
+                    } else if self.branch.is_some() {
+                        Some("prior scheduled split/branch")
+                    } else if self.finish.is_some() {
+                        Some("prior terminal finish")
+                    } else if self.restart {
+                        Some("prior restart")
+                    } else if self.terminal.is_some() {
+                        Some("prior terminal verdict")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = commit_reason {
+                        let StepError::Target(_, msg) = err else {
+                            unreachable!()
+                        };
+                        return Err(StepError::Fatal(format!(
+                            "{msg} (not recovered by try: {reason} already committed in try block)"
+                        )));
+                    }
+                    self.last_error_owner = None;
                     self.expanded.truncate(saved_expanded);
                     self.owner = owner;
                     let mut spent = ctx.prior.work;

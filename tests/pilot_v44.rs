@@ -1,0 +1,287 @@
+//! Integration tests for Pilot v44 Tier-1 QoL upgrades:
+//! 1. Multi-line REPL/script input (balanced `{ ... }` blocks, trailing `\` continuations, `#` comment lines).
+//! 2. Dense table inspection commands (`tables`, `table NAME [LO..HI] [--nonzero] [--top N]`).
+//! 3. Actionable error diagnostics (loop variable names, macro context at root and depth >= 1, and post-commit `try` refusal reasons).
+
+use std::io::Cursor;
+
+use blackboard_sat::{
+    lit::Formula,
+    pilot::{run_pilot_io, PilotConfig},
+};
+
+fn run_log(cnf: &str, cmds: &str, json_mode: bool) -> String {
+    let f = Formula::parse_dimacs(cnf).unwrap();
+    let cfg = PilotConfig {
+        solo: true,
+        json_mode,
+        leaf_limit: 14,
+        ..PilotConfig::default()
+    };
+    let mut out = Vec::new();
+    run_pilot_io(f, cfg, Cursor::new(cmds.as_bytes()), &mut out);
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn v44_multiline_braced_macros_and_backslash_continuations() {
+    let cnf = "p cnf 4 4\n1 2 0\n-1 3 0\n-2 4 0\n-3 -4 0\n";
+    let script = r#"
+# Multi-line braced macro with inner comment lines and mid-line selector rank (#2)
+macro walk_like = {
+  # compute a small table entry and verify rank token #2 is preserved
+  int acc = 0 ;
+  for i = 1..3 do {
+    int acc = acc + i ;
+    set table.hist[i] = acc
+  } ;
+  let c2 = @top-var#2 ;
+  if active c2 then set search.second = var(c2) ;
+  pass t0 ;
+  if active-at-most 14 then solve-leaf else split @top-var recurse walk_like
+}
+
+# Trailing backslash continuation across lines
+macro wrapped = pass t0 ; \
+  # comment inside continuation
+  if active-at-most 14 then solve-leaf \
+  else split @top-var recurse wrapped
+
+eval-seq --model walk_like
+verify-model
+registers
+tables
+table hist 1..3
+eval-seq wrapped
+quit
+"#;
+    let log = run_log(cnf, script, true);
+    assert!(!log.contains(r#""event":"error""#), "unexpected error:\n{log}");
+    assert!(log.contains(r#""verdict":"SAT""#), "{log}");
+    assert!(log.contains(r#""event":"verify_model","message":"verified""#), "{log}");
+    assert!(
+        log.contains(r#""event":"tables","tables":[{"name":"hist","len":4,"nonzero":3}]"#),
+        "{log}"
+    );
+    assert!(
+        log.contains(r#""event":"table","name":"hist","len":4,"nonzero":3,"range":[1,3],"truncated":false,"entries":[{"index":1,"value":1},{"index":2,"value":3},{"index":3,"value":6}]"#),
+        "{log}"
+    );
+}
+
+#[test]
+fn v44_multiline_braced_normalize_recipe_and_after_hook() {
+    let cnf = "\
+p cnf 4 9
+1 2 3 0
+1 2 -3 0
+1 -2 3 0
+1 -2 -3 0
+-1 2 3 0
+-1 2 -3 0
+-1 -2 3 0
+-1 -2 -3 0
+1 2 4 0
+";
+    let script = r#"
+macro round = {
+  fixpoint compact ;
+  if residual_m2 > 0 and scc_calls == 0 then scc
+}
+
+macro hook = {
+  int d = get(path.d) ;
+  set table.visits[d] = table.visits[d] + 1
+}
+
+macro go = {
+  normalize track cached=lengths fixpoint round ;
+  set path.d = depth ;
+  if active-at-most 1 then solve-leaf
+  else split @top-var recurse go after hook
+}
+
+eval-seq go
+tables
+table visits --nonzero
+quit
+"#;
+    let log = run_log(cnf, script, true);
+    assert!(!log.contains(r#""event":"error""#), "unexpected error:\n{log}");
+    assert!(log.contains(r#""verdict":"UNSAT""#), "{log}");
+    assert!(log.contains(r#""name":"visits""#), "{log}");
+    assert!(log.contains(r#""entries":[{"index":0,"value":2}"#), "{log}");
+}
+
+#[test]
+fn v44_multiline_unclosed_input_reports_clean_error() {
+    let cnf = "p cnf 2 1\n1 2 0\n";
+    let log_brace = run_log(cnf, "macro bad = {\n  pass t0\n", true);
+    assert!(
+        log_brace.contains(r#""event":"error""#) && log_brace.contains("Unclosed '{'"),
+        "{log_brace}"
+    );
+    let log_bs = run_log(cnf, "macro bad = pass t0 ; \\\n", true);
+    assert!(
+        log_bs.contains(r#""event":"error""#) && log_bs.contains("continuation"),
+        "{log_bs}"
+    );
+}
+
+#[test]
+fn v44_table_inspection_filters_top_ranges_and_errors() {
+    let cnf = "p cnf 3 2\n1 2 0\n2 3 0\n";
+    // Pre-eval errors
+    let pre = run_log(cnf, "tables\ntable act\nquit\n", true);
+    assert!(pre.contains("Run eval-seq or resume first"), "{pre}");
+
+    // Populated tables: inspect via JSON and text modes
+    let cmds = r#"
+macro fill = {
+  set table.scores[1] = 10 ;
+  set table.scores[3] = 50 ;
+  set table.scores[5] = 50 ;
+  set table.scores[7] = 25 ;
+  set table.empty_like[0] = 0 ;
+  solve-leaf
+}
+eval-seq fill
+tables
+table scores --nonzero
+table scores --nonzero --top 2
+table scores --top=3 0..100
+table scores 2..4
+table scores 20..30
+table missing_tbl
+quit
+"#;
+    let log_json = run_log(cnf, cmds, true);
+    assert!(
+        log_json.contains(r#"{"name":"scores","len":8,"nonzero":4}"#),
+        "{log_json}"
+    );
+    assert!(
+        log_json.contains(r#""entries":[{"index":1,"value":10},{"index":3,"value":50},{"index":5,"value":50},{"index":7,"value":25}]"#),
+        "{log_json}"
+    );
+    // --top 2 sorts by value desc, index asc => [3]=50, [5]=50 (truncated: true because 4 nonzero entries)
+    assert!(
+        log_json.contains(r#""truncated":true,"entries":[{"index":3,"value":50},{"index":5,"value":50}]"#),
+        "{log_json}"
+    );
+    // --top=3 with range 0..100 clamps to len-1=7 => [3]=50, [5]=50, [7]=25
+    assert!(
+        log_json.contains(r#""range":[0,7],"truncated":true,"entries":[{"index":3,"value":50},{"index":5,"value":50},{"index":7,"value":25}]"#),
+        "{log_json}"
+    );
+    // range 2..4 includes zero slots: [2]=0, [3]=50, [4]=0
+    assert!(
+        log_json.contains(r#""range":[2,4],"truncated":false,"entries":[{"index":2,"value":0},{"index":3,"value":50},{"index":4,"value":0}]"#),
+        "{log_json}"
+    );
+    // out-of-allocated range 20..30 returns empty entries cleanly
+    assert!(
+        log_json.contains(r#""range":null,"truncated":false,"entries":[]"#),
+        "{log_json}"
+    );
+    // Unknown table lists available table names
+    assert!(
+        log_json.contains("Unknown table 'missing_tbl' (available: empty_like, scores)"),
+        "{log_json}"
+    );
+
+    // Also verify text mode output is clean and readable
+    let log_txt = run_log(cnf, "eval-seq set table.sc[2] = 7 ; solve-leaf\ntables\ntable sc --nonzero\nquit\n", false);
+    assert!(log_txt.contains("tables: sc(len=3, nonzero=1)"), "{log_txt}");
+    assert!(log_txt.contains("table sc (len=3, nonzero=1): [2]=7"), "{log_txt}");
+}
+
+#[test]
+fn v44_actionable_error_diagnostics_loop_vars_macro_context_and_try_commit() {
+    let cnf = "p cnf 4 3\n1 2 3 0\n-1 2 4 0\n1 -2 -3 0\n";
+
+    // 1. Loop variable colliding with earlier node-local `int` names variable & macro at depth 0
+    let log_int_collide = run_log(
+        cnf,
+        "macro walker = int v = 1 ; for v = 1..2 do noop\neval-seq walker\nquit\n",
+        true,
+    );
+    assert!(
+        log_int_collide.contains("in macro 'walker'")
+            && log_int_collide.contains("Loop variable 'v' already bound by a node-local int"),
+        "{log_int_collide}"
+    );
+
+    // 2. Nested loop variable collision names variable & enclosing loop
+    let log_nested_loop = run_log(
+        cnf,
+        "macro nest = for k = 1..2 do for k = 1..2 do noop\neval-seq nest\nquit\n",
+        true,
+    );
+    assert!(
+        log_nested_loop.contains("in macro 'nest'")
+            && log_nested_loop.contains("Loop variable 'k' already bound by an enclosing loop"),
+        "{log_nested_loop}"
+    );
+
+    // 3. Overwriting active loop variable names variable
+    let log_overwrite = run_log(
+        cnf,
+        "macro ov = for i = 1..2 do int i = 9\neval-seq ov\nquit\n",
+        true,
+    );
+    assert!(
+        log_overwrite.contains("in macro 'ov'")
+            && log_overwrite.contains("Cannot overwrite active loop variable 'i'"),
+        "{log_overwrite}"
+    );
+
+    // 4. Post-commit `try` refusal explains WHY recovery failed while preserving original error
+    let log_try_write = run_log(
+        cnf,
+        "macro bad_try = try { set search.tried = 1 ; solve-horn } else noop\neval-seq bad_try\nquit\n",
+        true,
+    );
+    assert!(
+        log_try_write.contains("in macro 'bad_try'")
+            && log_try_write.contains("not_horn")
+            && log_try_write.contains("not recovered by try: prior binding/register/table write already committed"),
+        "{log_try_write}"
+    );
+
+    // 5. Post-commit `try` refusal after a committed formula step
+    let log_try_step = run_log(
+        cnf,
+        "macro bad_step_try = try { assume 1 ; solve-horn } else noop\neval-seq bad_step_try\nquit\n",
+        true,
+    );
+    assert!(
+        log_try_step.contains("in macro 'bad_step_try'")
+            && log_try_step.contains("not_horn")
+            && log_try_step.contains("not recovered by try: prior formula step already committed"),
+        "{log_try_step}"
+    );
+
+    // 6. Recovered `try` clears last_error_owner so a later error reports the actual failing macro
+    let log_rec_then_err = run_log(
+        cnf,
+        "macro fail_rec = solve-horn\nmacro fail_real = split @top-big-var recurse fail_real\nmacro go = try fail_rec else fail_real\neval-seq go\nquit\n",
+        true,
+    );
+    assert!(
+        log_rec_then_err.contains("in macro 'fail_real'")
+            && !log_rec_then_err.contains("in macro 'fail_rec'"),
+        "{log_rec_then_err}"
+    );
+
+    // 7. Hook loop variable overwrite / shadow names the variable
+    let log_hook_err = run_log(
+        cnf,
+        "macro bad_hook = for h = 1..2 do for h = 1..2 do set search.x = h\nmacro leaf = solve-leaf\neval-seq split 1 recurse leaf after bad_hook\nquit\n",
+        true,
+    );
+    assert!(
+        log_hook_err.contains("Loop variable 'h' already bound in hook"),
+        "{log_hook_err}"
+    );
+}
