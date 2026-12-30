@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Blackboard-SAT Observatory Analyzer (`obs-v1` / `work-v2` through `work-v12-a`).
+Blackboard-SAT Observatory Analyzer (`obs-v1` / `fuel-v1`).
 Zero-dependency Python 3 (stdlib only) offline analyzer for JSONL traces emitted by
 `blackboard_sat --observe <trace.jsonl> [--obs-level nodes|passes]`.
 
 Features:
-  - Multi-machine cost model evaluation (`Uniform`, `MemCost`, `BusTraffic`) from raw `Work` vectors
-  - Per-pass computational expenditure vs. mathematical yield & speculative retention rate
+  - Deterministic `fuel-v1` (`{"ticks": N}`) journal conservation verification
+  - Per-pass fuel expenditure vs. literal/variable elimination & permanent deductions
   - Mathematical-clock trajectory & percolation-cliff characterization with (2+p)-SAT densities (a_tot, a_2, p)
   - Effective (2+p)-SAT regime separation (split nodes vs. pre-collapse refuted nodes)
   - Side-by-side comparison of two traces (`--compare traceA.jsonl traceB.jsonl`)
@@ -17,92 +17,12 @@ import json
 from typing import Any, Dict, List, Optional, Tuple
 
 
-JOURNAL_VERSIONS = ("work-v2", "work-v3", "work-v4", "work-v5", "work-v6", "work-v7", "work-v8", "work-v9", "work-v10", "work-v11", "work-v11-a", "work-v11-b", "work-v12", "work-v12-a")
-WORK_KEYS = (
-    "lit_r",
-    "lit_w",
-    "bin_e",
-    "watch_v",
-    "cl_s", "cl_j", "map_p",
-    "scc_v",
-    "scc_e",
-    "t_push",
-    "t_pop",
-    "wops",
-    "bytes",
-)
+JOURNAL_VERSIONS = ("fuel-v1",)
 
 
-LEGACY_KEYS = tuple(k for k in WORK_KEYS if k not in ("cl_s", "cl_j", "map_p")) + ("cl_v",)
-
-
-def zero_work(version="work-v12-a") -> Dict[str, int]:
-    return dict.fromkeys(WORK_KEYS if version in ("work-v12", "work-v12-a") else LEGACY_KEYS, 0)
-
-
-def add_work(acc: Dict[str, int], delta: Dict[str, Any]) -> None:
-    for k in LEGACY_KEYS if "cl_v" in acc else WORK_KEYS:
-        acc[k] += int(delta.get(k, 0))
-
-
-def eval_cost(w: Dict[str, Any], model: str, version=None) -> int:
-    lit_r = int(w.get("lit_r", 0))
-    lit_w = int(w.get("lit_w", 0))
-    bin_e = int(w.get("bin_e", 0))
-    watch_v = int(w.get("watch_v", 0))
-    modern = version in ("work-v12", "work-v12-a") if version else "cl_v" not in w
-    cl_v = 0 if modern else int(w.get("cl_v", 0))
-    scans, jumps, probes = (int(w.get(k, 0)) if modern else 0 for k in ("cl_s", "cl_j", "map_p"))
-    scc_v = int(w.get("scc_v", 0))
-    scc_e = int(w.get("scc_e", 0))
-    t_push = int(w.get("t_push", 0))
-    t_pop = int(w.get("t_pop", 0))
-    wops = int(w.get("wops", 0))
-    cp_bytes = int(w.get("bytes", 0))
-
-    if model == "Uniform":
-        return (
-            lit_r
-            + lit_w
-            + bin_e
-            + watch_v
-            + cl_v + scans + jumps + probes
-            + scc_v
-            + scc_e
-            + t_push
-            + t_pop
-            + wops
-            + (cp_bytes // 64)
-        )
-    if model == "MemCost":
-        return (
-            cl_v * 8 + scans * 2 + jumps * 8 + probes * 4
-            + watch_v * 4
-            + lit_r
-            + lit_w * 2
-            + bin_e
-            + scc_v * 2
-            + scc_e * 2
-            + t_push
-            + t_pop
-            + wops
-            + (cp_bytes // 64)
-        )
-    if model == "BusTraffic":
-        return (
-            lit_r
-            + lit_w * 2
-            + bin_e * 2
-            + watch_v * 2
-            + cl_v * 2 + scans * 2 + jumps * 4 + probes * 2
-            + scc_v * 2
-            + scc_e * 2
-            + t_push * 2
-            + t_pop
-            + wops
-            + (cp_bytes // 8)
-        )
-    raise ValueError(f"Unknown cost model: {model}")
+def work_ticks(w: Dict[str, Any]) -> int:
+    """Extracts deterministic fuel ticks from a `fuel-v1` work object `{"ticks": N}`."""
+    return int(w.get("ticks", 0))
 
 
 def density_metrics(vars_cnt: int, clauses_cnt: int, bins_cnt: int) -> Tuple[float, float, float]:
@@ -137,22 +57,19 @@ def load_trace(path: str) -> Dict[str, Any]:
     if header is None:
         raise SystemExit(f"Trace {path} is missing a run_header record.")
     if header.get("accounting_version") in JOURNAL_VERSIONS:
-        # Include worker, reduction, restriction and rod work in append order.
-        version = header["accounting_version"]
-        excluded = {"cl_v"} if version in ("work-v12", "work-v12-a") else {"cl_s", "cl_j", "map_p"}
-        running = zero_work(version)
-        keys = running.keys()
+        running = 0
         for index, event in enumerate(events):
             if event.get("step") != index:
                 raise SystemExit(f"Nonconsecutive journal step in {path} at event {index}")
-            if excluded.intersection(event.get("work_delta", {})):
-                raise SystemExit(f"Mixed accounting versions at step {index}")
-            add_work(running, event.get("work_delta", {}))
+            if "work_delta" in event:
+                wd = event["work_delta"]
+                if not isinstance(wd, dict) or set(wd.keys()) != {"ticks"}:
+                    raise SystemExit(f"Invalid fuel-v1 work_delta at step {index}")
+                running += int(wd["ticks"])
             for key in ("cum_work", "total_work"):
                 if key in event:
-                    vector = event[key]
-                    if (excluded.intersection(vector) or any(vector.get(k) != running[k] for k in keys)
-                            or vector.get("cost", vector.get("ticks") if not header["accounting_version"].startswith(("work-v11", "work-v12")) else None) != eval_cost(running, "MemCost", version)):
+                    vec = event[key]
+                    if not isinstance(vec, dict) or set(vec.keys()) != {"ticks"} or int(vec["ticks"]) != running:
                         raise SystemExit(f"Work mismatch in {path} at step {index} ({key})")
     return {"path": path, "header": header, "footer": footer, "events": events}
 
@@ -169,7 +86,7 @@ def summarize_passes(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "pass": pname,
                 "calls": 0,
                 "changed_calls": 0,
-                "work": zero_work("work-v11" if "cl_v" in ev.get("work_delta", {}) else "work-v12"),
+                "ticks": 0,
                 "lits_elim": 0,
                 "vars_elim": 0,
                 "perm_deductions": 0,
@@ -178,7 +95,7 @@ def summarize_passes(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         bucket["calls"] += 1
         if int(ev.get("delta_mask", 0)) != 0 or ev.get("outcome") in ("sat", "unsat"):
             bucket["changed_calls"] += 1
-        add_work(bucket["work"], ev.get("work_delta", {}))
+        bucket["ticks"] += work_ticks(ev.get("work_delta", {}))
         before = ev.get("before", {})
         after = ev.get("after", {})
         dlits = int(before.get("lits", 0)) - int(after.get("lits", 0))
@@ -191,21 +108,14 @@ def summarize_passes(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     rows = list(by_pass.values())
     for r in rows:
-        w = r["work"]
-        r["cost"] = eval_cost(w, "MemCost")
-        r["uniform"] = eval_cost(w, "Uniform")
-        r["mem"] = eval_cost(w, "BusTraffic")
-        inspections = w["lit_r"] + w["bin_e"] + w["watch_v"]
-        r["lit_yield"] = (r["lits_elim"] / inspections) if inspections > 0 else 0.0
-        r["retention"] = (
-            (r["perm_deductions"] / w["t_push"]) if w["t_push"] > 0 else None
-        )
-    rows.sort(key=lambda x: x["cost"], reverse=True)
+        t = r["ticks"]
+        r["lit_yield"] = (r["lits_elim"] / t) if t > 0 else 0.0
+    rows.sort(key=lambda x: x["ticks"], reverse=True)
     return rows
 
 
 def extract_clock_series(trace: Dict[str, Any]) -> List[Tuple[int, int, int, int, int, str, str]]:
-    """Returns monotonic `(cum_cost, vars, clauses, lits, bins, node_path, label)` points."""
+    """Returns monotonic `(cum_ticks, vars, clauses, lits, bins, node_path, label)` points."""
     header = trace["header"]
     init = header.get("init", {})
     points: List[Tuple[int, int, int, int, int, str, str]] = [
@@ -222,12 +132,11 @@ def extract_clock_series(trace: Dict[str, Any]) -> List[Tuple[int, int, int, int
     for ev in trace["events"]:
         et = ev.get("type")
         if et == "pass_end":
-            cw = ev.get("cum_work", {})
-            cost = eval_cost(cw, "MemCost")
+            ticks = work_ticks(ev.get("cum_work", {}))
             after = ev.get("after", {})
             points.append(
                 (
-                    cost,
+                    ticks,
                     int(after.get("vars", 0)),
                     int(after.get("clauses", 0)),
                     int(after.get("lits", 0)),
@@ -237,12 +146,11 @@ def extract_clock_series(trace: Dict[str, Any]) -> List[Tuple[int, int, int, int
                 )
             )
         elif et == "node_exit":
-            cw = ev.get("cum_work", {})
-            cost = eval_cost(cw, "MemCost")
+            ticks = work_ticks(ev.get("cum_work", {}))
             st = ev.get("state", {})
             points.append(
                 (
-                    cost,
+                    ticks,
                     int(st.get("vars", 0)),
                     int(st.get("clauses", 0)),
                     int(st.get("lits", 0)),
@@ -251,12 +159,11 @@ def extract_clock_series(trace: Dict[str, Any]) -> List[Tuple[int, int, int, int
                     f"exit:{ev.get('outcome', '')}",
                 )
             )
-    # Rod hits can end without a subsequent node snapshot.
     footer = trace["footer"]
     if footer and header.get("accounting_version") in JOURNAL_VERSIONS:
-        cost = eval_cost(footer["total_work"], "MemCost")
-        if cost > points[-1][0]:
-            points.append((cost, *points[-1][1:6], "end (last snapshot)"))
+        ticks = work_ticks(footer["total_work"])
+        if ticks > points[-1][0]:
+            points.append((ticks, *points[-1][1:6], "end (last snapshot)"))
     return points
 
 
@@ -306,33 +213,33 @@ def characterize_cliff(
         return {"detected": False}
     high_thresh = int(init_vars * 0.80)
     low_thresh = int(init_vars * 0.20)
-    onset_cost: Optional[int] = None
-    collapse_cost: Optional[int] = None
+    onset_ticks: Optional[int] = None
+    collapse_ticks: Optional[int] = None
     min_vars = init_vars
-    for cost, v, _c, _l, _b, _np, _lbl in points:
+    for ticks, v, _c, _l, _b, _np, _lbl in points:
         if v < min_vars:
             min_vars = v
-        if onset_cost is None and v <= high_thresh:
-            onset_cost = cost
-        if onset_cost is not None and collapse_cost is None and v <= low_thresh:
-            collapse_cost = cost
-    end_cost = points[-1][0]
-    if onset_cost is None:
+        if onset_ticks is None and v <= high_thresh:
+            onset_ticks = ticks
+        if onset_ticks is not None and collapse_ticks is None and v <= low_thresh:
+            collapse_ticks = ticks
+    end_ticks = points[-1][0]
+    if onset_ticks is None:
         return {
             "detected": False,
             "init_vars": init_vars,
             "min_vars": min_vars,
-            "total_cost": end_cost,
+            "total_ticks": end_ticks,
         }
-    end_collapse = collapse_cost if collapse_cost is not None else end_cost
+    end_collapse = collapse_ticks if collapse_ticks is not None else end_ticks
     return {
         "detected": True,
         "init_vars": init_vars,
         "min_vars": min_vars,
-        "onset_cost": onset_cost,
-        "collapse_cost": end_collapse,
-        "cliff_width_cost": max(0, end_collapse - onset_cost),
-        "total_cost": end_cost,
+        "onset_ticks": onset_ticks,
+        "collapse_ticks": end_collapse,
+        "cliff_width_ticks": max(0, end_collapse - onset_ticks),
+        "total_ticks": end_ticks,
     }
 
 
@@ -344,7 +251,7 @@ def print_single_report(trace: Dict[str, Any], max_clock_rows: int = 12) -> None
     if "total_work" not in ftr:
         print("INCOMPLETE trace. Run totals and ratios are unavailable.")
         return
-    total_work = ftr["total_work"]
+    total_ticks = work_ticks(ftr["total_work"])
     host = ftr.get("host_telemetry", {})
 
     init_atot, init_a2, init_p = density_metrics(
@@ -368,15 +275,8 @@ def print_single_report(trace: Dict[str, Any], max_clock_rows: int = 12) -> None
     print(
         f"Verdict: {ftr.get('verdict', 'incomplete').upper()} | "
         f"Nodes: {ftr.get('nodes', 0)} | Splits: {ftr.get('splits', 0)} | "
-        f"Space Closed: {ftr.get('space_closed', 0.0):.6f}"
-    )
-
-    print("\n--- Machine-Independent Work Models ---")
-    for model in ("Uniform", "MemCost", "BusTraffic"):
-        print(f"  {model:<12}: {eval_cost(total_work, model):>14,}")
-    print(
-        "  Raw counters: "
-        + ", ".join(f"{k}={int(total_work.get(k, 0)):,}" for k in (*WORK_KEYS, "cl_v") if k in total_work)
+        f"Space Closed: {ftr.get('space_closed', 0.0):.6f} | "
+        f"Fuel: {total_ticks:,} ticks"
     )
 
     if host:
@@ -389,38 +289,36 @@ def print_single_report(trace: Dict[str, Any], max_clock_rows: int = 12) -> None
 
     pass_rows = summarize_passes(trace["events"])
     if pass_rows:
-        tot_pass_cost = sum(r["cost"] for r in pass_rows) or 1
-        run_cost = eval_cost(total_work, "MemCost")
-        print("\n--- Per-Pass Expenditure vs. Mathematical Yield ---")
+        tot_pass_ticks = sum(r["ticks"] for r in pass_rows) or 1
+        print("\n--- Per-Pass Fuel Expenditure vs. Mathematical Yield ---")
         print(
-            f"{'Pass':<18} {'Calls':>6} {'Cost':>12} {'%Pass':>6} {'%Run':>6} "
-            f"{'LitsElim':>9} {'LitYield':>9} {'PermDed':>8} {'RetRate':>8}"
+            f"{'Pass':<18} {'Calls':>6} {'Ticks':>12} {'%Pass':>6} {'%Run':>6} "
+            f"{'LitsElim':>9} {'Lit/Tick':>9} {'PermDed':>8}"
         )
         for r in pass_rows:
-            pct = 100.0 * r["cost"] / tot_pass_cost
-            run_share = f"{100 * r['cost'] / run_cost:5.1f}%" if run_cost else "n/a"
-            ret_s = f"{r['retention']:.3f}" if r["retention"] is not None else "n/a"
+            pct = 100.0 * r["ticks"] / tot_pass_ticks
+            run_share = f"{100 * r['ticks'] / total_ticks:5.1f}%" if total_ticks else "n/a"
             print(
-                f"{r['pass']:<18} {r['calls']:>6} {r['cost']:>12,} {pct:>5.1f}% {run_share:>6} "
-                f"{r['lits_elim']:>9,} {r['lit_yield']:>9.4f} {r['perm_deductions']:>8,} {ret_s:>8}"
+                f"{r['pass']:<18} {r['calls']:>6} {r['ticks']:>12,} {pct:>5.1f}% {run_share:>6} "
+                f"{r['lits_elim']:>9,} {r['lit_yield']:>9.4f} {r['perm_deductions']:>8,}"
             )
 
     if hdr.get("accounting_version") not in JOURNAL_VERSIONS:
-        print("Legacy worker-local clocks cannot establish a run-wide collapse window.")
+        print("Legacy traces cannot establish a fuel-v1 run-wide collapse window.")
         return
     points = extract_clock_series(trace)
     cliff = characterize_cliff(points)
-    print("\n--- Mathematical Clock (Active Vars & Effective (2+p)-SAT Densities vs. MemCost) ---")
+    print("\n--- Mathematical Clock (Active Vars & Effective (2+p)-SAT Densities vs. Fuel Ticks) ---")
     if cliff.get("detected"):
         print(
-            f"  Collapse window (80% -> 20% vars): onset={cliff['onset_cost']:,} cost, "
-            f"collapse={cliff['collapse_cost']:,} cost, width={cliff['cliff_width_cost']:,} cost "
+            f"  Collapse window (80% -> 20% vars): onset={cliff['onset_ticks']:,} ticks, "
+            f"collapse={cliff['collapse_ticks']:,} ticks, width={cliff['cliff_width_ticks']:,} ticks "
             f"(init={cliff['init_vars']} -> min={cliff['min_vars']} vars)"
         )
     else:
         print(
             f"  No 80%->20% collapse window observed (init={init.get('vars', 0)}, "
-            f"min={cliff.get('min_vars', init.get('vars', 0))}, total_cost={points[-1][0]:,})"
+            f"min={cliff.get('min_vars', init.get('vars', 0))}, total_ticks={points[-1][0]:,})"
         )
 
     if len(points) <= max_clock_rows:
@@ -432,13 +330,13 @@ def print_single_report(trace: Dict[str, Any], max_clock_rows: int = 12) -> None
         ]
         sample = [points[i] for i in dict.fromkeys(idxs)]
     print(
-        f"  {'CumCost':>12} {'Vars':>6} {'Lits':>8} {'Bins':>6} "
+        f"  {'CumTicks':>12} {'Vars':>6} {'Lits':>8} {'Bins':>6} "
         f"{'a_tot':>6} {'a_2':>6} {'p':>5}  {'Node':<12} {'Event'}"
     )
-    for cost, v, c, l, b, np, lbl in sample:
+    for ticks, v, c, l, b, np, lbl in sample:
         a_tot, a_2, p_long = density_metrics(v, c, b)
         print(
-            f"  {cost:>12,} {v:>6,} {l:>8,} {b:>6,} "
+            f"  {ticks:>12,} {v:>6,} {l:>8,} {b:>6,} "
             f"{a_tot:>6.2f} {a_2:>6.2f} {p_long:>5.2f}  {np:<12} {lbl}"
         )
 
@@ -504,15 +402,7 @@ def print_comparison(trace_a: Dict[str, Any], trace_b: Dict[str, Any]) -> None:
 
     row("Nodes", fa.get("nodes", 0), fb.get("nodes", 0))
     row("Splits", fa.get("splits", 0), fb.get("splits", 0))
-    for model in ("Uniform", "MemCost", "BusTraffic"):
-        row(f"Work ({model})", eval_cost(wa, model), eval_cost(wb, model))
-    row("Literal reads", wa.get("lit_r", 0), wb.get("lit_r", 0))
-    for key, name in (("cl_v", "Legacy visits"), ("cl_s", "Clause scans"), ("cl_j", "Clause jumps"), ("map_p", "Map probes")):
-        if key in wa or key in wb:
-            row(name, wa.get(key, 0), wb.get(key, 0))
-    row("Binary edges", wa.get("bin_e", 0), wb.get("bin_e", 0))
-    row("Trail pushes", wa.get("t_push", 0), wb.get("t_push", 0))
-    row("Word ops", wa.get("wops", 0), wb.get("wops", 0))
+    row("Fuel (ticks)", work_ticks(wa), work_ticks(wb))
 
     host_a = fa.get("host_telemetry", {})
     host_b = fb.get("host_telemetry", {})
@@ -524,7 +414,7 @@ def print_comparison(trace_a: Dict[str, Any], trace_b: Dict[str, Any]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Analyze Blackboard-SAT v36 obs-v1 JSONL observatory traces."
+        description="Analyze Blackboard-SAT obs-v1 / fuel-v1 JSONL observatory traces."
     )
     parser.add_argument("trace", nargs="?", help="Path to a single obs-v1 JSONL trace file.")
     parser.add_argument(

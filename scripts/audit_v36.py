@@ -94,7 +94,7 @@ def audit(tmp, args):
     expected = 1-(1-p)**2
     check("AND coverage after SAT", p==0.125 and abs(both[-1]["space_closed"]-expected)<1e-6,
           f"single={p}, pair={both[-1]['space_closed']}, expected={expected}")
-    cost = [e["cum_work"]["cost"] for e in both if "cum_work" in e]
+    cost = [e["cum_work"]["ticks"] for e in both if "cum_work" in e]
     check("global serial clock never decreases",cost==sorted(cost),cost)
     ob = trace("bin",cnf("bin",[[1,2]]),"--leaf-limit",0)
     last = ev(ob,"pass_end")[-1]["after"]
@@ -102,8 +102,8 @@ def audit(tmp, args):
     check("terminal snapshot agrees with last pass",last==final,
           f"bins={last['bins']} -> {final['bins']}")
     work = ob[-1]["total_work"]
-    check("T0 SCC traversals recorded",work["scc_e"]>0 and work["scc_v"]>0,
-          f"vertices={work['scc_v']}, edges={work['scc_e']}")
+    check("T0 SCC work recorded",work["ticks"]>0,
+          f"ticks={work['ticks']}")
 
     signs = [[s*i for i,s in enumerate(row,1)] for row in itertools.product([1,-1],repeat=7)]
     u = cnf("all",signs)
@@ -113,8 +113,8 @@ def audit(tmp, args):
           all(t[-1]["verdict"]=="unsat" and t[-1]["space_closed"]==1 for t in ts),
           f"node counts={list(map(len,trees))}")
     vectors = [t[-1]["total_work"] for t in ts]
-    check("same tree, same raw work", vectors[0]==vectors[1]==vectors[2],
-          f"1T/2T/4T cost={[v['cost'] for v in vectors]}")
+    check("same tree, same fuel ticks", vectors[0]==vectors[1]==vectors[2],
+          f"1T/2T/4T ticks={[v['ticks'] for v in vectors]}")
     replay = ["--replay",u,tmp/"u1.jsonl","--at-node","0.b0","--counterfactual",*opts]
     cut = [trace(f"limit{n}",*replay,"--threads",n,"--cutoff",0) for n in (1,2)]
     check("zero budget before dispatch",all(t[-1]["nodes"]==0 for t in cut),
@@ -162,7 +162,7 @@ def audit(tmp, args):
     check("deep replay preserves the starting depth", depths == (2, 2), depths)
     zero = trace("zero", u, *opts, "--threads", 4, "--cutoff", 0)[-1]
     check("ordinary solve respects zero cutoff",
-          zero["nodes"] == zero["total_work"]["cost"] == 0
+          zero["nodes"] == zero["total_work"]["ticks"] == 0
           and zero["verdict"] not in ("sat", "unsat"), zero["verdict"])
     rod = cnf("rod", [list(range(1,42))] + [[i] for i in range(1,42)])
     hit = trace("rod", rod, "--sat-rod", 8)
@@ -182,7 +182,7 @@ def audit(tmp, args):
     nodes = tmp/"nodes.jsonl"
     run(u, *opts, "--threads", 4, "--observe", nodes, "--obs-level", "nodes")
     check("node-only trace reconciles with pass-level totals",
-          load_trace(nodes)["footer"]["total_work"] == vectors[0], vectors[0]["cost"])
+          load_trace(nodes)["footer"]["total_work"] == vectors[0], vectors[0]["ticks"])
     def analyze(*args):
         return subprocess.run([sys.executable, Path(__file__).with_name("analyze_observatory.py").resolve(), *args],
                               text=True, capture_output=True, timeout=30, check=True).stdout
@@ -196,13 +196,13 @@ def audit(tmp, args):
     header.pop("accounting_version")
     for label, rows in [("missing version", [header, *one[1:]]),
                         ("old version", [dict(header, accounting_version="work-v1"), *one[1:]]),
-                        ("previous billing", [dict(header, accounting_version="work-v3"), *one[1:]]),
+                        ("previous billing", [dict(header, accounting_version="work-v12-a"), *one[1:]]),
                         ("missing footer", one[:-1])]:
         write_rows(rows)
         report = analyze("--compare", tmp/"one.jsonl", other)
         check("incompatible ratios suppressed", "suppressed" in report and "B / A" not in report, label)
     invalid = dict(one[-1]["total_work"])
-    invalid["cost"] += 1
+    invalid["ticks"] += 1
     write_rows([*one[:-1], dict(one[-1], total_work=invalid)])
     try:
         load_trace(other)
@@ -210,7 +210,7 @@ def audit(tmp, args):
         rejected = "Work mismatch" in str(exc)
     else:
         rejected = False
-    check("wrong footer total rejected", rejected, "cost + 1")
+    check("wrong footer total rejected", rejected, "ticks + 1")
     print(f"{len(failures)} failed checks. Related failures can share one cause.")
     return int(bool(failures))
 
