@@ -206,8 +206,8 @@ fn captured_returns_replay_without_duplicate_writes() {
         );
         String::from_utf8(out).unwrap()
     };
-    let policy = "macro report(d) = { set search.calls = get(search.calls) + 1 ; set search.total = get(search.total) + d }\nmacro go = if active-at-most 1 then solve-leaf else split @top-var recurse go after report(depth)\n";
-    let full = invoke(&format!("{policy}eval-seq go\nregisters\n"));
+    let policy = "macro report(d) = { set table.log[get(search.calls)] = d ; set search.calls = get(search.calls) + 1 ; set search.total = get(search.total) + d }\nmacro go = if active-at-most 1 then solve-leaf else split @top-var recurse go after report(depth)\n";
+    let full = invoke(&format!("{policy}eval-seq go\nregisters\ntable log\n"));
     assert!(!full.contains(r#""event":"error""#), "{full}");
     assert!(full.contains(r#""verdict":"UNSAT""#) && full.contains(r#""complete":true"#));
     assert_eq!(search_bank(&full).get("calls"), Some(&30));
@@ -236,7 +236,7 @@ fn captured_returns_replay_without_duplicate_writes() {
             "{partial}"
         );
         let resumed = invoke(&format!(
-            "load-checkpoint c {}\nresume c 1000000\nregisters\n",
+            "load-checkpoint c {}\nresume c 1000000\nregisters\ntable log\n",
             cp.display()
         ));
         let _ = std::fs::remove_file(cp);
@@ -246,6 +246,13 @@ fn captured_returns_replay_without_duplicate_writes() {
             "{resumed}"
         );
         assert_eq!(search_bank(&full), search_bank(&resumed));
+        let table = |log: &str| {
+            log.lines()
+                .find(|line| line.contains(r#""event":"table""#))
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(table(&full), table(&resumed));
         assert_eq!(
             logical_cost(&full, "eval_seq"),
             logical_cost(&resumed, "resume")
@@ -402,4 +409,74 @@ fn capture_limits_and_failures() {
     let bank = search_bank(&log);
     assert_eq!(bank.get("a"), Some(&i64::MIN), "{log}");
     assert_eq!(bank.get("b"), Some(&i64::MAX), "{log}");
+}
+
+#[test]
+fn try_preserves_completed_transform_and_outer_updates() {
+    let prefix = "int outer = 0 ; try { int hidden = 1 ; set outer = 5 ; set search.saved = outer ; def-or 1 2 ; ";
+    let suffix = " ; set search.n = n ; set search.m = m } ; solve-leaf";
+    let failed = run(&format!(
+        "eval-seq {prefix}def-or 3 4 }} else {{ set search.seen = outer{suffix}\nregisters\nquit\n"
+    ));
+    let control = run(&format!("eval-seq {prefix}set search.seen = outer }} else noop ; set search.n = n ; set search.m = m ; solve-leaf\nregisters\nquit\n"));
+    assert!(!failed.contains(r#""event":"error""#), "{failed}");
+    assert!(failed.contains(r#""verdict":"UNSAT""#), "{failed}");
+    assert_eq!(search_bank(&failed), search_bank(&control));
+    assert_eq!(search_bank(&failed).get("seen"), Some(&5));
+    let scope = run(&format!(
+        "eval-seq {prefix}def-or 3 4 }} else set search.leak = hidden\nquit\n"
+    ));
+    assert!(scope.contains("Unknown Pilot metric"), "{scope}");
+}
+
+#[test]
+fn helper_transfers_leave_try_and_loop_without_running_fallback() {
+    let cnf = "p cnf 6 8\n1 2 0\n1 -2 0\n-1 2 0\n-1 -2 0\n3 4 0\n-3 -4 0\n5 6 0\n-5 -6 0\n";
+    for (op, splits) in [
+        ("solve", 0),
+        ("solve-leaf", 0),
+        ("split 1 recurse child", 1),
+        ("eqsplit 1 2 recurse child", 1),
+        ("xorsplit 1 2 3 recurse child", 1),
+        ("clausesplit 1 2 recurse child", 1),
+        ("cubesplit 1 | -1 recurse child", 1),
+        ("choicesplit @smallest-eo recurse child", 1),
+        ("factor recurse child", 1),
+        ("restart", 0),
+    ] {
+        let script = format!("macro child = solve-leaf\nmacro send = {{ loop {{ {op} ; set search.bad = 1 }} ; set search.bad = 2 }}\nmacro go = if get(search.once) == 0 then {{ set search.once = 1 ; try send else set search.bad = 3 }} else solve-leaf\neval-seq go\nregisters\nquit\n");
+        let mut out = Vec::new();
+        run_pilot_io(
+            Formula::parse_dimacs(cnf).unwrap(),
+            PilotConfig {
+                solo: op != "solve",
+                json_mode: true,
+                ..Default::default()
+            },
+            Cursor::new(script),
+            &mut out,
+        );
+        let log = String::from_utf8(out).unwrap();
+        assert!(!log.contains(r#""event":"error""#), "{op}: {log}");
+        assert!(log.contains(r#""verdict":"UNSAT""#), "{op}: {log}");
+        assert!(
+            log.contains(&format!(r#""splits":{splits}"#)),
+            "{op}: {log}"
+        );
+        let bank = search_bank(&log);
+        assert_eq!(bank.get("once"), Some(&1));
+        assert_eq!(bank.get("bad").copied().unwrap_or(0), 0, "{op}: {log}");
+    }
+}
+
+#[test]
+fn restart_discards_unreturned_hooks() {
+    let log = run("macro h = set search.hooks = get(search.hooks) + 1\nmacro child = { set search.once = 1 ; restart }\nmacro go = if get(search.once) == 0 then split 1 recurse child after h else solve-leaf\neval-seq go\nregisters\nquit\n");
+    assert!(
+        !log.contains(r#""event":"error""#) && log.contains(r#""verdict":"UNSAT""#),
+        "{log}"
+    );
+    let bank = search_bank(&log);
+    assert_eq!(bank.get("once"), Some(&1));
+    assert_eq!(bank.get("hooks").copied().unwrap_or(0), 0);
 }
