@@ -16,6 +16,98 @@ pub(super) struct Decision {
     pub cube: TrailLits,
     pub ids: TrailLits,
 }
+#[derive(Clone, Debug)]
+pub(in crate::pilot) struct IntScopes {
+    values: BTreeMap<String, i64>,
+    frames: Vec<BTreeMap<String, Option<i64>>>,
+}
+
+impl Default for IntScopes {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IntScopes {
+    pub(in crate::pilot) fn new() -> Self {
+        Self {
+            values: BTreeMap::new(),
+            frames: vec![BTreeMap::new()],
+        }
+    }
+
+    pub(in crate::pilot) fn values(&self) -> &BTreeMap<String, i64> {
+        &self.values
+    }
+
+    pub(in crate::pilot) fn get(&self, name: &str) -> Option<&i64> {
+        self.values.get(name)
+    }
+
+    pub(in crate::pilot) fn contains_key(&self, name: &str) -> bool {
+        self.values.contains_key(name)
+    }
+
+    pub(in crate::pilot) fn is_declared_in_current_scope(&self, name: &str) -> bool {
+        self.frames
+            .last()
+            .is_some_and(|frame| frame.contains_key(name))
+    }
+
+    pub(in crate::pilot) fn keys_set(&self) -> BTreeSet<String> {
+        self.values.keys().cloned().collect()
+    }
+
+    pub(in crate::pilot) fn clear(&mut self) {
+        self.values.clear();
+        self.frames.clear();
+        self.frames.push(BTreeMap::new());
+    }
+
+    pub(in crate::pilot) fn push(&mut self) {
+        self.frames.push(BTreeMap::new());
+    }
+
+    pub(in crate::pilot) fn pop(&mut self) {
+        if self.frames.len() > 1 {
+            if let Some(frame) = self.frames.pop() {
+                for (name, prev) in frame {
+                    match prev {
+                        Some(old) => {
+                            self.values.insert(name, old);
+                        }
+                        None => {
+                            self.values.remove(&name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(in crate::pilot) fn declare(&mut self, name: &str, val: i64) -> Result<(), String> {
+        let frame = self.frames.last_mut().expect("root scope exists");
+        if frame.contains_key(name) {
+            return Err(format!(
+                "Integer '{name}' is already declared in this scope; use 'set {name} = ...' to update it"
+            ));
+        }
+        let prev = self.values.insert(name.to_owned(), val);
+        frame.insert(name.to_owned(), prev);
+        Ok(())
+    }
+
+    pub(in crate::pilot) fn assign(&mut self, name: &str, val: i64) -> Result<(), String> {
+        if !self.values.contains_key(name) {
+            return Err(format!(
+                "Unknown local integer '{name}' (declare it first with 'int {name} = ...')"
+            ));
+        }
+        self.values.insert(name.to_owned(), val);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Memory {
     pub path: Bank,
@@ -428,10 +520,15 @@ enum HookCond {
 enum HookStmt {
     Decay(String, String, String),
     Set(String),
+    SetLocal {
+        name: String,
+        expr: String,
+    },
     Int {
         name: String,
         expr: String,
     },
+    Block(Vec<HookStmt>),
     If {
         cond: HookCond,
         yes: Vec<HookStmt>,
@@ -668,9 +765,37 @@ fn eval_hook_cond(
     }
 }
 
+fn strip_hook_outer_braces(s: &str) -> Result<Option<&str>, String> {
+    let s = s.trim();
+    if !s.starts_with('{') {
+        return Ok(None);
+    }
+    let mut depth = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                if depth == 0 {
+                    return Err("Unmatched '}' in hook".into());
+                }
+                depth -= 1;
+                if depth == 0 {
+                    if i + 1 == s.len() {
+                        return Ok(Some(s[1..i].trim()));
+                    }
+                    return Ok(None);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("Unclosed '{' in hook arm".into())
+}
+
 fn parse_hook_block(
     raw: &str,
     locals: &mut BTreeSet<String>,
+    locked: &BTreeSet<String>,
     total_stmts: &mut usize,
     depth: usize,
     in_loop: bool,
@@ -679,24 +804,30 @@ fn parse_hook_block(
         return Err("Hook nesting exceeds 12 levels".into());
     }
     let s = raw.trim();
-    let inner = if let Some(rest) = s.strip_prefix('{') {
-        rest.strip_suffix('}')
-            .ok_or("Unclosed '{' in hook arm")?
-            .trim()
-    } else {
-        s
-    };
+    let inner = strip_hook_outer_braces(s)?.unwrap_or(s);
     let steps = split_top_level(inner, ';')?;
     if steps.is_empty() {
         return Err("Hook requires set search.NAME = expression".into());
     }
+    let mut scope_locals = BTreeSet::new();
     let mut out = Vec::with_capacity(steps.len());
     for step in steps {
         *total_stmts += 1;
         if *total_stmts > 64 {
             return Err("Hooks require 1..64 statements".into());
         }
-        if step == "break" {
+        if let Some(block_inner) = strip_hook_outer_braces(step)? {
+            let mut block_locals = locals.clone();
+            let stmts = parse_hook_block(
+                block_inner,
+                &mut block_locals,
+                locked,
+                total_stmts,
+                depth + 1,
+                in_loop,
+            )?;
+            out.push(HookStmt::Block(stmts));
+        } else if step == "break" {
             if !in_loop {
                 return Err("break is only allowed inside a for loop in hook".into());
             }
@@ -720,16 +851,25 @@ fn parse_hook_block(
             let parsed_cond = parse_hook_cond(test, locals)?;
             let (yes_src, no_src) = split_hook_else(rest)?;
             let mut yes_locals = locals.clone();
-            let yes =
-                parse_hook_block(yes_src, &mut yes_locals, total_stmts, depth + 1, in_loop)?;
+            let yes = parse_hook_block(
+                yes_src,
+                &mut yes_locals,
+                locked,
+                total_stmts,
+                depth + 1,
+                in_loop,
+            )?;
             let no = match no_src {
                 Some(ns) => {
                     let mut no_locals = locals.clone();
-                    let arm =
-                        parse_hook_block(ns, &mut no_locals, total_stmts, depth + 1, in_loop)?;
-                    for name in yes_locals.intersection(&no_locals) {
-                        locals.insert(name.clone());
-                    }
+                    let arm = parse_hook_block(
+                        ns,
+                        &mut no_locals,
+                        locked,
+                        total_stmts,
+                        depth + 1,
+                        in_loop,
+                    )?;
                     Some(arm)
                 }
                 None => None,
@@ -747,6 +887,9 @@ fn parse_hook_block(
             if !program::control::identifier(var) {
                 return Err("Invalid integer name in hook for loop".into());
             }
+            if locked.contains(var) {
+                return Err(format!("Loop variable '{var}' already bound in hook"));
+            }
             let (ds, de) = find_hook_word(tail, "do")?
                 .ok_or("Expected for NAME = LOW..HIGH do STEP in hook")?;
             let range = tail[..ds].trim();
@@ -756,7 +899,16 @@ fn parse_hook_block(
             program::control::validate_hook_expr(hi, locals)?;
             let mut body_locals = locals.clone();
             body_locals.insert(var.to_owned());
-            let body = parse_hook_block(body_src, &mut body_locals, total_stmts, depth + 1, true)?;
+            let mut body_locked = locked.clone();
+            body_locked.insert(var.to_owned());
+            let body = parse_hook_block(
+                body_src,
+                &mut body_locals,
+                &body_locked,
+                total_stmts,
+                depth + 1,
+                true,
+            )?;
             out.push(HookStmt::For {
                 var: var.to_owned(),
                 lo: lo.trim().to_owned(),
@@ -771,7 +923,18 @@ fn parse_hook_block(
             if !program::control::identifier(name) {
                 return Err("Invalid integer name in hook".into());
             }
+            if locked.contains(name) {
+                return Err(format!(
+                    "Cannot overwrite active loop variable '{name}' in hook"
+                ));
+            }
+            if scope_locals.contains(name) {
+                return Err(format!(
+                    "Integer '{name}' is already declared in this scope; use 'set {name} = ...' to update it"
+                ));
+            }
             program::control::validate_hook_expr(expr, locals)?;
+            scope_locals.insert(name.to_owned());
             locals.insert(name.to_owned());
             out.push(HookStmt::Int {
                 name: name.to_owned(),
@@ -787,27 +950,46 @@ fn parse_hook_block(
             let (lhs, rhs) = rest
                 .split_once('=')
                 .ok_or("Hook requires set search.NAME = expression")?;
-            match parse_assign_target(lhs.trim())? {
-                AssignTarget::Named(k) => {
-                    if key(k)?.0 != "search" {
-                        return Err("Hooks may only update search registers".into());
+            let lhs = lhs.trim();
+            if !lhs.contains('.') && !lhs.contains('[') && program::control::identifier(lhs) {
+                if locked.contains(lhs) {
+                    return Err(format!(
+                        "Cannot overwrite active loop variable '{lhs}' in hook"
+                    ));
+                }
+                if !locals.contains(lhs) {
+                    return Err(format!(
+                        "Unknown local integer '{lhs}' in hook (declare it first with 'int {lhs} = ...')"
+                    ));
+                }
+                program::control::validate_hook_expr(rhs, locals)?;
+                out.push(HookStmt::SetLocal {
+                    name: lhs.to_owned(),
+                    expr: rhs.trim().to_owned(),
+                });
+            } else {
+                match parse_assign_target(lhs)? {
+                    AssignTarget::Named(k) => {
+                        if key(k)?.0 != "search" {
+                            return Err("Hooks may only update search registers".into());
+                        }
+                    }
+                    AssignTarget::IndexedBank(scope, idx) => {
+                        if scope != "search" {
+                            return Err("Hooks may only update search registers".into());
+                        }
+                        program::control::validate_hook_expr(idx, locals)?;
+                    }
+                    AssignTarget::Table(_, idx) => {
+                        program::control::validate_hook_expr(idx, locals)?;
+                    }
+                    AssignTarget::Scratch(_) => {
+                        return Err("Hooks may only update search or table state".into());
                     }
                 }
-                AssignTarget::IndexedBank(scope, idx) => {
-                    if scope != "search" {
-                        return Err("Hooks may only update search registers".into());
-                    }
-                    program::control::validate_hook_expr(idx, locals)?;
-                }
-                AssignTarget::Table(_, idx) => {
-                    program::control::validate_hook_expr(idx, locals)?;
-                }
-                AssignTarget::Scratch(_) => {
-                    return Err("Hooks may only update search or table state".into());
-                }
+                program::control::validate_hook_expr(rhs, locals)?;
+                out.push(HookStmt::Set(rest.to_owned()));
             }
-            program::control::validate_hook_expr(rhs, locals)?;
-            out.push(HookStmt::Set(rest.to_owned()));
         }
     }
     Ok(out)
@@ -816,7 +998,7 @@ fn parse_hook_block(
 fn exec_hook_stmts(
     stmts: &[HookStmt],
     mem: &mut Memory,
-    vars: &mut BTreeMap<String, i64>,
+    vars: &mut IntScopes,
     locked: &mut BTreeSet<String>,
     w: &mut Work,
     writes: &mut Vec<String>,
@@ -834,9 +1016,17 @@ fn exec_hook_stmts(
                 w.tick(1);
                 return Ok(true);
             }
+            HookStmt::Block(body) => {
+                vars.push();
+                let res = exec_hook_stmts(body, mem, vars, locked, w, writes, ops);
+                vars.pop();
+                if res? {
+                    return Ok(true);
+                }
+            }
             HookStmt::Decay(name, a, b) => {
-                let a = program::control::value(a, vars, mem, w)?;
-                let b = program::control::value(b, vars, mem, w)?;
+                let a = program::control::value(a, vars.values(), mem, w)?;
+                let b = program::control::value(b, vars.values(), mem, w)?;
                 let len = mem.table_len(name, w)?;
                 *ops += len as usize;
                 if *ops > MAX_HOOK_OPS {
@@ -848,28 +1038,45 @@ fn exec_hook_stmts(
             HookStmt::Set(assign) => {
                 writes.push(mem.assign(
                     assign,
-                    vars,
+                    vars.values(),
                     w,
                     true,
                     &mut env,
                     &mut program::control::unknown,
                 )?);
             }
+            HookStmt::SetLocal { name, expr } => {
+                if locked.contains(name) {
+                    return Err(format!(
+                        "Cannot overwrite active loop variable '{name}' in hook"
+                    ));
+                }
+                let v = program::control::value(expr, vars.values(), mem, w)?;
+                vars.assign(name, v)?;
+            }
             HookStmt::Int { name, expr } => {
                 if locked.contains(name) {
-                    return Err(format!("Cannot overwrite active loop variable '{name}' in hook"));
+                    return Err(format!(
+                        "Cannot overwrite active loop variable '{name}' in hook"
+                    ));
                 }
-                let v = program::control::value(expr, vars, mem, w)?;
-                vars.insert(name.clone(), v);
+                let v = program::control::value(expr, vars.values(), mem, w)?;
+                vars.declare(name, v)?;
             }
             HookStmt::If { cond, yes, no } => {
-                let take = eval_hook_cond(cond, vars, mem, w)?;
+                let take = eval_hook_cond(cond, vars.values(), mem, w)?;
                 if take {
-                    if exec_hook_stmts(yes, mem, vars, locked, w, writes, ops)? {
+                    vars.push();
+                    let res = exec_hook_stmts(yes, mem, vars, locked, w, writes, ops);
+                    vars.pop();
+                    if res? {
                         return Ok(true);
                     }
                 } else if let Some(other) = no {
-                    if exec_hook_stmts(other, mem, vars, locked, w, writes, ops)? {
+                    vars.push();
+                    let res = exec_hook_stmts(other, mem, vars, locked, w, writes, ops);
+                    vars.pop();
+                    if res? {
                         return Ok(true);
                     }
                 }
@@ -878,23 +1085,22 @@ fn exec_hook_stmts(
                 if locked.contains(var) {
                     return Err(format!("Loop variable '{var}' already bound in hook"));
                 }
-                let lo = program::control::value(lo, vars, mem, w)?;
-                let hi = program::control::value(hi, vars, mem, w)?;
+                let lo = program::control::value(lo, vars.values(), mem, w)?;
+                let hi = program::control::value(hi, vars.values(), mem, w)?;
                 if hi >= lo {
                     if hi.abs_diff(lo) >= MAX_HOOK_OPS as u64 {
                         return Err(format!("Hook loop exceeds {MAX_HOOK_OPS} iterations"));
                     }
-                    let pre_keys: BTreeSet<String> = vars.keys().cloned().collect();
-                    let prev = vars.get(var).copied();
                     locked.insert(var.clone());
                     for i in lo..=hi {
                         w.tick(1); // loop iteration
-                        vars.insert(var.clone(), i);
-                        let step_res = exec_hook_stmts(body, mem, vars, locked, w, writes, ops);
-                        vars.retain(|k, _| pre_keys.contains(k));
-                        if let Some(v) = prev {
-                            vars.insert(var.clone(), v);
-                        }
+                        vars.push();
+                        let decl_res = vars.declare(var, i);
+                        let step_res = match decl_res {
+                            Ok(()) => exec_hook_stmts(body, mem, vars, locked, w, writes, ops),
+                            Err(e) => Err(e),
+                        };
+                        vars.pop();
                         match step_res {
                             Ok(true) => break,
                             Ok(false) => {}
@@ -918,8 +1124,9 @@ pub(super) fn validate_hook(body: &str) -> Result<(), String> {
         return Err("Hook exceeds 8192 bytes".into());
     }
     let mut locals = BTreeSet::new();
+    let locked = BTreeSet::new();
     let mut total = 0usize;
-    let stmts = parse_hook_block(body, &mut locals, &mut total, 0, false)?;
+    let stmts = parse_hook_block(body, &mut locals, &locked, &mut total, 0, false)?;
     if stmts.is_empty() {
         return Err("Hooks require 1..64 statements".into());
     }
@@ -931,9 +1138,10 @@ pub(super) fn hook(mem: &mut Memory, body: &str, w: &mut Work) -> Result<Vec<Str
         return Err("Hook exceeds 8192 bytes".into());
     }
     let mut locals = BTreeSet::new();
+    let locked = BTreeSet::new();
     let mut total = 0usize;
-    let stmts = parse_hook_block(body, &mut locals, &mut total, 0, false)?;
-    let mut vars = BTreeMap::new();
+    let stmts = parse_hook_block(body, &mut locals, &locked, &mut total, 0, false)?;
+    let mut vars = IntScopes::new();
     let mut locked = BTreeSet::new();
     let mut writes = Vec::new();
     let mut ops = 0usize;

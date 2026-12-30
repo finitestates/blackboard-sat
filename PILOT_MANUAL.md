@@ -108,7 +108,7 @@ Variable IDs are positive and DIMACS literals are signed. Zero is reserved. Clau
 | Write | Lifetime and read form |
 | --- | --- |
 | `let p = @top-var` | Node target. Use `active p` before consuming a possibly stale handle. |
-| `int k = 1` | Mutable node integer shared by helper calls. A recursive child starts with fresh locals. |
+| `int k = 1` / `set k = 2` | Lexically scoped node integer (`int` declares in the current block; `set` mutates the nearest enclosing `int`). Visible to helper macro calls; a recursive child starts with fresh locals. |
 | `set scratch[i] = k` | Dense node array. Read `scratch[i]` or `get(scratch,i)`. Inspect `scratch_len` or reset with `clear scratch`. |
 | `set path.k = 1` | Inherited by descendants. Restored on backtracking. Read `get(path.k)`. |
 | `set search.k = 1` | Shared across the search, including siblings. Read `get(search.k)`. |
@@ -153,9 +153,9 @@ Numeric policy comparisons use finite double precision, so division retains frac
 | `while [N] C do STEP` | 1–256, default 256 | Recheck C only after formula progress. |
 | `fixpoint STEP` | Inside normalization | Follow blackboard publication progress. |
 
-**Use `for` for computation.** Starting with `int i = 0`, `while i < 10 do int i = i + 1` leaves `i` at 1 because the body only changed a local. Use `for j = 1..10 do int i = i + 1` for ten increments. The same distinction applies to candidate flips and table updates. Put search exits after `repeat` and `while`.
+**Use `for` for computation.** Starting with `int i = 0`, `while i < 10 do set i = i + 1` leaves `i` at 1 because the body only changed a local. Use `for j = 1..10 do set i = i + 1` for ten increments. The same distinction applies to candidate flips and table updates. Put search exits after `repeat` and `while`.
 
-Loop indices are read-only while active and save/restore any pre-existing non-loop `int` of the same name (nested loops still cannot reuse an active enclosing loop index). Inside a `for` loop (in both node programs and `after` hooks), assigning `int x = ...` mutates an `x` that was already bound before the loop—preserving outer accumulators—while any brand-new `int` created inside the loop body is dropped on each iteration and loop exit. Use `break` inside a `for` loop (in node programs or `after` hooks) to exit the innermost enclosing `for` loop cleanly (`break` outside a `for` loop or crossing a `probe { ... }` boundary is an error). Integer names assigned in both conditional arms are available to subsequent guards. Terminal results and resource stops interrupt iteration.
+**Lexical scoping (`int` declares, `set` mutates).** In both node programs and `after` hooks, `int NAME = EXPR` declares a new local integer in the innermost scope (`{ ... }`, `for`/`while`/`repeat` iteration, `if`/`else` arm, `try` arm, `probe { ... }` body, or helper macro call). Redeclaring the same name in the same scope is an error; declaring it in an inner scope shadows any outer binding and restores the outer value on scope exit. Use `set NAME = EXPR` to mutate an already-declared `int` in the nearest enclosing scope (for example, updating an outer accumulator from inside a loop, conditional, `probe`, or helper macro); `set` on an undeclared local name is an error. Loop indices are read-only while active (cannot be overwritten with `int` or `set`, and nested loops cannot reuse an active enclosing loop index), and shadow/restore any pre-existing non-loop `int` of the same name. Use `break` inside a `for` loop (in node programs or `after` hooks) to exit the innermost enclosing `for` loop cleanly (`break` outside a `for` loop or crossing a `probe { ... }` boundary is an error). Terminal results and resource stops interrupt iteration.
 
 ### Failure and recovery
 
@@ -306,10 +306,10 @@ The window follows execution order across nested macros, children and siblings. 
 
 ### Speculative execution
 
-`probe { STEPS }` isolates formula changes. It saves the formula, undo data, generation, bindings, candidate, occurrence and selector caches, metrics and histories. The parent regains these on return. Integer locals and scratch writes can carry observations out. Consumed fuel remains spent.
+`probe { STEPS }` isolates formula changes. It saves the formula, undo data, generation, bindings, candidate, occurrence and selector caches, metrics and histories. The parent regains these on return. Updates to outer integer locals (`set name = value`) and `scratch[]` writes can carry observations out; `int` declarations inside `probe` remain scoped to the probe. Consumed fuel remains spent.
 
 - Nested probes, `eval-var`, recursive partitions, `solve`, `solve-leaf` and `restart` are forbidden.
-- Persistent `set` and `decay` are forbidden. Use `set scratch[i] = value` for telemetry.
+- Persistent `set` (`path.*`, `search.*`, `table.*`) and `decay` are forbidden. Use `set local = value` or `set scratch[i] = value` for telemetry.
 - `probe_status` is 1 for SAT, −1 for UNSAT and 0 for open. `probe_lits_after`, `probe_m_after`, `probe_m2_after` and `probe_n_after` describe the open residual and are zero for terminal outcomes.
 - A lifted witness that verifies against the unrestricted parent can end the parent with SAT. A contradiction under an assumption does not refute the parent.
 
@@ -330,7 +330,7 @@ Initialize with `candidate-init scratch LO..HI` or `candidate-init table NAME LO
 A bounded local search can leave an open node. Follow it with a complete policy if a decision is required.
 
 ```text
-macro walksat = int seed = 42 ; for v = 1..num_vars do { int seed = hash(seed + v) ; set scratch[v] = seed & 1 } ; candidate-init scratch 1..num_vars ; for step = 1..800 do { if candidate_unsat == 0 then candidate-verify else { int cid = candidate_unsat_clause(0) ; int pick = 0 ; if cid < 0 then int pick = lit_var(unit_lit(-1 - cid)) else { int best = 9999999 ; for j = 0..clause_len(cid) - 1 do { int v = lit_var(clause_lit(cid,j)) ; int score = candidate_break(v) - candidate_make(v) ; if score <= best then { int best = score ; int pick = v } } } ; candidate-flip pick } } ; try candidate-verify else noop
+macro walksat = int seed = 42 ; for v = 1..num_vars do { set seed = hash(seed + v) ; set scratch[v] = seed & 1 } ; candidate-init scratch 1..num_vars ; for step = 1..800 do { if candidate_unsat == 0 then candidate-verify else { int cid = candidate_unsat_clause(0) ; int pick = 0 ; if cid < 0 then set pick = lit_var(unit_lit(-1 - cid)) else { int best = 9999999 ; for j = 0..clause_len(cid) - 1 do { int v = lit_var(clause_lit(cid,j)) ; int score = candidate_break(v) - candidate_make(v) ; if score <= best then { set best = score ; set pick = v } } } ; candidate-flip pick } } ; try candidate-verify else noop
 ```
 
 ### Symmetry
@@ -508,7 +508,7 @@ eval-seq start
 
 Append `after NAME` to a recursive `split`, `eqsplit`, `xorsplit`, `clausesplit` `choicesplit`, `cubesplit` or `factor`. The named hook runs once on return from each decided child, including immediate conflicts. Inner returns run first. On an early SAT exit the successful path unwinds. Unvisited siblings, partial children and unresolved subtrees do not generate completion updates.
 
-The hook is a named, nonrecursive program validated when the split is scheduled. It has its own 65,536-operation limit. Use `int`, inclusive range `for`, nested `if` with Boolean guards, `set search.*`, `set table.NAME[i]` and `decay`. Read path state but do not write it. Formula inspection, node scratch and search instructions are unavailable.
+The hook is a named, nonrecursive program validated when the split is scheduled. It has its own 65,536-operation limit. Use `int` (lexically scoped), `set NAME` (for declared hook locals), inclusive range `for` (with `break`), nested `if` with Boolean guards, `set search.*`, `set table.NAME[i]` and `decay`. Read path state but do not write it. Formula inspection, node scratch and search instructions are unavailable.
 
 | Metric | Meaning |
 |---|---|

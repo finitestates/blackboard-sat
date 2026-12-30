@@ -441,19 +441,19 @@ fn v40_probe_read_only_lookahead_sat_shortcut_and_soundness_guards() {
                         int dp = l0 - probe_lits_after ; \
                         if sp == -1 then { \
                             add-clause --rup {-v} ; \
-                            int forced = 1 \
+                            set forced = 1 \
                         } else { \
                             probe { assume {-v} ; normalize fixpoint compact plain } ; \
                             int sn = probe_status ; \
                             int dn = l0 - probe_lits_after ; \
                             if sn == -1 then { \
                                 add-clause --rup {v} ; \
-                                int forced = 1 \
+                                set forced = 1 \
                             } else { \
                                 int sc = (dp + 1) * (dn + 1) ; \
                                 if sc > best_score then { \
-                                    int best_score = sc ; \
-                                    int best_v = v \
+                                    set best_score = sc ; \
+                                    set best_v = v \
                                 } \
                             } \
                         } \
@@ -506,21 +506,21 @@ fn v40_try_model_and_pure_pilot_walksat_zero_splits() {
         "macro walksat = \
             int seed = 42 ; \
             for v = 1..num_vars do { \
-                int seed = hash(seed + v) ; \
+                set seed = hash(seed + v) ; \
                 set scratch[v] = seed & 1 \
             } ; \
             for step = 1..800 do { \
                 try try-model scratch 1..num_vars else { \
                     int cid = model_first_unsat ; \
                     int clen = clause_len(cid) ; \
-                    int seed = hash(seed + step) ; \
+                    set seed = hash(seed + step) ; \
                     int best_v = lit_var(clause_lit(cid, 0)) ; \
                     int best_brk = 1000000 ; \
                     for j = 0..clen - 1 do { \
                         int l = clause_lit(cid, j) ; \
                         int v = lit_var(l) ; \
                         int cur_lit = v ; \
-                        if scratch[v] == 0 then int cur_lit = -v ; \
+                        if scratch[v] == 0 then set cur_lit = -v ; \
                         int occs = lit_occ_count(cur_lit) ; \
                         int brk = 0 ; \
                         for oi = 0..occs - 1 do { \
@@ -530,19 +530,19 @@ fn v40_try_model_and_pure_pilot_walksat_zero_splits() {
                                 int ol = clause_lit(oc, k) ; \
                                 if ol != cur_lit then { \
                                     int ov = lit_var(ol) ; \
-                                    if (ol > 0 and scratch[ov] == 1) or (ol < 0 and scratch[ov] == 0) then int sat_other = 1 \
+                                    if (ol > 0 and scratch[ov] == 1) or (ol < 0 and scratch[ov] == 0) then set sat_other = 1 \
                                 } \
                             } ; \
-                            if sat_other == 0 then int brk = brk + 1 \
+                            if sat_other == 0 then set brk = brk + 1 \
                         } ; \
                         if brk < best_brk then { \
-                            int best_brk = brk ; \
-                            int best_v = v \
+                            set best_brk = brk ; \
+                            set best_v = v \
                         } \
                     } ; \
                     if best_brk > 0 and (seed & 3) == 0 then { \
                         int pick = (seed >> 2) % clen ; \
-                        int best_v = lit_var(clause_lit(cid, pick)) \
+                        set best_v = lit_var(clause_lit(cid, pick)) \
                     } ; \
                     set scratch[best_v] = scratch[best_v] ^ 1 \
                 } \
@@ -700,8 +700,8 @@ macro step = \
                 if var_active(v) == 1 then { \
                     int a = table.act[v] ; \
                     if a > best_a then { \
-                        int best_a = a ; \
-                        int best_v = v \
+                        set best_a = a ; \
+                        set best_v = v \
                     } \
                 } \
             } ; \

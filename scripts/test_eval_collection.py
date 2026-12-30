@@ -1203,7 +1203,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         self.assertTrue(all(a["consistent"] for a in rows["audit_work"]))
 
     def test_integer_loop_targets_and_metering(self):
-        rows = self.fly("macro add = int sum = sum + i * 2\n"
+        rows = self.fly("macro add = set sum = sum + i * 2\n"
                         "eval-seq int sum = 0 ; for i = 1..2 do add ; "
                         "if {sum} == 6 then def-or {sum-1} {sum} ; solve-leaf\naudit-work")
         e = rows["eval_seq"][0]
@@ -1212,9 +1212,11 @@ class PilotDiagnosticsTests(unittest.TestCase):
         costs = e["policy_profile"]["costs"]
         self.assertNotIn("interpolate", costs)
         self.assertEqual(costs["int"]["cost"], 0)
+        self.assertEqual(costs["set"]["cost"], 0)
         for key in ("for", "integer"):
             self.assertGreater(costs[key]["cost"], 0)
-        self.assertEqual(costs["int"]["calls"], 3)
+        self.assertEqual(costs["int"]["calls"], 1)
+        self.assertEqual(costs["set"]["calls"], 2)
         cut = self.fly("cutoff-selector 12\neval-seq for i = 1..256 do noop ; solve-leaf\naudit-work")
         self.assertEqual(cut["eval_seq"][0]["verdict"], "CUTOFF")
         self.assertTrue(cut["audit_work"][0]["consistent"])

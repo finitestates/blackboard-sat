@@ -272,7 +272,12 @@ pub(super) fn parse_step(
         if inner.is_empty() {
             return Err("Expected at least one step inside '{ ... }'".into());
         }
-        return Ok(Stmt::Block(parse_seq_depth(inner, depth + 1, locals)?));
+        let mut block_locals = locals.clone();
+        return Ok(Stmt::Block(parse_seq_depth(
+            inner,
+            depth + 1,
+            &mut block_locals,
+        )?));
     }
     let head = step.split_whitespace().next().unwrap();
     // Defer parsing of steps that require runtime `{expr}` interpolation before dispatch.
@@ -380,7 +385,8 @@ pub(super) fn parse_step(
             if body_src.is_empty() {
                 return Err("Expected at least one step inside probe { ... }".into());
             }
-            let body = parse_seq_depth(body_src, depth + 1, locals)?;
+            let mut probe_locals = locals.clone();
+            let body = parse_seq_depth(body_src, depth + 1, &mut probe_locals)?;
             Ok(Stmt::Probe(body))
         }
         "try-model" => {
@@ -633,11 +639,7 @@ pub(super) fn parse_step(
             let no = match no_src {
                 Some(a) => {
                     let mut no_locals = locals.clone();
-                    let arm = parse_seq_depth(a, depth + 1, &mut no_locals)?;
-                    for name in yes_locals.intersection(&no_locals) {
-                        locals.insert(name.clone());
-                    }
-                    Some(arm)
+                    Some(parse_seq_depth(a, depth + 1, &mut no_locals)?)
                 }
                 None => None,
             };

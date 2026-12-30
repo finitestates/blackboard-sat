@@ -1154,7 +1154,7 @@ impl Program {
             };
             value_in(
                 s,
-                &self.integers,
+                self.integers.values(),
                 &self.memory,
                 &mut env,
                 &mut w,
@@ -1190,6 +1190,12 @@ impl Program {
         if self.loop_vars.contains(name) {
             return Err(format!("Cannot overwrite active loop variable '{name}'").into());
         }
+        if self.integers.is_declared_in_current_scope(name) {
+            return Err(format!(
+                "Integer '{name}' is already declared in this scope; use 'set {name} = ...' to update it"
+            )
+            .into());
+        }
         let x = self.integer(ctx, expr)?;
         if self.stopped {
             return Ok(());
@@ -1198,7 +1204,34 @@ impl Program {
         // statement counts in the profile and fuel even for zero-cost moves.
         self.control_bill(ctx, "int", 0);
         if !self.stopped {
-            self.integers.insert(name.into(), x);
+            self.integers.declare(name, x)?;
+            self.binding_writes += 1;
+        }
+        Ok(())
+    }
+
+    pub(super) fn exec_set_local(
+        &mut self,
+        ctx: &Context,
+        name: &str,
+        expr: &str,
+    ) -> Result<(), StepError> {
+        if self.loop_vars.contains(name) {
+            return Err(format!("Cannot overwrite active loop variable '{name}'").into());
+        }
+        if !self.integers.contains_key(name) {
+            return Err(format!(
+                "Unknown local integer '{name}' (declare it first with 'int {name} = ...')"
+            )
+            .into());
+        }
+        let x = self.integer(ctx, expr)?;
+        if self.stopped {
+            return Ok(());
+        }
+        self.control_bill(ctx, "set", 0);
+        if !self.stopped {
+            self.integers.assign(name, x)?;
             self.binding_writes += 1;
         }
         Ok(())
@@ -1239,11 +1272,6 @@ impl Program {
         if !lo.is_empty() {
             self.ranges.insert(name.to_owned());
         }
-        // Snapshot pre-existing node-local ints so outer accumulators keep their
-        // updates while temporaries born inside the loop body are dropped on exit,
-        // and any pre-existing non-loop outer int shadowed by `name` is restored.
-        let pre_keys: BTreeSet<String> = self.integers.keys().cloned().collect();
-        let prev_loop_val = self.integers.get(name).copied();
         // A fresh traversal must open its first body, even on a one-row formula.
         self.extra.cursor = None;
         self.loop_vars.insert(name.to_owned());
@@ -1252,12 +1280,12 @@ impl Program {
             if self.stopped {
                 break;
             }
-            self.integers.insert(name.into(), i);
-            let result = self.execute_stmts(ctx, body, depth);
-            self.integers.retain(|k, _| pre_keys.contains(k));
-            if let Some(prev) = prev_loop_val {
-                self.integers.insert(name.into(), prev);
-            }
+            self.integers.push();
+            let result = match self.integers.declare(name, i) {
+                Ok(()) => self.execute_stmts(ctx, body, depth),
+                Err(e) => Err(e.into()),
+            };
+            self.integers.pop();
             if let Err(e) = result {
                 self.breaking = false;
                 self.ranges.remove(name);

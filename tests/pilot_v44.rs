@@ -32,7 +32,7 @@ macro walk_like = {
   # compute a small table entry and verify rank token #2 is preserved
   int acc = 0 ;
   for i = 1..3 do {
-    int acc = acc + i ;
+    set acc = acc + i ;
     set table.hist[i] = acc
   } ;
   let c2 = @top-var#2 ;
@@ -283,16 +283,16 @@ macro scan = {
   int total = 0 ;
   for outer = 1..3 do {
     for inner = 1..10 do {
-      int total = total + 1 ;
+      set total = total + 1 ;
       if inner == 2 then break
     }
   } ;
   set search.total = total ;
-  # break inside probe's own loop is valid
+  # break inside probe's own loop is valid; outer int `p` updated via `set`
+  int p = 0 ;
   probe {
-    int p = 0 ;
     for k = 1..10 do {
-      int p = p + 1 ;
+      set p = p + 1 ;
       if k == 3 then break
     }
   } ;
@@ -304,7 +304,7 @@ macro scan = {
 macro hook_break = {
   int hits = 0 ;
   for i = 1..10 do {
-    int hits = hits + 1 ;
+    set hits = hits + 1 ;
     if i == 3 then break
   } ;
   set search.hook_hits = get(search.hook_hits) + hits
@@ -369,7 +369,7 @@ macro hook = {
 macro inner_scan = {
   int hits = 0 ;
   for i = 1..25 do {
-    if i <= 10 then int hits = hits + 1
+    if i <= 10 then set hits = hits + 1
   }
 }
 
@@ -422,35 +422,63 @@ quit
 }
 
 #[test]
-fn v44_for_loop_scoping_mutates_outer_drops_inner_and_restores_shadowed_index() {
+fn v44_lexical_scoping_int_declares_and_set_mutates() {
     let cnf = "p cnf 4 3\n1 2 0\n2 3 0\n3 4 0\n";
     let script = r#"
+# Helper macro declares its own local `tmp` without colliding with caller's `tmp`,
+# yet can still `set` caller's `total` and be called repeatedly.
+macro bump_helper = {
+  int tmp = 5 ;
+  set total = total + tmp
+}
+
 macro test_node_scope = {
   int total = 0 ;
+  int tmp = 1000 ;
   int v = 99 ;
-  # Shadowing outer non-loop `v` saves & restores `v`; inner `tmp` is dropped on exit; outer `total` mutates!
+  # Shadowing in an inner block reads outer `tmp`, mutates inner `tmp`, and restores outer `tmp` on exit
+  {
+    int tmp = tmp + 7 ;
+    set tmp = tmp + 1 ;
+    set search.inner_tmp = tmp
+  } ;
+  # Shadowing outer non-loop `v` in `for` saves & restores `v`; inner `tmp` shadows outer `tmp` cleanly
   for v = 1..4 do {
     int tmp = v * 10 ;
-    int total = total + tmp
+    set total = total + tmp
   } ;
-  # Reusing `tmp` as a subsequent `for` loop variable works cleanly because inner `tmp` did not leak
-  for tmp = active do {
-    int total = total + 1
+  # Call helper macro twice: local `tmp` is hygienic and doesn't touch outer `tmp`
+  bump_helper ;
+  bump_helper ;
+  # `probe` opens a lexical scope: inner `tmp` stays local while `set observed = ...` exports out
+  int observed = 0 ;
+  probe {
+    int tmp = 42 ;
+    set observed = tmp
   } ;
   set search.total = total ;
+  set search.tmp_restored = tmp ;
   set search.v_restored = v ;
+  set search.observed = observed ;
   solve-leaf
 }
 
 macro hook_scope = {
   int acc = 0 ;
   int k = 77 ;
+  int shadow = 50 ;
+  {
+    int shadow = shadow + 5 ;
+    set shadow = shadow + 1 ;
+    set search.hook_inner_shadow = shadow
+  } ;
   for k = 1..3 do {
-    int inner_tmp = k * 2 ;
-    int acc = acc + inner_tmp
+    int shadow = k * 2 ;
+    set acc = acc + shadow
   } ;
   set search.hook_acc = acc ;
-  set search.hook_k = k
+  set search.hook_k = k ;
+  set search.hook_shadow = shadow
 }
 
 macro leaf = solve-leaf
@@ -464,23 +492,79 @@ quit
 "#;
     let log = run_log(cnf, script, true);
     assert!(!log.contains(r#""event":"error""#), "unexpected error:\n{log}");
-    // total = (10 + 20 + 30 + 40) + 4 active vars = 104; outer v restored to 99
-    assert!(log.contains(r#""total":104"#), "{log}");
+    // inner_tmp = 1000 + 7 + 1 = 1008; outer tmp restored to 1000; v restored to 99;
+    // total = (10 + 20 + 30 + 40) + 5 + 5 = 110; observed = 42
+    assert!(log.contains(r#""inner_tmp":1008"#), "{log}");
+    assert!(log.contains(r#""tmp_restored":1000"#), "{log}");
     assert!(log.contains(r#""v_restored":99"#), "{log}");
-    // hook_acc = 2 + 4 + 6 = 12; outer hook k restored to 77
+    assert!(log.contains(r#""total":110"#), "{log}");
+    assert!(log.contains(r#""observed":42"#), "{log}");
+    // Hook: inner_shadow = 56, shadow restored = 50, acc = 2 + 4 + 6 = 12, k restored = 77
+    assert!(log.contains(r#""hook_inner_shadow":56"#), "{log}");
+    assert!(log.contains(r#""hook_shadow":50"#), "{log}");
     assert!(log.contains(r#""hook_acc":12"#), "{log}");
     assert!(log.contains(r#""hook_k":77"#), "{log}");
 
-    // Confirm an inner-only variable truly does NOT leak out to dynamic interpolation after the loop
-    let leaked = run_log(
+    // 1. Same-scope redeclaration via `int` is rejected with actionable guidance to use `set`
+    let redecl_node = run_log(cnf, "eval-seq int x = 1 ; int x = 2\nquit\n", true);
+    assert!(
+        redecl_node.contains("already declared in this scope; use 'set x = ...'"),
+        "{redecl_node}"
+    );
+    let redecl_hook = run_log(
         cnf,
-        "eval-seq for i = 1..2 do { int secret = i * 5 } ; set search.x = {secret}\nquit\n",
+        "macro bad = int x = 1 ; int x = 2 ; set search.x = x\nmacro leaf = solve-leaf\neval-seq split 1 recurse leaf after bad\nquit\n",
         true,
     );
     assert!(
-        leaked.contains(r#""event":"error""#),
-        "inner loop variable should not leak after loop exit:\n{leaked}"
+        redecl_hook.contains("already declared in this scope; use 'set x = ...'"),
+        "{redecl_hook}"
     );
+
+    // 2. `set` on an undeclared local is rejected in both nodes and hooks
+    let undecl_node = run_log(cnf, "eval-seq set nope = 1\nquit\n", true);
+    assert!(
+        undecl_node.contains("Unknown local integer 'nope'"),
+        "{undecl_node}"
+    );
+    let undecl_hook = run_log(
+        cnf,
+        "macro bad = set nope = 1\nmacro leaf = solve-leaf\neval-seq split 1 recurse leaf after bad\nquit\n",
+        true,
+    );
+    assert!(
+        undecl_hook.contains("Unknown local integer 'nope'"),
+        "{undecl_hook}"
+    );
+
+    // 3. `set` on an active loop variable is rejected in both nodes and hooks
+    let set_loop_node = run_log(cnf, "eval-seq for i = 1..2 do set i = 9\nquit\n", true);
+    assert!(
+        set_loop_node.contains("Cannot overwrite active loop variable 'i'"),
+        "{set_loop_node}"
+    );
+    let set_loop_hook = run_log(
+        cnf,
+        "macro bad = for i = 1..2 do set i = 9\nmacro leaf = solve-leaf\neval-seq split 1 recurse leaf after bad\nquit\n",
+        true,
+    );
+    assert!(
+        set_loop_hook.contains("Cannot overwrite active loop variable 'i'"),
+        "{set_loop_hook}"
+    );
+
+    // 4. Inner-only `int` does NOT leak out of `for`, `if`, or `probe`
+    for snippet in [
+        "eval-seq for i = 1..2 do { int secret = i * 5 } ; set search.x = {secret}\nquit\n",
+        "eval-seq if 1 == 1 then int secret = 7 else int secret = 9 ; set search.x = {secret}\nquit\n",
+        "eval-seq probe { int secret = 11 } ; set search.x = {secret}\nquit\n",
+    ] {
+        let leaked = run_log(cnf, snippet, true);
+        assert!(
+            leaked.contains(r#""event":"error""#),
+            "inner variable should not leak for `{snippet}`:\n{leaked}"
+        );
+    }
 }
 
 #[test]
