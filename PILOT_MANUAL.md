@@ -157,9 +157,6 @@ Numeric policy comparisons use finite double precision, so division retains frac
 Computational loops consume fuel on every iteration, including `continue`. They have no formula-progress requirement. `break` exits the nearest loop without another guard evaluation. `continue` advances a counted loop or rechecks a while guard. Neither can cross a macro or probe boundary. `return` exits the current named macro and resumes its caller. A node entry returns to the node driver. Anonymous sequences and returns across a probe boundary are rejected.
 
 ```text
-# Before
-repeat 4 clean
-# Now
 repeat 4 do clean
 
 int i = 0 ; while i < 300 do set i = i + 1
@@ -189,7 +186,7 @@ The reserved integer predicates `is_node`, `is_probe` and `is_hook` identify the
 
 ### Failure and recovery
 
-`try STEP else FALLBACK` catches a recoverable target failure. Completed moves and writes remain visible to the fallback. Each arm has its own scope. A transfer or terminal result bypasses the fallback. A failed attempt still spends ticks. The budget is checked before the fallback. Syntax errors, invalid arithmetic, unknown commands, mode violations, CUTOFF and STOPPED propagate. Put `try` directly around the operation that can fail.
+`try STEP else FALLBACK` catches a recoverable target failure. Completed moves and writes remain visible to the fallback. Each arm has its own scope. A transfer or terminal result bypasses the fallback. In a node, def-or, def-or1 and bva report no_match when no matching clauses or biclique exist. Invalid literals and an unsatisfiable loaded formula remain hard errors. A failed attempt still spends ticks. The budget is checked before the fallback. Syntax errors, invalid arithmetic, unknown commands, mode violations, CUTOFF and STOPPED propagate. Put `try` directly around the operation that can fail.
 
 | Reason | Trigger |
 | --- | --- |
@@ -655,7 +652,9 @@ Use `remaining_total_cost` to steer a policy. The old solver and selector remain
 
 * Scalar operations are atomic. Native reductions, leaf calls and several discovery and rewrite kernels also finish their current operation before the next budget check. Overshoot is measured. A cap controls admission of a result and does not enforce a wall-time limit.
 * `sum` and active array reductions check compute fuel per element. Node-level `decay` processes up to 64 entries between budget checks, with one compute unit per entry. Hooks have their own bounded operation allowance.
-* Solo keeps completed search progress where a frontier is available. It replays an interrupted node from its input. An interrupted opening or final return without a frontier can rerun from the root. Scratch, an array cursor and partially executed updates do not form a continuation. A resumed cost describes the logical run. Timing also includes replay overhead.
+* Disk checkpoints use the Pilot-v45-typed-misses-v2 version. Older checkpoints are rejected before loading their state because transformation failure semantics changed. Start a fresh evaluation for those files.
+
+Solo keeps completed search progress where a frontier is available. It replays an interrupted node from its input. An interrupted opening or final return without a frontier can rerun from the root. Scratch, an array cursor and partially executed updates do not form a continuation. A resumed cost describes the logical run. Timing also includes replay overhead.
 * Use `checkpoint a`, `save-checkpoint a FILE`, `load-checkpoint a FILE` and `resume a EXTRA_COST`. Raise fuel first for a fuel stop. The file header is `Pilot-v45-captures-v1`. Files from older binaries require their original reader.
 
 The `cost_model` label `MemCost` can still appear in JSON. Interpret the work object using `accounting_version`. A tick is a deterministic unit of work, with no conversion to time or bytes.
