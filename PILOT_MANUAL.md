@@ -1,10 +1,10 @@
-# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v42)
+# `blackboard_sat` Interactive Pilot Manual (`--pilot`, v43)
 
-Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative work. A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
+Pilot lets you inspect a compacted CNF, navigate branches, and evaluate alternative moves. Each frame keeps the formula, depth, sibling cursor and cumulative fuel (`ticks`). A terminal pass saves an undoable checkpoint with the verdict and cost. Repeated `next` commands continue through the remaining siblings.
 
-## Pilot v42 and work-v12-a
+## Pilot v43 and `fuel-v1`
 
-When sweeping macros, compare `total_cost` on the same formula, accounting version and cost model. Pilot estimates the algorithmic work of an equivalent Rust implementation. Use `control_fuel_used`, `compute_fuel_used` and wall time separately to spot expensive interpretation. See the [native comparison rules](WORK_V12.md#comparing-macros-with-rust) for loop indexing and examples. These rules supersede the historical billing notes below.
+`fuel-v1` replaces the historical 13-counter `work-v12-a` model and byte-carry tracking with a **single monotone `u64` deterministic fuel counter (`Work { pub ticks: u64 }`)**. `ticks` exists for deterministic cutoffs (`cutoff-cost`), `try/else`, and checkpoint/replay conservation—**not** as a CPU/cache simulator. To compare real speed across strategies, measure **wall-clock time (`wall_ms`)**, **hardware retired instructions** (`perf stat -e instructions`), **peak memory (`TrackingAlloc`)**, and **search-tree size (`nodes`, `splits`, `leaf_calls`)**. These rules supersede the historical billing notes in earlier versioned chapters below.
 
 ### Run a budgeted experiment
 
@@ -15,23 +15,23 @@ eval-seq --model fly
 audit-work
 ```
 
-Start with `blackboard_sat --pilot-solo --json problem.cnf`. A positive cap admits a completed answer at exactly that cost. A zero cap stops before the first instruction. Over-budget completion gives `CUTOFF` and `complete: false`. Check `complete` before comparing results. In exhaustive mode a prior branch may have a logical witness while the requested traversal remains incomplete.
+Start with `blackboard_sat --pilot-solo --json problem.cnf`. A positive cap admits a completed answer at exactly that cost (`ticks <= limit`). A zero cap stops before the first instruction. Over-budget completion gives `CUTOFF` and `complete: false`. Check `complete` before comparing results. In exhaustive mode a prior branch may have a logical witness while the requested traversal remains incomplete.
 
-Use `cutoff-cost` alone to inspect the setting and `cutoff-cost off` to clear it. The older `cutoff-total` spelling sets the same slot. The `cutoff` and `cutoff-selector` compatibility settings now also constrain combined expenditure. The lowest enabled cap wins. Clear all three settings when switching experiments in the same session. The stop reason identifies the originating setting. The diagnostic scope is total.
+Use `cutoff-cost` alone to inspect the setting and `cutoff-cost off` to clear it. The older `cutoff-total` spelling sets the same slot. The `cutoff` and `cutoff-selector` compatibility settings also constrain combined expenditure. The lowest enabled cap wins. Clear all three settings when switching experiments in the same session. The stop reason identifies the originating setting. The diagnostic scope is total.
 
 ### Read the result
 
 | Field | Meaning |
 | --- | --- |
-| `accounting_version`, `cost_model` | `work-v12-a` and `MemCost` for policy evaluation |
-| `total_work` | Eleven additive counters across the solver and policy, plus the projected `cost` |
-| `solver_cost`, `mem_cost` | The solver contribution. Includes restrictions and downstream solves |
-| `selector_cost` | Discovery, policy computation, hook work and any final shared line |
-| `total_cost` | Projected combined work. Use this for policy comparisons |
+| `accounting_version` | `fuel-v1` |
+| `total_work` | Deterministic fuel object `{"ticks": N}` across solver and policy |
+| `solver_cost`, `mem_cost` | The solver contribution (`ticks`). Includes restrictions and downstream solves |
+| `selector_cost` | Discovery, policy computation, and hook work (`ticks`) |
+| `total_cost` | Combined fuel (`solver_cost + selector_cost == total_work.ticks`) |
 | `cutoff_info` | Effective budget, expenditure, overshoot, depth and last operation |
-| `policy_profile.costs` | Operation and macro attribution. Sum each view separately |
+| `policy_profile.costs` | Operation and `macro:<name>` caller attribution. Sum each view separately |
 
-A 40-byte solver write and a 40-byte table write together complete one 64-byte line. The `stream-carry` row assigns this extra unit to the policy side at reporting time. The per-category byte remainders are recoverable from solver work and policy carry at checkpoints. The combined raw vector is authoritative. Summing independent projections can lose one unit. During a policy, reported prefix metrics use category projections and can differ from the final combined projection by this unit.
+Because `fuel-v1` is a single additive `u64` counter, there is no byte-carry rounding or `stream-carry` adjustment: `solver_cost + selector_cost == total_cost == total_work.ticks` holds identically at every step and depth.
 
 Use `remaining_total_cost` to steer a policy. The old solver and selector remaining-cost names read the same effective cap. Spend on selectors, probes, failed attempts and verification competes with spend on solving. `solver_cost` and `selector_cost` still explain the allocation.
 
@@ -40,32 +40,30 @@ Use `remaining_total_cost` to steer a policy. The old solver and selector remain
 * Scalar operations are atomic. Native reductions, leaf calls and several discovery and rewrite kernels also finish their current operation before the next budget check. Overshoot is measured. A cap controls admission of a result and does not enforce a wall-time limit.
 * `sum` and active array reductions check compute fuel per element. Node-level `decay` processes up to 64 entries between budget checks, with one compute unit per entry. Hooks have their own bounded operation allowance.
 * Solo keeps completed search progress where a frontier is available. It replays an interrupted node from its input. An interrupted opening or final return without a frontier can rerun from the root. Scratch, an array cursor and partially executed updates do not form a continuation. A resumed cost describes the logical run. Timing also includes replay overhead.
-* Use `checkpoint a`, `save-checkpoint a FILE`, `load-checkpoint a FILE` and `resume a EXTRA_COST`. Raise fuel first for a fuel stop. The file header is `Pilot-v42-work-v12-a`. Files from older binaries require their original reader.
+* Use `checkpoint a`, `save-checkpoint a FILE`, `load-checkpoint a FILE` and `resume a EXTRA_COST`. Raise fuel first for a fuel stop. The file header is `Pilot-v43-fuel-v1`. Files from older binaries require their original reader.
 
 ### Reading child work and replay overhead
 
-In a completed child's return hook, read any of the thirteen counters with the prefix `last_child_work_`. The suffixes are `literal_reads`, `literal_writes`, `binary_edges`, `watch_visits`, `clause_scans`, `clause_jumps`, `map_probes`, `scc_vertices`, `scc_edges`, `trail_pushes`, `trail_pops`, `word_ops` and `bytes_copied`. For example, run this on a formula with active variable 1 and leaf-sized children.
+In a completed child's return hook, read `last_child_ticks` (or alias `last_child_work`) to obtain the completed child subtree's `Work.ticks` delta. For example, run this on a formula with active variable 1 and leaf-sized children:
 
 ```text
 macro child = solve-leaf
-macro learn = set search.reads = last_child_work_literal_reads ; set search.ops = last_child_work_word_ops
+macro learn = set search.ticks = last_child_ticks
 eval-seq split 1 recurse child after learn
 registers
 ```
 
-The delta covers solver and policy work from entry through the completed subtree, including descendant hooks and excluding the current return hook. Before any return the counters are zero. The JSON `last_child.work` uses the short raw counter names. Its standalone projection can differ from the incremental bill when a partial line crosses the child boundary.
+The delta covers solver and policy ticks from entry through the completed subtree, including descendant hooks and excluding the current return hook. Before any return the counter is zero. The JSON `last_child.work` emits `{"ticks": N}`.
 
-For `eval-seq` and `resume`, `logical_cost` equals `total_cost` and controls admission. On resume, add the previous attempt's cost above the retained frontier to `replay_cost`. With no frontier that entire attempt is discarded. `physical_total_cost` adds cumulative discarded work to logical cost along this checkpoint lineage. These are modeled charges. They exclude wall time, checkpoint I/O and other runs forked from the same checkpoint. Disk checkpoints preserve accumulated replay.
+For `eval-seq` and `resume`, `logical_cost` equals `total_cost` and controls admission. On resume, add the previous attempt's cost above the retained frontier to `replay_cost`. With no frontier that entire attempt is discarded. `physical_total_cost` adds cumulative discarded work to logical cost along this checkpoint lineage. Disk checkpoints preserve accumulated replay.
 
 Discovery selectors (`@top-er`, `@top-eq`, `@top-bridge`, `@top-xor3`, `@top-xor3-miss`, `@top-bva`, `@top-sim-eq`, `@top-cut-var`, `@top-wave`, `@top-wave-var`, and AMO/EO selectors) check the cap during setup, scanning, candidate construction, ranking and output. An overrun bills the consumed prefix and leaves no reusable partial ranking. Resume can rebuild the interrupted discovery. Other native operations can still overshoot by an atomic call.
 
-### Policy migration
+### Policy migration from `work-v12-a` to `fuel-v1`
 
-Replace `last_child_work_clause_visits` with the scan and jump registers. Use their sum for total body accesses. Read `last_child_work_map_probes` separately. Header checks contribute to `last_child_work_word_ops`.
+Replace the retired 13 `last_child_work_*` registers (`last_child_work_literal_reads`, ..., `last_child_work_bytes_copied`) with `last_child_ticks` (or `last_child_work`). JSON `work`, `total_work`, `policy_work`, and `planning_work` objects now contain `{"ticks": N}` instead of 13-field counter maps. Recompute numeric cutoff thresholds under `v43` / `fuel-v1`.
 
-Rename scalar fields ending in `_ticks` to `_cost`, including hook feedback. Replace `cache_ticks` with `mem_cost`. For policy comparisons use `total_cost`. Both `try-model` and `candidate-init` require exactly one entry per variable. `try-model` counts all falsified constraints. `candidate-verify` stops at the first failure. A strict RUP refusal stops after propagation. Exploratory checks may still request stronger T0 evidence.
-
-The following versioned chapters retain earlier examples and historical measurements. Recompute numeric thresholds under v42. See the [archived v10 evidence](baselines/work-v10/README.md) and [accounting guide](WORK_V12.md).
+The following versioned chapters retain earlier examples and historical notes.
 
 ## Pilot v40-a
 
@@ -97,7 +95,7 @@ eval-seq if component_count > 1 and largest_component_n <= 14 then factor compac
 
 ### Fuel and resuming a Solo run
 
-`set-fuel` prints the current per-node control and compute allowances. `set-fuel CONTROL COMPUTE` accepts integers from 1 through 100000000. `set-fuel default` restores 4096 and 262144. Inspect `remaining_control_fuel` and `remaining_compute_fuel` before optional work. These instruction limits are independent of MemCost.
+`set-fuel` prints the current per-node control and compute allowances. `set-fuel CONTROL COMPUTE` accepts integers from 1 through 100000000. `set-fuel default` restores 4096 and 262144. Inspect `remaining_control_fuel` and `remaining_compute_fuel` before optional work. These instruction limits are independent of `fuel-v1` ticks.
 
 ```text
 set-fuel 5 3
@@ -108,7 +106,7 @@ resume low 100000
 audit-work
 ```
 
-Fuel exhaustion reports `STOPPED` with `control_fuel` or `compute_fuel`. Solo can save this point just like a cost cutoff. Resume uses the larger of the saved and current allowances for each pool. It re-executes the interrupted node from its input. Loop counters, scratch and candidate state inside an interrupted instruction are not serialized. Raise the exhausted limit before resuming. Checkpoint files require `Pilot-v42-work-v12-a`.
+Fuel exhaustion reports `STOPPED` with `control_fuel` or `compute_fuel`. Solo can save this point just like a cost cutoff. Resume uses the larger of the saved and current allowances for each pool. It re-executes the interrupted node from its input. Loop counters, scratch and candidate state inside an interrupted instruction are not serialized. Raise the exhausted limit before resuming. Checkpoint files require `Pilot-v43-fuel-v1`.
 
 ### Active variables and table operations
 
@@ -116,7 +114,7 @@ Fuel exhaustion reports `STOPPED` with `control_fuel` or `compute_fuel`. Solo ca
 eval-seq for v = active do set table.score[v] = var_pos_deg(v) ; decay table.score 1/2 ; set search.best = argmax_active(score) ; set search.mass = sum(score,1,num_vars) ; pass t0
 ```
 
-`for v = active do STEP` snapshots distinct active IDs in ascending order, including units. `argmax_active(name)` and `argmin_active(name)` scan those IDs, select the lowest ID on ties and return zero on an empty set. `sum(name,lo,hi)` includes both endpoints and inactive slots. These reductions take a bare table name and run in node programs. `decay table.name A/B` updates all allocated entries, including index zero, using checked signed multiplication followed by division toward zero. Overflow and division by zero are errors. Decay is also available in an `after` hook. Scans, arithmetic and writes consume work.
+`for v = active do STEP` snapshots distinct active IDs in ascending order, including units. `argmax_active(name)` and `argmin_active(name)` scan those IDs, select the lowest ID on ties and return zero on an empty set. `sum(name,lo,hi)` includes both endpoints and inactive slots. These reductions take a bare table name and run in node programs. `decay table.name A/B` updates all allocated entries, including index zero, using checked signed multiplication followed by division toward zero. Overflow and division by zero are errors. Decay is also available in an `after` hook. Scans, arithmetic and writes consume fuel ticks.
 
 ### Incremental candidate models
 
@@ -124,9 +122,9 @@ Initialize with `candidate-init scratch LO..HI` or `candidate-init table NAME LO
 
 `candidate_unsat` counts unsatisfied clauses and units. For `0 <= i < candidate_unsat`, `candidate_unsat_clause(i)` returns a clause ID or `-1-u` for unit index `u`. Decode a negative ID with `unit_lit(-1 - id)`. Order can change on each flip. A formula change invalidates the candidate. A probe has private state. Only `candidate-verify` performs the final full check and accepts a candidate as SAT. A failed check raises recoverable `unsat_model`. See the [bounded walk](#incremental-greedy-local-search) below.
 
-## v40 · Expressiveness Completeness: AND-Factoring, Cube Partitions, Read-Only `probe { ... }`, `try-model`, Restarts & Poly Exits (`work-v10`)
+## v40 · Expressiveness Completeness: AND-Factoring, Cube Partitions, Read-Only `probe { ... }`, `try-model`, Restarts & Poly Exits
 
-Pilot v40 adds the following operations under `work-v10`. The replay rules and accounting details follow the command list.
+Pilot v40 adds the following operations. The replay rules and `fuel-v1` accounting details follow the command list.
 
 - **AND-component factoring (`factor recurse NAME [after HOOK]`) & `components`:**
   - `components` returns the number of variable-connected components of the current formula (lazily cached per formula generation).
@@ -170,21 +168,11 @@ audit-work
 * **Portfolio replay.** With `portfolio --keep-tables --keep=2:pick first:100 second:200`, a cutoff in attempt two saves the registers and tables it inherited. Both `resume` and disk replay can rerun an interrupted opening with those initial values. The retained checkpoint covers the selected attempt. It does not rerun the preceding portfolio.
 * **Candidate bounds.** Both endpoints of a `try-model` slice must be valid array indices in 0–1,048,575. Reversed ranges and overflowing inclusive lengths fail before allocation.
 
-### Comparing work-v12-a runs
+### Comparing `fuel-v1` runs
 
-Use the same cost model and version. The [v42 guide](#pilot-v42-and-work-v12-a) defines checkpoint compatibility.
+Use the same accounting version (`fuel-v1`) when comparing fuel budgets and checkpoint replays, and measure wall time (`wall_ms`), hardware instructions (`perf stat -e instructions`), peak memory, and search-tree size for real performance comparisons. See the [v43 guide](#pilot-v43-and-fuel-v1) for checkpoint compatibility (`Pilot-v43-fuel-v1`).
 
-| Operation | What the work counters include |
-|---|---|
-| `factor` | One decomposition per decision, including union-find scratch, clause redistribution, component ordering, variable lists and the merged model buffer. Each visited edge copies just its selected formula. |
-| `factor:merge` | Per-component witness writes and index checks, attributed to the splitting policy with the current selector byte carry. |
-| `probe` | Input snapshot reads and writes, binding and metric copies, telemetry, and a full-scan estimate for parent witness verification. |
-| `try-model` | Range checks, source reads, the temporary candidate vector, and model construction and verification. |
-| Explicit `cubesplit` | Cover setup, variable searches, assignment scratch writes, blocking clauses and attempted RUP checks. |
-| Polynomial exits and integer operations | Graph and queue scratch writes, occurrence degree updates, and ten word operations per SplitMix64 hash in addition to expression evaluation. |
-| `restart` | Dispatch, reset and one word operation per discarded edge, visit and AND group. |
-
-`audit-work` checks that ledgers agree. The regression tests also check raw work on fixed examples because a missing charge can leave every ledger in agreement.
+`audit-work` checks that solver, policy, operation, macro, and depth ledgers agree (`total_delta == operation_delta == macro_delta == policy_delta == depth_delta == 0`).
 
 Section 32g of the Coq specification models decisions, root reset and transformations that preserve satisfiability and lift witnesses. The proof derives sound SAT and UNSAT conclusions at an empty trail. The Rust tests separately check that Pilot enforces those premises.
 
