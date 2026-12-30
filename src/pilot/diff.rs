@@ -354,6 +354,7 @@ pub(super) fn write_help<W: Write>(out: &mut W) {
          eval-def-ite <c> <t> <e>     Counterfactual: 3-input ER ITE + autopilot\n  \
          eval-bva <l1> <l2> [l3 ...]  Counterfactual: one-sided BVA biclique + autopilot\n  \
          model / verify-model / save-model FILE   Inspect the last verified policy witness\n  \
+         registers / tables / table NAME [LO..HI] [--nonzero] [--top N]  Inspect final policy registers and dense tables\n  \
          sample-total N|off           Sample cumulative work at DFS boundaries\n  \
          sym-break A:B [C:D ...]      Verify permutation and break symmetry in seq\n  \
          portfolio --stats --keep=I:NAME ...   Retain one Solo cutoff\n  \
@@ -363,7 +364,7 @@ pub(super) fn write_help<W: Write>(out: &mut W) {
          set path.NAME = EXPR / set search.NAME = EXPR (in seq)\n  \
          diff-policy A B [count=N] [align=dfs|path|residual]\n  \
          inspect-learning NAME [arm=path.arm register=search.NAME tail=N]\n  \
-         trace-policy [N] NAME [from=I count=N only=FILTER tail=N]\n  \
+         trace-policy [N] NAME [from=I count=N only=FILTER guards=top|all tail=N]\n  \
          compare-policy NAME NAME ...   Independent matched searches\n  \
          compare-normalize [plain compact full]   Compare isolated reductions\n  \
          normalize STEP               Shared-board compact, scc and fixpoint macros\n  \

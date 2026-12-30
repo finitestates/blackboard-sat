@@ -20,6 +20,7 @@ pub(super) struct ReplSession {
     pub(super) last_sweep: Option<(String, Vec<(String, ExplainMove)>)>,
     pub(super) last_fallbacks: Option<String>,
     pub(super) last_registers: Option<String>,
+    pub(super) last_tables: Option<memory::Tables>,
     pub(super) last_audit: Option<String>,
     pub(super) pending: Option<Arc<Checkpoint>>,
     pub(super) checkpoints: BTreeMap<String, Arc<Checkpoint>>,
@@ -51,6 +52,7 @@ impl ReplSession {
             last_sweep: None,
             last_fallbacks: None,
             last_registers: None,
+            last_tables: None,
             last_audit: None,
             pending: None,
             checkpoints: BTreeMap::new(),
@@ -81,6 +83,7 @@ impl ReplSession {
             last_sweep,
             last_fallbacks,
             last_registers,
+            last_tables,
             last_audit,
             pending,
             checkpoints,
@@ -101,7 +104,7 @@ impl ReplSession {
                         &mut out,
                         true,
                         "help",
-                        "commands: set-fuel, inspect-learning, registers, diff-policy, trace-policy, compare-policy, compare-normalize, sample-total, sym-break, sym-chain, normalize, int, for (in seq), fallbacks, audit-work, portfolio, sweep-param, set-max-depth, cutoff-cost, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME [after HOOK] inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: set-fuel, inspect-learning, registers, tables, table, diff-policy, trace-policy, compare-policy, compare-normalize, sample-total, sym-break, sym-chain, normalize, int, for (in seq), fallbacks, audit-work, portfolio, sweep-param, set-max-depth, cutoff-cost, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME [after HOOK] inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                 } else {
                     write_help(&mut out);
@@ -720,6 +723,206 @@ impl ReplSession {
                 Some(row)=>{let _=writeln!(out,"{row}");}
                 None=>emit_error(&mut out,cfg.json_mode,&cmd,"Run eval-seq or resume first")
             },
+            "tables" => {
+                if !rest.is_empty() {
+                    emit_error(&mut out, cfg.json_mode, &cmd, "Usage: tables");
+                    break 'cmd;
+                }
+                let Some(tables) = last_tables.as_ref() else {
+                    emit_error(&mut out, cfg.json_mode, &cmd, "Run eval-seq or resume first");
+                    break 'cmd;
+                };
+                if cfg.json_mode {
+                    let items: Vec<String> = tables
+                        .iter()
+                        .map(|(name, vals)| {
+                            let nz = vals.iter().filter(|&&v| v != 0).count();
+                            format!(
+                                r#"{{"name":"{}","len":{},"nonzero":{}}}"#,
+                                json_escape(name),
+                                vals.len(),
+                                nz
+                            )
+                        })
+                        .collect();
+                    let _ = writeln!(out, r#"{{"event":"tables","tables":[{}]}}"#, items.join(","));
+                } else if tables.is_empty() {
+                    let _ = writeln!(out, "tables: (none)");
+                } else {
+                    let items: Vec<String> = tables
+                        .iter()
+                        .map(|(name, vals)| {
+                            let nz = vals.iter().filter(|&&v| v != 0).count();
+                            format!("{name}(len={}, nonzero={nz})", vals.len())
+                        })
+                        .collect();
+                    let _ = writeln!(out, "tables: {}", items.join(", "));
+                }
+            }
+            "table" => {
+                let Some(tables) = last_tables.as_ref() else {
+                    emit_error(&mut out, cfg.json_mode, &cmd, "Run eval-seq or resume first");
+                    break 'cmd;
+                };
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                if toks.is_empty() {
+                    emit_error(
+                        &mut out,
+                        cfg.json_mode,
+                        &cmd,
+                        "Usage: table NAME [LO..HI] [--nonzero] [--top N]",
+                    );
+                    break 'cmd;
+                }
+                let name = toks[0];
+                let Some(vals) = tables.get(name) else {
+                    let avail = if tables.is_empty() {
+                        "no tables populated".to_string()
+                    } else {
+                        let names: Vec<&str> = tables.keys().map(|s| s.as_str()).collect();
+                        format!("available: {}", names.join(", "))
+                    };
+                    emit_error(
+                        &mut out,
+                        cfg.json_mode,
+                        &cmd,
+                        &format!("Unknown table '{name}' ({avail})"),
+                    );
+                    break 'cmd;
+                };
+                let mut range: Option<(usize, usize)> = None;
+                let mut nonzero_only = false;
+                let mut top_n: Option<usize> = None;
+                let mut i = 1;
+                while i < toks.len() {
+                    let tok = toks[i];
+                    if tok == "--nonzero" {
+                        nonzero_only = true;
+                        i += 1;
+                    } else if tok == "--top" {
+                        let Some(raw_n) = toks.get(i + 1) else {
+                            emit_error(&mut out, cfg.json_mode, &cmd, "Expected integer after --top (1..=256)");
+                            break 'cmd;
+                        };
+                        let Ok(n) = raw_n.parse::<usize>() else {
+                            emit_error(&mut out, cfg.json_mode, &cmd, "Expected integer after --top (1..=256)");
+                            break 'cmd;
+                        };
+                        if n == 0 || n > 256 {
+                            emit_error(&mut out, cfg.json_mode, &cmd, "--top N must be in 1..=256");
+                            break 'cmd;
+                        }
+                        top_n = Some(n);
+                        i += 2;
+                    } else if let Some(raw_n) = tok.strip_prefix("--top=") {
+                        let Ok(n) = raw_n.parse::<usize>() else {
+                            emit_error(&mut out, cfg.json_mode, &cmd, "Expected integer in --top=N (1..=256)");
+                            break 'cmd;
+                        };
+                        if n == 0 || n > 256 {
+                            emit_error(&mut out, cfg.json_mode, &cmd, "--top N must be in 1..=256");
+                            break 'cmd;
+                        }
+                        top_n = Some(n);
+                        i += 1;
+                    } else if let Some((lo_s, hi_s)) = tok.split_once("..") {
+                        if range.is_some() {
+                            emit_error(&mut out, cfg.json_mode, &cmd, "Duplicate LO..HI range in table command");
+                            break 'cmd;
+                        }
+                        let (Ok(lo), Ok(hi)) = (lo_s.parse::<usize>(), hi_s.parse::<usize>()) else {
+                            emit_error(&mut out, cfg.json_mode, &cmd, "Expected non-negative LO..HI range");
+                            break 'cmd;
+                        };
+                        if lo > hi || hi >= memory::MAX_ARRAY_LEN {
+                            emit_error(
+                                &mut out,
+                                cfg.json_mode,
+                                &cmd,
+                                &format!("Invalid range {lo}..{hi} (require 0 <= LO <= HI < {})", memory::MAX_ARRAY_LEN),
+                            );
+                            break 'cmd;
+                        }
+                        range = Some((lo, hi));
+                        i += 1;
+                    } else {
+                        emit_error(
+                            &mut out,
+                            cfg.json_mode,
+                            &cmd,
+                            &format!("Unknown argument '{tok}'. Usage: table NAME [LO..HI] [--nonzero] [--top N]"),
+                        );
+                        break 'cmd;
+                    }
+                }
+                let len = vals.len();
+                let total_nonzero = vals.iter().filter(|&&v| v != 0).count();
+                let (eff_lo, eff_hi_opt) = if len == 0 {
+                    (0, None)
+                } else if let Some((lo, hi)) = range {
+                    if lo >= len {
+                        (lo, None)
+                    } else {
+                        (lo, Some(hi.min(len - 1)))
+                    }
+                } else {
+                    (0, Some(len - 1))
+                };
+                let mut entries: Vec<(usize, i64)> = match eff_hi_opt {
+                    Some(eff_hi) => (eff_lo..=eff_hi)
+                        .filter_map(|idx| {
+                            let v = vals[idx];
+                            if nonzero_only && v == 0 {
+                                None
+                            } else {
+                                Some((idx, v))
+                            }
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let cap = if let Some(n) = top_n {
+                    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    n
+                } else if range.is_some() || nonzero_only {
+                    1024
+                } else {
+                    64
+                };
+                let truncated = entries.len() > cap;
+                if truncated {
+                    entries.truncate(cap);
+                }
+                if cfg.json_mode {
+                    let rows: Vec<String> = entries
+                        .iter()
+                        .map(|(idx, val)| format!(r#"{{"index":{idx},"value":{val}}}"#))
+                        .collect();
+                    let range_json = match eff_hi_opt {
+                        Some(hi) => format!("[{eff_lo},{hi}]"),
+                        None => "null".to_string(),
+                    };
+                    let _ = writeln!(
+                        out,
+                        r#"{{"event":"table","name":"{}","len":{len},"nonzero":{total_nonzero},"range":{range_json},"truncated":{truncated},"entries":[{}]}}"#,
+                        json_escape(name),
+                        rows.join(",")
+                    );
+                } else if entries.is_empty() {
+                    let _ = writeln!(out, "table {name} (len={len}, nonzero={total_nonzero}): (empty)");
+                } else {
+                    let body: Vec<String> = entries
+                        .iter()
+                        .map(|(idx, val)| format!("[{idx}]={val}"))
+                        .collect();
+                    let suffix = if truncated { " ... (truncated)" } else { "" };
+                    let _ = writeln!(
+                        out,
+                        "table {name} (len={len}, nonzero={total_nonzero}): {}{suffix}",
+                        body.join(", ")
+                    );
+                }
+            }
             "diff-policy" => {
                 match trace::diff(frame,&cfg,&macros,rest,cutoff.resolve(active_baseline_cost)){
                     Ok(report)=>{let _=writeln!(out,"{report}");}
@@ -985,6 +1188,7 @@ impl ReplSession {
                     let total_cost = run.score.cost().saturating_add(selector_cost);
                     *last_fallbacks = Some(run.fallback_report(cfg.json_mode));
                     *last_registers =Some(format!(r#"{{"event":"registers","registers":{},"last_child":{}}}"#,run.memory.json(),run.memory.child.json()));
+                    *last_tables = Some(run.memory.tables.clone());
                     *last_audit = Some(run.audit_json(total_cost));
                     let mut diagnostics = run.cutoff_json(&cfg,lim);
                     diagnostics.push_str(&run.samples_json(cfg.flight.sample));
@@ -1252,6 +1456,56 @@ impl ReplSession {
     }
 }
 
+/// Read one logical Pilot command from `lines`, joining multi-line `{ ... }`
+/// blocks and trailing-`\` line continuations with single spaces while skipping
+/// blank lines and full-line `#` comments.
+fn read_logical_command<R: BufRead>(
+    lines: &mut std::io::Lines<R>,
+) -> Result<Option<String>, String> {
+    let mut buf = String::new();
+    let mut brace_depth = 0usize;
+    let mut continued = false;
+    while let Some(line_res) = lines.next() {
+        let Ok(raw) = line_res else {
+            break;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (piece, has_backslash) = match trimmed.strip_suffix('\\') {
+            Some(p) => (p.trim_end(), true),
+            None => (trimmed, false),
+        };
+        for ch in piece.chars() {
+            match ch {
+                '{' => brace_depth += 1,
+                '}' => brace_depth = brace_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if !piece.is_empty() {
+            if !buf.is_empty() {
+                buf.push(' ');
+            }
+            buf.push_str(piece);
+        }
+        continued = has_backslash;
+        if !continued && brace_depth == 0 && !buf.is_empty() {
+            return Ok(Some(buf));
+        }
+    }
+    if buf.is_empty() && !continued {
+        Ok(None)
+    } else if brace_depth > 0 {
+        Err("Unclosed '{' at end of input".into())
+    } else if continued {
+        Err("Trailing '\\' continuation at end of input".into())
+    } else {
+        Ok(Some(buf))
+    }
+}
+
 pub fn run_pilot_io<R: BufRead, W: Write>(
     initial: Formula,
     cfg: PilotConfig,
@@ -1267,15 +1521,25 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
         let _ = writeln!(out, "{{\"event\":\"ready\",\"step\":0}}");
     }
 
-    for line_res in reader.lines() {
+    let mut lines = reader.lines();
+    loop {
         let _ = out.flush();
-        let Ok(raw) = line_res else {
-            break;
+        let raw_cmd = match read_logical_command(&mut lines) {
+            Ok(Some(cmd_line)) => cmd_line,
+            Ok(None) => break,
+            Err(e) => {
+                emit_error(&mut out, session.cfg.json_mode, "input", &e);
+                if session.cfg.json_mode {
+                    let _ = writeln!(
+                        out,
+                        "{{\"event\":\"ready\",\"step\":{}}}",
+                        session.stack.len() - 1
+                    );
+                }
+                break;
+            }
         };
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
+        let line = raw_cmd.trim();
         let mut parts = line.splitn(2, char::is_whitespace);
         let cmd = parts.next().unwrap().to_ascii_lowercase();
         let rest = parts.next().unwrap_or("").trim();

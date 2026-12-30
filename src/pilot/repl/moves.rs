@@ -21,6 +21,7 @@ impl ReplSession {
             last_sweep,
             last_fallbacks,
             last_registers,
+            last_tables,
             last_audit,
             pending,
             checkpoints,

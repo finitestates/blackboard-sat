@@ -234,12 +234,36 @@ impl BranchStep {
     }
 }
 
+fn strip_outer_macro_braces(s: &str) -> &str {
+    let s = s.trim();
+    if !(s.starts_with('{') && s.ends_with('}')) {
+        return s;
+    }
+    let mut depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if idx + ch.len_utf8() == s.len() {
+                        return s[1..s.len() - 1].trim();
+                    }
+                    return s;
+                }
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
 pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> {
     let (name, body) = text.split_once('=').ok_or("Expected macro NAME = STEPS")?;
     let signature = name.trim();
     let (name, fields) = params::signature(signature)?;
     params::validate(&fields)?;
-    let body = body.trim();
+    let body = strip_outer_macro_braces(body.trim());
     if !name.starts_with(|c: char| c.is_ascii_alphabetic())
         || !name
             .chars()
@@ -265,6 +289,9 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
                 | "while"
                 | "do"
                 | "noop"
+                | "break"
+                | "table"
+                | "tables"
                 | "eval-var"
                 | "pass"
                 | "fl-local"
@@ -415,14 +442,17 @@ pub(super) struct Program {
     convergence_depth: usize,
     pub selector_cache: SelectorCache,
     pub owner: String,
+    last_error_owner: Option<String>,
     pub metrics: BTreeMap<String, f64>,
     bindings: BTreeMap<String, Binding>,
     binding_writes: u64,
     formula_gen: u64,
-    integers: BTreeMap<String, i64>,
+    integers: memory::IntScopes,
     pub(super) scratch: Vec<i64>,
     pub(super) occ_cache: Option<poly::OccCache>,
     pub(super) in_probe: bool,
+    probe_loop_depth: usize,
+    pub(super) breaking: bool,
     ranges: BTreeSet<String>,
     pub(super) loop_vars: BTreeSet<String>,
     validated: BTreeMap<String, bool>,
@@ -456,7 +486,10 @@ impl Context<'_> {
         let Some(body) = self.macros.get(name) else {
             return Ok(None);
         };
-        let parsed = Arc::new(ast::parse_seq_with_locals(body, locals)?);
+        let parsed = Arc::new(
+            ast::parse_seq_with_locals(body, locals)
+                .map_err(|e| format!("in macro '{name}': {e}"))?,
+        );
         self.compiled.borrow_mut().insert(key, parsed.clone());
         Ok(Some(parsed))
     }
@@ -553,6 +586,7 @@ impl Program {
                 ..Default::default()
             },
             owner: "root".into(),
+            last_error_owner: None,
             metrics: Default::default(),
             bindings: Default::default(),
             binding_writes: 0,
@@ -561,6 +595,8 @@ impl Program {
             scratch: Vec::new(),
             occ_cache: None,
             in_probe: false,
+            probe_loop_depth: 0,
+            breaking: false,
             ranges: BTreeSet::new(),
             loop_vars: BTreeSet::new(),
             validated: Default::default(),
@@ -580,7 +616,17 @@ impl Program {
             &ctx.prior.work,
             ctx.prior.selectors,
         );
-        state.execute(&ctx, text, 0)?;
+        if let Err(err) = state.execute(&ctx, text, 0) {
+            let msg: String = err.into();
+            return Err(match state.last_error_owner {
+                Some(owner)
+                    if owner != "root" && !msg.contains(&format!("in macro '{owner}'")) =>
+                {
+                    format!("in macro '{owner}': {msg}")
+                }
+                _ => msg,
+            });
+        }
         let profile = &mut state.selector_cache.profile;
         profile.control_used = (config.flight.control - state.fuel) as u64;
         profile.compute_used = (config.flight.compute - state.compute_fuel) as u64;
@@ -694,7 +740,7 @@ impl Program {
                     };
                     let v = control::value_in(
                         m,
-                        &self.integers,
+                        self.integers.values(),
                         &self.memory,
                         &mut env,
                         w,
@@ -794,11 +840,12 @@ impl Program {
                         false,
                     );
                     self.selectors += start.elapsed();
-                    trace::record(
+                    trace::record_guard(
                         ctx.prior.nodes,
                         ctx.frame.depth,
                         "policy_guard",
                         self.selector_cost - before,
+                        !self.loop_vars.is_empty(),
                         || format!("{lhs:?}={value} {op:?} {rhs:?}={threshold}"),
                     );
                     if self.check_budget(ctx, spent) {
@@ -851,11 +898,12 @@ impl Program {
                     false,
                 );
                 self.selectors += start.elapsed();
-                trace::record(
+                trace::record_guard(
                     ctx.prior.nodes,
                     ctx.frame.depth,
                     "policy_guard",
                     self.selector_cost - before,
+                    !self.loop_vars.is_empty(),
                     || format!("active-at-most {k} = {ok} ticks={}", w.ticks),
                 );
                 Ok(!self.check_budget(ctx, spent) && ok)
@@ -883,9 +931,14 @@ impl Program {
                     return Ok(false);
                 }
                 if !v {
-                    trace::record(ctx.prior.nodes, ctx.frame.depth, "short_circuit", 0, || {
-                        "and".into()
-                    });
+                    trace::record_guard(
+                        ctx.prior.nodes,
+                        ctx.frame.depth,
+                        "short_circuit",
+                        0,
+                        !self.loop_vars.is_empty(),
+                        || "and".into(),
+                    );
                     return Ok(false);
                 }
                 self.eval_cond(ctx, spent, rhs)
@@ -896,9 +949,14 @@ impl Program {
                     return Ok(false);
                 }
                 if v {
-                    trace::record(ctx.prior.nodes, ctx.frame.depth, "short_circuit", 0, || {
-                        "or".into()
-                    });
+                    trace::record_guard(
+                        ctx.prior.nodes,
+                        ctx.frame.depth,
+                        "short_circuit",
+                        0,
+                        !self.loop_vars.is_empty(),
+                        || "or".into(),
+                    );
                     return Ok(true);
                 }
                 self.eval_cond(ctx, spent, rhs)
@@ -990,6 +1048,7 @@ impl Program {
             | ast::Stmt::Set { .. }
             | ast::Stmt::ClearScratch
             | ast::Stmt::Block(_)
+            | ast::Stmt::Break
             | ast::Stmt::For { .. } => true,
             ast::Stmt::If { .. } | ast::Stmt::Noop => !self.loop_vars.is_empty(),
             _ => false,
@@ -1080,9 +1139,21 @@ impl Program {
         if depth > 24 {
             return Err("Macro recursion or nesting exceeds 24 levels".into());
         }
-        let caller_locals: BTreeSet<String> = self.integers.keys().cloned().collect();
+        let caller_locals = self.integers.keys_set();
         let stmts = ast::parse_seq_with_locals(text, &caller_locals)?;
         self.execute_stmts(ctx, &stmts, depth)
+    }
+
+    fn execute_scoped(
+        &mut self,
+        ctx: &Context,
+        stmts: &[ast::Stmt],
+        depth: usize,
+    ) -> Result<(), StepError> {
+        self.integers.push();
+        let result = self.execute_stmts(ctx, stmts, depth);
+        self.integers.pop();
+        result
     }
 
     fn execute_stmts(
@@ -1098,7 +1169,7 @@ impl Program {
             return Err("Expected at least one sequence step".into());
         }
         for stmt in stmts {
-            if self.stopped || self.terminal.is_some() {
+            if self.stopped || self.terminal.is_some() || self.breaking {
                 break;
             }
             if self.branch.is_some() {
@@ -1160,13 +1231,13 @@ impl Program {
             if self.stopped {
                 return Ok(());
             }
-            let mut runtime_locals: BTreeSet<String> = self.integers.keys().cloned().collect();
+            let mut runtime_locals = self.integers.keys_set();
             let concrete = ast::parse_step(&expanded, depth, &mut runtime_locals)?;
             return self.execute_stmt(ctx, &concrete, spent, depth);
         }
         if let ast::Stmt::CallOrPrimitive { raw, .. } = stmt {
             if !raw.contains('(') {
-                let caller_locals: BTreeSet<String> = self.integers.keys().cloned().collect();
+                let caller_locals = self.integers.keys_set();
                 if let Some(body_ast) = ctx.macro_ast(raw, &caller_locals)? {
                     *self
                         .selector_cache
@@ -1175,9 +1246,12 @@ impl Program {
                         .entry(raw.clone())
                         .or_default() += 1;
                     let prior = std::mem::replace(&mut self.selector_cache.owner, raw.clone());
-                    let result = self.execute_stmts(ctx, &body_ast, depth + 1);
+                    let result = self.execute_scoped(ctx, &body_ast, depth + 1);
                     self.selector_cache.owner = prior;
                     if result.is_err() {
+                        if self.last_error_owner.is_none() {
+                            self.last_error_owner = Some(raw.clone());
+                        }
                         self.owner.clone_from(&self.selector_cache.owner);
                     }
                     return result;
@@ -1193,9 +1267,14 @@ impl Program {
                 .entry(call.clone())
                 .or_default() += 1;
             let prior = std::mem::replace(&mut self.selector_cache.owner, call.clone());
+            self.integers.push();
             let result = self.execute(ctx, &body, depth + 1);
+            self.integers.pop();
             self.selector_cache.owner = prior;
             if result.is_err() {
+                if self.last_error_owner.is_none() {
+                    self.last_error_owner = Some(call.clone());
+                }
                 self.owner.clone_from(&self.selector_cache.owner);
             }
             return result;
@@ -1203,21 +1282,32 @@ impl Program {
         self.owner.clone_from(&self.selector_cache.owner);
         match stmt {
             ast::Stmt::Interpolated(_) | ast::Stmt::ParamCall(_) => unreachable!(),
-            ast::Stmt::Block(stmts) => self.execute_stmts(ctx, stmts, depth)?,
+            ast::Stmt::Block(stmts) => self.execute_scoped(ctx, stmts, depth)?,
             ast::Stmt::Extra(op, args) => self.extra_op(ctx, op, args)?,
             ast::Stmt::ClearScratch => {
                 self.scratch.clear();
                 self.control_bill(ctx, "clear", 1);
             }
             ast::Stmt::Set { args } => {
-                if self.in_probe {
-                    let lhs = args.split_once('=').map(|(l, _)| l.trim()).unwrap_or("");
-                    if !lhs.starts_with("scratch[") {
-                        return Err(
-                            "probe { ... } may only write to int locals and scratch[] (persistent memory is read-only)"
-                                .into(),
-                        );
+                let (lhs, rhs) = args
+                    .split_once('=')
+                    .ok_or("Expected set TARGET = integer")?;
+                let lhs = lhs.trim();
+                if !lhs.contains('.') && !lhs.contains('[') {
+                    if !control::identifier(lhs) {
+                        return Err(format!(
+                            "Invalid set target '{lhs}' (expected local int, path.NAME, search.NAME, scratch[i], or table.NAME[i])"
+                        )
+                        .into());
                     }
+                    self.exec_set_local(ctx, lhs, rhs)?;
+                    return Ok(());
+                }
+                if self.in_probe && !lhs.starts_with("scratch[") {
+                    return Err(
+                        "probe { ... } may only write to int locals and scratch[] (persistent memory is read-only)"
+                            .into(),
+                    );
                 }
                 let mut w = Work::default();
                 let update = {
@@ -1258,7 +1348,7 @@ impl Program {
                     };
                     self.memory.assign(
                         args,
-                        &self.integers,
+                        self.integers.values(),
                         &mut w,
                         false,
                         &mut env,
@@ -1393,9 +1483,12 @@ impl Program {
                     return Ok(());
                 }
 
+                let saved_probe_depth = self.probe_loop_depth;
+                self.probe_loop_depth = self.loop_vars.len();
                 self.in_probe = true;
-                let res = self.execute_stmts(ctx, body, depth);
+                let res = self.execute_scoped(ctx, body, depth);
                 self.in_probe = false;
+                self.probe_loop_depth = saved_probe_depth;
 
                 let mut telemetry: Option<(i64, usize, usize, usize, usize)> = None;
                 let mut promoted_model: Option<Vec<u8>> = None;
@@ -1936,7 +2029,7 @@ impl Program {
                 for _ in 0..*count {
                     let before = self.formula_gen;
                     self.convergence_depth += 1;
-                    let result = self.execute_stmts(ctx, body, depth);
+                    let result = self.execute_scoped(ctx, body, depth);
                     self.convergence_depth -= 1;
                     result?;
                     if self.branch.is_some() || self.finish.is_some() || self.restart {
@@ -2034,23 +2127,40 @@ impl Program {
                 let writes = self.binding_writes;
                 let owner = self.selector_cache.owner.clone();
                 let scope = owner.split('(').next().unwrap().to_owned();
-                let result = self.execute_stmts(ctx, primary, depth);
+                let result = self.execute_scoped(ctx, primary, depth);
                 if self.stopped {
                     return Ok(());
                 }
                 if let Err(err) = result {
                     // A completed move, binding or search decision commits
                     // the primary. Never hide its effects behind a fallback.
-                    if !matches!(err, StepError::Target(..))
-                        || self.steps.len() != saved_steps
-                        || self.binding_writes != writes
-                        || self.branch.is_some()
-                        || self.finish.is_some()
-                        || self.restart
-                        || self.terminal.is_some()
-                    {
+                    if !matches!(err, StepError::Target(..)) {
                         return Err(err);
                     }
+                    let commit_reason = if self.steps.len() != saved_steps {
+                        Some("prior formula step")
+                    } else if self.binding_writes != writes {
+                        Some("prior binding/register/table write")
+                    } else if self.branch.is_some() {
+                        Some("prior scheduled split/branch")
+                    } else if self.finish.is_some() {
+                        Some("prior terminal finish")
+                    } else if self.restart {
+                        Some("prior restart")
+                    } else if self.terminal.is_some() {
+                        Some("prior terminal verdict")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = commit_reason {
+                        let StepError::Target(_, msg) = err else {
+                            unreachable!()
+                        };
+                        return Err(StepError::Fatal(format!(
+                            "{msg} (not recovered by try: {reason} already committed in try block)"
+                        )));
+                    }
+                    self.last_error_owner = None;
                     self.expanded.truncate(saved_expanded);
                     self.owner = owner;
                     let mut spent = ctx.prior.work;
@@ -2082,12 +2192,21 @@ impl Program {
                     if self.check_budget(ctx, &spent) {
                         return Ok(());
                     }
-                    self.execute_stmts(ctx, fallback, depth)?;
+                    self.execute_scoped(ctx, fallback, depth)?;
                 } else {
                     self.control_bill(ctx, &format!("attempt:{scope}"), 1);
                 }
             }
             ast::Stmt::Noop => {}
+            ast::Stmt::Break => {
+                if self.loop_vars.is_empty() {
+                    return Err("break is only allowed inside a for loop".into());
+                }
+                if self.in_probe && self.loop_vars.len() <= self.probe_loop_depth {
+                    return Err("break cannot exit across a probe { ... } boundary".into());
+                }
+                self.breaking = true;
+            }
             ast::Stmt::While { bound, cond, body } => {
                 for iteration in 0..*bound {
                     // Dispatch already charged the first condition. Each
@@ -2105,7 +2224,7 @@ impl Program {
                     }
                     let before = self.formula_gen;
                     self.convergence_depth += 1;
-                    let result = self.execute_stmts(ctx, body, depth);
+                    let result = self.execute_scoped(ctx, body, depth);
                     self.convergence_depth -= 1;
                     result?;
                     if self.branch.is_some() || self.finish.is_some() || self.restart {
@@ -2124,8 +2243,7 @@ impl Program {
                         if self.stopped {
                             return Ok(());
                         }
-                        let runtime_locals: BTreeSet<String> =
-                            self.integers.keys().cloned().collect();
+                        let runtime_locals = self.integers.keys_set();
                         let c = parse_cond_expr_with_locals(
                             &expanded.split_whitespace().collect::<Vec<_>>(),
                             &runtime_locals,
@@ -2137,9 +2255,9 @@ impl Program {
                     return Ok(());
                 }
                 if cond_true {
-                    self.execute_stmts(ctx, yes, depth)?;
+                    self.execute_scoped(ctx, yes, depth)?;
                 } else if let Some(arm) = no {
-                    self.execute_stmts(ctx, arm, depth)?;
+                    self.execute_scoped(ctx, arm, depth)?;
                 }
             }
             ast::Stmt::CallOrPrimitive { op, args, .. } => {

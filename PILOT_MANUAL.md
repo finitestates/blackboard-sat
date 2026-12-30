@@ -1,4 +1,4 @@
-# Pilot language specification · exp/v43
+# Pilot language specification · exp/v44
 
 Pilot programs inspect a CNF, transform it and decide how to search its residual formula. This reference describes the `fuel-v1` interpreter. See [Pilot changelog](PILOT_CHANGELOG.md) for release notes, migration guidance and the original experiments.
 
@@ -40,7 +40,7 @@ For a machine-readable transcript add `--json`. To start at a recorded node use 
 
 | Command | Effect |
 |---|---|
-| `macro NAME = STEPS` | Define or replace a session macro. Separate steps with semicolons on one line. |
+| `macro NAME = STEPS` | Define or replace a session macro. Separate steps with semicolons; wrap multi-line blocks in `{ ... }` or end lines with `\`. |
 | `macros` | List names and bodies in name order. |
 | `expand-seq STEPS` | Run the reached transforms on a scratch formula, showing concrete instructions without launching downstream search. |
 | `seq STEPS` | Commit one undoable frame for the whole program. A command error discards pending changes. |
@@ -57,7 +57,7 @@ call       = NAME [ "(" ARG { "," ARG } ")" ] ;
 sequence   = step { ";" step } ;
 block      = "{" sequence "}" ;
 step       = block | call | primitive | partition | exit | update
-           | "noop" | "if" condition "then" step [ "else" step ]
+           | "noop" | "break" | "if" condition "then" step [ "else" step ]
            | "try" step "else" step
            | "repeat" COUNT step | "while" [ COUNT ] condition "do" step
            | "for" NAME "=" ( range | "active" ) "do" step
@@ -79,7 +79,7 @@ predicate  = ("not" | "!") predicate | "(" condition ")"
            | expression COMPARATOR expression ;
 ```
 
-Use a name as a complete step, as in `seq clean ; clean`. Names are case-sensitive, start with an ASCII letter and continue with ASCII letters, digits, underscores or hyphens. Avoid command names. Bodies resolve at invocation, so redefining a helper changes callers. The session retains definitions across undo and bookmark jumps. To reuse them in a new process, save the command lines in a text file like the supplied example. Use one definition per line and put comments on separate lines starting with #.
+Use a name as a complete step, as in `seq clean ; clean`. Names are case-sensitive, start with an ASCII letter and continue with ASCII letters, digits, underscores or hyphens. Avoid command names. Bodies resolve at invocation, so redefining a helper changes callers. The session retains definitions across undo and bookmark jumps. To reuse them in a new process, save the commands in a text file and pipe it to `--pilot` or `--pilot-solo`. Multi-line commands are supported in both the REPL and piped files whenever `{ ... }` braces remain open across lines or a line ends with `\`; blank lines and full-line `#` comments are skipped even inside multi-line blocks (while mid-line `#` remains part of selector rank tokens like `@top-var#2`).
 
 Integer, loop and `let` names begin with an ASCII letter and continue with letters, digits or underscores. Reserve hyphens for macro names. Avoid keywords as binding names. `active` also accepts a numeric variable ID. `active-at-most` takes a nonnegative integer bound.
 
@@ -91,11 +91,15 @@ A call binds up to 16 distinct, case-sensitive names to finite numbers, identifi
 
 ```text
 macro choose(SEL) = split SEL recurse fly
-macro fly = if active-at-most 14 then solve-leaf else choose(@top-var)
+macro fly = {
+  # solve small residuals directly, otherwise branch via choose
+  if active-at-most 14 then solve-leaf
+  else choose(@top-var)
+}
 eval-seq fly
 ```
 
-`SEL` is substituted on invocation. By contrast `{k}` inserts the decimal value of a node integer into instruction text at execution. Use bare `k` in arithmetic. A selector rank such as `@top-var#2` is part of the token. Use a separate line for comments.
+`SEL` is substituted on invocation. By contrast `{k}` inserts the decimal value of a node integer into instruction text at execution. Use bare `k` in arithmetic. A selector rank such as `@top-var#2` is part of the token. Put comments on separate lines starting with `#`.
 
 ## Values and storage
 
@@ -104,11 +108,11 @@ Variable IDs are positive and DIMACS literals are signed. Zero is reserved. Clau
 | Write | Lifetime and read form |
 | --- | --- |
 | `let p = @top-var` | Node target. Use `active p` before consuming a possibly stale handle. |
-| `int k = 1` | Mutable node integer shared by helper calls. A recursive child starts with fresh locals. |
+| `int k = 1` / `set k = 2` | Lexically scoped node integer (`int` declares in the current block; `set` mutates the nearest enclosing `int`). Visible to helper macro calls; a recursive child starts with fresh locals. |
 | `set scratch[i] = k` | Dense node array. Read `scratch[i]` or `get(scratch,i)`. Inspect `scratch_len` or reset with `clear scratch`. |
 | `set path.k = 1` | Inherited by descendants. Restored on backtracking. Read `get(path.k)`. |
 | `set search.k = 1` | Shared across the search, including siblings. Read `get(search.k)`. |
-| `set table.score[i] = k` | Dense search array. Read `table.score[i]` or `get(table.score,i)`. Inspect `table_len(score)`. |
+| `set table.score[i] = k` | Dense search array. Read `table.score[i]` or `get(table.score,i)`. Inspect `table_len(score)` inside macros, or `tables` / `table NAME [LO..HI] [--nonzero] [--top N]` after `eval-seq` or `resume`. |
 
 Use nonnegative indices with `set search[i] = value` and `get(search,i)`, or the equivalent path forms. Use `path[i]` and `search[i]` for indexed register slots. Unwritten registers read as zero. The named banks have no fixed 16-name limit. Scratch and each of up to 64 named tables hold at most 1,048,576 elements. A valid index beyond allocated storage reads zero. Writes grow storage and consume ticks. Negative indices and indices at or above the hard limit fail.
 
@@ -135,7 +139,7 @@ A brace expression such as `{k+1}` can also compute an operand at execution time
 eval-seq for v = active do set table.score[v] = var_pos_deg(v) ; decay table.score 1/2 ; set search.best = argmax_active(score) ; set search.mass = sum(score,1,num_vars) ; pass t0
 ```
 
-`for v = active do STEP` snapshots distinct active IDs in ascending order, including units. `argmax_active(name)` and `argmin_active(name)` scan those IDs, select the lowest ID on ties and return zero on an empty set. `sum(name,lo,hi)` includes both endpoints and inactive slots. These reductions take a bare table name and run in node programs. `decay table.name A/B` updates all allocated entries, including index zero, using checked signed multiplication followed by division toward zero. Overflow and division by zero are errors. Decay is also available in an `after` hook. Scans, arithmetic and writes consume fuel ticks.
+`for v = active do STEP` snapshots distinct active IDs in ascending order, including units. `argmax_active(name)` and `argmin_active(name)` scan those active local IDs, look up each variable in search-global `table.name[]` using `original_var(v)` (so they work seamlessly inside `factor compact`, treating freshly introduced auxiliary variables with `original_var(v) == 0` as score `0`), select the lowest local ID on ties, and return that local ID (or zero on an empty set). `sum(name,lo,hi)` includes both endpoints and inactive slots. These reductions take a bare table name and run in node programs. `decay table.name A/B` updates all allocated entries, including index zero, using checked signed multiplication followed by division toward zero. Overflow and division by zero are errors. Decay is also available in an `after` hook. Scans, arithmetic and writes consume fuel ticks.
 
 ## Control flow
 
@@ -149,9 +153,9 @@ Numeric policy comparisons use finite double precision, so division retains frac
 | `while [N] C do STEP` | 1–256, default 256 | Recheck C only after formula progress. |
 | `fixpoint STEP` | Inside normalization | Follow blackboard publication progress. |
 
-**Use `for` for computation.** Starting with `int i = 0`, `while i < 10 do int i = i + 1` leaves `i` at 1 because the body only changed a local. Use `for j = 1..10 do int i = i + 1` for ten increments. The same distinction applies to candidate flips and table updates. Put search exits after `repeat` and `while`.
+**Use `for` for computation.** Starting with `int i = 0`, `while i < 10 do set i = i + 1` leaves `i` at 1 because the body only changed a local. Use `for j = 1..10 do set i = i + 1` for ten increments. The same distinction applies to candidate flips and table updates. Put search exits after `repeat` and `while`.
 
-Loop indices are fresh, read-only and scoped to the loop. Integer names assigned in both conditional arms are available to subsequent guards. Terminal results and resource stops interrupt iteration.
+**Lexical scoping (`int` declares, `set` mutates).** In both node programs and `after` hooks, `int NAME = EXPR` declares a new local integer in the innermost scope (`{ ... }`, `for`/`while`/`repeat` iteration, `if`/`else` arm, `try` arm, `probe { ... }` body, or helper macro call). Redeclaring the same name in the same scope is an error; declaring it in an inner scope shadows any outer binding and restores the outer value on scope exit. Use `set NAME = EXPR` to mutate an already-declared `int` in the nearest enclosing scope (for example, updating an outer accumulator from inside a loop, conditional, `probe`, or helper macro); `set` on an undeclared local name is an error. Loop indices are read-only while active (cannot be overwritten with `int` or `set`, and nested loops cannot reuse an active enclosing loop index), and shadow/restore any pre-existing non-loop `int` of the same name. Use `break` inside a `for` loop (in node programs or `after` hooks) to exit the innermost enclosing `for` loop cleanly (`break` outside a `for` loop or crossing a `probe { ... }` boundary is an error). Terminal results and resource stops interrupt iteration.
 
 ### Failure and recovery
 
@@ -302,10 +306,10 @@ The window follows execution order across nested macros, children and siblings. 
 
 ### Speculative execution
 
-`probe { STEPS }` isolates formula changes. It saves the formula, undo data, generation, bindings, candidate, occurrence and selector caches, metrics and histories. The parent regains these on return. Integer locals and scratch writes can carry observations out. Consumed fuel remains spent.
+`probe { STEPS }` isolates formula changes. It saves the formula, undo data, generation, bindings, candidate, occurrence and selector caches, metrics and histories. The parent regains these on return. Updates to outer integer locals (`set name = value`) and `scratch[]` writes can carry observations out; `int` declarations inside `probe` remain scoped to the probe. Consumed fuel remains spent.
 
 - Nested probes, `eval-var`, recursive partitions, `solve`, `solve-leaf` and `restart` are forbidden.
-- Persistent `set` and `decay` are forbidden. Use `set scratch[i] = value` for telemetry.
+- Persistent `set` (`path.*`, `search.*`, `table.*`) and `decay` are forbidden. Use `set local = value` or `set scratch[i] = value` for telemetry.
 - `probe_status` is 1 for SAT, −1 for UNSAT and 0 for open. `probe_lits_after`, `probe_m_after`, `probe_m2_after` and `probe_n_after` describe the open residual and are zero for terminal outcomes.
 - A lifted witness that verifies against the unrestricted parent can end the parent with SAT. A contradiction under an assumption does not refute the parent.
 
@@ -326,7 +330,7 @@ Initialize with `candidate-init scratch LO..HI` or `candidate-init table NAME LO
 A bounded local search can leave an open node. Follow it with a complete policy if a decision is required.
 
 ```text
-macro walksat = int seed = 42 ; for v = 1..num_vars do { int seed = hash(seed + v) ; set scratch[v] = seed & 1 } ; candidate-init scratch 1..num_vars ; for step = 1..800 do { if candidate_unsat == 0 then candidate-verify else { int cid = candidate_unsat_clause(0) ; int pick = 0 ; if cid < 0 then int pick = lit_var(unit_lit(-1 - cid)) else { int best = 9999999 ; for j = 0..clause_len(cid) - 1 do { int v = lit_var(clause_lit(cid,j)) ; int score = candidate_break(v) - candidate_make(v) ; if score <= best then { int best = score ; int pick = v } } } ; candidate-flip pick } } ; try candidate-verify else noop
+macro walksat = int seed = 42 ; for v = 1..num_vars do { set seed = hash(seed + v) ; set scratch[v] = seed & 1 } ; candidate-init scratch 1..num_vars ; for step = 1..800 do { if candidate_unsat == 0 then candidate-verify else { int cid = candidate_unsat_clause(0) ; int pick = 0 ; if cid < 0 then set pick = lit_var(unit_lit(-1 - cid)) else { int best = 9999999 ; for j = 0..clause_len(cid) - 1 do { int v = lit_var(clause_lit(cid,j)) ; int score = candidate_break(v) - candidate_make(v) ; if score <= best then { set best = score ; set pick = v } } } ; candidate-flip pick } } ; try candidate-verify else noop
 ```
 
 ### Symmetry
@@ -504,7 +508,7 @@ eval-seq start
 
 Append `after NAME` to a recursive `split`, `eqsplit`, `xorsplit`, `clausesplit` `choicesplit`, `cubesplit` or `factor`. The named hook runs once on return from each decided child, including immediate conflicts. Inner returns run first. On an early SAT exit the successful path unwinds. Unvisited siblings, partial children and unresolved subtrees do not generate completion updates.
 
-The hook is a named, nonrecursive program validated when the split is scheduled. It has its own 65,536-operation limit. Use `int`, inclusive range `for`, nested `if` with Boolean guards, `set search.*`, `set table.NAME[i]` and `decay`. Read path state but do not write it. Formula inspection, node scratch and search instructions are unavailable.
+The hook is a named, nonrecursive program validated when the split is scheduled. It has its own 65,536-operation limit. Use `int` (lexically scoped), `set NAME` (for declared hook locals), inclusive range `for` (with `break`), nested `if` with Boolean guards, `set search.*`, `set table.NAME[i]` and `decay`. Read path state but do not write it. Formula inspection, node scratch and search instructions are unavailable.
 
 | Metric | Meaning |
 |---|---|
@@ -704,7 +708,9 @@ For a grid use `portfolio --stats --keep=2:pick go R=1..2 budget=150,10000` with
 For `trace-policy` the following filters apply.
 
 * `from` is a zero-based DFS policy node index. `count` selects 1–1024 nodes, default 1024. These options restrict output. The search continues under the session limits.
-* `only=scc` selects SCC primitives, outcomes and history updates. `only=productive` retains productive outcomes. `only=guard` includes policy and recipe comparisons, short circuits and recipe branches. Exact event kinds such as `primitive` and `history` are also accepted.
+* `guards=top` (default) omits `policy_guard` and `short_circuit` rows evaluated inside `for` loops so inner computational loops do not flood the 4,096-row trace buffer. Pass `guards=all` to record inner-loop guards as well.
+* `only=search` selects the high-level search-tree stream (`node_enter`, `split`, `factor`, `restart`, and `after`), each carrying a structured JSON `"data"` object alongside `"detail"` (`vars`/`clauses`/`lits`/`bins` on `node_enter`, `split_kind`/`branches` on `split`/`factor`, `restart`/`discarded` on `restart`, and `hook`/`child`/`writes` on `after`).
+* `only=scc` selects SCC primitives, outcomes and history updates. `only=productive` retains productive outcomes. `only=guard` includes policy and recipe comparisons, short circuits and recipe branches. Exact event kinds such as `primitive`, `history`, `node_enter`, `split`, `factor`, `restart`, `register`, and `after` are also accepted.
 * `tail=K` retains the last 1–4096 matching events. Without an explicit node count the tail ranges over the rest of the run. Filtering precedes tail selection. Check `truncated` for omitted ranges or capped output.
 
 ### Collections
@@ -730,6 +736,9 @@ Use `help` for the session command list. `mark NAME` records a frame, `marks` li
 | `cands [K]` | Show what `sp-cube4`, `sp-tau4`, `up-big`, and `big-ms` propose right now, plus the top-$K$ degree variables (default 8) with 1-step `T0` previews for both `+v` and `-v`. |
 | `inspect <var>` | List binary neighbors and long-clause counts for `+<var>` and `-<var>`. |
 | `probe <l1> [l2 ...]` | Dry-run assuming literals `l1, l2, ...` followed by `T0` (UP + 2-SAT SCC + ELS) **without** changing state; prints `UNDECIDED`/`SAT`/`UNSAT`, `Δn`, `Δm2`, `Δa2`, new `fss_deficit`, and `fl=OPEN/CLOSED`. |
+| `registers` | Print the final `path`, `search`, `tables` lengths, and `last_child` summary from the last `eval-seq` or `resume`. |
+| `tables` | List every dense `table.NAME[]` populated by the last `eval-seq` or `resume`, with length and non-zero entry count. |
+| `table <NAME> [LO..HI] [--nonzero] [--top N]` | Inspect entries of dense table `NAME` from the last `eval-seq` or `resume` (optional inclusive range, `--nonzero` filter, and `--top N` sorted descending by value, `1..=256`). |
 
 ### Step Forward / Rewind
 | Command | What it does |

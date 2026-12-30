@@ -182,11 +182,11 @@ fn v39_factor_graph_bindings_math_and_mutable_locals() {
             set search.sq2 = isqrt(100) ; \
             set search.sq3 = isqrt(99) ; \
             int acc = 0 ; \
-            for i = 5..1 do { int acc = acc + 999 } ; \
+            for i = 5..1 do { set acc = acc + 999 } ; \
             for c = 0..clause_count - 1 do { \
                 for j = 0..clause_len(c) - 1 do { \
                     int l = clause_lit(c, j) ; \
-                    if l > 0 then int acc = acc + l \
+                    if l > 0 then set acc = acc + l \
                 } \
             } ; \
             set search.pos_sum = acc ; \
@@ -250,7 +250,7 @@ macro bp_decide = \
               int lr = clause_lit(c, r) ; \
               int vr = lit_var(lr) ; \
               int sr = lit_sign(lr) ; \
-              int pf = (pf * (1000 - sr * get(scratch, vr))) / 2000 \
+              set pf = (pf * (1000 - sr * get(scratch, vr))) / 2000 \
             } \
           } ; \
           set scratch[nv + vj] = get(scratch, nv + vj) + sj * pf \
@@ -271,9 +271,9 @@ macro bp_decide = \
         int b = get(scratch, v) ; \
         int mag = abs(b) ; \
         if mag > best_mag then { \
-          int best_mag = mag ; \
-          int best_v = v ; \
-          if b < 0 then int best_lit = -v else int best_lit = v \
+          set best_mag = mag ; \
+          set best_v = v ; \
+          if b < 0 then set best_lit = -v else set best_lit = v \
         } \
       } \
     } ; \
@@ -329,13 +329,14 @@ macro vsids = \
       if var_active(v) == 1 then { \
         int sc = get(table.act, v) ; \
         if sc > best_score then { \
-          int best_score = sc ; \
-          int best_v = v \
+          set best_score = sc ; \
+          set best_v = v \
         } \
       } \
     } ; \
     int ph = get(table.phase, best_v) ; \
-    if ph < 0 then int best_lit = -best_v else int best_lit = best_v ; \
+    int best_lit = best_v ; \
+    if ph < 0 then set best_lit = -best_v ; \
     split {best_lit} recurse vsids after bump \
   }\n";
 
@@ -471,14 +472,15 @@ fn v39_hook_safety_and_eager_validation() {
 #[test]
 fn v39_both_arms_if_else_locals_and_cross_macro_int_visibility() {
     let cnf = "p cnf 4 2\n1 2 0\n3 4 0\n";
-    // Both arms define `x` -> `x` is visible in subsequent guards without `{x}`.
+    // Declare before `if` and update via `set` in both arms; caller `x` is visible in subsequent guards and macros.
     let log = run_log(
         cnf,
         "macro check = if x == 7 then set search.from_macro = x else set search.from_macro = -1\n\
-         macro hook = if last_child_conflict == 1 then int h = 11 else int h = 22 ; set search.h = h\n\
+         macro hook = int h = 0 ; if last_child_conflict == 1 then set h = 11 else set h = 22 ; set search.h = h\n\
          macro leaf = solve-leaf\n\
          macro go = \
-           if 1 == 1 then int x = 7 else int x = 9 ; \
+           int x = 0 ; \
+           if 1 == 1 then set x = 7 else set x = 9 ; \
            if x == 7 then set search.ok = 1 else set search.ok = 0 ; \
            check ; \
            split 1 recurse leaf after hook\n\
@@ -492,7 +494,7 @@ fn v39_both_arms_if_else_locals_and_cross_macro_int_visibility() {
     assert!(log.contains(r#""h":22"#), "{log}");
     assert_audit_ok(&log);
 
-    // Defining `only_yes` in only one arm must still reject subsequent guard use eagerly.
+    // Defining `only_yes` inside an `if` arm stays scoped to that arm and is rejected in subsequent guards.
     let err_one_arm = run_log(
         cnf,
         "eval-seq if 1 == 1 then int only_yes = 1 ; if only_yes == 1 then noop\n",

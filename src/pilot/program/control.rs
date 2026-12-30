@@ -412,6 +412,7 @@ impl Expr<'_, '_> {
                         .as_mut()
                         .ok_or("Missing node")?
                         .active(self.env.formula.ok_or("Missing formula")?, &mut self.work);
+                    let has_compact = self.memory.frames.iter().any(|f| !f.ids.is_empty());
                     let (mut best, mut score) = (0, 0);
                     for &v in ids.iter() {
                         let gate = self
@@ -426,7 +427,27 @@ impl Expr<'_, '_> {
                             return Err("Interrupted array reduction".into());
                         }
                         gate.fuel -= 1;
-                        let x = self.memory.table_get(&name, v, &mut self.work)?;
+                        let lookup = if has_compact {
+                            let mut orig = v;
+                            for f in self.memory.frames.iter().rev() {
+                                if f.ids.is_empty() {
+                                    continue;
+                                }
+                                self.work.tick(1);
+                                orig = f.ids.get(orig as usize - 1).copied().unwrap_or(0);
+                                if orig == 0 {
+                                    break;
+                                }
+                            }
+                            orig
+                        } else {
+                            v
+                        };
+                        let x = if lookup > 0 {
+                            self.memory.table_get(&name, lookup, &mut self.work)?
+                        } else {
+                            0
+                        };
                         self.work.tick(1);
                         if best == 0
                             || if word == "argmax_active" {
@@ -1133,7 +1154,7 @@ impl Program {
             };
             value_in(
                 s,
-                &self.integers,
+                self.integers.values(),
                 &self.memory,
                 &mut env,
                 &mut w,
@@ -1167,7 +1188,13 @@ impl Program {
         expr: &str,
     ) -> Result<(), StepError> {
         if self.loop_vars.contains(name) {
-            return Err("Cannot overwrite active loop variable".into());
+            return Err(format!("Cannot overwrite active loop variable '{name}'").into());
+        }
+        if self.integers.is_declared_in_current_scope(name) {
+            return Err(format!(
+                "Integer '{name}' is already declared in this scope; use 'set {name} = ...' to update it"
+            )
+            .into());
         }
         let x = self.integer(ctx, expr)?;
         if self.stopped {
@@ -1177,7 +1204,34 @@ impl Program {
         // statement counts in the profile and fuel even for zero-cost moves.
         self.control_bill(ctx, "int", 0);
         if !self.stopped {
-            self.integers.insert(name.into(), x);
+            self.integers.declare(name, x)?;
+            self.binding_writes += 1;
+        }
+        Ok(())
+    }
+
+    pub(super) fn exec_set_local(
+        &mut self,
+        ctx: &Context,
+        name: &str,
+        expr: &str,
+    ) -> Result<(), StepError> {
+        if self.loop_vars.contains(name) {
+            return Err(format!("Cannot overwrite active loop variable '{name}'").into());
+        }
+        if !self.integers.contains_key(name) {
+            return Err(format!(
+                "Unknown local integer '{name}' (declare it first with 'int {name} = ...')"
+            )
+            .into());
+        }
+        let x = self.integer(ctx, expr)?;
+        if self.stopped {
+            return Ok(());
+        }
+        self.control_bill(ctx, "set", 0);
+        if !self.stopped {
+            self.integers.assign(name, x)?;
             self.binding_writes += 1;
         }
         Ok(())
@@ -1192,8 +1246,8 @@ impl Program {
         body: &[ast::Stmt],
         depth: usize,
     ) -> Result<(), StepError> {
-        if self.integers.contains_key(name) || self.loop_vars.contains(name) {
-            return Err("Loop variable already bound".into());
+        if self.loop_vars.contains(name) {
+            return Err(format!("Loop variable '{name}' already bound by an enclosing loop").into());
         }
         let active;
         let iter: Box<dyn Iterator<Item = i64> + '_> = if lo.is_empty() && hi.is_empty() {
@@ -1226,13 +1280,21 @@ impl Program {
             if self.stopped {
                 break;
             }
-            self.integers.insert(name.into(), i);
-            let result = self.execute_stmts(ctx, body, depth);
-            self.integers.remove(name);
+            self.integers.push();
+            let result = match self.integers.declare(name, i) {
+                Ok(()) => self.execute_stmts(ctx, body, depth),
+                Err(e) => Err(e.into()),
+            };
+            self.integers.pop();
             if let Err(e) = result {
+                self.breaking = false;
                 self.ranges.remove(name);
                 self.loop_vars.remove(name);
                 return Err(e);
+            }
+            if self.breaking {
+                self.breaking = false;
+                break;
             }
             if self.stopped
                 || self.terminal.is_some()

@@ -27,6 +27,7 @@ struct Log {
     count: u64,
     tail: usize,
     filter: String,
+    loop_guards: bool,
     rows: VecDeque<String>,
     truncated: bool,
     node: u64,
@@ -74,9 +75,11 @@ pub(super) fn edge(depth: usize, step: &program::BranchStep) {
     })
 }
 pub(super) fn begin(node: u64, depth: usize, formula: &Formula, work: &Work, selectors: u64) {
-    LOG.with(|cell| {
+    let emit_enter = LOG.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let Some(l) = slot.as_mut() else { return };
+        let Some(l) = slot.as_mut() else {
+            return false;
+        };
         if l.compare {
             l.owners.push(node);
         }
@@ -91,8 +94,25 @@ pub(super) fn begin(node: u64, depth: usize, formula: &Formula, work: &Work, sel
                 before: work.cost().saturating_add(selectors),
                 ..Default::default()
             });
+            return false;
         }
-    })
+        !l.compare && matches!(l.filter.as_str(), "search" | "node_enter")
+    });
+    if emit_enter {
+        let vars = formula.num_vars;
+        let clauses = formula.num_clauses();
+        let units = formula.unit_lits.len();
+        let lits = formula.input_lits();
+        let bins = (0..clauses).filter(|&i| formula.clause(i).len() == 2).count();
+        record_with_data(
+            node,
+            depth,
+            "node_enter",
+            0,
+            || format!(r#"{{"vars":{vars},"clauses":{clauses},"units":{units},"lits":{lits},"bins":{bins}}}"#),
+            || format!("vars={vars} clauses={clauses} lits={lits} bins={bins}"),
+        );
+    }
 }
 pub(super) fn end(p: &program::Program) {
     LOG.with(|cell| {
@@ -215,6 +235,40 @@ pub(crate) fn record(
     cost: u64,
     detail: impl FnOnce() -> String,
 ) {
+    record_inner(node, depth, kind, cost, false, None::<fn() -> String>, detail);
+}
+
+pub(crate) fn record_guard(
+    node: u64,
+    depth: usize,
+    kind: &str,
+    cost: u64,
+    in_loop: bool,
+    detail: impl FnOnce() -> String,
+) {
+    record_inner(node, depth, kind, cost, in_loop, None::<fn() -> String>, detail);
+}
+
+pub(crate) fn record_with_data(
+    node: u64,
+    depth: usize,
+    kind: &str,
+    cost: u64,
+    data_json: impl FnOnce() -> String,
+    detail: impl FnOnce() -> String,
+) {
+    record_inner(node, depth, kind, cost, false, Some(data_json), detail);
+}
+
+fn record_inner(
+    node: u64,
+    depth: usize,
+    kind: &str,
+    cost: u64,
+    in_loop: bool,
+    data_json: Option<impl FnOnce() -> String>,
+    detail: impl FnOnce() -> String,
+) {
     LOG.with(|cell| {
         let mut slot = cell.borrow_mut();
         let Some(l) = slot.as_mut() else { return };
@@ -226,6 +280,9 @@ pub(crate) fn record(
                     _ => (),
                 }
             }
+            return;
+        }
+        if in_loop && !l.loop_guards {
             return;
         }
         if node < l.from || node - l.from >= l.count {
@@ -241,7 +298,8 @@ pub(crate) fn record(
             }
             "productive" => kind == "outcome" && msg == "productive",
             "guard" => matches!(kind, "guard" | "policy_guard" | "short_circuit" | "branch"),
-            "all" => true,
+            "search" => matches!(kind, "node_enter" | "split" | "factor" | "restart" | "after"),
+            "all" => kind != "node_enter",
             other => kind == other,
         };
         if !keep {
@@ -264,8 +322,12 @@ pub(crate) fn record(
             msg.push_str("…");
             l.truncated = true;
         }
+        let data_suffix = match data_json {
+            Some(make_data) => format!(r#","data":{}"#, make_data()),
+            None => String::new(),
+        };
         l.rows.push_back(format!(
-            r#"{{"node":{node},"depth":{depth},"kind":"{kind}","cost":{cost},"detail":"{}"}}"#,
+            r#"{{"node":{node},"depth":{depth},"kind":"{kind}","cost":{cost},"detail":"{}"{data_suffix}}}"#,
             json_escape(&msg)
         ));
     })
@@ -332,10 +394,18 @@ pub(super) fn run(
                     .filter(|v| (1..=4096).contains(v))
                     .ok_or("Expected 1..4096 tail events")?
             }
+            "guards" if matches!(v, "top" | "all") => {
+                log.loop_guards = v == "all";
+            }
             "only"
                 if matches!(
                     v,
                     "all"
+                        | "search"
+                        | "node_enter"
+                        | "split"
+                        | "factor"
+                        | "restart"
                         | "scc"
                         | "productive"
                         | "guard"
