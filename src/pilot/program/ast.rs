@@ -76,6 +76,7 @@ pub(super) enum Stmt {
         fallback: Vec<Stmt>,
     },
     Noop,
+    Break,
     While {
         bound: usize,
         cond: CondExpr,
@@ -111,6 +112,7 @@ fn is_valid_let_name(name: &str) -> bool {
                 | "while"
                 | "do"
                 | "noop"
+                | "break"
                 | "let"
                 | "try"
                 | "set"
@@ -549,6 +551,12 @@ pub(super) fn parse_step(
                 return Err("Expected noop with no arguments".into());
             }
             Ok(Stmt::Noop)
+        }
+        "break" => {
+            if !args.is_empty() {
+                return Err("Expected break with no arguments".into());
+            }
+            Ok(Stmt::Break)
         }
         "while" => {
             let (do_start, do_end) = find_top_level_word(args, "do")?

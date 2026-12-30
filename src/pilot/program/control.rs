@@ -1236,9 +1236,14 @@ impl Program {
             let result = self.execute_stmts(ctx, body, depth);
             self.integers.remove(name);
             if let Err(e) = result {
+                self.breaking = false;
                 self.ranges.remove(name);
                 self.loop_vars.remove(name);
                 return Err(e);
+            }
+            if self.breaking {
+                self.breaking = false;
+                break;
             }
             if self.stopped
                 || self.terminal.is_some()

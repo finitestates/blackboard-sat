@@ -367,8 +367,68 @@ impl Search {
         let parent = Arc::new(formula);
         self.depths.entry(d + 1).or_default().first_size = None;
         let children = choice.children();
+        let branch_count = children.len();
+        let (trace_kind, trace_data, trace_detail) = match &choice {
+            SplitKind::Factor(_, compact) => (
+                "factor",
+                format!(r#"{{"split_kind":"factor","branches":{branch_count},"compact":{compact}}}"#),
+                format!("factor compact={compact} components={branch_count}"),
+            ),
+            SplitKind::Lit(lit) => {
+                let dl = lit_to_dimacs(*lit);
+                (
+                    "split",
+                    format!(r#"{{"split_kind":"lit","branches":{branch_count},"lit":{dl}}}"#),
+                    format!("split {dl} branches={branch_count}"),
+                )
+            }
+            SplitKind::Eq(v1, v2) => (
+                "split",
+                format!(r#"{{"split_kind":"eq","branches":{branch_count},"vars":[{v1},{v2}]}}"#),
+                format!("eqsplit {v1} {v2} branches={branch_count}"),
+            ),
+            SplitKind::Xor(vars) => (
+                "split",
+                format!(r#"{{"split_kind":"xor","branches":{branch_count},"vars":{vars:?}}}"#),
+                format!("xorsplit {vars:?} branches={branch_count}"),
+            ),
+            SplitKind::Clause(lits) => {
+                let dl: Vec<i32> = lits.iter().copied().map(lit_to_dimacs).collect();
+                (
+                    "split",
+                    format!(r#"{{"split_kind":"clause","branches":{branch_count},"lits":{dl:?}}}"#),
+                    format!("clausesplit {dl:?} branches={branch_count}"),
+                )
+            }
+            SplitKind::Choice(lits) => {
+                let dl: Vec<i32> = lits.iter().copied().map(lit_to_dimacs).collect();
+                (
+                    "split",
+                    format!(r#"{{"split_kind":"choice","branches":{branch_count},"lits":{dl:?}}}"#),
+                    format!("choicesplit {dl:?} branches={branch_count}"),
+                )
+            }
+            SplitKind::Ms(_) => (
+                "split",
+                format!(r#"{{"split_kind":"ms","branches":{branch_count}}}"#),
+                format!("cubesplit ms branches={branch_count}"),
+            ),
+            SplitKind::Cubes(_) => (
+                "split",
+                format!(r#"{{"split_kind":"cubes","branches":{branch_count}}}"#),
+                format!("cubesplit branches={branch_count}"),
+            ),
+        };
+        trace::record_with_data(
+            self.policy_nodes.saturating_sub(1),
+            d,
+            trace_kind,
+            0,
+            || trace_data,
+            || trace_detail,
+        );
         let weight = if d == 0 { 1.0 } else { self.depths[&d].weight };
-        self.depths.get_mut(&(d + 1)).unwrap().weight = weight / children.len() as f64;
+        self.depths.get_mut(&(d + 1)).unwrap().weight = weight / branch_count as f64;
         for step in children.into_iter().rev() {
             self.stack.push(Edge {
                 component: choice.component(&step),
@@ -536,6 +596,15 @@ impl Search {
             self.last = "restart".into();
             self.last_cost = profile.last_cost;
             self.last_depth = 0;
+            let restart_num = self.restarts;
+            trace::record_with_data(
+                self.policy_nodes.saturating_sub(1),
+                frame.depth,
+                "restart",
+                self.last_cost,
+                || format!(r#"{{"restart":{restart_num},"discarded":{discarded}}}"#),
+                || format!("restart #{restart_num} discarded={discarded}"),
+            );
 
             if let Some(reason) = cfg.flight.stop(
                 limit,
@@ -1126,12 +1195,20 @@ impl Search {
                         self.last_depth = depth;
                         trace::attribute(depth - 1, self.last_cost);
                         self.selector_ns += start.elapsed().as_nanos();
-                        trace::record(
+                        let child_json = self.memory.child.json();
+                        trace::record_with_data(
                             self.policy_nodes.saturating_sub(1),
                             frame.depth + depth,
                             "after",
                             self.last_cost,
-                            || format!("{name} {} {}", self.memory.child.json(), writes.join(", ")),
+                            || {
+                                format!(
+                                    r#"{{"hook":"{}","child":{child_json},"writes":{}}}"#,
+                                    json_escape(&name),
+                                    json_str_slice(&writes)
+                                )
+                            },
+                            || format!("{name} {child_json} {}", writes.join(", ")),
                         );
                     }
                 }

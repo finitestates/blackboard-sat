@@ -364,7 +364,7 @@ pub(super) fn write_help<W: Write>(out: &mut W) {
          set path.NAME = EXPR / set search.NAME = EXPR (in seq)\n  \
          diff-policy A B [count=N] [align=dfs|path|residual]\n  \
          inspect-learning NAME [arm=path.arm register=search.NAME tail=N]\n  \
-         trace-policy [N] NAME [from=I count=N only=FILTER tail=N]\n  \
+         trace-policy [N] NAME [from=I count=N only=FILTER guards=top|all tail=N]\n  \
          compare-policy NAME NAME ...   Independent matched searches\n  \
          compare-normalize [plain compact full]   Compare isolated reductions\n  \
          normalize STEP               Shared-board compact, scc and fixpoint macros\n  \

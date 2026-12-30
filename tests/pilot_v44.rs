@@ -285,3 +285,151 @@ fn v44_actionable_error_diagnostics_loop_vars_macro_context_and_try_commit() {
         "{log_hook_err}"
     );
 }
+
+#[test]
+fn v44_break_exits_innermost_for_loop_in_nodes_and_hooks() {
+    let cnf = "p cnf 4 3\n1 2 0\n2 3 0\n3 4 0\n";
+    let script = r#"
+# Node nested for loop: break exits ONLY inner loop
+macro scan = {
+  int total = 0 ;
+  for outer = 1..3 do {
+    for inner = 1..10 do {
+      int total = total + 1 ;
+      if inner == 2 then break
+    }
+  } ;
+  set search.total = total ;
+  # break inside probe's own loop is valid
+  probe {
+    int p = 0 ;
+    for k = 1..10 do {
+      int p = p + 1 ;
+      if k == 3 then break
+    }
+  } ;
+  set search.p = p ;
+  solve-leaf
+}
+
+# Hook for loop with break
+macro hook_break = {
+  int hits = 0 ;
+  for i = 1..10 do {
+    int hits = hits + 1 ;
+    if i == 3 then break
+  } ;
+  set search.hook_hits = get(search.hook_hits) + hits
+}
+
+macro leaf = solve-leaf
+macro with_hook = split 1 recurse leaf after hook_break
+
+eval-seq scan
+registers
+eval-seq with_hook
+registers
+quit
+"#;
+    let log = run_log(cnf, script, true);
+    assert!(!log.contains(r#""event":"error""#), "unexpected error:\n{log}");
+    assert!(log.contains(r#""total":6"#), "{log}");
+    assert!(log.contains(r#""p":3"#), "{log}");
+    assert!(log.contains(r#""hook_hits":3"#), "{log}");
+
+    // break outside a loop is rejected in both nodes and hooks
+    let err_node = run_log(cnf, "eval-seq break\nquit\n", true);
+    assert!(
+        err_node.contains("break is only allowed inside a for loop"),
+        "{err_node}"
+    );
+    let err_probe = run_log(cnf, "eval-seq for i = 1..2 do probe { break }\nquit\n", true);
+    assert!(
+        err_probe.contains("break cannot exit across a probe"),
+        "{err_probe}"
+    );
+    let err_hook = run_log(
+        cnf,
+        "macro bad = break\nmacro leaf = solve-leaf\neval-seq split 1 recurse leaf after bad\nquit\n",
+        true,
+    );
+    assert!(
+        err_hook.contains("break is only allowed inside a for loop in hook"),
+        "{err_hook}"
+    );
+}
+
+#[test]
+fn v44_trace_policy_loop_guard_filtering_and_structured_search_events() {
+    // Two disjoint 3-var components so factor compact, split, restart, and after hooks all fire
+    let cnf = "\
+p cnf 6 8
+1 2 0
+-1 3 0
+-2 -3 0
+1 -3 0
+4 5 0
+-4 6 0
+-5 -6 0
+4 -6 0
+";
+    let script = r#"
+macro hook = {
+  set search.returns = get(search.returns) + 1
+}
+
+macro inner_scan = {
+  int hits = 0 ;
+  for i = 1..25 do {
+    if i <= 10 then int hits = hits + 1
+  }
+}
+
+macro policy = {
+  inner_scan ;
+  if get(search.restarted) == 0 then {
+    set search.restarted = 1 ;
+    restart
+  } else try factor compact recurse policy after hook
+  else if active-at-most 2 then solve-leaf
+  else split @top-var recurse policy after hook
+}
+
+trace-policy policy count=64
+trace-policy policy count=64 guards=all only=guard
+trace-policy policy count=64 only=search
+quit
+"#;
+    let log = run_log(cnf, script, true);
+    assert!(!log.contains(r#""event":"error""#), "unexpected error:\n{log}");
+
+    let traces: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains(r#""event":"trace_policy""#))
+        .collect();
+    assert_eq!(traces.len(), 3, "expected 3 trace_policy outputs:\n{log}");
+
+    // 1. Default guards=top suppresses inner for-loop policy_guard rows (i <= 10)
+    assert!(
+        !traces[0].contains(r#"Metric(\"i\")"#),
+        "default guards=top should omit inner loop guards: {}",
+        traces[0]
+    );
+    // 2. Explicit guards=all includes inner for-loop policy_guard rows
+    assert!(
+        traces[1].contains(r#"Metric(\"i\")"#),
+        "guards=all should include inner loop guards: {}",
+        traces[1]
+    );
+    // 3. only=search emits structured node_enter, restart, factor, split, and after with "data":{...}
+    let search_trace = traces[2];
+    assert!(search_trace.contains(r#""kind":"node_enter""#), "{search_trace}");
+    assert!(search_trace.contains(r#""kind":"restart""#), "{search_trace}");
+    assert!(search_trace.contains(r#""kind":"factor""#), "{search_trace}");
+    assert!(search_trace.contains(r#""kind":"split""#), "{search_trace}");
+    assert!(search_trace.contains(r#""kind":"after""#), "{search_trace}");
+    assert!(search_trace.contains(r#""data":{"hook":"hook","child":"#), "{search_trace}");
+    assert!(search_trace.contains(r#""split_kind":"factor""#), "{search_trace}");
+    assert!(search_trace.contains(r#""restart":1"#), "{search_trace}");
+}
+

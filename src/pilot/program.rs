@@ -289,6 +289,9 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
                 | "while"
                 | "do"
                 | "noop"
+                | "break"
+                | "table"
+                | "tables"
                 | "eval-var"
                 | "pass"
                 | "fl-local"
@@ -448,6 +451,8 @@ pub(super) struct Program {
     pub(super) scratch: Vec<i64>,
     pub(super) occ_cache: Option<poly::OccCache>,
     pub(super) in_probe: bool,
+    probe_loop_depth: usize,
+    pub(super) breaking: bool,
     ranges: BTreeSet<String>,
     pub(super) loop_vars: BTreeSet<String>,
     validated: BTreeMap<String, bool>,
@@ -590,6 +595,8 @@ impl Program {
             scratch: Vec::new(),
             occ_cache: None,
             in_probe: false,
+            probe_loop_depth: 0,
+            breaking: false,
             ranges: BTreeSet::new(),
             loop_vars: BTreeSet::new(),
             validated: Default::default(),
@@ -833,11 +840,12 @@ impl Program {
                         false,
                     );
                     self.selectors += start.elapsed();
-                    trace::record(
+                    trace::record_guard(
                         ctx.prior.nodes,
                         ctx.frame.depth,
                         "policy_guard",
                         self.selector_cost - before,
+                        !self.loop_vars.is_empty(),
                         || format!("{lhs:?}={value} {op:?} {rhs:?}={threshold}"),
                     );
                     if self.check_budget(ctx, spent) {
@@ -890,11 +898,12 @@ impl Program {
                     false,
                 );
                 self.selectors += start.elapsed();
-                trace::record(
+                trace::record_guard(
                     ctx.prior.nodes,
                     ctx.frame.depth,
                     "policy_guard",
                     self.selector_cost - before,
+                    !self.loop_vars.is_empty(),
                     || format!("active-at-most {k} = {ok} ticks={}", w.ticks),
                 );
                 Ok(!self.check_budget(ctx, spent) && ok)
@@ -922,9 +931,14 @@ impl Program {
                     return Ok(false);
                 }
                 if !v {
-                    trace::record(ctx.prior.nodes, ctx.frame.depth, "short_circuit", 0, || {
-                        "and".into()
-                    });
+                    trace::record_guard(
+                        ctx.prior.nodes,
+                        ctx.frame.depth,
+                        "short_circuit",
+                        0,
+                        !self.loop_vars.is_empty(),
+                        || "and".into(),
+                    );
                     return Ok(false);
                 }
                 self.eval_cond(ctx, spent, rhs)
@@ -935,9 +949,14 @@ impl Program {
                     return Ok(false);
                 }
                 if v {
-                    trace::record(ctx.prior.nodes, ctx.frame.depth, "short_circuit", 0, || {
-                        "or".into()
-                    });
+                    trace::record_guard(
+                        ctx.prior.nodes,
+                        ctx.frame.depth,
+                        "short_circuit",
+                        0,
+                        !self.loop_vars.is_empty(),
+                        || "or".into(),
+                    );
                     return Ok(true);
                 }
                 self.eval_cond(ctx, spent, rhs)
@@ -1029,6 +1048,7 @@ impl Program {
             | ast::Stmt::Set { .. }
             | ast::Stmt::ClearScratch
             | ast::Stmt::Block(_)
+            | ast::Stmt::Break
             | ast::Stmt::For { .. } => true,
             ast::Stmt::If { .. } | ast::Stmt::Noop => !self.loop_vars.is_empty(),
             _ => false,
@@ -1137,7 +1157,7 @@ impl Program {
             return Err("Expected at least one sequence step".into());
         }
         for stmt in stmts {
-            if self.stopped || self.terminal.is_some() {
+            if self.stopped || self.terminal.is_some() || self.breaking {
                 break;
             }
             if self.branch.is_some() {
@@ -1438,9 +1458,12 @@ impl Program {
                     return Ok(());
                 }
 
+                let saved_probe_depth = self.probe_loop_depth;
+                self.probe_loop_depth = self.loop_vars.len();
                 self.in_probe = true;
                 let res = self.execute_stmts(ctx, body, depth);
                 self.in_probe = false;
+                self.probe_loop_depth = saved_probe_depth;
 
                 let mut telemetry: Option<(i64, usize, usize, usize, usize)> = None;
                 let mut promoted_model: Option<Vec<u8>> = None;
@@ -2150,6 +2173,15 @@ impl Program {
                 }
             }
             ast::Stmt::Noop => {}
+            ast::Stmt::Break => {
+                if self.loop_vars.is_empty() {
+                    return Err("break is only allowed inside a for loop".into());
+                }
+                if self.in_probe && self.loop_vars.len() <= self.probe_loop_depth {
+                    return Err("break cannot exit across a probe { ... } boundary".into());
+                }
+                self.breaking = true;
+            }
             ast::Stmt::While { bound, cond, body } => {
                 for iteration in 0..*bound {
                     // Dispatch already charged the first condition. Each

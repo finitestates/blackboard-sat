@@ -57,7 +57,7 @@ call       = NAME [ "(" ARG { "," ARG } ")" ] ;
 sequence   = step { ";" step } ;
 block      = "{" sequence "}" ;
 step       = block | call | primitive | partition | exit | update
-           | "noop" | "if" condition "then" step [ "else" step ]
+           | "noop" | "break" | "if" condition "then" step [ "else" step ]
            | "try" step "else" step
            | "repeat" COUNT step | "while" [ COUNT ] condition "do" step
            | "for" NAME "=" ( range | "active" ) "do" step
@@ -155,7 +155,7 @@ Numeric policy comparisons use finite double precision, so division retains frac
 
 **Use `for` for computation.** Starting with `int i = 0`, `while i < 10 do int i = i + 1` leaves `i` at 1 because the body only changed a local. Use `for j = 1..10 do int i = i + 1` for ten increments. The same distinction applies to candidate flips and table updates. Put search exits after `repeat` and `while`.
 
-Loop indices are fresh, read-only and scoped to the loop. Integer names assigned in both conditional arms are available to subsequent guards. Terminal results and resource stops interrupt iteration.
+Loop indices are fresh, read-only and scoped to the loop. Use `break` inside a `for` loop (in node programs or `after` hooks) to exit the innermost enclosing `for` loop cleanly (`break` outside a `for` loop or crossing a `probe { ... }` boundary is an error). Integer names assigned in both conditional arms are available to subsequent guards. Terminal results and resource stops interrupt iteration.
 
 ### Failure and recovery
 
@@ -708,7 +708,9 @@ For a grid use `portfolio --stats --keep=2:pick go R=1..2 budget=150,10000` with
 For `trace-policy` the following filters apply.
 
 * `from` is a zero-based DFS policy node index. `count` selects 1–1024 nodes, default 1024. These options restrict output. The search continues under the session limits.
-* `only=scc` selects SCC primitives, outcomes and history updates. `only=productive` retains productive outcomes. `only=guard` includes policy and recipe comparisons, short circuits and recipe branches. Exact event kinds such as `primitive` and `history` are also accepted.
+* `guards=top` (default) omits `policy_guard` and `short_circuit` rows evaluated inside `for` loops so inner computational loops do not flood the 4,096-row trace buffer. Pass `guards=all` to record inner-loop guards as well.
+* `only=search` selects the high-level search-tree stream (`node_enter`, `split`, `factor`, `restart`, and `after`), each carrying a structured JSON `"data"` object alongside `"detail"` (`vars`/`clauses`/`lits`/`bins` on `node_enter`, `split_kind`/`branches` on `split`/`factor`, `restart`/`discarded` on `restart`, and `hook`/`child`/`writes` on `after`).
+* `only=scc` selects SCC primitives, outcomes and history updates. `only=productive` retains productive outcomes. `only=guard` includes policy and recipe comparisons, short circuits and recipe branches. Exact event kinds such as `primitive`, `history`, `node_enter`, `split`, `factor`, `restart`, `register`, and `after` are also accepted.
 * `tail=K` retains the last 1–4096 matching events. Without an explicit node count the tail ranges over the rest of the run. Filtering precedes tail selection. Check `truncated` for omitted ranges or capped output.
 
 ### Collections

@@ -443,6 +443,7 @@ enum HookStmt {
         hi: String,
         body: Vec<HookStmt>,
     },
+    Break,
 }
 
 fn split_top_level<'a>(s: &'a str, sep: char) -> Result<Vec<&'a str>, String> {
@@ -672,6 +673,7 @@ fn parse_hook_block(
     locals: &mut BTreeSet<String>,
     total_stmts: &mut usize,
     depth: usize,
+    in_loop: bool,
 ) -> Result<Vec<HookStmt>, String> {
     if depth > 12 {
         return Err("Hook nesting exceeds 12 levels".into());
@@ -694,7 +696,14 @@ fn parse_hook_block(
         if *total_stmts > 64 {
             return Err("Hooks require 1..64 statements".into());
         }
-        if let Some(args) = step.strip_prefix("decay table.") {
+        if step == "break" {
+            if !in_loop {
+                return Err("break is only allowed inside a for loop in hook".into());
+            }
+            out.push(HookStmt::Break);
+        } else if step.starts_with("break ") {
+            return Err("Expected break with no arguments in hook".into());
+        } else if let Some(args) = step.strip_prefix("decay table.") {
             let (name, ratio) = args
                 .split_once(char::is_whitespace)
                 .ok_or("Expected decay table.NAME A/B")?;
@@ -711,11 +720,13 @@ fn parse_hook_block(
             let parsed_cond = parse_hook_cond(test, locals)?;
             let (yes_src, no_src) = split_hook_else(rest)?;
             let mut yes_locals = locals.clone();
-            let yes = parse_hook_block(yes_src, &mut yes_locals, total_stmts, depth + 1)?;
+            let yes =
+                parse_hook_block(yes_src, &mut yes_locals, total_stmts, depth + 1, in_loop)?;
             let no = match no_src {
                 Some(ns) => {
                     let mut no_locals = locals.clone();
-                    let arm = parse_hook_block(ns, &mut no_locals, total_stmts, depth + 1)?;
+                    let arm =
+                        parse_hook_block(ns, &mut no_locals, total_stmts, depth + 1, in_loop)?;
                     for name in yes_locals.intersection(&no_locals) {
                         locals.insert(name.clone());
                     }
@@ -745,7 +756,7 @@ fn parse_hook_block(
             program::control::validate_hook_expr(hi, locals)?;
             let mut body_locals = locals.clone();
             body_locals.insert(var.to_owned());
-            let body = parse_hook_block(body_src, &mut body_locals, total_stmts, depth + 1)?;
+            let body = parse_hook_block(body_src, &mut body_locals, total_stmts, depth + 1, true)?;
             out.push(HookStmt::For {
                 var: var.to_owned(),
                 lo: lo.trim().to_owned(),
@@ -810,7 +821,7 @@ fn exec_hook_stmts(
     w: &mut Work,
     writes: &mut Vec<String>,
     ops: &mut usize,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut env = program::control::EvalEnv::default();
     for stmt in stmts {
         *ops += 1;
@@ -819,6 +830,10 @@ fn exec_hook_stmts(
         }
         trace::hook_start(*w);
         match stmt {
+            HookStmt::Break => {
+                w.tick(1);
+                return Ok(true);
+            }
             HookStmt::Decay(name, a, b) => {
                 let a = program::control::value(a, vars, mem, w)?;
                 let b = program::control::value(b, vars, mem, w)?;
@@ -850,9 +865,13 @@ fn exec_hook_stmts(
             HookStmt::If { cond, yes, no } => {
                 let take = eval_hook_cond(cond, vars, mem, w)?;
                 if take {
-                    exec_hook_stmts(yes, mem, vars, locked, w, writes, ops)?;
+                    if exec_hook_stmts(yes, mem, vars, locked, w, writes, ops)? {
+                        return Ok(true);
+                    }
                 } else if let Some(other) = no {
-                    exec_hook_stmts(other, mem, vars, locked, w, writes, ops)?;
+                    if exec_hook_stmts(other, mem, vars, locked, w, writes, ops)? {
+                        return Ok(true);
+                    }
                 }
             }
             HookStmt::For { var, lo, hi, body } => {
@@ -870,18 +889,21 @@ fn exec_hook_stmts(
                     for i in lo..=hi {
                         w.tick(1); // loop iteration
                         vars.insert(var.clone(), i);
-                        let res = exec_hook_stmts(body, mem, vars, locked, w, writes, ops);
-                        if res.is_err() {
-                            locked.remove(var);
-                            match prev {
-                                Some(v) => {
-                                    vars.insert(var.clone(), v);
+                        match exec_hook_stmts(body, mem, vars, locked, w, writes, ops) {
+                            Ok(true) => break,
+                            Ok(false) => {}
+                            Err(e) => {
+                                locked.remove(var);
+                                match prev {
+                                    Some(v) => {
+                                        vars.insert(var.clone(), v);
+                                    }
+                                    None => {
+                                        vars.remove(var);
+                                    }
                                 }
-                                None => {
-                                    vars.remove(var);
-                                }
+                                return Err(e);
                             }
-                            return res;
                         }
                     }
                     locked.remove(var);
@@ -897,7 +919,7 @@ fn exec_hook_stmts(
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 // Hooks are deliberately non-recursive. No general Pilot dispatch occurs here.
@@ -907,7 +929,7 @@ pub(super) fn validate_hook(body: &str) -> Result<(), String> {
     }
     let mut locals = BTreeSet::new();
     let mut total = 0usize;
-    let stmts = parse_hook_block(body, &mut locals, &mut total, 0)?;
+    let stmts = parse_hook_block(body, &mut locals, &mut total, 0, false)?;
     if stmts.is_empty() {
         return Err("Hooks require 1..64 statements".into());
     }
@@ -920,7 +942,7 @@ pub(super) fn hook(mem: &mut Memory, body: &str, w: &mut Work) -> Result<Vec<Str
     }
     let mut locals = BTreeSet::new();
     let mut total = 0usize;
-    let stmts = parse_hook_block(body, &mut locals, &mut total, 0)?;
+    let stmts = parse_hook_block(body, &mut locals, &mut total, 0, false)?;
     let mut vars = BTreeMap::new();
     let mut locked = BTreeSet::new();
     let mut writes = Vec::new();
