@@ -214,3 +214,35 @@ fn hook_capture_permissions_and_cycles() {
         assert!(log.contains(expected), "{log}");
     }
 }
+
+#[test]
+fn transformation_misses_are_recoverable_and_atomic() {
+    for op in ["def-or 3 4", "def-or1 3 4", "bva 1 3"] {
+        let log = run(&format!("eval-seq try {{ {op} }} else set search.fallback = 1 ; solve-leaf\nfallbacks\naudit-work\nregisters\nquit\n"));
+        assert!(!log.contains(r#""event":"error""#), "{op}: {log}");
+        assert!(
+            log.contains(r#""reason:no_match""#) || log.contains(r#""no_match":1"#),
+            "{op}: {log}"
+        );
+        assert!(
+            log.contains(r#""total":1"#) && log.contains(r#""fallback":1"#),
+            "{op}: {log}"
+        );
+        assert!(
+            log.contains(r#""consistent":true"#) && log.contains(r#""verdict":"UNSAT""#),
+            "{op}: {log}"
+        );
+    }
+    for op in ["def-or 1 1", "def-or1 0 2", "bva 1 -1"] {
+        let log = run(&format!(
+            "eval-seq try {{ {op} }} else set search.fallback = 1\nfallbacks\nquit\n"
+        ));
+        assert!(log.contains(r#""event":"error""#), "{op}: {log}");
+        assert!(!log.contains(r#""fallback":1"#), "{op}: {log}");
+    }
+    let log = run("eval-seq try { def-or 1 2 } else set search.fallback = 1 ; solve-leaf\nfallbacks\naudit-work\nquit\n");
+    assert!(
+        log.contains(r#""total":0"#) && log.contains(r#""verdict":"UNSAT""#),
+        "{log}"
+    );
+}

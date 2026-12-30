@@ -2756,15 +2756,12 @@ impl Program {
                     );
                     match attempted {
                         Ok(v) => v,
-                        Err(msg)
-                            if matches!(op.as_str(), "bva" | "def-or" | "def-or1")
-                                && (msg.contains("no complete") || msg.contains("no clause")) =>
-                        {
+                        Err(steps::SeqFailure::NoMatch(msg)) => {
                             extra_work += transform_work(&self.formula, None);
                             self.bill_work(ctx, op, extra_work);
-                            return Err(StepError::Target("no_match", msg));
+                            return Err(steps::SeqFailure::NoMatch(msg).into());
                         }
-                        Err(msg) => return Err(msg.into()),
+                        Err(err) => return Err(err.into()),
                     }
                 };
                 let mut unchanged = probe.as_ref().is_some_and(|s| s.unchanged);
