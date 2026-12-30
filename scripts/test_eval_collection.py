@@ -499,7 +499,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         path = self.cnf.with_suffix(".checkpoint")
         self.fly(f"cutoff-cost 1\neval-seq solve-leaf\ncheckpoint c\nsave-checkpoint c {path}")
         data = path.read_bytes()
-        self.assertTrue(data.startswith(b"Pilot-v45-captures-v1\n"))
+        self.assertTrue(data.startswith(b"Pilot-v45-typed-misses-v2\n"))
         import hashlib
         prior = b"Pilot-v42-work-v12-a\n"
         path.write_bytes(prior + hashlib.sha256(prior).digest())

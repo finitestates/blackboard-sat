@@ -610,7 +610,7 @@ resume low 100000
 audit-work
 ```
 
-Fuel exhaustion reports `STOPPED` with `control_fuel` or `compute_fuel`. Solo can save this point just like a cost cutoff. Resume uses the larger of the saved and current allowances for each pool. It re-executes the interrupted node from its input. Loop counters, scratch and candidate state inside an interrupted instruction are not serialized. Raise the exhausted limit before resuming. Checkpoint files require `Pilot-v45-captures-v1`.
+Fuel exhaustion reports `STOPPED` with `control_fuel` or `compute_fuel`. Solo can save this point just like a cost cutoff. Resume uses the larger of the saved and current allowances for each pool. It re-executes the interrupted node from its input. Loop counters, scratch and candidate state inside an interrupted instruction are not serialized. Raise the exhausted limit before resuming. Checkpoint files require `Pilot-v45-typed-misses-v2`.
 
 | Command | Scope |
 | --- | --- |
@@ -655,7 +655,7 @@ Use `remaining_total_cost` to steer a policy. The old solver and selector remain
 * Disk checkpoints use the Pilot-v45-typed-misses-v2 version. Older checkpoints are rejected before loading their state because transformation failure semantics changed. Start a fresh evaluation for those files.
 
 Solo keeps completed search progress where a frontier is available. It replays an interrupted node from its input. An interrupted opening or final return without a frontier can rerun from the root. Scratch, an array cursor and partially executed updates do not form a continuation. A resumed cost describes the logical run. Timing also includes replay overhead.
-* Use `checkpoint a`, `save-checkpoint a FILE`, `load-checkpoint a FILE` and `resume a EXTRA_COST`. Raise fuel first for a fuel stop. The file header is `Pilot-v45-captures-v1`. Files from older binaries require their original reader.
+* Use `checkpoint a`, `save-checkpoint a FILE`, `load-checkpoint a FILE` and `resume a EXTRA_COST`. Raise fuel first for a fuel stop. The file header is `Pilot-v45-typed-misses-v2`. Files from older binaries require their original reader.
 
 The `cost_model` label `MemCost` can still appear in JSON. Interpret the work object using `accounting_version`. A tick is a deterministic unit of work, with no conversion to time or bytes.
 
