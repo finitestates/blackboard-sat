@@ -412,6 +412,7 @@ impl Expr<'_, '_> {
                         .as_mut()
                         .ok_or("Missing node")?
                         .active(self.env.formula.ok_or("Missing formula")?, &mut self.work);
+                    let has_compact = self.memory.frames.iter().any(|f| !f.ids.is_empty());
                     let (mut best, mut score) = (0, 0);
                     for &v in ids.iter() {
                         let gate = self
@@ -426,7 +427,27 @@ impl Expr<'_, '_> {
                             return Err("Interrupted array reduction".into());
                         }
                         gate.fuel -= 1;
-                        let x = self.memory.table_get(&name, v, &mut self.work)?;
+                        let lookup = if has_compact {
+                            let mut orig = v;
+                            for f in self.memory.frames.iter().rev() {
+                                if f.ids.is_empty() {
+                                    continue;
+                                }
+                                self.work.tick(1);
+                                orig = f.ids.get(orig as usize - 1).copied().unwrap_or(0);
+                                if orig == 0 {
+                                    break;
+                                }
+                            }
+                            orig
+                        } else {
+                            v
+                        };
+                        let x = if lookup > 0 {
+                            self.memory.table_get(&name, lookup, &mut self.work)?
+                        } else {
+                            0
+                        };
                         self.work.tick(1);
                         if best == 0
                             || if word == "argmax_active" {
@@ -1195,12 +1216,6 @@ impl Program {
         if self.loop_vars.contains(name) {
             return Err(format!("Loop variable '{name}' already bound by an enclosing loop").into());
         }
-        if self.integers.contains_key(name) {
-            return Err(format!(
-                "Loop variable '{name}' already bound by a node-local int (node ints share one scope across blocks)"
-            )
-            .into());
-        }
         let active;
         let iter: Box<dyn Iterator<Item = i64> + '_> = if lo.is_empty() && hi.is_empty() {
             let mut w = Work::default();
@@ -1224,6 +1239,11 @@ impl Program {
         if !lo.is_empty() {
             self.ranges.insert(name.to_owned());
         }
+        // Snapshot pre-existing node-local ints so outer accumulators keep their
+        // updates while temporaries born inside the loop body are dropped on exit,
+        // and any pre-existing non-loop outer int shadowed by `name` is restored.
+        let pre_keys: BTreeSet<String> = self.integers.keys().cloned().collect();
+        let prev_loop_val = self.integers.get(name).copied();
         // A fresh traversal must open its first body, even on a one-row formula.
         self.extra.cursor = None;
         self.loop_vars.insert(name.to_owned());
@@ -1234,7 +1254,10 @@ impl Program {
             }
             self.integers.insert(name.into(), i);
             let result = self.execute_stmts(ctx, body, depth);
-            self.integers.remove(name);
+            self.integers.retain(|k, _| pre_keys.contains(k));
+            if let Some(prev) = prev_loop_val {
+                self.integers.insert(name.into(), prev);
+            }
             if let Err(e) = result {
                 self.breaking = false;
                 self.ranges.remove(name);

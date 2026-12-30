@@ -404,7 +404,7 @@ fn integer_controls_reject_overflow_and_unbounded_expansion() {
 
 #[test]
 fn loop_uses_enclosing_integer_and_releases_index() {
-    let log = flight("macro mark = int last = i * width - 1\neval-seq int width = 2 ; for i = 1..2 do mark ; for i = 1..1 do def-or {i} {last} ; solve-leaf");
+    let log = flight("macro mark = int last = i * width - 1\neval-seq int width = 2 ; int last = 0 ; for i = 1..2 do mark ; for i = 1..1 do def-or {i} {last} ; solve-leaf");
     assert!(log.contains("def-or 1 3"), "{log}");
     assert_audit_ok(&log);
 }

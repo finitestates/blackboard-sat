@@ -200,19 +200,7 @@ quit
 fn v44_actionable_error_diagnostics_loop_vars_macro_context_and_try_commit() {
     let cnf = "p cnf 4 3\n1 2 3 0\n-1 2 4 0\n1 -2 -3 0\n";
 
-    // 1. Loop variable colliding with earlier node-local `int` names variable & macro at depth 0
-    let log_int_collide = run_log(
-        cnf,
-        "macro walker = int v = 1 ; for v = 1..2 do noop\neval-seq walker\nquit\n",
-        true,
-    );
-    assert!(
-        log_int_collide.contains("in macro 'walker'")
-            && log_int_collide.contains("Loop variable 'v' already bound by a node-local int"),
-        "{log_int_collide}"
-    );
-
-    // 2. Nested loop variable collision names variable & enclosing loop
+    // 1. Nested loop variable collision names variable, macro, and enclosing loop at depth 0
     let log_nested_loop = run_log(
         cnf,
         "macro nest = for k = 1..2 do for k = 1..2 do noop\neval-seq nest\nquit\n",
@@ -432,4 +420,133 @@ quit
     assert!(search_trace.contains(r#""split_kind":"factor""#), "{search_trace}");
     assert!(search_trace.contains(r#""restart":1"#), "{search_trace}");
 }
+
+#[test]
+fn v44_for_loop_scoping_mutates_outer_drops_inner_and_restores_shadowed_index() {
+    let cnf = "p cnf 4 3\n1 2 0\n2 3 0\n3 4 0\n";
+    let script = r#"
+macro test_node_scope = {
+  int total = 0 ;
+  int v = 99 ;
+  # Shadowing outer non-loop `v` saves & restores `v`; inner `tmp` is dropped on exit; outer `total` mutates!
+  for v = 1..4 do {
+    int tmp = v * 10 ;
+    int total = total + tmp
+  } ;
+  # Reusing `tmp` as a subsequent `for` loop variable works cleanly because inner `tmp` did not leak
+  for tmp = active do {
+    int total = total + 1
+  } ;
+  set search.total = total ;
+  set search.v_restored = v ;
+  solve-leaf
+}
+
+macro hook_scope = {
+  int acc = 0 ;
+  int k = 77 ;
+  for k = 1..3 do {
+    int inner_tmp = k * 2 ;
+    int acc = acc + inner_tmp
+  } ;
+  set search.hook_acc = acc ;
+  set search.hook_k = k
+}
+
+macro leaf = solve-leaf
+macro run_hook = split 1 recurse leaf after hook_scope
+
+eval-seq test_node_scope
+registers
+eval-seq run_hook
+registers
+quit
+"#;
+    let log = run_log(cnf, script, true);
+    assert!(!log.contains(r#""event":"error""#), "unexpected error:\n{log}");
+    // total = (10 + 20 + 30 + 40) + 4 active vars = 104; outer v restored to 99
+    assert!(log.contains(r#""total":104"#), "{log}");
+    assert!(log.contains(r#""v_restored":99"#), "{log}");
+    // hook_acc = 2 + 4 + 6 = 12; outer hook k restored to 77
+    assert!(log.contains(r#""hook_acc":12"#), "{log}");
+    assert!(log.contains(r#""hook_k":77"#), "{log}");
+
+    // Confirm an inner-only variable truly does NOT leak out to dynamic interpolation after the loop
+    let leaked = run_log(
+        cnf,
+        "eval-seq for i = 1..2 do { int secret = i * 5 } ; set search.x = {secret}\nquit\n",
+        true,
+    );
+    assert!(
+        leaked.contains(r#""event":"error""#),
+        "inner loop variable should not leak after loop exit:\n{leaked}"
+    );
+}
+
+#[test]
+fn v44_argmax_argmin_active_auto_map_original_var_in_compact_components() {
+    // Two disjoint 3-variable components:
+    //   Comp A: vars {1, 2, 3} -> compact local {1->1, 2->2, 3->3}
+    //   Comp B: vars {4, 5, 6} -> compact local {1->4, 2->5, 3->6}
+    let cnf = "\
+p cnf 6 6
+1 2 0
+2 3 0
+-1 3 0
+4 5 0
+5 6 0
+-4 6 0
+";
+    let script = r#"
+macro comp_pick = {
+  int mx = argmax_active(score) ;
+  int mn = argmin_active(score) ;
+  int mx_orig = original_var(mx) ;
+  int mn_orig = original_var(mn) ;
+  if mx_orig >= 4 then {
+    set search.b_mx_local = mx ;
+    set search.b_mx_orig = mx_orig ;
+    set search.b_mn_local = mn ;
+    set search.b_mn_orig = mn_orig
+  } else {
+    set search.a_mx_local = mx ;
+    set search.a_mx_orig = mx_orig
+  } ;
+  split {mx} recurse leaf
+}
+
+macro leaf = solve-leaf
+
+macro root = {
+  # Set distinct root-indexed scores so local IDs in Comp B (1,2,3) would pick WRONG vars if not mapped!
+  # Comp A: root 1=100, 2=20, 3=30   => argmax=1 (local 1)
+  # Comp B: root 4=10,  5=900, 6=50  => argmax=5 (local 2), argmin=4 (local 1)
+  set table.score[1] = 100 ;
+  set table.score[2] = 20 ;
+  set table.score[3] = 30 ;
+  set table.score[4] = 10 ;
+  set table.score[5] = 900 ;
+  set table.score[6] = 50 ;
+  factor compact recurse comp_pick
+}
+
+eval-seq --model root
+verify-model
+registers
+quit
+"#;
+    let log = run_log(cnf, script, true);
+    assert!(!log.contains(r#""event":"error""#), "unexpected error:\n{log}");
+    assert!(log.contains(r#""verdict":"SAT""#), "{log}");
+    assert!(log.contains(r#""event":"verify_model","message":"verified""#), "{log}");
+    // Comp A picked local 1 (orig 1, score 100)
+    assert!(log.contains(r#""a_mx_local":1"#), "{log}");
+    assert!(log.contains(r#""a_mx_orig":1"#), "{log}");
+    // Comp B picked local 2 (orig 5, score 900) for argmax and local 1 (orig 4, score 10) for argmin!
+    assert!(log.contains(r#""b_mx_local":2"#), "{log}");
+    assert!(log.contains(r#""b_mx_orig":5"#), "{log}");
+    assert!(log.contains(r#""b_mn_local":1"#), "{log}");
+    assert!(log.contains(r#""b_mn_orig":4"#), "{log}");
+}
+
 

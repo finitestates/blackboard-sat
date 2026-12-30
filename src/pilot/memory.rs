@@ -884,37 +884,27 @@ fn exec_hook_stmts(
                     if hi.abs_diff(lo) >= MAX_HOOK_OPS as u64 {
                         return Err(format!("Hook loop exceeds {MAX_HOOK_OPS} iterations"));
                     }
+                    let pre_keys: BTreeSet<String> = vars.keys().cloned().collect();
                     let prev = vars.get(var).copied();
                     locked.insert(var.clone());
                     for i in lo..=hi {
                         w.tick(1); // loop iteration
                         vars.insert(var.clone(), i);
-                        match exec_hook_stmts(body, mem, vars, locked, w, writes, ops) {
+                        let step_res = exec_hook_stmts(body, mem, vars, locked, w, writes, ops);
+                        vars.retain(|k, _| pre_keys.contains(k));
+                        if let Some(v) = prev {
+                            vars.insert(var.clone(), v);
+                        }
+                        match step_res {
                             Ok(true) => break,
                             Ok(false) => {}
                             Err(e) => {
                                 locked.remove(var);
-                                match prev {
-                                    Some(v) => {
-                                        vars.insert(var.clone(), v);
-                                    }
-                                    None => {
-                                        vars.remove(var);
-                                    }
-                                }
                                 return Err(e);
                             }
                         }
                     }
                     locked.remove(var);
-                    match prev {
-                        Some(v) => {
-                            vars.insert(var.clone(), v);
-                        }
-                        None => {
-                            vars.remove(var);
-                        }
-                    }
                 }
             }
         }

@@ -139,7 +139,7 @@ A brace expression such as `{k+1}` can also compute an operand at execution time
 eval-seq for v = active do set table.score[v] = var_pos_deg(v) ; decay table.score 1/2 ; set search.best = argmax_active(score) ; set search.mass = sum(score,1,num_vars) ; pass t0
 ```
 
-`for v = active do STEP` snapshots distinct active IDs in ascending order, including units. `argmax_active(name)` and `argmin_active(name)` scan those IDs, select the lowest ID on ties and return zero on an empty set. `sum(name,lo,hi)` includes both endpoints and inactive slots. These reductions take a bare table name and run in node programs. `decay table.name A/B` updates all allocated entries, including index zero, using checked signed multiplication followed by division toward zero. Overflow and division by zero are errors. Decay is also available in an `after` hook. Scans, arithmetic and writes consume fuel ticks.
+`for v = active do STEP` snapshots distinct active IDs in ascending order, including units. `argmax_active(name)` and `argmin_active(name)` scan those active local IDs, look up each variable in search-global `table.name[]` using `original_var(v)` (so they work seamlessly inside `factor compact`, treating freshly introduced auxiliary variables with `original_var(v) == 0` as score `0`), select the lowest local ID on ties, and return that local ID (or zero on an empty set). `sum(name,lo,hi)` includes both endpoints and inactive slots. These reductions take a bare table name and run in node programs. `decay table.name A/B` updates all allocated entries, including index zero, using checked signed multiplication followed by division toward zero. Overflow and division by zero are errors. Decay is also available in an `after` hook. Scans, arithmetic and writes consume fuel ticks.
 
 ## Control flow
 
@@ -155,7 +155,7 @@ Numeric policy comparisons use finite double precision, so division retains frac
 
 **Use `for` for computation.** Starting with `int i = 0`, `while i < 10 do int i = i + 1` leaves `i` at 1 because the body only changed a local. Use `for j = 1..10 do int i = i + 1` for ten increments. The same distinction applies to candidate flips and table updates. Put search exits after `repeat` and `while`.
 
-Loop indices are fresh, read-only and scoped to the loop. Use `break` inside a `for` loop (in node programs or `after` hooks) to exit the innermost enclosing `for` loop cleanly (`break` outside a `for` loop or crossing a `probe { ... }` boundary is an error). Integer names assigned in both conditional arms are available to subsequent guards. Terminal results and resource stops interrupt iteration.
+Loop indices are read-only while active and save/restore any pre-existing non-loop `int` of the same name (nested loops still cannot reuse an active enclosing loop index). Inside a `for` loop (in both node programs and `after` hooks), assigning `int x = ...` mutates an `x` that was already bound before the loop—preserving outer accumulators—while any brand-new `int` created inside the loop body is dropped on each iteration and loop exit. Use `break` inside a `for` loop (in node programs or `after` hooks) to exit the innermost enclosing `for` loop cleanly (`break` outside a `for` loop or crossing a `probe { ... }` boundary is an error). Integer names assigned in both conditional arms are available to subsequent guards. Terminal results and resource stops interrupt iteration.
 
 ### Failure and recovery
 
