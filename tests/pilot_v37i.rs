@@ -59,7 +59,7 @@ fn recursive_depth_reports_do_not_rebill_inherited_carry() {
     let p = after(&r, "policy_profile");
     // Three 21-byte masks, 58 marks and 58 ordered 8-byte IDs.
     assert_eq!(val(after(p, "policy_work"), "bytes"), 121+58*8);
-    assert_eq!(val(&r, "selector_cost"), 589);
+    assert_eq!(val(&r, "selector_cost"), 583);
     assert_eq!(
         val(after(p, "macro:a"), "cost") + val(after(p, "macro:leaf"), "cost"),
         val(&r, "total_cost")

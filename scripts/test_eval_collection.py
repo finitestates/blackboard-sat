@@ -65,9 +65,9 @@ class CollectionTests(unittest.TestCase):
     def test_versioned_journal_prices(self):
         import analyze_observatory as obs
         path = self.root / "versioned.jsonl"
-        for version in ("work-v11", "work-v11-a", "work-v11-b", "work-v12"):
+        for version in ("work-v11", "work-v11-a", "work-v11-b", "work-v12", "work-v12-a"):
             w = obs.zero_work(version)
-            if version == "work-v12":
+            if version in ("work-v12", "work-v12-a"):
                 w.update(cl_s=2, cl_j=1, map_p=3)
                 expected = (6, 24, 14)
             else:
@@ -79,7 +79,7 @@ class CollectionTests(unittest.TestCase):
                       dict(type="run_footer", step=1, work_delta=w, total_work=dict(w, cost=24))]
             path.write_text("\n".join(map(json.dumps, events)))
             self.assertEqual(obs.load_trace(path)["footer"]["total_work"]["cost"], 24)
-            w["cl_v" if version == "work-v12" else "cl_s"] = 1
+            w["cl_v" if version in ("work-v12", "work-v12-a") else "cl_s"] = 1
             path.write_text("\n".join(map(json.dumps, events)))
             with self.assertRaises(SystemExit):
                 obs.load_trace(path)
@@ -91,7 +91,7 @@ class CollectionTests(unittest.TestCase):
                                "--observe", path], capture_output=True, text=True)
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
-        self.assertEqual(trace["header"]["accounting_version"], "work-v12")
+        self.assertEqual(trace["header"]["accounting_version"], "work-v12-a")
         self.assertEqual(trace["header"]["solver_version"], "v42")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
@@ -108,7 +108,7 @@ class CollectionTests(unittest.TestCase):
         import analyze_observatory as analyzer
         _, path = self.trace()
         trace = analyzer.load_trace(path)
-        self.assertEqual(trace["header"]["accounting_version"], "work-v12")
+        self.assertEqual(trace["header"]["accounting_version"], "work-v12-a")
         self.assertEqual(analyzer.extract_clock_series(trace)[-1][0],
                          trace["footer"]["total_work"]["cost"])
         records = [json.loads(line) for line in path.read_text().splitlines()]
@@ -342,8 +342,8 @@ class PilotDiagnosticsTests(unittest.TestCase):
         rows = log["eval_seq"]
         probe, model, hashed, cover = [r["policy_profile"]["policy_work"] for r in rows[:4]]
         self.assertEqual(probe["lit_w"], 4)
-        self.assertGreaterEqual(model["bytes"], 2 * 4 * 8)
-        self.assertEqual(hashed["wops"], 18)
+        self.assertEqual(model["bytes"], 4 * 8)
+        self.assertEqual(hashed["wops"], 10)
         self.assertEqual([cover[k] for k in ("lit_r", "lit_w", "wops", "bytes")], [12, 2, 40, 76])
         self.assertEqual([r["solver_cost"] for r in rows[4:]], [78, 21])
         self.assertTrue(all(a["consistent"] for a in log["audit_work"]))
@@ -512,7 +512,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         path = self.cnf.with_suffix(".checkpoint")
         self.fly(f"cutoff-cost 1\neval-seq solve-leaf\ncheckpoint c\nsave-checkpoint c {path}")
         data = path.read_bytes()
-        self.assertTrue(data.startswith(b"Pilot-v42-work-v12\n"))
+        self.assertTrue(data.startswith(b"Pilot-v42-work-v12-a\n"))
         import hashlib
         prior = b"Pilot-v41-b-work-v11-b\n"
         path.write_bytes(prior + hashlib.sha256(prior).digest())
@@ -549,7 +549,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
                 c = full["total_cost"]
                 self.assertTrue(full["complete"])
                 self.assertEqual(c, eval_cost(full["total_work"], "MemCost"))
-                self.assertEqual(full["accounting_version"], "work-v12")
+                self.assertEqual(full["accounting_version"], "work-v12-a")
                 self.assertEqual(full["cost_model"], "MemCost")
                 if name == "factor":
                     self.assertEqual([r["verdict"] for r in full["branches"]], ["SAT", "SAT"])
@@ -821,7 +821,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
             return row["policy_profile"]["policy_work"]
         self.assertEqual(raw(outer), raw(inner))
         self.assertEqual([raw(outer)[k] for k in ("lit_r", "wops", "bytes", "cost")],
-                         [8, 125, 137, 143])
+                         [8, 123, 137, 141])
         self.assertEqual([raw(bounded)[k] for k in ("lit_r", "wops", "bytes")], [8, 26, 105])
         self.assertIn(cached["mem_cost"] - plain["mem_cost"], (29, 30))
         self.assertTrue(log["audit_work"][0]["consistent"])
@@ -1143,7 +1143,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
                        "eval-seq normalize cached fixpoint g\neval-seq normalize cached fixpoint h")
         for row in log["eval_seq"]:
             self.assertEqual(row["verdict"], "SAT")
-            self.assertEqual(row["selector_cost"], 3)
+            self.assertEqual(row["selector_cost"], 1)
 
     def test_scc_arithmetic_history(self):
         self.cnf.write_text("p cnf 6 5\n-1 2 0\n-2 3 0\n-3 1 0\n1 4 5 0\n-1 -4 6 0\n")
@@ -1223,7 +1223,9 @@ class PilotDiagnosticsTests(unittest.TestCase):
         self.assertIn("def-or 5 6", e["expanded"])
         self.assertTrue(rows["audit_work"][0]["consistent"])
         costs = e["policy_profile"]["costs"]
-        for key in ("for", "int", "integer", "interpolate"):
+        self.assertNotIn("interpolate", costs)
+        self.assertEqual(costs["int"]["cost"], 0)
+        for key in ("for", "integer"):
             self.assertGreater(costs[key]["cost"], 0)
         self.assertEqual(costs["int"]["calls"], 3)
         cut = self.fly("cutoff-selector 12\neval-seq for i = 1..256 do noop ; solve-leaf\naudit-work")
@@ -1348,7 +1350,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         rows = self.fly("eval-seq if n + 1 > 2 then solve-leaf\ncutoff 1\naudit-work\naudit-work")
         first, second = rows["audit_work"]
         self.assertEqual(first, second)
-        self.assertEqual(first["accounting_version"], "work-v12")
+        self.assertEqual(first["accounting_version"], "work-v12-a")
         self.assertEqual(first["total_cost"], rows["eval_seq"][0]["total_cost"])
         for key in ("total", "operation", "macro", "policy", "depth"):
             self.assertEqual(first[key + "_delta"], 0)
@@ -1421,15 +1423,15 @@ class PilotDiagnosticsTests(unittest.TestCase):
 
     def test_budget_metrics_use_live_caps_and_bill_subtraction(self):
         rows = self.fly("cutoff 5000\ncutoff-total 3000\ncutoff-selector 900\n"
-                        "eval-seq if remaining_solver_cost == 900 and remaining_selector_cost == 896 "
-                        "and remaining_total_cost == 892 then solve-leaf\naudit-work\n"
+                        "eval-seq if remaining_solver_cost == 900 and remaining_selector_cost == 898 "
+                        "and remaining_total_cost == 896 then solve-leaf\naudit-work\n"
                         "cutoff off\ncutoff-total off\ncutoff-selector off\n"
                         "eval-seq if remaining_total_cost > 1000000000 then solve-leaf")
         limited, unlimited = rows["eval_seq"]
-        self.assertEqual(limited["policy_profile"]["costs"]["arithmetic"]["cost"], 12)
+        self.assertEqual(limited["policy_profile"]["costs"]["arithmetic"]["cost"], 6)
         self.assertEqual(limited["leaf_calls"], 1)
         self.assertEqual(unlimited["leaf_calls"], 1)
-        self.assertEqual(unlimited["policy_profile"]["costs"]["arithmetic"]["cost"], 4)
+        self.assertEqual(unlimited["policy_profile"]["costs"]["arithmetic"]["cost"], 2)
         self.assertTrue(rows["audit_work"][0]["consistent"])
 
     def test_ancestor_budget_survives_second_disk_checkpoint(self):

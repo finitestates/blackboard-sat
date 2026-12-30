@@ -6,7 +6,7 @@
 //! - `node_path`: deterministic structural RFS tree path (`"0"`, `"0.b1"`, `"0.b1.c0"`, ...)
 //!   so single-threaded and multi-threaded traces align node-for-node.
 //! - `formula_hash`: canonical SHA-256 prefix of the node's `Formula` state.
-//! - `work` / `work_delta`: orthogonal machine-independent `Work` vector (`work-v12`).
+//! - `work` / `work_delta`: orthogonal machine-independent `Work` vector (`work-v12-a`).
 //!
 //! Non-deterministic hardware/wall-clock metrics (`wall_ms`, `peak_live_bytes`,
 //! `peak_os_threads`) are isolated inside `host_telemetry` on `run_footer` only.

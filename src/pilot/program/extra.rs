@@ -3,6 +3,7 @@ use super::*;
 pub(super) type Parts = Arc<Vec<(Arc<Formula>, Vec<usize>)>>;
 #[derive(Clone, Default)]
 pub(super) struct Extra {
+    pub(super) cursor: Option<(i64, i64)>, // clause and next sequential literal
     pub candidate: Option<Candidate>,
     parts: Option<Parts>,
     largest: (usize, usize, usize),
@@ -10,6 +11,17 @@ pub(super) struct Extra {
     pub bitmap: Arc<Vec<bool>>,
 }
 impl Extra {
+    // One open streamed body per residual. A fresh position zero starts
+    // another visit. A gap cannot silently reuse a previous sequential read.
+    pub(super) fn literal_access(&mut self, cid: i64, pos: i64, linear: bool, w: &mut Work) {
+        if linear && pos == 0 {
+            w.clause_scans += 1;
+        } else if !linear || self.cursor != Some((cid, pos)) {
+            w.clause_jumps += 1;
+        }
+        self.cursor = linear.then_some((cid, pos + 1));
+    }
+
     pub fn parts(&mut self, f: &Formula, w: &mut Work) -> Parts {
         if let Some(parts) = &self.parts {
             w.word_ops += 1;

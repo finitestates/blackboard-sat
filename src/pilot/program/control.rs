@@ -15,6 +15,7 @@ pub(in crate::pilot) fn identifier(s: &str) -> bool {
 #[derive(Default)]
 pub(in crate::pilot) struct EvalEnv<'a> {
     pub formula: Option<&'a Formula>,
+    pub(super) ranges: Option<&'a BTreeSet<String>>,
     pub(super) extra: Option<&'a mut extra::Extra>,
     pub fuel: (usize, usize),
     pub(super) bulk: Option<&'a mut Bulk>,
@@ -118,8 +119,7 @@ impl Expr<'_, '_> {
         let b = bindings
             .get(name)
             .ok_or_else(|| format!("Unknown binding '{name}'"))?;
-        self.work.word_ops += 2;
-        self.work.bytes_copied += 8;
+        self.work.word_ops += u64::from(!signed);
         let lit = match &b.value {
             Some(SelectorValue::Var(v)) => *v as i64,
             Some(SelectorValue::Lit(l)) => *l,
@@ -164,8 +164,7 @@ impl Expr<'_, '_> {
         let b = bindings
             .get(name)
             .ok_or_else(|| format!("Unknown binding '{name}'"))?;
-        self.work.word_ops += 2;
-        self.work.bytes_copied += 8;
+        self.work.word_ops += 1;
         let len = match &b.value {
             None => 0,
             Some(SelectorValue::Var(_) | SelectorValue::Lit(_)) => 1,
@@ -189,8 +188,7 @@ impl Expr<'_, '_> {
         let b = bindings
             .get(name)
             .ok_or_else(|| format!("Unknown binding '{name}'"))?;
-        self.work.word_ops += 2;
-        self.work.bytes_copied += 8;
+        self.work.word_ops += 1;
         let ops = b
             .value
             .as_ref()
@@ -209,7 +207,7 @@ impl Expr<'_, '_> {
             return Err("Integer nesting exceeds 32".into());
         }
         self.tail = self.tail.trim_start();
-        self.work.word_ops += 1;
+        // Parsing, local names and constants disappear when lowering to Rust.
         let mut x = if let Some(rest) = self.tail.strip_prefix('(') {
             self.tail = rest;
             let v = self.parse(0, depth + 1)?;
@@ -225,6 +223,7 @@ impl Expr<'_, '_> {
             if self.validate_only {
                 0
             } else {
+                self.work.word_ops += 1;
                 v.checked_neg().ok_or("Integer overflow")?
             }
         } else {
@@ -235,7 +234,6 @@ impl Expr<'_, '_> {
                 .count();
             let (word, rest) = self.tail.split_at(len);
             self.tail = rest;
-            self.work.word_ops += len as u64;
             if matches!(word, "remaining_control_fuel" | "remaining_compute_fuel") {
                 if self.hook_mode {
                     return Err("Fuel is node-only".into());
@@ -562,7 +560,6 @@ impl Expr<'_, '_> {
                     if cid < 0 || cid as usize >= f.num_clauses() {
                         return Err("Clause index out of range".into());
                     }
-                    self.work.word_ops += 1;
                     crate::lit::MeteredFormula::new(f, &mut self.work).clause_len(cid as usize) as i64
                 }
             } else if word == "clause_lit" && self.tail.starts_with('(') {
@@ -570,7 +567,12 @@ impl Expr<'_, '_> {
                     return Err("clause_lit is not available inside hooks".into());
                 }
                 self.consume('(')?;
+                let cid_source = self.tail;
                 let cid = self.parse(0, depth + 1)?;
+                let mut arg = cid_source[..cid_source.len() - self.tail.len()].trim();
+                while let Some(inner) = arg.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                    arg = inner.trim();
+                }
                 self.consume(',')?;
                 let pos = self.parse(0, depth + 1)?;
                 self.consume(')')?;
@@ -585,9 +587,12 @@ impl Expr<'_, '_> {
                     if pos < 0 || pos as usize >= cl.len() {
                         return Err("Clause literal index out of range".into());
                     }
-                    self.work.clause_jumps += 1;
+                    // A direct range index streams rows. Arbitrary IDs still pay a
+                    // jump. The residual owns the cursor, so rewrites discard it.
+                    let linear = self.env.ranges.is_some_and(|ids| ids.contains(arg));
+                    let extra = self.env.extra.as_deref_mut().ok_or("Missing node")?;
+                    extra.literal_access(cid, pos, linear, &mut self.work);
                     self.work.literal_reads += 1;
-                    self.work.word_ops += 3;
                     lit_to_dimacs(cl[pos as usize]) as i64
                 }
             } else if word == "unit_lit" && self.tail.starts_with('(') {
@@ -605,7 +610,6 @@ impl Expr<'_, '_> {
                         return Err("Unit literal index out of range".into());
                     }
                     self.work.literal_reads += 1;
-                    self.work.word_ops += 2;
                     lit_to_dimacs(f.unit_lits[idx as usize]) as i64
                 }
             } else if word == "var_active" && self.tail.starts_with('(') {
@@ -741,11 +745,11 @@ impl Expr<'_, '_> {
                 } else {
                     match word {
                         "lit_var" | "abs" => {
-                            self.work.word_ops += 2;
+                            self.work.word_ops += 1;
                             a.checked_abs().ok_or("Integer overflow")?
                         }
                         "lit_sign" => {
-                            self.work.word_ops += 2;
+                            self.work.word_ops += 1;
                             a.signum()
                         }
                         "hash" => {
@@ -789,8 +793,7 @@ impl Expr<'_, '_> {
             } else if word.starts_with("recent_scc_") && self.tail.starts_with('(') {
                 let (window, rest) = self.tail[1..].split_once(')').ok_or("Missing SCC window")?;
                 self.tail = rest;
-                self.work.word_ops += window.len() as u64 + 2;
-                self.work.bytes_copied += (word.len() + window.len() + 2) as u64;
+                self.work.word_ops += 1;
                 let k = window
                     .trim()
                     .parse::<usize>()
@@ -868,7 +871,6 @@ impl Expr<'_, '_> {
             } else if let Some(v) = self.memory.read(word, &mut self.work)? {
                 v
             } else if identifier(word) {
-                self.work.bytes_copied += 8;
                 if self.validate_only && self.hook_locals.is_some_and(|set| set.contains(word)) {
                     0
                 } else {
@@ -906,7 +908,7 @@ impl Expr<'_, '_> {
             }
             self.tail = &self.tail[width..];
             let y = self.parse(p + 1, depth + 1)?;
-            self.work.word_ops += 2;
+            self.work.word_ops += 1;
             if self.validate_only {
                 x = 0;
             } else {
@@ -1104,7 +1106,7 @@ impl Program {
                 live(&self.formula, &ls, w)
             });
             w.word_ops += 1;
-            w.bytes_copied += key.len() as u64 + 1;
+            w.bytes_copied += 1;
             self.validated.insert(key.into(), value);
             value
         };
@@ -1148,6 +1150,7 @@ impl Program {
             };
             let mut env = EvalEnv {
                 formula: Some(formula),
+                ranges: Some(&self.ranges),
                 occ: Some(&mut self.occ_cache),
                 bindings: Some(&self.bindings),
                 scratch: Some(&mut self.scratch),
@@ -1181,7 +1184,6 @@ impl Program {
             s = tail;
         }
         out.push_str(s);
-        self.control_bill(ctx, "interpolate", 1, out.len() as u64);
         Ok(out)
     }
 
@@ -1198,7 +1200,9 @@ impl Program {
         if self.stopped {
             return Ok(());
         }
-        self.control_bill(ctx, "int", 1, 8 + name.len() as u64);
+        // Registers and constant aliases have no storage cost. Preserve
+        // statement counts in the profile and fuel even for zero-cost moves.
+        self.control_bill(ctx, "int", 0, 0);
         if !self.stopped {
             self.integers.insert(name.into(), x);
             self.binding_writes += 1;
@@ -1238,13 +1242,14 @@ impl Program {
         if self.stopped {
             return Ok(());
         }
-        self.control_bill(ctx, "for", 4, name.len() as u64);
-        if self.stopped {
-            return Ok(());
+        if !lo.is_empty() {
+            self.ranges.insert(name.to_owned());
         }
+        // A fresh traversal must open its first body, even on a one-row formula.
+        self.extra.cursor = None;
         self.loop_vars.insert(name.to_owned());
         for i in iter {
-            self.control_bill(ctx, "for", 3, 8);
+            self.control_bill(ctx, "for", 1, 0);
             if self.stopped {
                 break;
             }
@@ -1252,6 +1257,7 @@ impl Program {
             let result = self.execute_stmts(ctx, body, depth);
             self.integers.remove(name);
             if let Err(e) = result {
+                self.ranges.remove(name);
                 self.loop_vars.remove(name);
                 return Err(e);
             }
@@ -1264,6 +1270,8 @@ impl Program {
                 break;
             }
         }
+        self.extra.cursor = None;
+        self.ranges.remove(name);
         self.loop_vars.remove(name);
         Ok(())
     }
@@ -1366,7 +1374,7 @@ impl Program {
                     ctx,
                     "sym-chain",
                     10 + 3 * (end - j) as u64,
-                    step.len() as u64,
+                    0,
                 );
                 if self.stopped {
                     return Ok(());

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Blackboard-SAT Observatory Analyzer (`obs-v1` / `work-v2` through `work-v12`).
+Blackboard-SAT Observatory Analyzer (`obs-v1` / `work-v2` through `work-v12-a`).
 Zero-dependency Python 3 (stdlib only) offline analyzer for JSONL traces emitted by
 `blackboard_sat --observe <trace.jsonl> [--obs-level nodes|passes]`.
 
@@ -17,7 +17,7 @@ import json
 from typing import Any, Dict, List, Optional, Tuple
 
 
-JOURNAL_VERSIONS = ("work-v2", "work-v3", "work-v4", "work-v5", "work-v6", "work-v7", "work-v8", "work-v9", "work-v10", "work-v11", "work-v11-a", "work-v11-b", "work-v12")
+JOURNAL_VERSIONS = ("work-v2", "work-v3", "work-v4", "work-v5", "work-v6", "work-v7", "work-v8", "work-v9", "work-v10", "work-v11", "work-v11-a", "work-v11-b", "work-v12", "work-v12-a")
 WORK_KEYS = (
     "lit_r",
     "lit_w",
@@ -36,8 +36,8 @@ WORK_KEYS = (
 LEGACY_KEYS = tuple(k for k in WORK_KEYS if k not in ("cl_s", "cl_j", "map_p")) + ("cl_v",)
 
 
-def zero_work(version="work-v12") -> Dict[str, int]:
-    return dict.fromkeys(WORK_KEYS if version == "work-v12" else LEGACY_KEYS, 0)
+def zero_work(version="work-v12-a") -> Dict[str, int]:
+    return dict.fromkeys(WORK_KEYS if version in ("work-v12", "work-v12-a") else LEGACY_KEYS, 0)
 
 
 def add_work(acc: Dict[str, int], delta: Dict[str, Any]) -> None:
@@ -50,7 +50,7 @@ def eval_cost(w: Dict[str, Any], model: str, version=None) -> int:
     lit_w = int(w.get("lit_w", 0))
     bin_e = int(w.get("bin_e", 0))
     watch_v = int(w.get("watch_v", 0))
-    modern = version == "work-v12" if version else "cl_v" not in w
+    modern = version in ("work-v12", "work-v12-a") if version else "cl_v" not in w
     cl_v = 0 if modern else int(w.get("cl_v", 0))
     scans, jumps, probes = (int(w.get(k, 0)) if modern else 0 for k in ("cl_s", "cl_j", "map_p"))
     scc_v = int(w.get("scc_v", 0))
@@ -139,7 +139,7 @@ def load_trace(path: str) -> Dict[str, Any]:
     if header.get("accounting_version") in JOURNAL_VERSIONS:
         # Include worker, reduction, restriction and rod work in append order.
         version = header["accounting_version"]
-        excluded = {"cl_v"} if version == "work-v12" else {"cl_s", "cl_j", "map_p"}
+        excluded = {"cl_v"} if version in ("work-v12", "work-v12-a") else {"cl_s", "cl_j", "map_p"}
         running = zero_work(version)
         keys = running.keys()
         for index, event in enumerate(events):

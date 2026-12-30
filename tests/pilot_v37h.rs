@@ -157,10 +157,10 @@ fn arithmetic_precedence_comparison_and_fractional_division() {
 }
 #[test]
 fn arithmetic_cost_is_exact_and_short_circuits() {
-    let log=solo(EO,"eval-seq if depth + 1 == 1 or 1 / 0 == 1 then solve-leaf\ncutoff-selector 5\neval-seq if depth + 1 == 1 then solve-leaf\n");
+    let log=solo(EO,"eval-seq if depth + 1 == 1 or 1 / 0 == 1 then solve-leaf\ncutoff-selector 2\neval-seq if depth + 1 == 1 then solve-leaf\n");
     let rows = events(&log, "eval_seq");
     for row in &rows {
-        assert_eq!(count(section(profile(row),"arithmetic"), "cost"), 5);
+        assert_eq!(count(section(profile(row),"arithmetic"), "cost"), 2);
         reconcile(row);
     }
     assert_eq!(count(rows[0], "leaf_calls"), 1);

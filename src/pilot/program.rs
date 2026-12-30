@@ -320,7 +320,7 @@ impl Binding {
             None => 0,
             Some(SelectorValue::ErPair { .. }) => 32,
             Some(SelectorValue::Lits(xs)) => 8 * xs.len() as u64,
-            Some(_) => 8,
+            Some(_) => 0,
         }
     }
 }
@@ -429,6 +429,7 @@ pub(super) struct Program {
     pub(super) scratch: Vec<i64>,
     pub(super) occ_cache: Option<poly::OccCache>,
     pub(super) in_probe: bool,
+    ranges: BTreeSet<String>,
     pub(super) loop_vars: BTreeSet<String>,
     validated: BTreeMap<String, bool>,
 }
@@ -566,6 +567,7 @@ impl Program {
             scratch: Vec::new(),
             occ_cache: None,
             in_probe: false,
+            ranges: BTreeSet::new(),
             loop_vars: BTreeSet::new(),
             validated: Default::default(),
         };
@@ -578,20 +580,6 @@ impl Program {
             limit,
             prior,
         };
-        if !ctx.prior.counts.is_empty() {
-            let n = ctx.prior.counts.len() as u64;
-            state.control_bill(
-                &ctx,
-                "history",
-                2 * n,
-                2 * ctx
-                    .prior
-                    .counts
-                    .keys()
-                    .map(|s| s.len() as u64 + 8)
-                    .sum::<u64>(),
-            );
-        }
         trace::begin(
             ctx.prior.nodes,
             frame.depth,
@@ -600,6 +588,9 @@ impl Program {
             ctx.prior.selectors,
         );
         state.execute(&ctx, text, 0)?;
+        let profile = &mut state.selector_cache.profile;
+        profile.control_used = (config.flight.control - state.fuel) as u64;
+        profile.compute_used = (config.flight.compute - state.compute_fuel) as u64;
         trace::end(&state);
         state.integers.clear();
         state.scratch.clear();
@@ -647,15 +638,13 @@ impl Program {
         w: &mut Work,
         extended: bool,
     ) -> Result<f64, String> {
-        if extended {
+        if matches!(x, Number::Binary(..)) {
             w.word_ops += 1;
         }
         match x {
             Number::Value(v) => Ok(*v),
             Number::Metric(m) => {
                 if let Some(&v) = self.integers.get(m) {
-                    w.word_ops += 1;
-                    w.bytes_copied += 8;
                     if v.unsigned_abs() > 1u64 << 53 {
                         return Err("Integer outside exact guard range".into());
                     }
@@ -702,6 +691,7 @@ impl Program {
                     };
                     let mut env = control::EvalEnv {
                         formula: Some(formula),
+                        ranges: Some(&self.ranges),
                         occ: Some(&mut self.occ_cache),
                         bindings: Some(&self.bindings),
                         scratch: Some(&mut self.scratch),
@@ -794,8 +784,7 @@ impl Program {
     fn eval_cond(&mut self, ctx: &Context, spent: &Work, expr: &CondExpr) -> Result<bool, String> {
         match expr {
             CondExpr::Compare { lhs, op, rhs } => {
-                // work-v9: apply uniform physical-cost billing to all comparisons
-                // (operand word_ops, comparison word_op, and full metric scan work).
+                // Charge actual operands and the comparison once.
                 let extended = true;
                 let mut w = Work::default();
                 let start = Instant::now();
@@ -1271,6 +1260,7 @@ impl Program {
                     };
                     let mut env = control::EvalEnv {
                         formula: Some(formula),
+                        ranges: Some(&self.ranges),
                         occ: Some(&mut self.occ_cache),
                         bindings: Some(&self.bindings),
                         scratch: Some(&mut self.scratch),
@@ -1403,14 +1393,6 @@ impl Program {
                 let mut snap_w = transform_work(&self.formula, Some(&self.formula));
                 snap_w.word_ops += 4;
                 snap_w.bytes_copied += 32;
-                for (name, binding) in &self.bindings {
-                    snap_w.word_ops += 1;
-                    snap_w.bytes_copied += name.len() as u64 + binding.bytes() + 9;
-                }
-                for name in self.metrics.keys() {
-                    snap_w.word_ops += 1;
-                    snap_w.bytes_copied += name.len() as u64 + 8;
-                }
                 self.bill_work(ctx, "probe", snap_w);
                 if self.stopped {
                     self.occ_cache = saved_occ;
@@ -1541,7 +1523,7 @@ impl Program {
                     return Err("try-model index out of range".into());
                 }
                 let mut read_w = Work {
-                    word_ops: 5,
+                    word_ops: 1,
                     bytes_copied: 8 * len,
                     ..Default::default()
                 };
@@ -2124,8 +2106,7 @@ impl Program {
                         "try:fallback",
                         &self.owner,
                         Work {
-                            word_ops: 7,
-                            bytes_copied: 24 + 2 * scope.len() as u64 + reason.len() as u64,
+                            word_ops: 1,
                             ..Default::default()
                         },
                         &mut self.selector_cost,
@@ -2136,7 +2117,7 @@ impl Program {
                     }
                     self.execute_stmts(ctx, fallback, depth)?;
                 } else {
-                    self.control_bill(ctx, &format!("attempt:{scope}"), 2, 8 + scope.len() as u64);
+                    self.control_bill(ctx, &format!("attempt:{scope}"), 1, 0);
                 }
             }
             ast::Stmt::Noop => {}
@@ -2974,8 +2955,7 @@ fn eval_metric_fields(
     extended: bool,
 ) -> f64 {
     let count_key = |key: &str, w: &mut Work| -> u64 {
-        w.word_ops += 3;
-        w.bytes_copied += 16 + key.len() as u64;
+        w.word_ops += 1;
         let now = rows.get(key).map_or(0, |row| {
             if key.starts_with('@') {
                 row.misses
@@ -3020,7 +3000,7 @@ fn eval_metric_fields(
     match metric {
         "remaining_solver_cost" | "remaining_selector_cost" | "remaining_total_cost" => {
             let (limit, used) = (ctx.config.flight.budget(ctx.limit), total);
-            // The numeric operand is already charged. Charge subtraction separately.
+            // Computing the remaining budget takes a subtraction.
             bill.word_ops += 1;
             limit.map_or(u64::MAX, |cap| cap.saturating_sub(used)) as f64
         }
@@ -3166,7 +3146,6 @@ fn eval_exact_int_metric(
             true,
         )
     };
-    w.word_ops += 4;
     if !value.is_finite() || value.fract() != 0. || value.abs() >= 9007199254740992. {
         return Err(format!("Metric {word} is not an exact safe integer"));
     }

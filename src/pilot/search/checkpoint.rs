@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v42-work-v12";
+const VERSION: &str = "Pilot-v42-work-v12-a";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -407,6 +407,8 @@ fields!(
 fields!(flight::Counter, calls, cost, hits, misses);
 fields!(
     flight::Profile,
+    control_used,
+    compute_used,
     carry,
     metered,
     billed,

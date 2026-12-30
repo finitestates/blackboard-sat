@@ -549,12 +549,12 @@ fn fl_local_bills_two_watchlist_build_scans() {
 
 #[test]
 fn work_v10_version_and_checkpoint_header() {
-    assert_eq!(blackboard_sat::work::ACCOUNTING_VERSION, "work-v12");
+    assert_eq!(blackboard_sat::work::ACCOUNTING_VERSION, "work-v12-a");
     let f = parse("p cnf 3 1\n1 2 3 0\n");
     let log = pilot(f, "solo on\neval-seq noop\n");
     assert!(
-        log.contains("\"accounting_version\":\"work-v12\""),
-        "expected work-v12 in eval_seq JSON: {log}"
+        log.contains("\"accounting_version\":\"work-v12-a\""),
+        "expected work-v12-a in eval_seq JSON: {log}"
     );
     let path = std::env::temp_dir().join(format!("v40-{}.pilotcp", std::process::id()));
     let log = pilot(parse("p cnf 3 2\n1 2 0\n2 3 0\n"), &format!(
@@ -562,7 +562,7 @@ fn work_v10_version_and_checkpoint_header() {
     assert!(!log.contains(r#""event":"error""#), "{log}");
     let bytes = std::fs::read(&path).unwrap();
     std::fs::remove_file(path).unwrap();
-    assert!(bytes.starts_with(b"Pilot-v42-work-v12\n"));
+    assert!(bytes.starts_with(b"Pilot-v42-work-v12-a\n"));
 }
 
 #[test]

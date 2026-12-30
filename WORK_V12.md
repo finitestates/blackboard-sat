@@ -1,6 +1,6 @@
 # Work accounting in v42
 
-Use `work-v12` for new runs. Recompute policy budgets and thresholds before comparing runs. The [previous guide](WORK_V11.md) documents the archived schedule.
+Use `work-v12-a` for new runs. Recompute policy budgets and thresholds before comparing runs. The [previous guide](WORK_V11.md) documents the archived schedule.
 
 ## Reading a vector
 
@@ -21,10 +21,19 @@ A hash operation charges one probe and at least one word of key work. For a tree
 
 Existing bulk transformation estimates, graph counters and explicit copies remain part of the model. A probe counts a modeled associative access. It does not measure cache misses. An active reduction pass with zero work still fails loudly.
 
+## Comparing macros with Rust
+
+Use the same traversal and stopping condition on both sides. A loop that counts falsified clauses by scanning every literal can cost more than a Rust loop that stops at the first true literal in each clause. Both return the same count.
+
+- Count executed arithmetic, comparisons, loop iterations, indexed accesses, vector initialization and writes. Scalar moves, identifier lengths, macro expansion and expression parsing add no semantic work. Fuel limits still apply. The policy profile reports `control_fuel_used` and `compute_fuel_used` separately.
+- In a numeric range loop, `clause_lit(i,0)` opens a scan when the clause index is the loop variable directly. Consecutive positions on that row reuse the opening. Reading a skipped position or indexing through an expression or scalar alias counts as a jump. Loop boundaries and residual changes clear the cursor. This conservative source-level rule does not infer arbitrary index equivalences.
+- Run `cargo test --test native_equivalence -- --nocapture`. Seven Pilot routines compare their results or array checksums, access counts and MemCost with separately metered Rust loops on 64, 512 and 2,000 clauses. The allowed Pilot/Rust interval is 0.80–1.25. A composed fixpoint also checks the verdict and full vector against the native Tier 0 pass on three inputs.
+- These comparisons check deterministic operation counts. Predicting elapsed time across machines, data structures or different cache footprints remains approximate.
+
 ## Migration
 
 - Replace `last_child_work_clause_visits` with `last_child_work_clause_scans` and `last_child_work_clause_jumps`. Their sum counts body accesses. Old counts also included length checks. Use `last_child_work_map_probes` for associative work.
-- Checkpoints require the exact `Pilot-v42-work-v12` header. Resume older checkpoints using their original binary.
+- Checkpoints require the exact `Pilot-v42-work-v12-a` header. The original work-v12 journals remain readable with the same weights. Resume older checkpoints using their original binary.
 - Observatory keeps the journal envelope. The analyzer validates the declared counter set and applies the old `cl_v` prices to work-v11, work-v11-a and work-v11-b. Historical vectors lack the locality information needed for conversion.
 
 ## Reproduce
@@ -38,4 +47,4 @@ python3 scripts/work_guard.py target/release/blackboard_sat --calibrate
 coqc spec/BlackboardSpec.v
 ```
 
-The guard checks exact cutoff boundaries. Calibration reports median cost per millisecond over three samples. Selectors use selector time on random ternaries. Passes use wall time on the same data with every tenth clause shortened to a binary so failed-literal probing builds watch lists. The guard checks that watches, indexed reads and map lookups actually occur. The all-false model comparison checks equal results and reports the cost of interpreting the Pilot loops. Timing is diagnostic and never gates CI.
+The guard checks exact cutoff boundaries. Calibration reports median cost per millisecond over three samples. Selectors use selector time on random ternaries. Passes use wall time on the same data with every tenth clause shortened to a binary so failed-literal probing builds watch lists. The guard checks that watches, indexed reads and map lookups actually occur. The all-false model comparison checks equal results and compares a full traversal with a short-circuiting traversal. Timing is diagnostic and never gates CI.

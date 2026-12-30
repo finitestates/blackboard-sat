@@ -1,4 +1,4 @@
-//! Machine-independent computational accounting (`work-v12`).
+//! Machine-independent computational accounting (`work-v12-a`).
 //!
 //! Collects modeled work counters locally per worker (zero atomics on the hot path)
 //! so offline analyzers can evaluate multiple abstract-machine cost models (`Uniform`, `MemCost`,
@@ -18,7 +18,7 @@ impl<T> Metered<T> {
         self.0
     }
 }
-pub const ACCOUNTING_VERSION: &str = "work-v12";
+pub const ACCOUNTING_VERSION: &str = "work-v12-a";
 
 /// Built-in abstract-machine cost models over the raw `Work` vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

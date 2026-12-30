@@ -84,7 +84,7 @@ pub(super) fn feedback(x: &str) -> bool {
 }
 
 pub(super) fn indexed(scope: &str, index: i64, w: &mut Work) -> Result<String, String> {
-    w.word_ops += 3;
+    w.word_ops += 1;
     if index < 0 {
         return Err("Register index must be non-negative".into());
     }
@@ -102,8 +102,7 @@ pub(super) fn scratch_get(scratch: &[i64], index: i64, w: &mut Work) -> Result<i
     if index < 0 || index as usize >= MAX_ARRAY_LEN {
         return Err(format!("scratch index out of range 0..{}", MAX_ARRAY_LEN));
     }
-    w.word_ops += 2;
-    w.bytes_copied += 8;
+    w.word_ops += 1;
     Ok(scratch.get(index as usize).copied().unwrap_or(0))
 }
 
@@ -123,7 +122,7 @@ pub(super) fn scratch_set(
         w.bytes_copied += 8 * grow;
         scratch.resize(idx + 1, 0);
     }
-    w.word_ops += 2;
+    w.word_ops += 1;
     w.bytes_copied += 8;
     let old = scratch[idx];
     scratch[idx] = val;
@@ -181,13 +180,7 @@ impl Memory {
         } else {
             &self.search
         };
-        w.word_ops += 2 + k.len() as u64;
-        w.bytes_copied += 8;
-        if bank.len() > 16 {
-            let depth = (usize::BITS - bank.len().leading_zeros()) as u64;
-            w.word_ops += depth;
-            w.bytes_copied += 8 * depth;
-        }
+        w.word_ops += 1;
         Ok(bank.get(name).copied().unwrap_or(0))
     }
 
@@ -196,8 +189,7 @@ impl Memory {
         if index < 0 || index as usize >= MAX_ARRAY_LEN {
             return Err(format!("table index out of range 0..{}", MAX_ARRAY_LEN));
         }
-        w.word_ops += 3;
-        w.bytes_copied += 8;
+        w.word_ops += 1;
         Ok(self
             .tables
             .get(name)
@@ -207,7 +199,7 @@ impl Memory {
 
     pub fn table_len(&self, name: &str, w: &mut Work) -> Result<i64, String> {
         table_name(name)?;
-        w.word_ops += 2;
+        w.word_ops += 1;
         Ok(self.tables.get(name).map_or(0, |v| v.len() as i64))
     }
 
@@ -233,7 +225,7 @@ impl Memory {
                 .checked_mul(a)
                 .and_then(|v| v.checked_div(b))
                 .ok_or("Decay overflow")?;
-            w.word_ops += 5;
+            w.word_ops += 3;
             self.table_set(name, i, x, w, hook)?;
         }
         Ok(())
@@ -267,7 +259,7 @@ impl Memory {
             w.bytes_copied += 8 * grow;
             vec.resize(idx + 1, 0);
         }
-        w.word_ops += 3;
+        w.word_ops += 1;
         w.bytes_copied += 8;
         let old = vec[idx];
         vec[idx] = val;
@@ -305,7 +297,6 @@ impl Memory {
         let c = &self.child;
         if k == "last_child_lit" {
             w.word_ops += 1;
-            w.bytes_copied += 8;
             return Ok(Some(c.lit));
         }
         let n = match k {
@@ -342,7 +333,6 @@ impl Memory {
             _ => return Ok(None),
         };
         w.word_ops += 1;
-        w.bytes_copied += 8;
         Ok(Some(
             i64::try_from(n).map_err(|_| "Feedback outside signed integer range")?,
         ))
@@ -414,13 +404,9 @@ impl Memory {
             &mut self.search
         };
         let old = bank.get(name).copied();
-        // Always copy on write, independent of Arc reference counts or checkpoint replay.
-        // Cost scales linearly with bank size so large register banks are budgeted accurately.
-        w.word_ops += 3 + lhs.len() as u64 + bank.len() as u64;
-        w.bytes_copied += bank.keys().map(|k| k.len() as u64 + 8).sum::<u64>() + 8;
-        if old.is_none() {
-            w.bytes_copied += name.len() as u64;
-        }
+        // A named register is a native scalar, independent of its spelling
+        // and the interpreter’s snapshot representation.
+        w.word_ops += 1;
         let mut next = (**bank).clone();
         next.insert(name.to_owned(), v);
         *bank = Arc::new(next);
@@ -861,7 +847,6 @@ fn exec_hook_stmts(
             return Err(format!("Hook exceeded {MAX_HOOK_OPS} operations"));
         }
         trace::hook_start(*w);
-        w.word_ops += 1;
         match stmt {
             HookStmt::Decay(name, a, b) => {
                 let a = program::control::value(a, vars, mem, w)?;
@@ -889,15 +874,10 @@ fn exec_hook_stmts(
                     return Err("Cannot overwrite active loop variable in hook".into());
                 }
                 let v = program::control::value(expr, vars, mem, w)?;
-                w.word_ops += 1;
-                w.bytes_copied += 8;
                 vars.insert(name.clone(), v);
             }
             HookStmt::If { cond, yes, no } => {
                 let take = eval_hook_cond(cond, vars, mem, w)?;
-                if no.is_some() {
-                    w.word_ops += 1;
-                }
                 if take {
                     exec_hook_stmts(yes, mem, vars, locked, w, writes, ops)?;
                 } else if let Some(other) = no {
@@ -917,7 +897,7 @@ fn exec_hook_stmts(
                     let prev = vars.get(var).copied();
                     locked.insert(var.clone());
                     for i in lo..=hi {
-                        w.word_ops += 2;
+                        w.word_ops += 1; // loop iteration
                         vars.insert(var.clone(), i);
                         let res = exec_hook_stmts(body, mem, vars, locked, w, writes, ops);
                         if res.is_err() {

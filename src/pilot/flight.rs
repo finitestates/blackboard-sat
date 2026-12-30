@@ -10,6 +10,8 @@ pub(super) struct Counter {
 }
 #[derive(Clone, Default)]
 pub(super) struct Profile {
+    pub control_used: u64,
+    pub compute_used: u64,
     pub metered: Work,
     pub billed: u64,
     pub carry: u64,
@@ -41,6 +43,8 @@ impl Profile {
         self.last_cost = cost;
     }
     pub fn merge(&mut self, other: &Self) {
+        self.control_used += other.control_used;
+        self.compute_used += other.compute_used;
         self.metered += other.metered;
         // bill() already streamed partial lines in execution order. A depth
         // aggregate is a report, never the owner of the next node's carry.
@@ -92,10 +96,10 @@ impl Profile {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            r#"{{"costs":{{{rows}}},"macro_calls":{{{calls}}},"probing":{{{probes}}},"last_operation":"{}","policy_work":{},"billed_policy_cost":{}}}"#,
+            r#"{{"costs":{{{rows}}},"macro_calls":{{{calls}}},"probing":{{{probes}}},"last_operation":"{}","policy_work":{},"billed_policy_cost":{},"control_fuel_used":{},"compute_fuel_used":{}}}"#,
             json_escape(&self.last),
             self.metered.to_json_object(),
-            self.billed
+            self.billed, self.control_used, self.compute_used
         )
     }
 }

@@ -931,7 +931,7 @@ fn validate(expr: &CondExpr) -> Result<(), String> {
 }
 impl Runner<'_> {
     fn number(&self, f: &Formula, n: &Number, w: &mut Work) -> Result<f64, String> {
-        w.word_ops += 1;
+        if matches!(n, Number::Binary(..)) { w.word_ops += 1; }
         match n {
             Number::Value(v) => Ok(*v),
             Number::Metric(x) => {

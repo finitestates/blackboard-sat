@@ -151,7 +151,7 @@ def main():
                 if not args.legacy:
                     w = samples[0]["total_work"]
                     assert all(r["total_work"] == w for r in samples)
-                    assert eval_cost(w, "MemCost", "work-v12") == samples[0][key]
+                    assert eval_cost(w, "MemCost", "work-v12-a") == samples[0][key]
                     if op in ("pass fl1", "pass vivify"):
                         assert w["watch_v"] > 0 and w["cl_j"] > 0
                     elif op == "pass ssr":
@@ -168,12 +168,12 @@ def main():
                 print(len(cs), op, round(rates[op]), "cost/ms")
             print(len(cs), "spread", round(max(rates.values())/max(min(rates.values()),1e-9),2))
         # Both policies compute the number of clauses falsified by all-false.
-        # Interpreter and indexing overhead are deliberately visible.
+        # Different traversal strategies. See tests/native_equivalence.rs for matched loops.
         native=run(args.binary,rand_cs,'eval-seq try try-model scratch 1..num_vars else set search.bad = model_unsat')
         pure=run(args.binary,rand_cs,'eval-seq int bad = 0 ; for i = 0..clause_count - 1 do { int sat = 0 ; for j = 0..clause_len(i) - 1 do { if clause_lit(i,j) < 0 then int sat = 1 } ; int bad = bad + 1 - sat } ; set search.bad = bad')
         for r in (native,pure):
             assert r['policy_profile']['registers']['search']['bad']==sum(all(l>0 for l in c) for c in rand_cs)
         ratio = pure[key] / native[key]
-        print("All-false model check, Pilot/native cost ratio", round(ratio,2), "inspect" if ratio > 5 or ratio < 0.2 else "")
+        print("Full Pilot scan / short-circuit Rust model check (different algorithms)", round(ratio,2))
 if __name__=='__main__':
     main()
