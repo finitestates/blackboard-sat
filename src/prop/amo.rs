@@ -75,7 +75,9 @@ impl WatchedAmo {
                 .copied()
                 .filter(|&u| primary_clique[u as usize] == u32::MAX)
                 .collect();
-            cands.sort_unstable_by(|&a, &b| neg_adj[b as usize].len().cmp(&neg_adj[a as usize].len()));
+            cands.sort_unstable_by(|&a, &b| {
+                neg_adj[b as usize].len().cmp(&neg_adj[a as usize].len())
+            });
 
             let mut checks = 0u64;
             for cand in cands {
@@ -151,7 +153,11 @@ impl WatchedAmo {
                     if other != l {
                         self.propagations += 1;
                         if trail
-                            .enqueue_with_dep(lit_neg(other), crate::trail::Reason::Binary(l), l_dep)
+                            .enqueue_with_dep(
+                                lit_neg(other),
+                                crate::trail::Reason::Binary(l),
+                                l_dep,
+                            )
                             .is_err()
                         {
                             return PropResult::Conflict;
@@ -351,11 +357,17 @@ impl WatchedAmo {
                         let u = queue[head];
                         head += 1;
                         bfs_steps += 1;
-                        if color[u] == 1 { comp_a.push(u); } else { comp_b.push(u); }
+                        if color[u] == 1 {
+                            comp_a.push(u);
+                        } else {
+                            comp_b.push(u);
+                        }
                         for &l in &eo_clauses[u] {
                             for &w in &lit_to_eo[&l] {
                                 bfs_steps += 1;
-                                if w == u { continue; }
+                                if w == u {
+                                    continue;
+                                }
                                 if color[w] == 0 {
                                     color[w] = -color[u];
                                     queue.push(w);
@@ -366,10 +378,18 @@ impl WatchedAmo {
                         }
                     }
                     self.work.tick(bfs_steps);
-                    if bip && !comp_a.is_empty() && !comp_b.is_empty() && comp_a.len() != comp_b.len() {
+                    if bip
+                        && !comp_a.is_empty()
+                        && !comp_b.is_empty()
+                        && comp_a.len() != comp_b.len()
+                    {
                         // Every literal in the larger side must appear in a clause of the smaller side
                         // (so `sum_{C in big} 1 <= sum_{C in small} 1` is violated!).
-                        let (big, small_col) = if comp_a.len() > comp_b.len() { (&comp_a, -1i8) } else { (&comp_b, 1i8) };
+                        let (big, small_col) = if comp_a.len() > comp_b.len() {
+                            (&comp_a, -1i8)
+                        } else {
+                            (&comp_b, 1i8)
+                        };
                         let mut big_covered_by_small = true;
                         'cov: for &ci in big {
                             self.work.tick(eo_clauses[ci].len() as u64);
@@ -413,7 +433,12 @@ impl WatchedAmo {
             self.work.tick(lit_to_cs.len() as u64);
             let has_overlap = lit_to_cs.values().any(|v| v.len() > 1);
 
-            let check_disjoint_set = |subset: &[usize], cap: &[usize], cliques: &[Vec<Lit>], primary: &[u32], work: &mut Work| -> (bool, Vec<Lit>) {
+            let check_disjoint_set = |subset: &[usize],
+                                      cap: &[usize],
+                                      cliques: &[Vec<Lit>],
+                                      primary: &[u32],
+                                      work: &mut Work|
+             -> (bool, Vec<Lit>) {
                 let mut parent: Vec<usize> = (0..nc).collect();
                 fn find(parent: &mut [usize], mut x: usize) -> usize {
                     while parent[x] != x {
@@ -476,7 +501,13 @@ impl WatchedAmo {
 
             if !has_overlap {
                 let all: Vec<usize> = (0..static_cov.len()).collect();
-                let (conf, forced) = check_disjoint_set(&all, &cap, &self.cliques, &self.primary_clique, &mut self.work);
+                let (conf, forced) = check_disjoint_set(
+                    &all,
+                    &cap,
+                    &self.cliques,
+                    &self.primary_clique,
+                    &mut self.work,
+                );
                 if conf {
                     self.packing_conflicts += 1;
                     return PropResult::Conflict;
@@ -535,7 +566,13 @@ impl WatchedAmo {
                     let side_b: Vec<usize> = (0..m).filter(|&i| color[i] == -1).collect();
                     for side in [&side_a, &side_b] {
                         if !side.is_empty() {
-                            let (conf, _) = check_disjoint_set(side, &cap, &self.cliques, &self.primary_clique, &mut self.work);
+                            let (conf, _) = check_disjoint_set(
+                                side,
+                                &cap,
+                                &self.cliques,
+                                &self.primary_clique,
+                                &mut self.work,
+                            );
                             if conf {
                                 self.packing_conflicts += 1;
                                 return PropResult::Conflict;
@@ -594,7 +631,8 @@ impl WatchedAmo {
                                     }
                                     checks += 1;
                                     let key = if a < b { (a, b) } else { (b, a) };
-                                    if !self.static_excl.contains(&key) && !dyn_excl.contains(&key) {
+                                    if !self.static_excl.contains(&key) && !dyn_excl.contains(&key)
+                                    {
                                         all_excl = false;
                                         break 'pair;
                                     }
@@ -610,7 +648,9 @@ impl WatchedAmo {
 
                     let mut order: Vec<usize> = (0..m).collect();
                     self.work.tick(m as u64);
-                    order.sort_unstable_by(|&a, &b| adj_mask[b].count_ones().cmp(&adj_mask[a].count_ones()));
+                    order.sort_unstable_by(|&a, &b| {
+                        adj_mask[b].count_ones().cmp(&adj_mask[a].count_ones())
+                    });
                     let mut used = 0u64;
                     let mut super_cliques = 0usize;
                     for &seed in &order {
@@ -656,7 +696,10 @@ impl WatchedAmo {
             let mut dyn_lits: Vec<Lit> = Vec::new();
             for cl in &other_long {
                 self.work.tick(cl.len() as u64);
-                if cl.iter().all(|l| dyn_adj.contains_key(l) && !used_lit.contains(l)) {
+                if cl
+                    .iter()
+                    .all(|l| dyn_adj.contains_key(l) && !used_lit.contains(l))
+                {
                     for &l in cl {
                         used_lit.insert(l);
                         dyn_lits.push(l);

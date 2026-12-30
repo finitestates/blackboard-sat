@@ -1,4 +1,4 @@
-# Pilot language specification · exp/v44
+# Pilot language specification · exp/v45
 
 Pilot programs inspect a CNF, transform it and decide how to search its residual formula. This reference describes the `fuel-v1` interpreter. See [Pilot changelog](PILOT_CHANGELOG.md) for release notes, migration guidance and the original experiments.
 
@@ -45,7 +45,7 @@ For a machine-readable transcript add `--json`. To start at a recorded node use 
 | `expand-seq STEPS` | Run the reached transforms on a scratch formula, showing concrete instructions without launching downstream search. |
 | `seq STEPS` | Commit one undoable frame for the whole program. A command error discards pending changes. |
 | `eval-seq STEPS` | Score the opening and downstream search without changing the current frame. |
-| `repeat N STEP` | Shorthand for committing `seq repeat N STEP`. |
+| `repeat N do STEP` | Shorthand for committing `seq repeat N do STEP`. |
 
 ## Syntax
 
@@ -57,9 +57,9 @@ call       = NAME [ "(" ARG { "," ARG } ")" ] ;
 sequence   = step { ";" step } ;
 block      = "{" sequence "}" ;
 step       = block | call | primitive | partition | exit | update
-           | "noop" | "break" | "if" condition "then" step [ "else" step ]
+           | "noop" | "break" | "continue" | "return" | "if" condition "then" step [ "else" step ]
            | "try" step "else" step
-           | "repeat" COUNT step | "while" [ COUNT ] condition "do" step
+           | "repeat" expression "do" step | "while" condition "do" step | "loop" step
            | "for" NAME "=" ( range | "active" ) "do" step
            | "probe" block | "normalize" [ "track" ] [ CACHE ] recipe ;
 range      = integer ".." integer ;
@@ -68,8 +68,8 @@ primitive  = "candidate-init" SOURCE | "candidate-flip" integer
 update     = "int" NAME "=" integer | "let" NAME "=" TARGET
            | "set" LOCATION "=" integer | "clear" "scratch"
            | "decay" TABLE RATIO ;
-partition  = SPLITTER OPERANDS "recurse" call [ "after" NAME ]
-           | "factor" [ "compact" ] "recurse" call [ "after" NAME ] ;
+partition  = SPLITTER OPERANDS "recurse" call [ "after" NAME [ "(" expression { "," expression } ")" ] ]
+           | "factor" [ "compact" ] "recurse" call [ "after" NAME [ "(" expression { "," expression } ")" ] ] ;
 exit       = "solve" | "solve-leaf" | "solve-2sat" | "solve-horn"
            | "restart" | "eval-var" LITERAL | "try-model" SOURCE ;
 condition  = conjunction { "or" conjunction } ;
@@ -83,7 +83,7 @@ Use a name as a complete step, as in `seq clean ; clean`. Names are case-sensiti
 
 Integer, loop and `let` names begin with an ASCII letter and continue with letters, digits or underscores. Reserve hyphens for macro names. Avoid keywords as binding names. `active` also accepts a numeric variable ID. `active-at-most` takes a nonnegative integer bound.
 
-A semicolon outside braces ends the current step, including a one-step conditional arm. Use `if C then { A ; B } else D` to guard both A and B. An `else if` or `else try` chain associates to the right. Enclose a nested `if` or `try` in the first arm in braces to disambiguate its `else`. Use spaces around control keywords and comparison operators. Parenthesize a `while` guard beginning with an integer so it cannot be parsed as a bound.
+A semicolon outside braces ends the current step, including a one-step conditional arm. Use `if C then { A ; B } else D` to guard both A and B. An `else if` or `else try` chain associates to the right. Enclose a nested `if` or `try` in the first arm in braces to disambiguate its `else`. Use spaces around control keywords and comparison operators. Numeric caps on `while` are no longer accepted.
 
 ### Parameters and interpolation
 
@@ -108,7 +108,7 @@ Variable IDs are positive and DIMACS literals are signed. Zero is reserved. Clau
 | Write | Lifetime and read form |
 | --- | --- |
 | `let p = @top-var` | Node target. Use `active p` before consuming a possibly stale handle. |
-| `int k = 1` / `set k = 2` | Lexically scoped node integer (`int` declares in the current block; `set` mutates the nearest enclosing `int`). Visible to helper macro calls; a recursive child starts with fresh locals. |
+| `int k = 1` / `set k = 2` | Lexically scoped node integer (`int` declares in the current block; `set` mutates the nearest enclosing `int`). Helpers and recursive children start with fresh integer locals. |
 | `set scratch[i] = k` | Dense node array. Read `scratch[i]` or `get(scratch,i)`. Inspect `scratch_len` or reset with `clear scratch`. |
 | `set path.k = 1` | Inherited by descendants. Restored on backtracking. Read `get(path.k)`. |
 | `set search.k = 1` | Shared across the search, including siblings. Read `get(search.k)`. |
@@ -139,7 +139,7 @@ A brace expression such as `{k+1}` can also compute an operand at execution time
 eval-seq for v = active do set table.score[v] = var_pos_deg(v) ; decay table.score 1/2 ; set search.best = argmax_active(score) ; set search.mass = sum(score,1,num_vars) ; pass t0
 ```
 
-`for v = active do STEP` snapshots distinct active IDs in ascending order, including units. `argmax_active(name)` and `argmin_active(name)` scan those active local IDs, look up each variable in search-global `table.name[]` using `original_var(v)` (so they work seamlessly inside `factor compact`, treating freshly introduced auxiliary variables with `original_var(v) == 0` as score `0`), select the lowest local ID on ties, and return that local ID (or zero on an empty set). `sum(name,lo,hi)` includes both endpoints and inactive slots. These reductions take a bare table name and run in node programs. `decay table.name A/B` updates all allocated entries, including index zero, using checked signed multiplication followed by division toward zero. Overflow and division by zero are errors. Decay is also available in an `after` hook. Scans, arithmetic and writes consume fuel ticks.
+`for v = active do STEP` snapshots distinct active IDs in ascending order, including units. `argmax_active(name)` and `argmin_active(name)` scan those active local IDs, look up each variable in search-global `table.name[]` using `original_var(v)` (so they work seamlessly inside `factor compact`, treating freshly introduced auxiliary variables with `original_var(v) == 0` as score `0`), select the lowest local ID on ties, and return that local ID (or zero on an empty set). `sum(name,lo,hi)` includes both endpoints and inactive slots. These reductions take a bare table name. Active reductions require formula access; table sums work in hooks as well. `decay table.name A/B` updates all allocated entries, including index zero, using checked signed multiplication followed by division toward zero. Overflow and division by zero are errors. Decay is also available in an `after` hook. Scans, arithmetic and writes consume fuel ticks.
 
 ## Control flow
 
@@ -149,17 +149,44 @@ Numeric policy comparisons use finite double precision, so division retains frac
 | --- | --- | --- |
 | `for i = lo..hi do STEP` | Up to 65,536 inclusive iterations | Evaluate bounds once. A descending range is empty. |
 | `for v = active do STEP` | Snapshot of active IDs | Visit each ID once in ascending order. |
-| `repeat N STEP` | 1–256 | Continue only if the formula generation advanced. |
-| `while [N] C do STEP` | 1–256, default 256 | Recheck C only after formula progress. |
+| `repeat E do STEP` | Integer count | Evaluate once. Zero skips the body and negative values fail. |
+| `while C do STEP` | Fuel and work limits | Test before each iteration. |
+| `loop STEP` | Fuel and work limits | Continue until an exit or cutoff. |
 | `fixpoint STEP` | Inside normalization | Follow blackboard publication progress. |
 
-**Use `for` for computation.** Starting with `int i = 0`, `while i < 10 do set i = i + 1` leaves `i` at 1 because the body only changed a local. Use `for j = 1..10 do set i = i + 1` for ten increments. The same distinction applies to candidate flips and table updates. Put search exits after `repeat` and `while`.
+Computational loops consume fuel on every iteration, including `continue`. They have no formula-progress requirement. `break` exits the nearest loop without another guard evaluation. `continue` advances a counted loop or rechecks a while guard. Neither can cross a macro or probe boundary. `return` exits the current named macro and resumes its caller. A node entry returns to the node driver. Anonymous sequences and returns across a probe boundary are rejected.
 
-**Lexical scoping (`int` declares, `set` mutates).** In both node programs and `after` hooks, `int NAME = EXPR` declares a new local integer in the innermost scope (`{ ... }`, `for`/`while`/`repeat` iteration, `if`/`else` arm, `try` arm, `probe { ... }` body, or helper macro call). Redeclaring the same name in the same scope is an error; declaring it in an inner scope shadows any outer binding and restores the outer value on scope exit. Use `set NAME = EXPR` to mutate an already-declared `int` in the nearest enclosing scope (for example, updating an outer accumulator from inside a loop, conditional, `probe`, or helper macro); `set` on an undeclared local name is an error. Loop indices are read-only while active (cannot be overwritten with `int` or `set`, and nested loops cannot reuse an active enclosing loop index), and shadow/restore any pre-existing non-loop `int` of the same name. Use `break` inside a `for` loop (in node programs or `after` hooks) to exit the innermost enclosing `for` loop cleanly (`break` outside a `for` loop or crossing a `probe { ... }` boundary is an error). Terminal results and resource stops interrupt iteration.
+```text
+repeat 4 do clean
+
+int i = 0 ; while i < 300 do set i = i + 1
+```
+
+**Lexical scoping.** An initializer is evaluated before the new name is bound. Duplicate declarations in one scope fail. Blocks, arms, probes and iterations each introduce a scope. `set` updates the nearest declared writable integer. Loop indices are read-only and cannot be reused by nested loops in the same macro. A helper has fresh integer locals and cannot read or update its caller's integers. Pass a value with interpolation and an ordinary parameter.
+
+```text
+macro record(v) = set search.saved = v
+macro caller = { int x = 6 ; record({x}) }
+```
+
+Scratch belongs to the node or hook invocation and is shared with its helpers. A probe shares scratch and can update enclosing integers. Its local declarations disappear on exit. Formula state, bindings, candidate and caches are restored on every probe exit. Work and fuel remain charged. A verified witness can still establish SAT.
+
+| Resource | Node | Probe | Hook |
+| --- | --- | --- | --- |
+| Arithmetic, scopes, helpers and loops | Yes | Yes | Yes |
+| Integer locals | Fresh per call | Enclosing scope | Fresh per call |
+| Scratch | Read/write | Read/write | Read/write |
+| Search registers and tables | Read/write | Read only | Read/write |
+| Path registers | Read/write | Read only | Read only |
+| Trail and child metadata | Read | Read | Read restored path and completed edge |
+| Formula, selectors, bindings and candidate | Available | Isolated | Unavailable |
+| Enter probe or schedule search | Yes | No | No |
+
+The reserved integer predicates `is_node`, `is_probe` and `is_hook` identify the current context. Exactly one is 1. Helpers inherit their caller's context. Availability is checked when an operation is reached. Boolean guards short-circuit.
 
 ### Failure and recovery
 
-`try STEP else FALLBACK` catches a target failure before commitment. Completed moves, binding writes, a scheduled branch, a finish, a restart or a terminal result prevent fallback. A failed attempt still spends ticks. The budget is checked before the fallback. Syntax errors, invalid arithmetic, unknown commands, mode violations, CUTOFF and STOPPED propagate. Put `try` directly around the operation that can fail.
+`try STEP else FALLBACK` catches a recoverable target failure. Completed moves and writes remain visible to the fallback. Each arm has its own scope. A transfer or terminal result bypasses the fallback. In a node, def-or, def-or1 and bva report no_match when no matching clauses or biclique exist. Invalid literals and an unsatisfiable loaded formula remain hard errors. A failed attempt still spends ticks. The budget is checked before the fallback. Syntax errors, invalid arithmetic, unknown commands, mode violations, CUTOFF and STOPPED propagate. Put `try` directly around the operation that can fail.
 
 | Reason | Trigger |
 | --- | --- |
@@ -351,7 +378,7 @@ macro walksat = int seed = 42 ; for v = 1..num_vars do { set seed = hash(seed + 
 
 Each stage uses the first remaining ID as an anchor. While more than eight alternatives remain, Pilot verifies single swaps with prefix 1. It then verifies one cycle through the remaining alternatives with a prefix of at most eight and runs `pass t0`. The next stage advances by one block and drops the leading ID. The final residual still needs a decision policy such as `solve-leaf` if it fits the leaf limit.
 
-Every permutation is checked against the current formula. Pilot also checks explicit binary exclusions and uses no helper variables. A mismatch before any committed step can enter `try` recovery. A later failure propagates, since preceding transformations have already committed. A cutoff or fuel stop cannot turn partial work into a proof. Inspect `expanded` for the concrete instructions.
+Every permutation is checked against the current formula. Pilot also checks explicit binary exclusions and uses no helper variables. A mismatch can enter `try` recovery. Completed preceding transformations remain visible. A cutoff or fuel stop cannot turn partial work into a proof. Inspect `expanded` for the concrete instructions.
 
 ## Normalization
 
@@ -447,7 +474,7 @@ Before the first tracked graph both clocks measure from search start. Skips occu
 | `solve-2sat`, `solve-horn` | Decide the corresponding class or raise a recoverable target failure. |
 | `restart` | Discard the current frontier and start the root policy again. |
 
-These are final instructions. Put them after any repeat loop. Ordinary macro calls still expand in the current frame and have a 24-level nesting limit. A recursive branch starts a fresh program in a child. The child may run a different named macro. Its fuel allowances are fresh, while the work budget belongs to the entire evaluation. If a program ends without a decision, split or explicit solver instruction, native mode solves the residual and Solo leaves it open.
+A taken search instruction transfers control to the node driver immediately, even inside a helper or loop. Remaining statements and guards are skipped. Untaken instructions have no effect. Ordinary macro calls share the formula and have a 24-level nesting limit. A recursive branch starts a fresh program in a child. The child may run a different named macro. Its fuel allowances are fresh, while the work budget belongs to the entire evaluation. If a program ends without a decision, split or explicit solver instruction, native mode solves the residual and Solo leaves it open.
 
 The `depth` condition metric counts decisions from the original root, including the starting depth of a replayed frame. The following hybrid policy lets Pilot control the first six levels and delegates deeper nodes.
 
@@ -508,7 +535,18 @@ eval-seq start
 
 Append `after NAME` to a recursive `split`, `eqsplit`, `xorsplit`, `clausesplit` `choicesplit`, `cubesplit` or `factor`. The named hook runs once on return from each decided child, including immediate conflicts. Inner returns run first. On an early SAT exit the successful path unwinds. Unvisited siblings, partial children and unresolved subtrees do not generate completion updates.
 
-The hook is a named, nonrecursive program validated when the split is scheduled. It has its own 65,536-operation limit. Use `int` (lexically scoped), `set NAME` (for declared hook locals), inclusive range `for` (with `break`), nested `if` with Boolean guards, `set search.*`, `set table.NAME[i]` and `decay`. Read path state but do not write it. Formula inspection, node scratch and search instructions are unavailable.
+The hook uses Pilot statements and can call ordinary helpers. Recursive helper cycles are rejected with a call chain. Search scheduling is unavailable. Hooks have a shared 65,536-operation allowance per return. Read path state but do not write it. Formula inspection is unavailable.
+
+Use `after NAME(E1,E2,...)` to capture integer expressions once, from left to right, when scheduling. A hook accepts up to 16 read-only entry integers. All siblings receive the same captured values and each return has fresh locals and scratch. Search memory is read live on return.
+
+```text
+macro report(saved) = {
+  set search.total = get(search.total) + saved ;
+  set search.calls = get(search.calls) + 1
+}
+macro child = solve-leaf
+macro parent = { int x = 6 ; split 1 recurse child after report(max(x,2)+1) }
+```
 
 | Metric | Meaning |
 |---|---|
@@ -572,7 +610,7 @@ resume low 100000
 audit-work
 ```
 
-Fuel exhaustion reports `STOPPED` with `control_fuel` or `compute_fuel`. Solo can save this point just like a cost cutoff. Resume uses the larger of the saved and current allowances for each pool. It re-executes the interrupted node from its input. Loop counters, scratch and candidate state inside an interrupted instruction are not serialized. Raise the exhausted limit before resuming. Checkpoint files require `Pilot-v43-fuel-v1`.
+Fuel exhaustion reports `STOPPED` with `control_fuel` or `compute_fuel`. Solo can save this point just like a cost cutoff. Resume uses the larger of the saved and current allowances for each pool. It re-executes the interrupted node from its input. Loop counters, scratch and candidate state inside an interrupted instruction are not serialized. Raise the exhausted limit before resuming. Checkpoint files require `Pilot-v45-typed-misses-v2`.
 
 | Command | Scope |
 | --- | --- |
@@ -614,8 +652,10 @@ Use `remaining_total_cost` to steer a policy. The old solver and selector remain
 
 * Scalar operations are atomic. Native reductions, leaf calls and several discovery and rewrite kernels also finish their current operation before the next budget check. Overshoot is measured. A cap controls admission of a result and does not enforce a wall-time limit.
 * `sum` and active array reductions check compute fuel per element. Node-level `decay` processes up to 64 entries between budget checks, with one compute unit per entry. Hooks have their own bounded operation allowance.
-* Solo keeps completed search progress where a frontier is available. It replays an interrupted node from its input. An interrupted opening or final return without a frontier can rerun from the root. Scratch, an array cursor and partially executed updates do not form a continuation. A resumed cost describes the logical run. Timing also includes replay overhead.
-* Use `checkpoint a`, `save-checkpoint a FILE`, `load-checkpoint a FILE` and `resume a EXTRA_COST`. Raise fuel first for a fuel stop. The file header is `Pilot-v43-fuel-v1`. Files from older binaries require their original reader.
+* Disk checkpoints use the Pilot-v45-typed-misses-v2 version. Older checkpoints are rejected before loading their state because transformation failure semantics changed. Start a fresh evaluation for those files.
+
+Solo keeps completed search progress where a frontier is available. It replays an interrupted node from its input. An interrupted opening or final return without a frontier can rerun from the root. Scratch, an array cursor and partially executed updates do not form a continuation. A resumed cost describes the logical run. Timing also includes replay overhead.
+* Use `checkpoint a`, `save-checkpoint a FILE`, `load-checkpoint a FILE` and `resume a EXTRA_COST`. Raise fuel first for a fuel stop. The file header is `Pilot-v45-typed-misses-v2`. Files from older binaries require their original reader.
 
 The `cost_model` label `MemCost` can still appear in JSON. Interpret the work object using `accounting_version`. A tick is a deterministic unit of work, with no conversion to time or bytes.
 

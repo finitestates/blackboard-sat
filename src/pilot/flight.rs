@@ -95,7 +95,9 @@ impl Profile {
             r#"{{"costs":{{{rows}}},"macro_calls":{{{calls}}},"probing":{{{probes}}},"last_operation":"{}","policy_work":{},"billed_policy_cost":{},"control_fuel_used":{},"compute_fuel_used":{}}}"#,
             json_escape(&self.last),
             self.metered.to_json_object(),
-            self.billed, self.control_used, self.compute_used
+            self.billed,
+            self.control_used,
+            self.compute_used
         )
     }
 }

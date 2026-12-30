@@ -77,15 +77,31 @@ expand-seq resolve @top-bve-var
     assert!(events(&log, "error").is_empty(), "{log}");
     let exps = events(&log, "expand_seq");
     assert_eq!(exps.len(), 6, "{log}");
-    assert!(exps[0].contains("split 1 recurse fin"), "top-var: {}", exps[0]);
-    assert!(exps[1].contains("split -2 recurse fin"), "top-jw: {}", exps[1]);
-    assert!(exps[2].contains("split 2 recurse fin"), "-top-jw: {}", exps[2]);
+    assert!(
+        exps[0].contains("split 1 recurse fin"),
+        "top-var: {}",
+        exps[0]
+    );
+    assert!(
+        exps[1].contains("split -2 recurse fin"),
+        "top-jw: {}",
+        exps[1]
+    );
+    assert!(
+        exps[2].contains("split 2 recurse fin"),
+        "-top-jw: {}",
+        exps[2]
+    );
     assert!(
         !exps[3].contains("split 1 recurse fin"),
         "top-bal-var should not pick pure var 1: {}",
         exps[3]
     );
-    assert!(exps[4].contains("split 3 recurse fin"), "top-big-var: {}", exps[4]);
+    assert!(
+        exps[4].contains("split 3 recurse fin"),
+        "top-big-var: {}",
+        exps[4]
+    );
     assert!(
         exps[5].contains("resolve 4"),
         "top-bve-var should pick pure deg-1 var 4: {}",
@@ -121,8 +137,16 @@ expand-seq split @top-cut-var#2 recurse fin
     let log = run_solo(chain, cmds);
     assert!(events(&log, "error").is_empty(), "{log}");
     let exps = events(&log, "expand_seq");
-    assert!(exps[1].contains("split 3 recurse fin"), "chain cut#1: {}", exps[1]);
-    assert!(exps[2].contains("split 2 recurse fin"), "chain cut#2: {}", exps[2]);
+    assert!(
+        exps[1].contains("split 3 recurse fin"),
+        "chain cut#1: {}",
+        exps[1]
+    );
+    assert!(
+        exps[2].contains("split 2 recurse fin"),
+        "chain cut#2: {}",
+        exps[2]
+    );
     // Tarjan DFS work must be billed on top of the base scan.
     assert!(
         count(exps[1], "selector_cost") > count(exps[0], "selector_cost"),
@@ -133,15 +157,18 @@ expand-seq split @top-cut-var#2 recurse fin
 
     // Star centered at DFS root v=1: (1 2) (1 3) (1 4) -> v=1 must be detected as cut var!
     let star = "p cnf 4 3\n1 2 0\n1 3 0\n1 4 0\n";
-    let slog = run_solo(star, "macro fin = solve-leaf\nexpand-seq split @top-cut-var recurse fin\n");
+    let slog = run_solo(
+        star,
+        "macro fin = solve-leaf\nexpand-seq split @top-cut-var recurse fin\n",
+    );
     assert!(events(&slog, "error").is_empty(), "{slog}");
-    assert!(events(&slog, "expand_seq")[0].contains("split 1 recurse fin"), "{slog}");
+    assert!(
+        events(&slog, "expand_seq")[0].contains("split 1 recurse fin"),
+        "{slog}"
+    );
 
     // Biconnected triangle (1 2) (2 3) (1 3) and single 3-clause (1 2 3): no cut vars!
-    for bicon in [
-        "p cnf 3 3\n1 2 0\n2 3 0\n1 3 0\n",
-        "p cnf 3 1\n1 2 3 0\n",
-    ] {
+    for bicon in ["p cnf 3 3\n1 2 0\n2 3 0\n1 3 0\n", "p cnf 3 1\n1 2 3 0\n"] {
         let blog = run_solo(
             bicon,
             "macro fin = solve-leaf\nexpand-seq if has @top-cut-var then split @top-cut-var recurse fin else pass t0\n",
@@ -179,7 +206,10 @@ verify-model
     assert!(bev.contains(r#""verdict":"SAT""#), "{bev}");
     assert!(bev.contains("eqsplit 1 2 recurse fin"), "{bev}");
     assert_eq!(count(bev, "native_calls"), 0, "{bev}");
-    assert!(events(&blog, "verify_model")[0].contains("verified"), "{blog}");
+    assert!(
+        events(&blog, "verify_model")[0].contains("verified"),
+        "{blog}"
+    );
 
     // 2. Partial XOR3 (3 of 4 even-neg clauses of x1^x2^x3 == 1, missing clause (-1 -2 3)).
     let pxor = "\
@@ -204,8 +234,16 @@ verify-model
     assert!(events(&xlog, "error").is_empty(), "{xlog}");
     let xevs = events(&xlog, "eval_seq");
     assert_eq!(xevs.len(), 2, "{xlog}");
-    assert!(xevs[0].contains("xorsplit 1 2 3 recurse fin"), "{}", xevs[0]);
-    assert!(xevs[1].contains("clausesplit -1 -2 3 recurse fin"), "{}", xevs[1]);
+    assert!(
+        xevs[0].contains("xorsplit 1 2 3 recurse fin"),
+        "{}",
+        xevs[0]
+    );
+    assert!(
+        xevs[1].contains("clausesplit -1 -2 3 recurse fin"),
+        "{}",
+        xevs[1]
+    );
     assert!(xevs[0].contains(r#""verdict":"SAT""#) && xevs[1].contains(r#""verdict":"SAT""#));
     assert_eq!(events(&xlog, "verify_model").len(), 2, "{xlog}");
     for vm in events(&xlog, "verify_model") {
@@ -254,7 +292,10 @@ eval-seq if has @split:sp-tau4 then split @split:sp-tau4 recurse fin else solve-
         sp_guarded > sp_direct && sp_guarded < sp_direct * 2,
         "has @split:sp-tau4 expected discovery + streaming cache hit (direct={sp_direct}, guarded={sp_guarded})"
     );
-    assert!(events(&log, "verify_model")[0].contains("verified"), "{log}");
+    assert!(
+        events(&log, "verify_model")[0].contains("verified"),
+        "{log}"
+    );
 
     // Invalid rule name and invalid negations on multi-token selectors must fail cleanly.
     let err_cmds = "\
@@ -296,8 +337,16 @@ p cnf 5 8
 ";
     let cases = [
         ("cut", cut_cnf, "split 3 recurse solve_any"),
-        ("xor3", "p cnf 4 4\n1 2 3 0\n1 -2 -3 0\n-1 2 -3 0\n-1 -2 4 0\n", "xorsplit 1 2 3 recurse solve_any"),
-        ("bridge", "p cnf 5 8\n1 3 0\n-1 4 0\n2 3 0\n-2 4 0\n1 -3 5 0\n-2 4 -5 0\n-3 -4 5 0\n3 4 -5 0\n", "eqsplit 1 2 recurse solve_any"),
+        (
+            "xor3",
+            "p cnf 4 4\n1 2 3 0\n1 -2 -3 0\n-1 2 -3 0\n-1 -2 4 0\n",
+            "xorsplit 1 2 3 recurse solve_any",
+        ),
+        (
+            "bridge",
+            "p cnf 5 8\n1 3 0\n-1 4 0\n2 3 0\n-2 4 0\n1 -3 5 0\n-2 4 -5 0\n-3 -4 5 0\n3 4 -5 0\n",
+            "eqsplit 1 2 recurse solve_any",
+        ),
     ];
     for (name, cnf, expected_root_move) in cases {
         let log = run_solo(cnf, portable);
@@ -309,6 +358,9 @@ p cnf 5 8
             "{name}: expected {expected_root_move} in {ev}"
         );
         assert_eq!(count(ev, "native_calls"), 0, "{name}: {ev}");
-        assert!(events(&log, "verify_model")[0].contains("verified"), "{name}: {log}");
+        assert!(
+            events(&log, "verify_model")[0].contains("verified"),
+            "{name}: {log}"
+        );
     }
 }

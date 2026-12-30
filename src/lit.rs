@@ -606,7 +606,10 @@ impl<'a> MeteredFormula<'a> {
     }
     pub fn clause_jump(&mut self, id: usize) -> MeteredClause<'_> {
         self.work.tick(1);
-        MeteredClause { lits: self.formula.clause(id), work: self.work }
+        MeteredClause {
+            lits: self.formula.clause(id),
+            work: self.work,
+        }
     }
     pub fn scan_clause(&mut self, id: usize) -> MeteredClause<'_> {
         self.work.tick(1);

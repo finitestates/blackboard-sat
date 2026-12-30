@@ -452,7 +452,98 @@ pub(super) fn run_fl_local(
     }
 }
 
+/// A missing transformation target is recoverable only when identified by its producer.
+pub(super) enum SeqFailure {
+    NoMatch(String),
+    Hard(String),
+}
+
+impl From<SeqFailure> for StepError {
+    fn from(failure: SeqFailure) -> Self {
+        match failure {
+            SeqFailure::NoMatch(detail) => Self::Target("no_match", detail),
+            SeqFailure::Hard(detail) => Self::Fatal(detail),
+        }
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    #[test]
+    fn classification_does_not_depend_on_diagnostic_text() {
+        assert!(matches!(
+            StepError::from(SeqFailure::NoMatch("unrelated".into())),
+            StepError::Target("no_match", _)
+        ));
+        assert!(matches!(
+            StepError::from(SeqFailure::Hard("no complete; no clause".into())),
+            StepError::Fatal(_)
+        ));
+    }
+}
+
 pub(super) fn apply_seq_step(
+    meter: &mut Work,
+    cur: &Formula,
+    frame: &PilotFrame,
+    cfg: &PilotConfig,
+    op: &str,
+    rest: &str,
+    undo: &mut crate::reduce::UndoStack,
+    model: &mut Option<Vec<u8>>,
+    probe: &mut Option<FlLocalStats>,
+    local: Option<&FlLocalSpec>,
+    cached: Option<&adaptive::Cone>,
+) -> Result<SeqStepOutcome, SeqFailure> {
+    if matches!(op, "def-or" | "def-or1" | "bva") {
+        let lits = parse_lits_in_range(rest, cur.num_vars).map_err(SeqFailure::Hard)?;
+        let vars: std::collections::BTreeSet<_> = lits.iter().map(|&l| lit_var(l)).collect();
+        if (op == "bva" && lits.len() < 2)
+            || (op != "bva" && lits.len() != 2)
+            || vars.len() != lits.len()
+        {
+            return Err(SeqFailure::Hard(format!(
+                "Usage in seq: {op} <distinct literals>"
+            )));
+        }
+        if cur.unsat_on_load {
+            return Err(SeqFailure::Hard(format!(
+                "{op} cannot transform an unsatisfiable loaded formula"
+            )));
+        }
+        let (nf, label) = if op == "bva" {
+            let Some((nf, z, matched, q)) = crate::pilot_ops::metered_define_bva(cur, &lits, meter)
+            else {
+                return Err(SeqFailure::NoMatch("bva found no complete biclique".into()));
+            };
+            (nf, format!("bva:z{z}({matched}->{})", lits.len() + q))
+        } else {
+            let result = if op == "def-or1" {
+                define_or_onesided(cur, lits[0], lits[1])
+            } else {
+                define_or(cur, lits[0], lits[1])
+            };
+            let (nf, z, rewritten) = result
+                .ok_or_else(|| SeqFailure::Hard(format!("{op} failed on current formula")))?;
+            if rewritten == 0 {
+                return Err(SeqFailure::NoMatch(format!(
+                    "{op} found no clause containing both literals"
+                )));
+            }
+            (nf, format!("{op}:z{z}(rew={rewritten})"))
+        };
+        let work = transform_work(cur, Some(&nf));
+        return Ok(SeqStepOutcome::Next(nf, work, label));
+    }
+    apply_seq_step_legacy(
+        meter, cur, frame, cfg, op, rest, undo, model, probe, local, cached,
+    )
+    .map_err(SeqFailure::Hard)
+}
+
+fn apply_seq_step_legacy(
     meter: &mut Work,
     cur: &Formula,
     frame: &PilotFrame,
@@ -467,19 +558,15 @@ pub(super) fn apply_seq_step(
 ) -> Result<SeqStepOutcome, String> {
     match op {
         "sym-break" => symmetry::apply(cur, rest),
-        "def-or" | "def-and" | "def-or1" => {
+        "def-and" => {
             let lits = parse_lits_in_range(rest, cur.num_vars)?;
             if lits.len() != 2 || lit_var(lits[0]) == lit_var(lits[1]) {
-                return Err(format!("Usage in seq: {op} <l1> <l2> (two distinct vars)"));
+                return Err("Usage in seq: def-and <l1> <l2> (two distinct vars)".into());
             }
-            let res = match op {
-                "def-and" => define_and(cur, lits[0], lits[1]),
-                "def-or1" => define_or_onesided(cur, lits[0], lits[1]),
-                _ => define_or(cur, lits[0], lits[1]),
-            };
-            let (nf, z, rew) = res.ok_or_else(|| format!("{op} failed on current formula"))?;
+            let (nf, z, rew) = define_and(cur, lits[0], lits[1])
+                .ok_or_else(|| "def-and failed on current formula".to_string())?;
             let w = transform_work(cur, Some(&nf));
-            Ok(SeqStepOutcome::Next(nf, w, format!("{op}:z{z}(rew={rew})")))
+            Ok(SeqStepOutcome::Next(nf, w, format!("def-and:z{z}(rew={rew})")))
         }
         "def-xor" => {
             let toks: Vec<&str> = rest.split_whitespace().collect();
@@ -515,16 +602,6 @@ pub(super) fn apply_seq_step(
                     Ok(SeqStepOutcome::Next(nf, w, format!("def-ite:z{z}(pairs={pairs})")))
                 }
             }
-        }
-        "bva" => {
-            let lits = parse_lits_in_range(rest, cur.num_vars)?;
-            if lits.len() < 2 {
-                return Err("Usage in seq: bva <l1> <l2> [l3 ...]".to_string());
-            }
-            let (nf, z, matched, q) = crate::pilot_ops::metered_define_bva(cur, &lits,meter)
-                .ok_or_else(|| "bva found no complete biclique (or duplicate vars)".to_string())?;
-            let w = transform_work(cur, Some(&nf));
-            Ok(SeqStepOutcome::Next(nf, w, format!("bva:z{z}({matched}->{})", lits.len() + q)))
         }
         "add-clause" => {
             let (req_rup, lit_str) = parse_rup_flag(rest);

@@ -29,7 +29,10 @@ fn assert_audit_ok(log: &str) {
         .rev()
         .find(|l| l.contains(r#""event":"audit_work""#))
         .unwrap_or_else(|| panic!("audit_work missing in:\n{log}"));
-    assert!(line.contains(r#""consistent":true"#), "audit failed: {line}");
+    assert!(
+        line.contains(r#""consistent":true"#),
+        "audit failed: {line}"
+    );
     assert!(
         line.contains(r#""accounting_version":"fuel-v1""#),
         "expected fuel-v1 in audit: {line}"
@@ -114,7 +117,11 @@ fn generate_planted_3sat(n: usize, m: usize, seed: u64) -> String {
         let mut sat = false;
         for i in 0..3 {
             let neg = (next_u64() & 1) == 1;
-            lits[i] = if neg { -(vars[i] as i32) } else { vars[i] as i32 };
+            lits[i] = if neg {
+                -(vars[i] as i32)
+            } else {
+                vars[i] as i32
+            };
             if planted[vars[i]] ^ neg {
                 sat = true;
             }
@@ -158,7 +165,10 @@ p cnf 12 12
     assert!(!log.contains(r#""event":"error""#), "{log}");
     assert!(log.contains(r#""verdict":"SAT""#), "{log}");
     assert!(log.contains(r#""comps":3"#), "{log}");
-    assert!(log.contains(r#""event":"verify_model","message":"verified""#), "{log}");
+    assert!(
+        log.contains(r#""event":"verify_model","message":"verified""#),
+        "{log}"
+    );
     assert_audit_ok(&log);
 
     // Disjoint UNSAT short-circuit: tiny 2-var UNSAT block + 2 larger blocks.
@@ -252,9 +262,15 @@ p cnf 14 16
     let _ = std::fs::remove_file(&cp_path);
     assert!(!resumed.contains(r#""event":"error""#), "{resumed}");
     assert!(resumed.contains(r#""verdict":"SAT""#), "{resumed}");
-    assert!(resumed.contains(r#""event":"verify_model","message":"verified""#), "{resumed}");
+    assert!(
+        resumed.contains(r#""event":"verify_model","message":"verified""#),
+        "{resumed}"
+    );
     let resumed_cost = eval_seq_field(&resumed, "total_cost").unwrap();
-    assert_eq!(full_cost, resumed_cost, "factor checkpoint cost parity mismatch");
+    assert_eq!(
+        full_cost, resumed_cost,
+        "factor checkpoint cost parity mismatch"
+    );
     assert_audit_ok(&resumed);
 }
 
@@ -283,7 +299,10 @@ fn v40_cubesplit_rule_explicit_rup_cover_rejection_and_checkpoint_parity() {
     );
     assert!(!log_exp.contains(r#""event":"error""#), "{log_exp}");
     assert!(log_exp.contains(r#""verdict":"SAT""#), "{log_exp}");
-    assert!(log_exp.contains(r#""event":"verify_model","message":"verified""#), "{log_exp}");
+    assert!(
+        log_exp.contains(r#""event":"verify_model","message":"verified""#),
+        "{log_exp}"
+    );
     assert_audit_ok(&log_exp);
 
     // 3. Monien-Speckenmeyer cover verified via RUP against clause (1 2 3)
@@ -297,7 +316,10 @@ fn v40_cubesplit_rule_explicit_rup_cover_rejection_and_checkpoint_parity() {
     );
     assert!(!log_ms.contains(r#""event":"error""#), "{log_ms}");
     assert!(log_ms.contains(r#""verdict":"SAT""#), "{log_ms}");
-    assert!(log_ms.contains(r#""event":"verify_model","message":"verified""#), "{log_ms}");
+    assert!(
+        log_ms.contains(r#""event":"verify_model","message":"verified""#),
+        "{log_ms}"
+    );
     assert_audit_ok(&log_ms);
 
     // 4. Incomplete cube cover rejected cleanly as recoverable `incomplete_cover`
@@ -379,7 +401,10 @@ fn v40_probe_read_only_lookahead_sat_shortcut_and_soundness_guards() {
     assert!(log_fl.contains(r#""up_status":-1"#), "{log_fl}");
     assert!(log_fl.contains(r#""parent_m_after":4"#), "{log_fl}");
     assert!(log_fl.contains(r#""verdict":"SAT""#), "{log_fl}");
-    assert!(log_fl.contains(r#""event":"verify_model","message":"verified""#), "{log_fl}");
+    assert!(
+        log_fl.contains(r#""event":"verify_model","message":"verified""#),
+        "{log_fl}"
+    );
     assert_audit_ok(&log_fl);
 
     // 2. Verified-model SAT shortcut directly from `probe { assume 1 }`!
@@ -392,7 +417,10 @@ fn v40_probe_read_only_lookahead_sat_shortcut_and_soundness_guards() {
     );
     assert!(!log_sc.contains(r#""event":"error""#), "{log_sc}");
     assert!(log_sc.contains(r#""verdict":"SAT""#), "{log_sc}");
-    assert!(log_sc.contains(r#""event":"verify_model","message":"verified""#), "{log_sc}");
+    assert!(
+        log_sc.contains(r#""event":"verify_model","message":"verified""#),
+        "{log_sc}"
+    );
     assert_audit_ok(&log_sc);
 
     // 3. Exploratory `del-clause` inside `probe` on an UNSAT formula MUST NOT falsely promote SAT!
@@ -494,7 +522,10 @@ fn v40_try_model_and_pure_pilot_walksat_zero_splits() {
     assert!(log_tm.contains(r#""verdict":"SAT""#), "{log_tm}");
     assert!(log_tm.contains(r#""u1":1"#), "{log_tm}");
     assert!(log_tm.contains(r#""f1":2"#), "{log_tm}");
-    assert!(log_tm.contains(r#""event":"verify_model","message":"verified""#), "{log_tm}");
+    assert!(
+        log_tm.contains(r#""event":"verify_model","message":"verified""#),
+        "{log_tm}"
+    );
     assert_audit_ok(&log_tm);
 
     // 2. Pure-Pilot WalkSAT solving a 20-variable planted 3-SAT instance with ZERO splits!
@@ -554,7 +585,10 @@ fn v40_try_model_and_pure_pilot_walksat_zero_splits() {
     assert!(!log_ws.contains(r#""event":"error""#), "{log_ws}");
     assert!(log_ws.contains(r#""verdict":"SAT""#), "{log_ws}");
     assert_eq!(eval_seq_field(&log_ws, "policy_splits"), Some(0));
-    assert!(log_ws.contains(r#""event":"verify_model","message":"verified""#), "{log_ws}");
+    assert!(
+        log_ws.contains(r#""event":"verify_model","message":"verified""#),
+        "{log_ws}"
+    );
     assert_audit_ok(&log_ws);
 }
 
@@ -620,7 +654,10 @@ fn v40_occ_degrees_bindings_bitwise_hash_poly_exits_and_del_clause_rup() {
     );
     assert!(!log_2sat.contains(r#""event":"error""#), "{log_2sat}");
     assert!(log_2sat.contains(r#""verdict":"SAT""#), "{log_2sat}");
-    assert!(log_2sat.contains(r#""event":"verify_model","message":"verified""#), "{log_2sat}");
+    assert!(
+        log_2sat.contains(r#""event":"verify_model","message":"verified""#),
+        "{log_2sat}"
+    );
     assert_audit_ok(&log_2sat);
 
     let cnf_2sat_unsat = "p cnf 3 6\n1 2 0\n-2 3 0\n-3 1 0\n-1 -2 0\n2 -3 0\n3 -1 0\n";
@@ -638,7 +675,10 @@ fn v40_occ_degrees_bindings_bitwise_hash_poly_exits_and_del_clause_rup() {
     );
     assert!(!log_hs.contains(r#""event":"error""#), "{log_hs}");
     assert!(log_hs.contains(r#""verdict":"SAT""#), "{log_hs}");
-    assert!(log_hs.contains(r#""event":"verify_model","message":"verified""#), "{log_hs}");
+    assert!(
+        log_hs.contains(r#""event":"verify_model","message":"verified""#),
+        "{log_hs}"
+    );
     assert_audit_ok(&log_hs);
 
     let cnf_horn_unsat = "p cnf 3 4\n1 0\n-1 2 0\n-1 -2 3 0\n-1 -2 -3 0\n";
@@ -760,7 +800,10 @@ macro step = \
     assert!(!keep_log.contains(r#""event":"error""#), "{keep_log}");
     assert!(keep_log.contains(r#""verdict":"SAT""#), "{keep_log}");
     assert!(keep_log.contains(r#""consistent":true"#), "{keep_log}");
-    assert!(keep_log.contains(r#""event":"verify_model","message":"verified""#), "{keep_log}");
+    assert!(
+        keep_log.contains(r#""event":"verify_model","message":"verified""#),
+        "{keep_log}"
+    );
 
     // Without `--keep-tables`, `finish` sees `table.warm[1] == 0` -> executes `noop` -> INCOMPLETE
     let reset_log = run_log(
@@ -770,7 +813,10 @@ macro step = \
          portfolio warm:5000 finish:500000\n",
     );
     assert!(!reset_log.contains(r#""event":"error""#), "{reset_log}");
-    assert!(reset_log.contains(r#""verdict":"INCOMPLETE""#), "{reset_log}");
+    assert!(
+        reset_log.contains(r#""verdict":"INCOMPLETE""#),
+        "{reset_log}"
+    );
 }
 
 #[test]
@@ -815,7 +861,10 @@ fn v40_adversarial_probe_isolation_and_nested_factor_restarts() {
     );
     assert!(!b1_log.contains(r#""event":"error""#), "{b1_log}");
     assert!(b1_log.contains(r#""verdict":"SAT""#), "{b1_log}");
-    assert!(b1_log.contains(r#""event":"verify_model","message":"verified""#), "{b1_log}");
+    assert!(
+        b1_log.contains(r#""event":"verify_model","message":"verified""#),
+        "{b1_log}"
+    );
     assert_audit_ok(&b1_log);
 
     // 4. `restart` triggered from inside an active `factor` AND-group after Comp 1 solved SAT.
@@ -831,6 +880,9 @@ fn v40_adversarial_probe_isolation_and_nested_factor_restarts() {
     assert!(!r_log.contains(r#""event":"error""#), "{r_log}");
     assert!(r_log.contains(r#""verdict":"SAT""#), "{r_log}");
     assert!(r_log.contains(r#""restarted":1"#), "{r_log}");
-    assert!(r_log.contains(r#""event":"verify_model","message":"verified""#), "{r_log}");
+    assert!(
+        r_log.contains(r#""event":"verify_model","message":"verified""#),
+        "{r_log}"
+    );
     assert_audit_ok(&r_log);
 }

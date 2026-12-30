@@ -46,7 +46,9 @@ pub(super) fn prepare_reduction<'a>(
     scratch.eliminated_var[..=original.num_vars].fill(false);
     scratch.fl_probe.clear_cache();
 
-    stats.work.tick(original.input_lits() as u64 + original.num_clauses() as u64 + 1);
+    stats
+        .work
+        .tick(original.input_lits() as u64 + original.num_clauses() as u64 + 1);
     Ok(ReduceCtx {
         cur: original.clone(),
         orig_vars: original.num_vars,
@@ -214,7 +216,9 @@ impl ReduceCtx<'_> {
             mode != SccMode::Solve,
             mode != SccMode::Equiv,
         );
-        stats.work.tick(bin.scc_vertices + bin.scc_edges + scratch.trail.lits.len() as u64);
+        stats
+            .work
+            .tick(bin.scc_vertices + bin.scc_edges + scratch.trail.lits.len() as u64);
         match result {
             PropResult::Conflict => {
                 bb.mark_unsat();

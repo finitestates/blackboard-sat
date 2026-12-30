@@ -64,9 +64,10 @@ pub(super) enum Stmt {
     Restart,
     Split(SplitSpec),
     Repeat {
-        count: usize,
+        count: String,
         body: Vec<Stmt>,
     },
+    Loop(Vec<Stmt>),
     Let {
         name: String,
         expr: String,
@@ -77,8 +78,9 @@ pub(super) enum Stmt {
     },
     Noop,
     Break,
+    Continue,
+    Return,
     While {
-        bound: usize,
         cond: CondExpr,
         body: Vec<Stmt>,
     },
@@ -113,6 +115,13 @@ fn is_valid_let_name(name: &str) -> bool {
                 | "do"
                 | "noop"
                 | "break"
+                | "continue"
+                | "return"
+                | "loop"
+                | "int"
+                | "is_node"
+                | "is_probe"
+                | "is_hook"
                 | "let"
                 | "try"
                 | "set"
@@ -221,6 +230,18 @@ fn find_top_level_word(s: &str, kw: &str) -> Result<Option<(usize, usize)>, Stri
     Ok(None)
 }
 
+fn split_after(s: &str) -> Result<(&str, Option<String>), String> {
+    if let Some((start, end)) = find_top_level_word(s, "after")? {
+        let hook = s[end..].trim();
+        if hook.is_empty() {
+            return Err("Expected hook after 'after'".into());
+        }
+        Ok((s[..start].trim(), Some(hook.to_owned())))
+    } else {
+        Ok((s, None))
+    }
+}
+
 fn has_top_level_word(s: &str, kws: &[&str]) -> Result<bool, String> {
     for &kw in kws {
         if find_top_level_word(s, kw)?.is_some() {
@@ -281,7 +302,12 @@ pub(super) fn parse_step(
     }
     let head = step.split_whitespace().next().unwrap();
     // Defer parsing of steps that require runtime `{expr}` interpolation before dispatch.
-    if step.contains('{') && !matches!(head, "for" | "if" | "try" | "while" | "repeat" | "probe") {
+    if step.contains('{')
+        && !matches!(
+            head,
+            "for" | "if" | "try" | "while" | "repeat" | "probe" | "loop"
+        )
+    {
         return Ok(Stmt::Interpolated(step.to_owned()));
     }
     if let Some((head_name, rest)) = step.split_once('(') {
@@ -302,9 +328,15 @@ pub(super) fn parse_step(
     let args = args.trim();
     let op = raw_op.to_ascii_lowercase();
     match op.as_str() {
-        "set" => Ok(Stmt::Set {
-            args: args.to_owned(),
-        }),
+        "set" => {
+            let (_, rhs) = args
+                .split_once('=')
+                .ok_or("Expected set TARGET = integer")?;
+            control::validate_expr(rhs.trim(), locals, &mut |_| true)?;
+            Ok(Stmt::Set {
+                args: args.to_owned(),
+            })
+        }
         "candidate-init" | "candidate-flip" | "candidate-verify" | "decay" => {
             Ok(Stmt::Extra(op, args.to_string()))
         }
@@ -320,9 +352,10 @@ pub(super) fn parse_step(
         "int" => {
             let (name, expr) = args.split_once('=').ok_or("Expected NAME = expression")?;
             let name = name.trim();
-            if !control::identifier(name) {
+            if !control::identifier(name) || !is_valid_let_name(name) {
                 return Err("Invalid integer name".into());
             }
+            control::validate_expr(expr.trim(), locals, &mut |_| true)?;
             locals.insert(name.to_owned());
             Ok(Stmt::Int {
                 name: name.to_owned(),
@@ -332,7 +365,7 @@ pub(super) fn parse_step(
         "for" => {
             let (name, expr) = args.split_once('=').ok_or("Expected NAME = expression")?;
             let name = name.trim();
-            if !control::identifier(name) {
+            if !control::identifier(name) || !is_valid_let_name(name) {
                 return Err("Invalid integer name".into());
             }
             let (do_start, do_end) =
@@ -430,14 +463,11 @@ pub(super) fn parse_step(
             let (compact, args) = args
                 .strip_prefix("compact ")
                 .map_or((false, args), |rest| (true, rest.trim()));
+            let (args, after) = split_after(args)?;
             let parts: Vec<_> = args.split_whitespace().collect();
-            let after = if parts.len() == 4 && parts[0] == "recurse" && parts[2] == "after" {
-                Some(parts[3].to_owned())
-            } else if parts.len() == 2 && parts[0] == "recurse" {
-                None
-            } else {
+            if parts.len() != 2 || parts[0] != "recurse" {
                 return Err(usage.into());
-            };
+            }
             Ok(Stmt::Split(SplitSpec {
                 op,
                 usage,
@@ -463,6 +493,7 @@ pub(super) fn parse_step(
                 }
                 _ => "Expected clausesplit L1 [L2 ...] recurse NAME",
             };
+            let (args, after) = split_after(args)?;
             let parts: Vec<_> = args.split_whitespace().collect();
             let recurse_positions: Vec<usize> = parts
                 .iter()
@@ -473,12 +504,7 @@ pub(super) fn parse_step(
                 return Err(usage.into());
             }
             let pos = recurse_positions[0];
-            let after = if parts.len() == pos + 4 && parts[pos + 2] == "after" {
-                Some(parts[pos + 3].to_owned())
-            } else {
-                None
-            };
-            if pos == 0 || (after.is_none() && pos + 2 != parts.len()) {
+            if pos == 0 || pos + 2 != parts.len() {
                 return Err(usage.into());
             }
             let raw_args_pre = if op == "choicesplit" {
@@ -498,17 +524,26 @@ pub(super) fn parse_step(
             }))
         }
         "repeat" => {
-            let (count, body_src) = args
-                .split_once(char::is_whitespace)
-                .ok_or("Expected repeat COUNT STEP")?;
-            let count = count
-                .parse::<usize>()
-                .ok()
-                .filter(|n| (1..=256).contains(n))
-                .ok_or("Repeat count must be 1..=256")?;
+            let (start, end) =
+                find_top_level_word(args, "do")?.ok_or("Expected repeat EXPRESSION do STEP")?;
+            let count = args[..start].trim();
+            if count.is_empty() {
+                return Err("Expected repeat EXPRESSION do STEP".into());
+            }
             let mut body_locals = locals.clone();
-            let body = parse_seq_depth(body_src, depth + 1, &mut body_locals)?;
-            Ok(Stmt::Repeat { count, body })
+            let body = parse_seq_depth(args[end..].trim(), depth + 1, &mut body_locals)?;
+            Ok(Stmt::Repeat {
+                count: count.to_owned(),
+                body,
+            })
+        }
+        "loop" => {
+            let mut body_locals = locals.clone();
+            Ok(Stmt::Loop(parse_seq_depth(
+                args,
+                depth + 1,
+                &mut body_locals,
+            )?))
         }
         "let" => {
             let (name, expr) = args.split_once('=').ok_or("Expected let NAME = EXPR")?;
@@ -564,30 +599,28 @@ pub(super) fn parse_step(
             }
             Ok(Stmt::Break)
         }
-        "while" => {
-            let (do_start, do_end) = find_top_level_word(args, "do")?
-                .ok_or_else(|| "Expected while [N] CONDITION do STEP".to_string())?;
-            let head_src = args[..do_start].trim();
-            let body_src = args[do_end..].trim();
-            if head_src.is_empty() || body_src.is_empty() {
-                return Err("Expected while [N] CONDITION do STEP".into());
+        "continue" | "return" => {
+            if !args.is_empty() {
+                return Err(format!("Expected {op} with no arguments"));
             }
-            let head_words: Vec<_> = head_src.split_whitespace().collect();
-            let (bound, cond_words) = if let Ok(n) = head_words[0].parse::<usize>() {
-                if !(1..=256).contains(&n) {
-                    return Err("while count must be between 1 and 256".into());
-                }
-                if head_words.len() < 2 {
-                    return Err("Expected condition after while bound".into());
-                }
-                (n, &head_words[1..])
+            Ok(if op == "continue" {
+                Stmt::Continue
             } else {
-                (256usize, &head_words[..])
-            };
-            let cond = parse_cond_expr_with_locals(cond_words, locals)?;
+                Stmt::Return
+            })
+        }
+        "while" => {
+            let (do_start, do_end) =
+                find_top_level_word(args, "do")?.ok_or("Expected while CONDITION do STEP")?;
+            let head = args[..do_start].trim();
+            if head.is_empty() {
+                return Err("Expected while CONDITION do STEP (numeric caps are removed)".into());
+            }
+            let cond =
+                parse_cond_expr_with_locals(&head.split_whitespace().collect::<Vec<_>>(), locals)?;
             let mut body_locals = locals.clone();
-            let body = parse_seq_depth(body_src, depth + 1, &mut body_locals)?;
-            Ok(Stmt::While { bound, cond, body })
+            let body = parse_seq_depth(args[do_end..].trim(), depth + 1, &mut body_locals)?;
+            Ok(Stmt::While { cond, body })
         }
         "if" => {
             let (then_start, then_end) = find_top_level_word(args, "then")?

@@ -73,7 +73,11 @@ fn fl_local_cands_vs_cone_deduction_work_accounting_and_witness_lifting() {
     let ev_cands = events(&log_cands, "fl_local");
     assert_eq!(ev_cands.len(), 1, "{log_cands}");
     assert!(ev_cands[0].contains(r#""mode":"cands""#), "{}", ev_cands[0]);
-    assert!(ev_cands[0].contains(r#""outcome":"REDUCED""#), "{}", ev_cands[0]);
+    assert!(
+        ev_cands[0].contains(r#""outcome":"REDUCED""#),
+        "{}",
+        ev_cands[0]
+    );
     assert!(count(ev_cands[0], "units") >= 1, "{}", ev_cands[0]);
     let cands_cost = count(ev_cands[0], "cost");
     assert!(cands_cost > 0, "cands mode must bill positive cost");
@@ -85,7 +89,11 @@ fn fl_local_cands_vs_cone_deduction_work_accounting_and_witness_lifting() {
     let ev_cone = events(&log_cone, "fl_local");
     assert_eq!(ev_cone.len(), 1, "{log_cone}");
     assert!(ev_cone[0].contains(r#""mode":"cone""#), "{}", ev_cone[0]);
-    assert!(ev_cone[0].contains(r#""outcome":"REDUCED""#), "{}", ev_cone[0]);
+    assert!(
+        ev_cone[0].contains(r#""outcome":"REDUCED""#),
+        "{}",
+        ev_cone[0]
+    );
     assert!(count(ev_cone[0], "units") >= 1, "{}", ev_cone[0]);
     assert!(count(ev_cone[0], "cone_clauses") < clauses.len() as u64);
     assert!(count(ev_cone[0], "cone_vars") < 45);
@@ -94,23 +102,41 @@ fn fl_local_cands_vs_cone_deduction_work_accounting_and_witness_lifting() {
     assert_eq!(cone_cost, count(ev_cone[0], "cum_cost"));
     // On a larger connected formula with binary chains radiating from the local cone,
     // cone mode avoids propagating down distant chains and costs strictly fewer cost than cands mode.
-    let mut wide: Vec<String> = vec![
-        "1 2 0".into(),
-        "-1 3 0".into(),
-        "2 3 0".into(),
-    ];
+    let mut wide: Vec<String> = vec!["1 2 0".into(), "-1 3 0".into(), "2 3 0".into()];
     for i in 3..120 {
         wide.push(format!("-{} {} 0", i, i + 1));
         wide.push(format!("{} {} {} 0", i, i + 1, ((i + 7) % 120) + 1));
     }
-    let wide_cnf = format!("p cnf 121 {}
+    let wide_cnf = format!(
+        "p cnf 121 {}
 {}
-", wide.len(), wide.join("
-"));
-    let wc_cands = events(&run_pilot(&wide_cnf, false, "fl-local cands hops=1 1
-"), "fl_local")[0].to_string();
-    let wc_cone = events(&run_pilot(&wide_cnf, false, "fl-local cone hops=1 1
-"), "fl_local")[0].to_string();
+",
+        wide.len(),
+        wide.join(
+            "
+"
+        )
+    );
+    let wc_cands = events(
+        &run_pilot(
+            &wide_cnf,
+            false,
+            "fl-local cands hops=1 1
+",
+        ),
+        "fl_local",
+    )[0]
+    .to_string();
+    let wc_cone = events(
+        &run_pilot(
+            &wide_cnf,
+            false,
+            "fl-local cone hops=1 1
+",
+        ),
+        "fl_local",
+    )[0]
+    .to_string();
     let wt_cands = count(&wc_cands, "cost");
     let wt_cone = count(&wc_cone, "cost");
     assert!(
@@ -144,10 +170,18 @@ fn fl_local_cands_vs_cone_deduction_work_accounting_and_witness_lifting() {
         assert!(events(&log, "error").is_empty(), "mode={mode}: {log}");
         let es = events(&log, "eval_seq");
         assert_eq!(es.len(), 1, "mode={mode}: {log}");
-        assert!(es[0].contains(r#""verdict":"SAT""#), "mode={mode}: {}", es[0]);
+        assert!(
+            es[0].contains(r#""verdict":"SAT""#),
+            "mode={mode}: {}",
+            es[0]
+        );
         let vm = events(&log, "verify_model");
         assert_eq!(vm.len(), 1, "mode={mode}: {log}");
-        assert!(vm[0].contains(r#""message":"verified""#), "mode={mode}: {}", vm[0]);
+        assert!(
+            vm[0].contains(r#""message":"verified""#),
+            "mode={mode}: {}",
+            vm[0]
+        );
     }
 }
 
@@ -224,14 +258,23 @@ p cnf 6 7
     let log_cone = run_pilot(cnf, false, "fl-local cone hops=1 1\n");
     let ev_cone = events(&log_cone, "fl_local");
     assert_eq!(ev_cone.len(), 1, "{log_cone}");
-    assert_eq!(count(ev_cone[0], "units"), 0, "1-hop cone should not see 4-hop cascade: {}", ev_cone[0]);
+    assert_eq!(
+        count(ev_cone[0], "units"),
+        0,
+        "1-hop cone should not see 4-hop cascade: {}",
+        ev_cone[0]
+    );
 
     // Candidate-scoped with hops=0 probes ONLY var 1, but propagates over the full formula and catches -1!
     let log_cands = run_pilot(cnf, false, "fl-local cands hops=0 1\n");
     let ev_cands = events(&log_cands, "fl_local");
     assert_eq!(ev_cands.len(), 1, "{log_cands}");
     assert_eq!(count(ev_cands[0], "cands_probed"), 1, "{}", ev_cands[0]);
-    assert!(count(ev_cands[0], "units") >= 1, "cands hops=0 should catch global cascade from var 1: {}", ev_cands[0]);
+    assert!(
+        count(ev_cands[0], "units") >= 1,
+        "cands hops=0 should catch global cascade from var 1: {}",
+        ev_cands[0]
+    );
 }
 
 #[test]
@@ -254,7 +297,7 @@ p cnf 10 12
 ";
     let cmds = "\
 eval-seq fl-local cone hops=1 limit=8 @top-big-var ; solve-leaf
-eval-seq while 3 m2 > 0 and has @top-big-var do fl-local cands hops=1 limit=8 @top-big-var ; solve-leaf
+eval-seq repeat 3 do if m2 > 0 and has @top-big-var then fl-local cands hops=1 limit=8 @top-big-var ; solve-leaf
 eval-seq pass fl1,dl ; solve-leaf
 ";
     let log = run_pilot(cnf, true, cmds);
@@ -271,7 +314,10 @@ eval-seq pass fl1,dl ; solve-leaf
         let total_tk = count(row, "total_cost");
         assert!(move_tk > 0, "row {idx} must bill move_cost > 0: {row}");
         if idx < 2 {
-            assert!(sel_tk > 0, "row {idx} used @top-big-var so selector_cost must be > 0: {row}");
+            assert!(
+                sel_tk > 0,
+                "row {idx} used @top-big-var so selector_cost must be > 0: {row}"
+            );
         }
         assert_eq!(
             cache_tk,
@@ -302,7 +348,12 @@ macro fl-local = pass t0
 ";
     let log = run_pilot(cnf, true, cmds);
     let errs = events(&log, "error");
-    assert_eq!(errs.len(), 9, "expected 9 validation errors, got {}: {log}", errs.len());
+    assert_eq!(
+        errs.len(),
+        9,
+        "expected 9 validation errors, got {}: {log}",
+        errs.len()
+    );
 }
 
 fn implication_cycle() -> String {
@@ -349,7 +400,9 @@ fn selected_candidates_are_distinct_from_probes_and_polarities() {
             &implication_cycle(),
             true,
             // Two opposite seeds cover the full cycle at radius four.
-            &format!("fl-local {mode} hops=4 limit=3 1 9\nundo\nfl-local {mode} hops=4 limit=1 1 9\n"),
+            &format!(
+                "fl-local {mode} hops=4 limit=3 1 9\nundo\nfl-local {mode} hops=4 limit=1 1 9\n"
+            ),
         );
         let rows = events(&log, "fl_local");
         assert_eq!(count(rows[0], "cands_selected"), 3);

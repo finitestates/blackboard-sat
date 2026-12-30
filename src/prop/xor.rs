@@ -59,17 +59,29 @@ impl WatchedXor {
         work.tick(num_clauses as u64);
         for cid in 0..num_clauses {
             let cl = f.clause(cid);
-            if !matches!(cl.len(), 3 | 4) { continue; }
+            if !matches!(cl.len(), 3 | 4) {
+                continue;
+            }
             work.tick(cl.len() as u64);
             if cl.len() == 3 {
-                let mut vs = [lit_var(cl[0]) as u32, lit_var(cl[1]) as u32, lit_var(cl[2]) as u32];
+                let mut vs = [
+                    lit_var(cl[0]) as u32,
+                    lit_var(cl[1]) as u32,
+                    lit_var(cl[2]) as u32,
+                ];
                 vs.sort_unstable();
                 if vs[0] < vs[1] && vs[1] < vs[2] {
                     // Encode which sign combination this clause forbids (bit i = 1 if vs[i] is negated in clause).
                     let mut mask = 0u8;
                     for &l in cl {
                         let v = lit_var(l) as u32;
-                        let pos = if v == vs[0] { 0 } else if v == vs[1] { 1 } else { 2 };
+                        let pos = if v == vs[0] {
+                            0
+                        } else if v == vs[1] {
+                            1
+                        } else {
+                            2
+                        };
                         if lit_is_neg(l) {
                             mask |= 1 << pos;
                         }
@@ -88,7 +100,15 @@ impl WatchedXor {
                     let mut mask = 0u8;
                     for &l in cl {
                         let v = lit_var(l) as u32;
-                        let pos = if v == vs[0] { 0 } else if v == vs[1] { 1 } else if v == vs[2] { 2 } else { 3 };
+                        let pos = if v == vs[0] {
+                            0
+                        } else if v == vs[1] {
+                            1
+                        } else if v == vs[2] {
+                            2
+                        } else {
+                            3
+                        };
                         if lit_is_neg(l) {
                             mask |= 1 << pos;
                         }
@@ -120,7 +140,10 @@ impl WatchedXor {
                 let rid = rows.len() as u32;
                 watches[vs[0] as usize].push(rid);
                 watches[vs[1] as usize].push(rid);
-                rows.push(XorRow { vars: vs.to_vec(), rhs: 1 });
+                rows.push(XorRow {
+                    vars: vs.to_vec(),
+                    rhs: 1,
+                });
                 for &(cid, m) in &entries {
                     if (m.count_ones() & 1) == 0 {
                         clause_covered[cid] = true;
@@ -131,7 +154,10 @@ impl WatchedXor {
                 let rid = rows.len() as u32;
                 watches[vs[0] as usize].push(rid);
                 watches[vs[1] as usize].push(rid);
-                rows.push(XorRow { vars: vs.to_vec(), rhs: 0 });
+                rows.push(XorRow {
+                    vars: vs.to_vec(),
+                    rhs: 0,
+                });
                 for &(cid, m) in &entries {
                     if (m.count_ones() & 1) == 1 {
                         clause_covered[cid] = true;
@@ -155,7 +181,10 @@ impl WatchedXor {
                 let rid = rows.len() as u32;
                 watches[vs[0] as usize].push(rid);
                 watches[vs[1] as usize].push(rid);
-                rows.push(XorRow { vars: vs.to_vec(), rhs: 1 });
+                rows.push(XorRow {
+                    vars: vs.to_vec(),
+                    rhs: 1,
+                });
                 for &(cid, m) in &entries {
                     if (m.count_ones() & 1) == 0 {
                         clause_covered[cid] = true;
@@ -166,7 +195,10 @@ impl WatchedXor {
                 let rid = rows.len() as u32;
                 watches[vs[0] as usize].push(rid);
                 watches[vs[1] as usize].push(rid);
-                rows.push(XorRow { vars: vs.to_vec(), rhs: 0 });
+                rows.push(XorRow {
+                    vars: vs.to_vec(),
+                    rhs: 0,
+                });
                 for &(cid, m) in &entries {
                     if (m.count_ones() & 1) == 1 {
                         clause_covered[cid] = true;
@@ -223,7 +255,10 @@ impl WatchedXor {
         self.watches[vars[0] as usize].push(rid);
         self.watches[vars[1] as usize].push(rid);
         self.work.tick(vars.len() as u64);
-        self.rows.push(XorRow { vars, rhs: cut.rhs & 1 });
+        self.rows.push(XorRow {
+            vars,
+            rhs: cut.rhs & 1,
+        });
     }
 
     #[inline]
@@ -295,7 +330,11 @@ impl WatchedXor {
                 }
 
                 if trail.vals[other] == 0 {
-                    let forced = if parity != 0 { lit_pos(other) } else { lit_neg(lit_pos(other)) };
+                    let forced = if parity != 0 {
+                        lit_pos(other)
+                    } else {
+                        lit_neg(lit_pos(other))
+                    };
                     self.propagations += 1;
                     self.work.tick(1);
                     if trail
@@ -303,7 +342,8 @@ impl WatchedXor {
                         .is_err()
                     {
                         while i < wlen {
-                            self.watches[assigned_var as usize][j] = self.watches[assigned_var as usize][i];
+                            self.watches[assigned_var as usize][j] =
+                                self.watches[assigned_var as usize][i];
                             j += 1;
                             i += 1;
                         }
@@ -314,7 +354,8 @@ impl WatchedXor {
                     let other_bit = if trail.vals[other] > 0 { 1 } else { 0 };
                     if other_bit != parity {
                         while i < wlen {
-                            self.watches[assigned_var as usize][j] = self.watches[assigned_var as usize][i];
+                            self.watches[assigned_var as usize][j] =
+                                self.watches[assigned_var as usize][i];
                             j += 1;
                             i += 1;
                         }
@@ -500,8 +541,13 @@ impl WatchedXor {
             }
             if pop == 1 {
                 let v = col_to_var[cols[0]];
-                let forced = if piv_rhs[c] != 0 { lit_pos(v) } else { lit_neg(lit_pos(v)) };
-                if at_root && bb.publish_unit(forced) == crate::blackboard::PublishRes::GlobalUnsat {
+                let forced = if piv_rhs[c] != 0 {
+                    lit_pos(v)
+                } else {
+                    lit_neg(lit_pos(v))
+                };
+                if at_root && bb.publish_unit(forced) == crate::blackboard::PublishRes::GlobalUnsat
+                {
                     return PropResult::Conflict;
                 }
                 self.work.tick(1);
@@ -512,7 +558,11 @@ impl WatchedXor {
                 let va = col_to_var[cols[0]];
                 let vb = col_to_var[cols[1]];
                 let la = lit_pos(va);
-                let lb = if piv_rhs[c] != 0 { lit_neg(lit_pos(vb)) } else { lit_pos(vb) };
+                let lb = if piv_rhs[c] != 0 {
+                    lit_neg(lit_pos(vb))
+                } else {
+                    lit_pos(vb)
+                };
                 if bb.publish_equiv(la, lb) == crate::blackboard::PublishRes::GlobalUnsat {
                     return PropResult::Conflict;
                 }

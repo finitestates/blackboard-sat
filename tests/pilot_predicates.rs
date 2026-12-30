@@ -61,15 +61,35 @@ expand-seq if not (n == 5 and !has @top-xor3) then split 1 recurse fin else spli
     let exps = events(&log, "expand_seq");
     assert_eq!(exps.len(), 5, "{log}");
     // Precedence: `and` binds tighter than `or`, so `T or (F and F)` == T.
-    assert!(exps[0].contains("split 1 recurse fin"), "precedence: {}", exps[0]);
+    assert!(
+        exps[0].contains("split 1 recurse fin"),
+        "precedence: {}",
+        exps[0]
+    );
     // Parentheses override precedence: `(T or F) and F` == F.
-    assert!(exps[1].contains("split 2 recurse fin"), "parens: {}", exps[1]);
+    assert!(
+        exps[1].contains("split 2 recurse fin"),
+        "parens: {}",
+        exps[1]
+    );
     // `and` + `not has`
-    assert!(exps[2].contains("split 1 recurse fin"), "and+not has: {}", exps[2]);
+    assert!(
+        exps[2].contains("split 1 recurse fin"),
+        "and+not has: {}",
+        exps[2]
+    );
     // `!(...) and has @top-cut-var` -> picks cut var 3
-    assert!(exps[3].contains("split 3 recurse fin"), "neg parens + has: {}", exps[3]);
+    assert!(
+        exps[3].contains("split 3 recurse fin"),
+        "neg parens + has: {}",
+        exps[3]
+    );
     // `not (T and !F)` == F
-    assert!(exps[4].contains("split 2 recurse fin"), "not(and !has): {}", exps[4]);
+    assert!(
+        exps[4].contains("split 2 recurse fin"),
+        "not(and !has): {}",
+        exps[4]
+    );
 }
 
 #[test]
@@ -90,8 +110,16 @@ expand-seq if n > 0 and has @top-cut-var then split @top-cut-var recurse fin els
     // work-v5: `n < 0` / `n > 0` pay uniform scan+compare cost, while short-circuited RHS (`@top-cut-var`) is skipped!
     let and_sc = count(exps[1], "selector_cost");
     let or_sc = count(exps[2], "selector_cost");
-    assert!(and_sc > 0 && and_sc < cut_cost, "and short-circuit should bill only LHS (got {and_sc} vs cut={cut_cost}): {}", exps[1]);
-    assert!(or_sc > 0 && or_sc < cut_cost, "or short-circuit should bill only LHS (got {or_sc} vs cut={cut_cost}): {}", exps[2]);
+    assert!(
+        and_sc > 0 && and_sc < cut_cost,
+        "and short-circuit should bill only LHS (got {and_sc} vs cut={cut_cost}): {}",
+        exps[1]
+    );
+    assert!(
+        or_sc > 0 && or_sc < cut_cost,
+        "or short-circuit should bill only LHS (got {or_sc} vs cut={cut_cost}): {}",
+        exps[2]
+    );
     // Non-short-circuited `n > 0 and has @top-cut-var then split @top-cut-var` pays LHS + discovery + 1 cache hit (no double discovery).
     let both = count(exps[3], "selector_cost");
     assert!(
@@ -126,7 +154,7 @@ eval-seq if has @top-var and has @split:sp-tau4 then split @split:sp-tau4 recurs
     let log = run_solo(cnf, cmds);
     assert!(events(&log, "error").is_empty(), "{log}");
     let exps = events(&log, "expand_seq");
-    let var_cost = count(exps[0].split_once("\"@top-var#1\":").unwrap().1,"cost");
+    let var_cost = count(exps[0].split_once("\"@top-var#1\":").unwrap().1, "cost");
     let tau_cost = count(exps[1], "selector_cost");
     assert!(tau_cost > var_cost);
 
@@ -139,7 +167,11 @@ eval-seq if has @top-var and has @split:sp-tau4 then split @split:sp-tau4 recurs
         var_cost,
         "cutoff did not short-circuit before rhs selector: {ev}"
     );
-    assert_eq!(count(ev, "mem_cost"), 0, "arm should not have run after cutoff: {ev}");
+    assert_eq!(
+        count(ev, "mem_cost"),
+        0,
+        "arm should not have run after cutoff: {ev}"
+    );
 }
 
 #[test]
@@ -162,7 +194,8 @@ p cnf 5 8
 -4 -5 0
 ";
     let xor_cnf = "p cnf 4 4\n1 2 3 0\n1 -2 -3 0\n-1 2 -3 0\n-1 -2 4 0\n";
-    let bridge_cnf = "p cnf 5 8\n1 3 0\n-1 4 0\n2 3 0\n-2 4 0\n1 -3 5 0\n-2 4 -5 0\n-3 -4 5 0\n3 4 -5 0\n";
+    let bridge_cnf =
+        "p cnf 5 8\n1 3 0\n-1 4 0\n2 3 0\n-2 4 0\n1 -3 5 0\n-2 4 -5 0\n-3 -4 5 0\n3 4 -5 0\n";
     for (name, cnf, expected) in [
         ("cut", cut_cnf, "split 3 recurse go"),
         ("xor", xor_cnf, "clausesplit -1 -2 3 recurse go"),
@@ -174,7 +207,10 @@ p cnf 5 8
         assert!(ev.contains(r#""verdict":"SAT""#), "{name}: {ev}");
         assert!(ev.contains(expected), "{name}: expected {expected} in {ev}");
         assert_eq!(count(ev, "native_calls"), 0, "{name}: {ev}");
-        assert!(events(&log, "verify_model")[0].contains("verified"), "{name}: {log}");
+        assert!(
+            events(&log, "verify_model")[0].contains("verified"),
+            "{name}: {log}"
+        );
     }
 }
 
@@ -223,9 +259,21 @@ expand-seq if lits > 0 and max_len == 3 and m4 == 0 and avg_len > 2.0 then pass 
     assert!(events(&log, "error").is_empty(), "{log}");
     let exps = events(&log, "expand_seq");
     // Must NEVER pick unit variable 1!
-    assert!(!exps[0].contains("resolve 1"), "picked unit var 1: {}", exps[0]);
-    assert!(!exps[1].contains("resolve 1"), "shrink picked unit var 1: {}", exps[1]);
-    assert!(exps[2].contains("pass:t0"), "size metrics failed: {}", exps[2]);
+    assert!(
+        !exps[0].contains("resolve 1"),
+        "picked unit var 1: {}",
+        exps[0]
+    );
+    assert!(
+        !exps[1].contains("resolve 1"),
+        "shrink picked unit var 1: {}",
+        exps[1]
+    );
+    assert!(
+        exps[2].contains("pass:t0"),
+        "size metrics failed: {}",
+        exps[2]
+    );
 
     // Formula where every variable has pos=3, neg=3 (prod=9 > deg=6): @top-bve-shrink must be empty,
     // while @top-bve-var still returns a variable and m4 > 0 is detected.
@@ -258,13 +306,12 @@ fn while_do_loops_fixpoint_bounds_and_errors() {
 macro peel = resolve @top-bve-shrink ; pass t0
 expand-seq while m2 > 0 and has @top-bve-shrink do peel
 expand-seq while 1 m2 > 0 and has @top-bve-shrink do peel
-expand-seq while n > 0 do noop
+expand-seq int i = 0 ; while i < 300 do set i = i + 1
 ",
     );
-    assert!(events(&log, "error").is_empty(), "{log}");
+    assert_eq!(events(&log, "error").len(), 1, "{log}");
     let exps = events(&log, "expand_seq");
-    // `while n > 0 do noop` must terminate on unchanged fingerprint in 1 step (no 4096-fuel error).
-    assert_eq!(exps.len(), 3, "{log}");
+    assert_eq!(exps.len(), 2, "{log}");
 
     // Control-flow errors in `while` and reserved keywords.
     let err_log = run_solo(
@@ -272,7 +319,7 @@ expand-seq while n > 0 do noop
         "\
 eval-seq while 0 n > 0 do pass t0
 eval-seq while 257 n > 0 do pass t0
-eval-seq while n > 0 do solve-leaf
+eval-seq while n > 0 do missing_primitive
 eval-seq while n > 0 pass t0
 eval-seq noop extra
 macro while = pass t0
@@ -326,7 +373,10 @@ eval-seq eqsplit -@top-sim-eq recurse fin
     );
     assert_eq!(events(&log, "error").len(), 1, "{log}"); // only `-@top-sim-eq` should error
     let exp = events(&log, "expand_seq")[0];
-    assert!(exp.contains("eqsplit 3 7 recurse fin"), "expected eqsplit 3 7, got: {exp}");
+    assert!(
+        exp.contains("eqsplit 3 7 recurse fin"),
+        "expected eqsplit 3 7, got: {exp}"
+    );
     let ev = events(&log, "eval_seq")[0];
     assert!(ev.contains(r#""verdict":"SAT""#), "{ev}");
     let ev_cost = count(ev, "selector_cost");
@@ -335,7 +385,10 @@ eval-seq eqsplit -@top-sim-eq recurse fin
         ev_cost > exp_cost && count(ev.split_once("\"@top-sim-eq#1\":").unwrap().1,"cache_hits")==1,
         "has @top-sim-eq + eqsplit @top-sim-eq expected discovery + streaming cache hit (ev={ev_cost}, exp={exp_cost})"
     );
-    assert!(events(&log, "verify_model")[0].contains("verified"), "{log}");
+    assert!(
+        events(&log, "verify_model")[0].contains("verified"),
+        "{log}"
+    );
 
     // Gate-free 3-SAT: @top-sim-eq must return empty (no false positives) and still bill selector_cost > 0.
     let pure3 = "p cnf 4 2\n1 2 3 0\n-1 -2 4 0\n";

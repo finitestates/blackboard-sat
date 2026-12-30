@@ -40,7 +40,14 @@ pub(super) struct WaveEntry {
 }
 
 pub(super) fn discover_pairs(f: &Formula, k: usize) -> (Vec<CoPair>, Vec<BridgePair>) {
-    pairs(f, k, true, true, &mut Work::default(), DiscoveryLimit::default())
+    pairs(
+        f,
+        k,
+        true,
+        true,
+        &mut Work::default(),
+        DiscoveryLimit::default(),
+    )
 }
 
 fn pairs(
@@ -1176,9 +1183,7 @@ pub(super) fn discover_sim_eq(
         }
     }
 
-    let has_bin = |a: Lit, b: Lit| -> bool {
-        bins.contains(&if a <= b { (a, b) } else { (b, a) })
-    };
+    let has_bin = |a: Lit, b: Lit| -> bool { bins.contains(&if a <= b { (a, b) } else { (b, a) }) };
 
     let mut gates: Vec<Option<SimGate>> = vec![None; n + 1];
     cost.tick((n + 1) as u64);
@@ -1394,11 +1399,7 @@ pub(super) fn discover_sim_eq(
     pairs.into_iter().map(|p| (p.3, p.4)).collect()
 }
 
-pub(super) fn discover_cut_vars(
-    f: &Formula,
-    cost: &mut Work,
-    cap: DiscoveryLimit,
-) -> Vec<usize> {
+pub(super) fn discover_cut_vars(f: &Formula, cost: &mut Work, cap: DiscoveryLimit) -> Vec<usize> {
     let n = f.num_vars;
     let m = f.num_clauses();
     let total = n + m;

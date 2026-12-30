@@ -4,12 +4,19 @@ use std::sync::Arc;
 use crate::amk::extract_amk_counters;
 use crate::autarky::{polarity_autarky_elim, AutarkyScratch};
 use crate::blackboard::{GlobalBlackboard, PublishRes, BB_STAB_CAP};
+use crate::fl_probe::{
+    cpr_emit_one_pr_binary, fl_probe_depth1, fl_probe_double_lookahead, fl_probe_in_tree,
+    FlProbeScratch,
+};
 use crate::gates::{detect_gate, gate_structural_hash};
 use crate::lit::{
     lit_from_dimacs, lit_is_neg, lit_neg, lit_pos, lit_to_dimacs, lit_var, pack_bin,
     ArticulationScratch, Formula, Lit, XorCut,
 };
-use crate::oneway_bin::{oneway_big_failed_literals, oneway_binary_implication_reduce, OnewayBinScratch};
+use crate::observatory::{FormulaSnap, ObsLevel, Observatory};
+use crate::oneway_bin::{
+    oneway_big_failed_literals, oneway_binary_implication_reduce, OnewayBinScratch,
+};
 use crate::prop::amo::WatchedAmo;
 use crate::prop::binary::BinaryGraph;
 use crate::prop::horn::HornExit;
@@ -18,12 +25,7 @@ use crate::prop::PropResult;
 use crate::scheduler::Solver;
 use crate::subsumption::{forward_subsumption_and_ssr, SubsumptionScratch};
 use crate::trail::Trail;
-use crate::fl_probe::{
-    cpr_emit_one_pr_binary, fl_probe_depth1, fl_probe_double_lookahead, fl_probe_in_tree,
-    FlProbeScratch,
-};
 use crate::vivify::{vivify_clauses, VivifyScratch};
-use crate::observatory::{FormulaSnap, ObsLevel, Observatory};
 use crate::work::Work;
 
 /// Exact equisatisfiable witness-lifting operations (chronological log, replayed in reverse).
@@ -35,7 +37,10 @@ pub enum UndoOp {
     /// Copies `rep` (with polarity) into `var` (equivalence substitution `var <-> rep`).
     CopyEquiv { var: usize, rep: Lit },
     /// Mass-bounded variable elimination (BVE): `pos_clauses` stores `C \ {+var}` for `+var` clauses.
-    ElimVar { var: usize, pos_clauses: Vec<Vec<Lit>> },
+    ElimVar {
+        var: usize,
+        pos_clauses: Vec<Vec<Lit>>,
+    },
     /// Blocked clause elimination (BCE): `clause` was blocked on `pivot`.
     BlockedClause { pivot: Lit, clause: Vec<Lit> },
 }
@@ -48,7 +53,9 @@ pub struct UndoStack {
 }
 
 impl UndoStack {
-    pub(crate) fn append(&mut self, other: Self) { self.ops.extend(other.ops); }
+    pub(crate) fn append(&mut self, other: Self) {
+        self.ops.extend(other.ops);
+    }
     pub fn push(&mut self, op: UndoOp) {
         self.ops.push(op);
     }
@@ -169,7 +176,10 @@ impl WitnessFile {
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
-        let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+        let mut lines = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'));
         let header = lines
             .next()
             .ok_or_else(|| "Empty witness file".to_string())?;
@@ -197,9 +207,8 @@ impl WitnessFile {
                     remap.clear();
                     remap.push(0);
                     for tok in &parts[1..] {
-                        let gv: usize = tok
-                            .parse()
-                            .map_err(|_| format!("Bad remap var '{tok}'"))?;
+                        let gv: usize =
+                            tok.parse().map_err(|_| format!("Bad remap var '{tok}'"))?;
                         remap.push(gv);
                     }
                 }
@@ -254,9 +263,7 @@ impl WitnessFile {
                         }
                         let mut cl = Vec::new();
                         for tok in &cp[1..] {
-                            let d: i32 = tok
-                                .parse()
-                                .map_err(|_| format!("Bad C lit '{tok}'"))?;
+                            let d: i32 = tok.parse().map_err(|_| format!("Bad C lit '{tok}'"))?;
                             if d == 0 {
                                 break;
                             }
@@ -278,9 +285,7 @@ impl WitnessFile {
                     }
                     let mut clause = Vec::new();
                     for tok in &parts[2..] {
-                        let d: i32 = tok
-                            .parse()
-                            .map_err(|_| format!("Bad B lit '{tok}'"))?;
+                        let d: i32 = tok.parse().map_err(|_| format!("Bad B lit '{tok}'"))?;
                         if d == 0 {
                             break;
                         }
@@ -394,11 +399,7 @@ pub fn parse_solver_model(text: &str, num_vars: usize) -> Result<Vec<u8>, String
     if !saw_v_lines {
         for raw in text.lines() {
             let line = raw.trim();
-            if line.is_empty()
-                || line.starts_with('c')
-                || line.starts_with('s')
-                || line == "SAT"
-            {
+            if line.is_empty() || line.starts_with('c') || line.starts_with('s') || line == "SAT" {
                 continue;
             }
             for tok in line.split_whitespace() {
@@ -825,27 +826,90 @@ impl PassId {
     #[inline]
     fn entry(self) -> LadderEntry {
         match self {
-            Self::T0 => LadderEntry { run: pass_tier0_up_scc, triggers: DELTA_UNITS_EQUIVS | DELTA_NEW_BINS },
-            Self::OnewayFl => LadderEntry { run: pass_tier0_oneway_fl, triggers: DELTA_UNITS_EQUIVS | DELTA_NEW_BINS },
-            Self::Xor => LadderEntry { run: pass_tier1_xor, triggers: DELTA_MONOTONE },
-            Self::Amo => LadderEntry { run: pass_tier1_amo, triggers: DELTA_MONOTONE },
-            Self::Amk => LadderEntry { run: pass_tier1_amk, triggers: DELTA_MONOTONE },
-            Self::Tier2 => LadderEntry { run: pass_tier2_cross_algebra, triggers: DELTA_MONOTONE },
-            Self::OnewayBin => LadderEntry { run: pass_tier3_oneway_bin, triggers: DELTA_MONOTONE },
-            Self::Ssr => LadderEntry { run: pass_tier3_subsumption_ssr, triggers: DELTA_MONOTONE },
-            Self::GateHash => LadderEntry { run: pass_tier3_gate_hash, triggers: DELTA_ALL },
-            Self::Fl => LadderEntry { run: pass_tier3_fl_probe, triggers: DELTA_MONOTONE },
-            Self::Fl1 => LadderEntry { run: pass_tier3_fl_depth1, triggers: DELTA_MONOTONE },
-            Self::Dl => LadderEntry { run: pass_tier3_fl_double_lookahead, triggers: DELTA_MONOTONE },
-            Self::Vivify => LadderEntry { run: pass_tier3_vivify, triggers: DELTA_MONOTONE },
-            Self::HbrSub => LadderEntry { run: pass_tier3_hbr_subsumption, triggers: DELTA_MONOTONE },
-            Self::ProbeHbr => LadderEntry { run: pass_tier3_probe_hbr, triggers: DELTA_MONOTONE },
-            Self::Ple => LadderEntry { run: pass_tier3_ple, triggers: DELTA_ALL },
-            Self::Autarky => LadderEntry { run: pass_tier3_autarky, triggers: DELTA_ALL },
-            Self::Bve => LadderEntry { run: pass_tier3_bve, triggers: DELTA_ALL },
-            Self::Bce => LadderEntry { run: pass_tier3_bce, triggers: DELTA_ALL },
-            Self::Cpr => LadderEntry { run: pass_tier3_cpr, triggers: DELTA_ALL },
-            Self::Horn => LadderEntry { run: pass_tier4_schaefer_horn, triggers: DELTA_ALL },
+            Self::T0 => LadderEntry {
+                run: pass_tier0_up_scc,
+                triggers: DELTA_UNITS_EQUIVS | DELTA_NEW_BINS,
+            },
+            Self::OnewayFl => LadderEntry {
+                run: pass_tier0_oneway_fl,
+                triggers: DELTA_UNITS_EQUIVS | DELTA_NEW_BINS,
+            },
+            Self::Xor => LadderEntry {
+                run: pass_tier1_xor,
+                triggers: DELTA_MONOTONE,
+            },
+            Self::Amo => LadderEntry {
+                run: pass_tier1_amo,
+                triggers: DELTA_MONOTONE,
+            },
+            Self::Amk => LadderEntry {
+                run: pass_tier1_amk,
+                triggers: DELTA_MONOTONE,
+            },
+            Self::Tier2 => LadderEntry {
+                run: pass_tier2_cross_algebra,
+                triggers: DELTA_MONOTONE,
+            },
+            Self::OnewayBin => LadderEntry {
+                run: pass_tier3_oneway_bin,
+                triggers: DELTA_MONOTONE,
+            },
+            Self::Ssr => LadderEntry {
+                run: pass_tier3_subsumption_ssr,
+                triggers: DELTA_MONOTONE,
+            },
+            Self::GateHash => LadderEntry {
+                run: pass_tier3_gate_hash,
+                triggers: DELTA_ALL,
+            },
+            Self::Fl => LadderEntry {
+                run: pass_tier3_fl_probe,
+                triggers: DELTA_MONOTONE,
+            },
+            Self::Fl1 => LadderEntry {
+                run: pass_tier3_fl_depth1,
+                triggers: DELTA_MONOTONE,
+            },
+            Self::Dl => LadderEntry {
+                run: pass_tier3_fl_double_lookahead,
+                triggers: DELTA_MONOTONE,
+            },
+            Self::Vivify => LadderEntry {
+                run: pass_tier3_vivify,
+                triggers: DELTA_MONOTONE,
+            },
+            Self::HbrSub => LadderEntry {
+                run: pass_tier3_hbr_subsumption,
+                triggers: DELTA_MONOTONE,
+            },
+            Self::ProbeHbr => LadderEntry {
+                run: pass_tier3_probe_hbr,
+                triggers: DELTA_MONOTONE,
+            },
+            Self::Ple => LadderEntry {
+                run: pass_tier3_ple,
+                triggers: DELTA_ALL,
+            },
+            Self::Autarky => LadderEntry {
+                run: pass_tier3_autarky,
+                triggers: DELTA_ALL,
+            },
+            Self::Bve => LadderEntry {
+                run: pass_tier3_bve,
+                triggers: DELTA_ALL,
+            },
+            Self::Bce => LadderEntry {
+                run: pass_tier3_bce,
+                triggers: DELTA_ALL,
+            },
+            Self::Cpr => LadderEntry {
+                run: pass_tier3_cpr,
+                triggers: DELTA_ALL,
+            },
+            Self::Horn => LadderEntry {
+                run: pass_tier4_schaefer_horn,
+                triggers: DELTA_ALL,
+            },
         }
     }
 }
@@ -988,7 +1052,9 @@ impl FlFssMetric {
         match s.trim().to_ascii_lowercase().as_str() {
             "raw" | "m2" => Ok(Self::Raw),
             "effective" | "eff" | "m2_eff" | "m2-eff" => Ok(Self::Effective),
-            other => Err(format!("Invalid fl-metric '{other}'. Expected raw|effective")),
+            other => Err(format!(
+                "Invalid fl-metric '{other}'. Expected raw|effective"
+            )),
         }
     }
 
@@ -1005,7 +1071,9 @@ impl FlFssMetric {
 /// inputs can create artificial cross terms even when z has none itself.
 /// Keep other edges (including rewritten clauses and bipolar bridges).
 /// This changes the heuristic only, never the CNF or the propagation graph.
-pub fn effective_binary_count(f: &Formula) -> f64 { metered_binary_count(f,&mut Work::default()) }
+pub fn effective_binary_count(f: &Formula) -> f64 {
+    metered_binary_count(f, &mut Work::default())
+}
 pub(crate) fn metered_binary_count(f: &Formula, w: &mut Work) -> f64 {
     w.tick(f.num_clauses() as u64);
     if !(0..f.num_clauses()).any(|cid| f.clause(cid).len() == 2) {
@@ -1069,7 +1137,10 @@ pub(crate) fn metered_binary_count(f: &Formula, w: &mut Work) -> f64 {
         return 0.0;
     }
     let n = occurrences.iter().filter(|&&d| d != 0).count();
-    let cross: f64 = degree.chunks_exact(2).map(|d| d[0] as f64 * d[1] as f64).sum();
+    let cross: f64 = degree
+        .chunks_exact(2)
+        .map(|d| d[0] as f64 * d[1] as f64)
+        .sum();
     n as f64 * cross / m2 as f64
 }
 
@@ -1105,7 +1176,11 @@ pub(crate) fn fl_passes_fss_gate_metered(
     }
 }
 
-pub fn fl_passes_fss_gate_with_metric(f: &Formula, reach: Option<f64>, metric: FlFssMetric) -> bool {
+pub fn fl_passes_fss_gate_with_metric(
+    f: &Formula,
+    reach: Option<f64>,
+    metric: FlFssMetric,
+) -> bool {
     fl_passes_fss_gate_metered(f, reach, metric, &mut Work::default())
 }
 
@@ -1357,7 +1432,9 @@ fn pass_tier0_oneway_fl(ctx: &mut ReduceCtx<'_>) -> RuleStep {
         Ok(units) => {
             ctx.stats.t0_oneway_units += units;
             if units > 0 || ctx.bb.epoch() != ep_before {
-                return RuleStep::Progress(DELTA_UNITS_EQUIVS | DELTA_NEW_BINS | DELTA_SHRUNK_OR_ADDED);
+                return RuleStep::Progress(
+                    DELTA_UNITS_EQUIVS | DELTA_NEW_BINS | DELTA_SHRUNK_OR_ADDED,
+                );
             }
             RuleStep::NoChange
         }
@@ -1997,7 +2074,9 @@ fn finalize_reduce_stats(
     trace_context: Option<(usize, &'static str)>,
 ) {
     stats.stop_reason = reason;
-    stats.final_bins = (0..cur.num_clauses()).filter(|&i| cur.clause(i).len() == 2).count();
+    stats.final_bins = (0..cur.num_clauses())
+        .filter(|&i| cur.clause(i).len() == 2)
+        .count();
     stats.final_vars = cur.active_vars();
     stats.final_clauses = cur.num_clauses() + cur.unit_lits.len();
     stats.final_lits = cur.input_lits();
@@ -2172,7 +2251,17 @@ pub fn reduce_with_config_scratch(
     cfg: ReduceConfig,
     scratch: &mut ReduceScratch,
 ) -> (ReduceOutcome, ReduceStats) {
-    reduce_with_config_scratch_obs(original, bb, cfg, scratch, None, "", 0, "full", Work::default())
+    reduce_with_config_scratch_obs(
+        original,
+        bb,
+        cfg,
+        scratch,
+        None,
+        "",
+        0,
+        "full",
+        Work::default(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2190,7 +2279,9 @@ pub fn reduce_with_config_scratch_obs(
     let mut ctx = match prepare_reduction(original, bb, cfg, scratch) {
         Ok(ctx) => ctx,
         Err(stats) => {
-            if let Some(o) = obs { o.emit_work(node_path, "init", &stats.work); }
+            if let Some(o) = obs {
+                o.emit_work(node_path, "init", &stats.work);
+            }
             return (ReduceOutcome::Unsat, stats);
         }
     };
@@ -2216,7 +2307,13 @@ pub fn reduce_with_config_scratch_obs(
                     continue;
                 }
                 let (step_res, before_snap) = run_metered_pass(
-                    &mut ctx, pid, obs, node_path, node_depth, profile, base_cum_work,
+                    &mut ctx,
+                    pid,
+                    obs,
+                    node_path,
+                    node_depth,
+                    profile,
+                    base_cum_work,
                 );
 
                 match step_res {
@@ -2294,7 +2391,13 @@ pub fn reduce_with_config_scratch_obs(
     // only if `'fixpoint` exited via `max_rounds` with pending Tier 0 work.
     if (pending[0] & PassId::T0.entry().triggers) != 0 {
         let (step, _) = run_metered_pass(
-            &mut ctx, PassId::T0, obs, node_path, node_depth, profile, base_cum_work,
+            &mut ctx,
+            PassId::T0,
+            obs,
+            node_path,
+            node_depth,
+            profile,
+            base_cum_work,
         );
         match step {
             RuleStep::Unsat => {
@@ -2543,46 +2646,55 @@ fn mass_bounded_var_elim(
         }
 
         let old_clauses = scratch.pos_live.len() + scratch.neg_live.len();
-        let old_lits: usize = scratch.pos_live.iter().map(|&c| f.clause(c).len()).sum::<usize>()
-            + scratch.neg_live.iter().map(|&c| f.clause(c).len()).sum::<usize>();
+        let old_lits: usize = scratch
+            .pos_live
+            .iter()
+            .map(|&c| f.clause(c).len())
+            .sum::<usize>()
+            + scratch
+                .neg_live
+                .iter()
+                .map(|&c| f.clause(c).len())
+                .sum::<usize>();
 
         let mut resolvents: Vec<Vec<Lit>> = Vec::new();
         let mut new_lits = 0usize;
         let mut exceeded = false;
 
-        let mut try_resolve_pair = |pc: usize, nc: usize, res_buf: &mut Vec<Lit>, work: &mut Work| -> Result<bool, ()> {
-            let pcl = f.clause(pc);
-            let ncl = f.clause(nc);
-            work.tick((pcl.len() + ncl.len()) as u64);
-            res_buf.clear();
-            for &l in pcl {
-                if lit_var(l) != v {
-                    res_buf.push(l);
+        let mut try_resolve_pair =
+            |pc: usize, nc: usize, res_buf: &mut Vec<Lit>, work: &mut Work| -> Result<bool, ()> {
+                let pcl = f.clause(pc);
+                let ncl = f.clause(nc);
+                work.tick((pcl.len() + ncl.len()) as u64);
+                res_buf.clear();
+                for &l in pcl {
+                    if lit_var(l) != v {
+                        res_buf.push(l);
+                    }
                 }
-            }
-            for &l in ncl {
-                if lit_var(l) != v {
-                    res_buf.push(l);
+                for &l in ncl {
+                    if lit_var(l) != v {
+                        res_buf.push(l);
+                    }
                 }
-            }
-            res_buf.sort_unstable();
-            res_buf.dedup();
-            let is_taut = res_buf
-                .windows(2)
-                .any(|w| lit_var(w[0]) == lit_var(w[1]) && w[0] != w[1]);
-            if is_taut {
-                return Ok(true);
-            }
-            if res_buf.is_empty() {
-                return Err(()); // Exact UNSAT via resolution!
-            }
-            new_lits += res_buf.len();
-            if new_lits > old_lits || resolvents.len() + 1 > old_clauses {
-                return Ok(false);
-            }
-            resolvents.push(res_buf.clone());
-            Ok(true)
-        };
+                res_buf.sort_unstable();
+                res_buf.dedup();
+                let is_taut = res_buf
+                    .windows(2)
+                    .any(|w| lit_var(w[0]) == lit_var(w[1]) && w[0] != w[1]);
+                if is_taut {
+                    return Ok(true);
+                }
+                if res_buf.is_empty() {
+                    return Err(()); // Exact UNSAT via resolution!
+                }
+                new_lits += res_buf.len();
+                if new_lits > old_lits || resolvents.len() + 1 > old_clauses {
+                    return Ok(false);
+                }
+                resolvents.push(res_buf.clone());
+                Ok(true)
+            };
 
         if let Some(ref g) = gate {
             // Gate-aware restricted resolution: ONLY (def_pos x ext_neg) U (ext_pos x def_neg).
@@ -2638,7 +2750,11 @@ fn mass_bounded_var_elim(
                 Some(g) => g.def_pos.contains(&pc),
                 None => true,
             };
-            let mut without_v = if save_for_undo { Vec::new() } else { Vec::new() };
+            let mut without_v = if save_for_undo {
+                Vec::new()
+            } else {
+                Vec::new()
+            };
             let cl = f.clause(pc);
             work.tick(cl.len() as u64);
             for &l in cl {
@@ -2829,7 +2945,7 @@ fn blocked_clause_elim(f: &Formula, undo: &mut UndoStack, work: &mut Work) -> (F
 
 mod normal;
 use normal::prepare_reduction;
-pub(crate) use normal::{normalize_with,ResidualCounts,SccMode};
+pub(crate) use normal::{normalize_with, ResidualCounts, SccMode};
 
 /// Tier 2: Cross-Algebraic Pure-Entailment Closure (`BlackboardSpec.v` Sections 6 & 7).
 fn run_tier2_cross_algebra(
@@ -2904,9 +3020,7 @@ fn run_tier2_cross_algebra(
         bb.read_xors_since(&mut xcur, &mut bb_xors);
         for xc in bb_xors {
             stats.work.tick(xc.k as u64);
-            if xc.k >= 2
-                && (0..(xc.k as usize)).all(|i| !eliminated_var[xc.vars[i] as usize])
-            {
+            if xc.k >= 2 && (0..(xc.k as usize)).all(|i| !eliminated_var[xc.vars[i] as usize]) {
                 all_xors.push((xc.vars[..(xc.k as usize)].to_vec(), xc.rhs & 1));
             }
         }
@@ -3101,7 +3215,9 @@ fn run_tier2_cross_algebra(
                     // Merge duplicate literals (e.g. after ELS equivalence substitution)
                     if let Some((_, ew)) = active_terms.iter_mut().find(|(el, _)| *el == l) {
                         *ew = ew.saturating_add(w);
-                    } else if let Some(pos) = active_terms.iter().position(|(el, _)| *el == lit_neg(l)) {
+                    } else if let Some(pos) =
+                        active_terms.iter().position(|(el, _)| *el == lit_neg(l))
+                    {
                         // Complementary pair `w1*l + w2*(~l)` spends `min(w1, w2)` unconditionally!
                         let (_, w2) = active_terms[pos];
                         let c = w.min(w2);
@@ -3124,7 +3240,9 @@ fn run_tier2_cross_algebra(
             }
 
             // 7b. CardStab + Bin: At-Least-One Bound Peeling & Implication Unit
-            stats.work.tick((bins.len() * (active_terms.len() + 1)) as u64);
+            stats
+                .work
+                .tick((bins.len() * (active_terms.len() + 1)) as u64);
             for &(a, b) in &bins {
                 if let (Some(ia), Some(ib)) = (
                     active_terms.iter().position(|&(l, w)| l == a && w > 0),
@@ -3142,7 +3260,9 @@ fn run_tier2_cross_algebra(
                 }
                 // `wcard_impl_bin_unit`: `(~l1 \/ l2)` with `l1, l2` in terms & `w1 + w2 > cap` => `~l1`
                 if let (Some(i1), Some(i2)) = (
-                    active_terms.iter().position(|&(l, w)| l == lit_neg(a) && w > 0),
+                    active_terms
+                        .iter()
+                        .position(|&(l, w)| l == lit_neg(a) && w > 0),
                     active_terms.iter().position(|&(l, w)| l == b && w > 0),
                 ) {
                     if i1 != i2 && active_terms[i1].1.saturating_add(active_terms[i2].1) > cap {
@@ -3154,7 +3274,9 @@ fn run_tier2_cross_algebra(
                     }
                 }
                 if let (Some(i1), Some(i2)) = (
-                    active_terms.iter().position(|&(l, w)| l == lit_neg(b) && w > 0),
+                    active_terms
+                        .iter()
+                        .position(|&(l, w)| l == lit_neg(b) && w > 0),
                     active_terms.iter().position(|&(l, w)| l == a && w > 0),
                 ) {
                     if i1 != i2 && active_terms[i1].1.saturating_add(active_terms[i2].1) > cap {
@@ -3183,9 +3305,12 @@ fn run_tier2_cross_algebra(
                         let v = v_u32 as usize;
                         let lp = lit_pos(v);
                         let ln = lit_neg(lp);
-                        if let Some(idx) = active_terms.iter().position(|&(l, w)| l == lp && w > 0) {
+                        if let Some(idx) = active_terms.iter().position(|&(l, w)| l == lp && w > 0)
+                        {
                             matched_idx.push(idx);
-                        } else if let Some(idx) = active_terms.iter().position(|&(l, w)| l == ln && w > 0) {
+                        } else if let Some(idx) =
+                            active_terms.iter().position(|&(l, w)| l == ln && w > 0)
+                        {
                             matched_idx.push(idx);
                             lit_rhs ^= 1;
                         } else {
@@ -3253,7 +3378,9 @@ fn run_tier2_cross_algebra(
 
             // 7a. Pairwise Overflow Binary: `w1 + w2 > cap => (~l1 \/ ~l2)`
             if active_terms.len() <= 32 {
-                stats.work.tick((active_terms.len() * active_terms.len() / 2) as u64);
+                stats
+                    .work
+                    .tick((active_terms.len() * active_terms.len() / 2) as u64);
                 for i in 0..active_terms.len() {
                     let (l1, w1) = active_terms[i];
                     for &(l2, w2) in &active_terms[(i + 1)..] {
@@ -3382,7 +3509,9 @@ fn probe_hbr_level0(
     }
 
     let mut cands: Vec<Lit> = Vec::with_capacity(64);
-    stats.work.tick(solver.cnf.num_clauses() as u64 + f.input_lits() as u64 + n as u64);
+    stats
+        .work
+        .tick(solver.cnf.num_clauses() as u64 + f.input_lits() as u64 + n as u64);
     solver.brancher.top_k_candidates(
         &solver.trail,
         &solver.cnf.lit_slab,
@@ -3426,7 +3555,9 @@ fn probe_hbr_level0(
                 }
             }
         }
-        stats.work.tick(solver.trail.len().saturating_sub(base_len) as u64);
+        stats
+            .work
+            .tick(solver.trail.len().saturating_sub(base_len) as u64);
         solver.backtrack_to(0);
 
         if pos_conf {
@@ -3460,7 +3591,9 @@ fn probe_hbr_level0(
                 }
             }
         }
-        stats.work.tick(solver.trail.len().saturating_sub(base_len) as u64);
+        stats
+            .work
+            .tick(solver.trail.len().saturating_sub(base_len) as u64);
         solver.backtrack_to(0);
 
         if neg_conf {
@@ -3688,7 +3821,9 @@ fn unit_and_equiv_reduce(
     let buf = &mut scratch.compact_buf;
     let eliminated_var = &scratch.eliminated_var;
 
-    stats.work.tick(f.num_clauses() as u64 + f.input_lits() as u64);
+    stats
+        .work
+        .tick(f.num_clauses() as u64 + f.input_lits() as u64);
     for cid in 0..f.num_clauses() {
         let cl = f.clause(cid);
 

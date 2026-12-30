@@ -6,7 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
-const VERSION: &str = "Pilot-v43-fuel-v1";
+const VERSION: &str = "Pilot-v45-typed-misses-v2";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -497,11 +497,7 @@ impl Search {
     ) -> Result<Self> {
         let mut search = Self::get(l)?;
         let n = usize::get(l)?;
-        if n == 0
-            || n > 1_000_000
-            || search.native_calls != 0
-            || search.samples > 32
-        {
+        if n == 0 || n > 1_000_000 || search.native_calls != 0 || search.samples > 32 {
             return Err("Invalid frontier".into());
         }
         if search.memory.frames.len() != search.visits.len() {
@@ -773,7 +769,8 @@ impl Checkpoint {
             depth,
             cost,
             selectors,
-            wall_ns, replay,
+            wall_ns,
+            replay,
             selector_ns,
             solver_budget,
             config,

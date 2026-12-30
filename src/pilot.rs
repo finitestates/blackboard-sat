@@ -4,28 +4,30 @@ use std::time::Instant;
 
 use crate::blackboard::{GlobalBlackboard, PublishRes};
 use crate::fl_probe::{fl_probe_depth1_with_cands, FlProbeScratch};
-use crate::lit::{lit_from_dimacs, lit_is_neg, lit_neg, lit_pos, lit_to_dimacs, lit_var, Formula, Lit};
-use crate::observatory::{formula_fingerprint, json_escape, FormulaSnap, ObsLevel, Observatory};
-use crate::reduce::{
-    effective_binary_count, fl_passes_fss_gate_with_metric, reduce_with_config, FlFssMetric,
-    LadderSpec, ReduceConfig, ReduceOutcome, DEFAULT_FL_FSS_REACH, FL_FSS_CRITICAL_ALPHA2,
+use crate::lit::{
+    lit_from_dimacs, lit_is_neg, lit_neg, lit_pos, lit_to_dimacs, lit_var, Formula, Lit,
 };
+use crate::observatory::{formula_fingerprint, json_escape, FormulaSnap, ObsLevel, Observatory};
 use crate::pilot_ops::{
     add_at_least_k, add_at_most_k, add_lemma_clause, add_xor_parity, analyze_components,
     analyze_structural_cut, apply_bridge, apply_hbr_all, apply_hbr_pair, define_bva, define_ite,
     define_or_onesided, delete_clause, discover_bridges, is_autarky, resolve_clause_pair,
     BridgeResult, ComponentsReport,
 };
+use crate::reduce::{
+    effective_binary_count, fl_passes_fss_gate_with_metric, reduce_with_config, FlFssMetric,
+    LadderSpec, ReduceConfig, ReduceOutcome, DEFAULT_FL_FSS_REACH, FL_FSS_CRITICAL_ALPHA2,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::rfs::{
-    add_clause_to_formula, add_xor3_parity, define_and, define_or, define_xor2,
-    resolve_var, restrict_formula_lits, solve_rfs_parallel_obs,
-    substitute_equiv, RfsConfig, SplitRule, SubtreeFlags, MAX_LEAF_LIMIT,
+    add_clause_to_formula, add_xor3_parity, define_and, define_or, define_xor2, resolve_var,
+    restrict_formula_lits, solve_rfs_parallel_obs, substitute_equiv, RfsConfig, SplitRule,
+    SubtreeFlags, MAX_LEAF_LIMIT,
 };
+use crate::rfs::{metered_split, split_cubes, transform_work, SplitCubes};
 use crate::scheduler::SolveOutcome;
 use crate::work::Work;
-use crate::rfs::{metered_split, split_cubes, transform_work, SplitCubes};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PilotProfileMode {
@@ -46,7 +48,9 @@ impl PilotProfileMode {
             "full" | "root" => Ok(Self::Full),
             "in-tree" | "in_tree" | "tree" => Ok(Self::InTree),
             "low" | "low-struct" | "low_structure" => Ok(Self::LowStruct),
-            other => Err(format!("Invalid profile '{other}'. Expected auto|full|in-tree|low")),
+            other => Err(format!(
+                "Invalid profile '{other}'. Expected auto|full|in-tree|low"
+            )),
         }
     }
 
@@ -74,13 +78,17 @@ impl PilotCutoff {
             return Ok(Self::Off);
         }
         if let Some(num) = t.strip_suffix('x') {
-            let r: f64 = num.parse().map_err(|_| format!("Invalid cutoff ratio '{s}'"))?;
+            let r: f64 = num
+                .parse()
+                .map_err(|_| format!("Invalid cutoff ratio '{s}'"))?;
             if !(r.is_finite() && r > 0.0) {
                 return Err(format!("Cutoff ratio must be positive: '{s}'"));
             }
             return Ok(Self::Ratio(r));
         }
-        let cost: u64 = t.parse().map_err(|_| format!("Invalid cutoff '{s}'. Use off, <cost>, or <ratio>x"))?;
+        let cost: u64 = t
+            .parse()
+            .map_err(|_| format!("Invalid cutoff '{s}'. Use off, <cost>, or <ratio>x"))?;
         Ok(Self::Cost(cost))
     }
 
@@ -103,7 +111,7 @@ impl PilotCutoff {
 
 #[derive(Clone, Default)]
 struct History {
-    memory:memory::Memory,
+    memory: memory::Memory,
     graph_node: u64,
     graph_cost: u64,
     scc_history: adaptive::Window,
@@ -118,7 +126,7 @@ struct History {
     samples: u32,
 }
 
-#[derive(Clone,Copy)]
+#[derive(Clone, Copy)]
 pub struct FlightLimits {
     control: usize,
     compute: usize,
@@ -128,19 +136,40 @@ pub struct FlightLimits {
     total: Option<u64>,
 }
 impl Default for FlightLimits {
-    fn default() -> Self { Self { control:4096,compute:262144,sample: None, max_depth: 256, selector: None, total: None } }
+    fn default() -> Self {
+        Self {
+            control: 4096,
+            compute: 262144,
+            sample: None,
+            max_depth: 256,
+            selector: None,
+            total: None,
+        }
+    }
 }
 impl FlightLimits {
-    fn budget(self,limit:Option<u64>)->Option<u64>{
-        limit.into_iter().chain(self.total).chain(self.selector).min()
+    fn budget(self, limit: Option<u64>) -> Option<u64> {
+        limit
+            .into_iter()
+            .chain(self.total)
+            .chain(self.selector)
+            .min()
     }
-    fn stop(self,limit:Option<u64>,solver:u64,selectors:u64)->Option<&'static str>{
-        let cap=self.budget(limit)?;
-        if cap!=0 && solver.saturating_add(selectors)<=cap{return None}
-        Some(if self.total==Some(cap){"total_cutoff"}else if limit==Some(cap){"cutoff"}else{"selector_cutoff"})
+    fn stop(self, limit: Option<u64>, solver: u64, selectors: u64) -> Option<&'static str> {
+        let cap = self.budget(limit)?;
+        if cap != 0 && solver.saturating_add(selectors) <= cap {
+            return None;
+        }
+        Some(if self.total == Some(cap) {
+            "total_cutoff"
+        } else if limit == Some(cap) {
+            "cutoff"
+        } else {
+            "selector_cutoff"
+        })
     }
-    fn solver_limit(self,limit:Option<u64>,selectors:u64)->Option<u64>{
-        self.budget(limit).map(|v|v.saturating_sub(selectors))
+    fn solver_limit(self, limit: Option<u64>, selectors: u64) -> Option<u64> {
+        self.budget(limit).map(|v| v.saturating_sub(selectors))
     }
 }
 
@@ -189,8 +218,14 @@ impl Default for PilotConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CubeCover {
     Exact,
-    Imperfect { missing: usize, overlap: usize, total: usize },
-    TooWide { num_vars: usize },
+    Imperfect {
+        missing: usize,
+        overlap: usize,
+        total: usize,
+    },
+    TooWide {
+        num_vars: usize,
+    },
 }
 
 /// Checks whether `cubes` forms a complete, pairwise-disjoint partition of all truth assignments
@@ -207,7 +242,11 @@ pub fn check_cube_partition_cover(cubes: &[Vec<Lit>]) -> CubeCover {
     }
     let k = vars.len();
     if k == 0 {
-        return CubeCover::Imperfect { missing: 1, overlap: 0, total: 1 };
+        return CubeCover::Imperfect {
+            missing: 1,
+            overlap: 0,
+            total: 1,
+        };
     }
     if k > 12 {
         return CubeCover::TooWide { num_vars: k };
@@ -253,7 +292,11 @@ pub fn check_cube_partition_cover(cubes: &[Vec<Lit>]) -> CubeCover {
     if missing == 0 && overlap == 0 {
         CubeCover::Exact
     } else {
-        CubeCover::Imperfect { missing, overlap, total }
+        CubeCover::Imperfect {
+            missing,
+            overlap,
+            total,
+        }
     }
 }
 
@@ -284,7 +327,13 @@ impl Siblings {
         match self {
             Self::Empty => None,
             Self::Ready(v) => v.pop(),
-            Self::Planned { parent, rule, cubes, skip, base } => {
+            Self::Planned {
+                parent,
+                rule,
+                cubes,
+                skip,
+                base,
+            } => {
                 for (i, cube) in cubes {
                     if *skip == Some(i) {
                         *skip = None;
@@ -293,7 +342,11 @@ impl Siblings {
                     if let Some(f) = restrict_formula_lits(parent, &cube) {
                         let mut work = *base;
                         work += transform_work(parent, Some(&f));
-                        return Some((format!("{}:b{i}{}", rule.name(), format_cube(&cube)), f, work));
+                        return Some((
+                            format!("{}:b{i}{}", rule.name(), format_cube(&cube)),
+                            f,
+                            work,
+                        ));
                     }
                 }
                 None
@@ -305,7 +358,9 @@ impl Siblings {
         match self {
             Self::Empty => Vec::new(),
             Self::Ready(v) => v.iter().rev().map(|(l, _, _)| l.clone()).collect(),
-            Self::Planned { rule, cubes, skip, .. } => {
+            Self::Planned {
+                rule, cubes, skip, ..
+            } => {
                 let mut out = Vec::new();
                 for (i, cube) in cubes.clone() {
                     if *skip == Some(i) {
@@ -330,7 +385,11 @@ struct PilotFrame {
     explored_siblings: Vec<String>,
 }
 
-fn active_in_tree_flags(frame: &PilotFrame, cfg: &PilotConfig, is_child: bool) -> Option<SubtreeFlags> {
+fn active_in_tree_flags(
+    frame: &PilotFrame,
+    cfg: &PilotConfig,
+    is_child: bool,
+) -> Option<SubtreeFlags> {
     match cfg.profile_mode {
         PilotProfileMode::Full => None,
         PilotProfileMode::InTree => Some(SubtreeFlags {
@@ -382,7 +441,11 @@ fn make_rfs_cfg(
     }
 }
 
-fn make_reduce_cfg(frame: &PilotFrame, cfg: &PilotConfig, pass_name: &str) -> Result<ReduceConfig, String> {
+fn make_reduce_cfg(
+    frame: &PilotFrame,
+    cfg: &PilotConfig,
+    pass_name: &str,
+) -> Result<ReduceConfig, String> {
     let leaf_cap = cfg.leaf_limit.min(MAX_LEAF_LIMIT);
     let base = match active_in_tree_flags(frame, cfg, false) {
         None => ReduceConfig::full(),
@@ -399,12 +462,20 @@ fn make_reduce_cfg(frame: &PilotFrame, cfg: &PilotConfig, pass_name: &str) -> Re
         Ok(rcfg)
     } else {
         let ladder_str = if pass_name == "t0" { "none" } else { pass_name };
-        let l = LadderSpec::parse(ladder_str).map_err(|e| format!("Invalid pass '{pass_name}': {e}"))?;
-        Ok(base.with_ladder(l).with_fl_fss_reach(None).with_fl_fss_metric(cfg.fl_fss_metric))
+        let l = LadderSpec::parse(ladder_str)
+            .map_err(|e| format!("Invalid pass '{pass_name}': {e}"))?;
+        Ok(base
+            .with_ladder(l)
+            .with_fl_fss_reach(None)
+            .with_fl_fss_metric(cfg.fl_fss_metric))
     }
 }
 
-fn formula_metrics(f: &Formula, reach: Option<f64>, metric: FlFssMetric) -> (FormulaSnap, f64, f64, f64, bool, f64) {
+fn formula_metrics(
+    f: &Formula,
+    reach: Option<f64>,
+    metric: FlFssMetric,
+) -> (FormulaSnap, f64, f64, f64, bool, f64) {
     let snap = FormulaSnap::of(f);
     let n = snap.vars.max(1) as f64;
     let a_tot = snap.clauses as f64 / n;
@@ -432,7 +503,11 @@ fn format_cubes(cubes: &[Vec<Lit>]) -> String {
 fn format_cover(cov: CubeCover) -> String {
     match cov {
         CubeCover::Exact => "EXACT".to_string(),
-        CubeCover::Imperfect { missing, overlap, total } => {
+        CubeCover::Imperfect {
+            missing,
+            overlap,
+            total,
+        } => {
             format!("WARNING(missing={missing}/{total}, overlap={overlap}/{total})")
         }
         CubeCover::TooWide { num_vars } => format!("UNCHECKED({num_vars} vars > 12)"),
@@ -555,10 +630,10 @@ fn policy_assumptions(spec: &str, f: &Formula) -> Result<Vec<Lit>, StepError> {
     for &l in f.unit_lits.iter().chain(&f.lit_slab) {
         active[lit_var(l)] = true;
     }
-    checked_assumptions(&active,spec,f)
+    checked_assumptions(&active, spec, f)
 }
-fn checked_assumptions(active:&[bool],spec:&str,f:&Formula)->Result<Vec<Lit>,StepError>{
-    let lits=policy_lits(spec,f.num_vars)?;
+fn checked_assumptions(active: &[bool], spec: &str, f: &Formula) -> Result<Vec<Lit>, StepError> {
+    let lits = policy_lits(spec, f.num_vars)?;
     for &l in &lits {
         let v = lit_var(l);
         if !active[v] {
@@ -575,16 +650,19 @@ fn parse_lits_in_range(spec: &str, num_vars: usize) -> Result<Vec<Lit>, String> 
 fn policy_lits(spec: &str, num_vars: usize) -> Result<Vec<Lit>, StepError> {
     let mut lits = Vec::new();
     for tok in spec.split_whitespace() {
-        let d: i32 = tok
-            .parse()
-            .map_err(|_| format!("Invalid literal: {tok}"))?;
+        let d: i32 = tok.parse().map_err(|_| format!("Invalid literal: {tok}"))?;
         if d == 0 {
             return Err("Literal cannot be 0".into());
         }
-        if d == i32::MIN { return Err("Invalid literal magnitude".into()); }
+        if d == i32::MIN {
+            return Err("Invalid literal magnitude".into());
+        }
         let l = lit_from_dimacs(d);
         if lit_var(l) == 0 || lit_var(l) > num_vars {
-            return Err(StepError::Target("out_of_range", format!("Literal {d} out of range 1..={num_vars}")));
+            return Err(StepError::Target(
+                "out_of_range",
+                format!("Literal {d} out of range 1..={num_vars}"),
+            ));
         }
         lits.push(l);
     }
@@ -632,7 +710,15 @@ impl ResidualSummary {
         for cid in 0..f.num_clauses() {
             max_len = max_len.max(f.clause(cid).len());
         }
-        Self { vars: s.vars, clauses: s.clauses, lits: s.lits, bins: s.bins, max_len, depth, cost }
+        Self {
+            vars: s.vars,
+            clauses: s.clauses,
+            lits: s.lits,
+            bins: s.bins,
+            max_len,
+            depth,
+            cost,
+        }
     }
 
     fn json(&self) -> String {
@@ -678,23 +764,42 @@ impl Score {
 
     fn verdict(&self) -> &'static str {
         if self.stopped {
-            if matches!(self.stop_reason, Some("max_depth" | "control_fuel" | "compute_fuel")) { "STOPPED" } else { "CUTOFF" }
-        } else if self.sat { "SAT" }
-        else if self.incomplete { "INCOMPLETE" }
-        else if self.partial_cover { "PARTIAL" }
-        else { "UNSAT" }
+            if matches!(
+                self.stop_reason,
+                Some("max_depth" | "control_fuel" | "compute_fuel")
+            ) {
+                "STOPPED"
+            } else {
+                "CUTOFF"
+            }
+        } else if self.sat {
+            "SAT"
+        } else if self.incomplete {
+            "INCOMPLETE"
+        } else if self.partial_cover {
+            "PARTIAL"
+        } else {
+            "UNSAT"
+        }
     }
 
     fn details(&self) -> String {
         let mv = self.opening.cost();
         let down = self.cost().saturating_sub(mv);
-        let logical = if self.sat { "SAT" }
-            else if self.stopped || self.partial_cover || self.incomplete { "UNKNOWN" }
-            else { "UNSAT" };
+        let logical = if self.sat {
+            "SAT"
+        } else if self.stopped || self.partial_cover || self.incomplete {
+            "UNKNOWN"
+        } else {
+            "UNSAT"
+        };
         let complete = !self.stopped && !self.incomplete;
         let mut out = format!("\"move_cost\":{mv},\"downstream_cost\":{down},\"complete\":{complete},\"logical_verdict\":\"{logical}\"");
         if self.incomplete {
-            out.push_str(&format!(",\"incomplete\":true,\"open_branches\":{}", self.open_branches));
+            out.push_str(&format!(
+                ",\"incomplete\":true,\"open_branches\":{}",
+                self.open_branches
+            ));
         }
         if let Some(reason) = self.stop_reason {
             out.push_str(&format!(",\"stop_reason\":\"{}\"", json_escape(reason)));
@@ -702,7 +807,11 @@ impl Score {
         if let Some(ref res) = self.residual {
             out.push_str(&format!(",\"residual\":{}", res.json()));
         }
-        out.push_str(&format!(r#","leaf":{},"accounting_version":"{}""#, self.leaf.json(), crate::work::ACCOUNTING_VERSION));
+        out.push_str(&format!(
+            r#","leaf":{},"accounting_version":"{}""#,
+            self.leaf.json(),
+            crate::work::ACCOUNTING_VERSION
+        ));
         out
     }
 
@@ -732,7 +841,10 @@ impl Score {
 }
 
 fn eval_single_formula(f: &Formula, cfg: RfsConfig, opening: Work) -> Score {
-    let mut score = Score { opening, ..Score::default() };
+    let mut score = Score {
+        opening,
+        ..Score::default()
+    };
     score.solve(f, cfg);
     score
 }
@@ -744,16 +856,24 @@ fn eval_branches(
     cfg: RfsConfig,
     eval_all: bool,
 ) -> Score {
-    let mut score = Score { opening, all_branches: eval_all, ..Score::default() };
+    let mut score = Score {
+        opening,
+        all_branches: eval_all,
+        ..Score::default()
+    };
     let mut branches = branches.into_iter();
     loop {
-        if branches.size_hint().1 == Some(0) { break; }
+        if branches.size_hint().1 == Some(0) {
+            break;
+        }
         let before = score.cost();
         if cfg.max_mem_cost.is_some_and(|lim| before >= lim) {
             score.stopped = true;
             break;
         }
-        let Some((label, child)) = branches.next() else { break; };
+        let Some((label, child)) = branches.next() else {
+            break;
+        };
         score.opening += transform_work(parent, child.as_ref());
         let (verdict, n, sp) = match child {
             None => ("UNSAT(imm)", 0, 0),
@@ -761,12 +881,13 @@ fn eval_branches(
         };
         let cost = score.cost().saturating_sub(before);
         score.branches.push((label, verdict.into(), n, sp, cost));
-        if score.stopped || (score.sat && !eval_all) { break; }
+        if score.stopped || (score.sat && !eval_all) {
+            break;
+        }
     }
     score.partial_cover = score.branches.is_empty();
     score
 }
-
 
 mod adaptive;
 mod diff;
@@ -812,13 +933,16 @@ struct Checkpoint {
     wall_ns: u128,
 }
 
-#[derive(Default,Clone)]
+#[derive(Default, Clone)]
 struct FrontierSummary {
-    completed:u64, siblings:usize, depth:usize, min_vars:usize, max_vars:usize,
-    unknown:usize, coverage:f64,
+    completed: u64,
+    siblings: usize,
+    depth: usize,
+    min_vars: usize,
+    max_vars: usize,
+    unknown: usize,
+    coverage: f64,
 }
-
-
 
 pub fn parse_cube_specs(spec: &str) -> Result<Vec<Vec<Lit>>, String> {
     let mut cubes = Vec::new();
@@ -852,6 +976,5 @@ pub fn run_pilot(initial: Formula, cfg: PilotConfig) {
     let stdout = io::stdout();
     run_pilot_io(initial, cfg, stdin.lock(), stdout.lock());
 }
-
 
 pub use repl::run_pilot_io;

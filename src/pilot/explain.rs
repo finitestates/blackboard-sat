@@ -52,12 +52,16 @@ pub(super) fn extract_json_u64(slice: &str, key: &str) -> Option<u64> {
     let pat = format!("\"{}\":", key);
     let start = slice.find(&pat)? + pat.len();
     let rest = &slice[start..];
-    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
     rest[..end].parse::<u64>().ok()
 }
 
 pub(super) fn extract_work_delta_cost(line: &str) -> u64 {
-    let Some(pos) = line.find("\"work_delta\":") else { return 0; };
+    let Some(pos) = line.find("\"work_delta\":") else {
+        return 0;
+    };
     let rest = &line[pos..];
     let end = rest.find('}').unwrap_or(rest.len());
     extract_json_u64(&rest[..end], "ticks")
@@ -96,7 +100,9 @@ pub(super) fn parse_obs_lines(
     let mut b_dec = branch_decisive;
     let text = String::from_utf8_lossy(raw);
     for line in text.lines() {
-        let Some(ev_type) = extract_json_str(line, "type") else { continue; };
+        let Some(ev_type) = extract_json_str(line, "type") else {
+            continue;
+        };
         match ev_type {
             "pass_end" => {
                 let name = extract_json_str(line, "pass").unwrap_or("pass");
@@ -166,7 +172,10 @@ pub(super) fn solve_with_explain_obs(
     branch_decisive: Option<&mut BTreeMap<String, u64>>,
 ) -> (SolveOutcome, crate::rfs::RfsStats) {
     let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let obs = Arc::new(Observatory::from_writer(Box::new(SharedBuf(Arc::clone(&buf))), ObsLevel::Passes));
+    let obs = Arc::new(Observatory::from_writer(
+        Box::new(SharedBuf(Arc::clone(&buf))),
+        ObsLevel::Passes,
+    ));
     let (out, stats, _) = solve_rfs_parallel_obs(f, cfg, 1, Some(&obs));
     obs.flush();
     let raw = buf.lock().unwrap();
@@ -185,10 +194,10 @@ pub(super) fn explain_move_run(
     // those before treating a failed construction as a logical contradiction.
     use crate::pilot_ops::validate_distinct_lits;
     match mv {
-        ExplainMove::DefOr(a, b) | ExplainMove::DefOr1(a, b) | ExplainMove::DefAnd(a, b) =>
-            validate_distinct_lits(f, &[*a, *b], "definition")?,
-        ExplainMove::DefIte(c, t, e) =>
-            validate_distinct_lits(f, &[*c, *t, *e], "def-ite")?,
+        ExplainMove::DefOr(a, b) | ExplainMove::DefOr1(a, b) | ExplainMove::DefAnd(a, b) => {
+            validate_distinct_lits(f, &[*a, *b], "definition")?
+        }
+        ExplainMove::DefIte(c, t, e) => validate_distinct_lits(f, &[*c, *t, *e], "def-ite")?,
         ExplainMove::Bva(lits) => validate_distinct_lits(f, lits, "bva")?,
         _ => {}
     }
@@ -346,48 +355,88 @@ pub(super) fn explain_move_run(
                 return Err(format!("No split plan for rule '{}'", rule.name()));
             }
             let ow = split_bill;
-            let items = plan.enumerate().map(|(i, c)| (format!("b{i}"), restrict_formula_lits(f, &c))).collect();
+            let items = plan
+                .enumerate()
+                .map(|(i, c)| (format!("b{i}"), restrict_formula_lits(f, &c)))
+                .collect();
             (ow, items)
         }
         ExplainMove::Var(v) => {
             let lp = lit_pos(*v);
             let ln = lit_neg(lp);
-            (Work::default(), vec![
-                (format!("[+{v}]"), restrict_formula_lits(f, &[lp])),
-                (format!("[-{v}]"), restrict_formula_lits(f, &[ln])),
-            ])
+            (
+                Work::default(),
+                vec![
+                    (format!("[+{v}]"), restrict_formula_lits(f, &[lp])),
+                    (format!("[-{v}]"), restrict_formula_lits(f, &[ln])),
+                ],
+            )
         }
-        ExplainMove::Eq(v1, v2) => (Work::default(), vec![
-            (format!("({v1}=={v2})"), substitute_equiv(f, *v1, *v2, false)),
-            (format!("({v1}!={v2})"), substitute_equiv(f, *v1, *v2, true)),
-        ]),
-        ExplainMove::Xor3(v1, v2, v3) => (Work::default(), vec![
-            (format!("({v1}^{v2}^{v3}==0)"), add_xor3_parity(f, *v1, *v2, *v3, false)),
-            (format!("({v1}^{v2}^{v3}==1)"), add_xor3_parity(f, *v1, *v2, *v3, true)),
-        ]),
+        ExplainMove::Eq(v1, v2) => (
+            Work::default(),
+            vec![
+                (
+                    format!("({v1}=={v2})"),
+                    substitute_equiv(f, *v1, *v2, false),
+                ),
+                (format!("({v1}!={v2})"), substitute_equiv(f, *v1, *v2, true)),
+            ],
+        ),
+        ExplainMove::Xor3(v1, v2, v3) => (
+            Work::default(),
+            vec![
+                (
+                    format!("({v1}^{v2}^{v3}==0)"),
+                    add_xor3_parity(f, *v1, *v2, *v3, false),
+                ),
+                (
+                    format!("({v1}^{v2}^{v3}==1)"),
+                    add_xor3_parity(f, *v1, *v2, *v3, true),
+                ),
+            ],
+        ),
         ExplainMove::XorK(vars) => {
-            let vstr = vars.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("^");
+            let vstr = vars
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("^");
             let even = add_xor_parity(f, vars, false)?.map(|(nf, _, _)| nf);
             let odd = add_xor_parity(f, vars, true)?.map(|(nf, _, _)| nf);
-            (Work::default(), vec![
-                (format!("({vstr}==0)"), even),
-                (format!("({vstr}==1)"), odd),
-            ])
+            (
+                Work::default(),
+                vec![
+                    (format!("({vstr}==0)"), even),
+                    (format!("({vstr}==1)"), odd),
+                ],
+            )
         }
         ExplainMove::Card(lits, bound) => {
             let le = add_at_most_k(f, lits, *bound)?.map(|(nf, _, _)| nf);
             let ge = add_at_least_k(f, lits, bound + 1)?.map(|(nf, _, _)| nf);
-            (Work::default(), vec![
-                (format!("card<={bound}{}", format_cube(lits)), le),
-                (format!("card>={}{}", bound + 1, format_cube(lits)), ge),
-            ])
+            (
+                Work::default(),
+                vec![
+                    (format!("card<={bound}{}", format_cube(lits)), le),
+                    (format!("card>={}{}", bound + 1, format_cube(lits)), ge),
+                ],
+            )
         }
         ExplainMove::Clause(lits) => {
             let neg: Vec<Lit> = lits.iter().map(|&l| lit_neg(l)).collect();
-            (Work::default(), vec![
-                (format!("+clause{}", format_cube(lits)), add_clause_to_formula(f, lits)),
-                (format!("~clause{}", format_cube(&neg)), restrict_formula_lits(f, &neg)),
-            ])
+            (
+                Work::default(),
+                vec![
+                    (
+                        format!("+clause{}", format_cube(lits)),
+                        add_clause_to_formula(f, lits),
+                    ),
+                    (
+                        format!("~clause{}", format_cube(&neg)),
+                        restrict_formula_lits(f, &neg),
+                    ),
+                ],
+            )
         }
         _ => unreachable!(),
     };
@@ -437,14 +486,26 @@ pub(super) fn explain_move_run(
                     now_tot += downstream;
                     bcfg.max_mem_cost = Some(l.saturating_sub(now_tot.cost()));
                 }
-                let (out, stats) = solve_with_explain_obs(&bf, bcfg, &mut pass_cost, &mut decisive, Some(&mut b_dec));
+                let (out, stats) = solve_with_explain_obs(
+                    &bf,
+                    bcfg,
+                    &mut pass_cost,
+                    &mut decisive,
+                    Some(&mut b_dec),
+                );
                 nodes += stats.nodes;
                 splits += stats.splits;
                 downstream += stats.work;
                 let bv = match out {
-                    SolveOutcome::Sat(_) => { sat = true; "SAT" }
+                    SolveOutcome::Sat(_) => {
+                        sat = true;
+                        "SAT"
+                    }
                     SolveOutcome::Unsat => "UNSAT",
-                    SolveOutcome::Interrupted => { stopped = true; "CUTOFF" }
+                    SolveOutcome::Interrupted => {
+                        stopped = true;
+                        "CUTOFF"
+                    }
                 };
                 (bv, stats.nodes, stats.splits)
             }
@@ -467,7 +528,13 @@ pub(super) fn explain_move_run(
 
     let mut total = opening;
     total += downstream;
-    let verdict = if stopped { "CUTOFF" } else if sat { "SAT" } else { "UNSAT" };
+    let verdict = if stopped {
+        "CUTOFF"
+    } else if sat {
+        "SAT"
+    } else {
+        "UNSAT"
+    };
     Ok(ExplainSummary {
         verdict,
         profile: eff_prof,
@@ -485,7 +552,10 @@ pub(super) fn format_decisive_text(dec: &BTreeMap<String, u64>) -> String {
     if dec.is_empty() {
         return "none".to_string();
     }
-    dec.iter().map(|(k, v)| format!("{k}({v})")).collect::<Vec<_>>().join(", ")
+    dec.iter()
+        .map(|(k, v)| format!("{k}({v})"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub(super) fn format_decisive_json(dec: &BTreeMap<String, u64>) -> String {
@@ -517,14 +587,20 @@ pub(super) fn write_sweep<W: Write>(
     for (name, score, mv) in rows {
         let tk = score.cost();
         let separate = score.all_branches && score.sat;
-        let ratio = baseline.filter(|_| !score.stopped && !separate)
+        let ratio = baseline
+            .filter(|_| !score.stopped && !separate)
             .map(|b| format!("{:.4}", tk as f64 / b as f64));
         let is_ranked = !score.stopped && !separate;
         if is_ranked {
             ranked_moves.push((name.clone(), mv));
         }
-        let bucket = if score.stopped { &mut incomplete }
-            else if separate { &mut exhaustive } else { &mut ranked };
+        let bucket = if score.stopped {
+            &mut incomplete
+        } else if separate {
+            &mut exhaustive
+        } else {
+            &mut ranked
+        };
         let (v, n, sp) = (score.verdict(), score.nodes, score.splits);
         let line = if json {
             format!("{{\"move\":\"{}\",\"verdict\":\"{v}\",\"nodes\":{n},\"splits\":{sp},\"mem_cost\":{tk},{},\"ratio\":{}}}",
@@ -536,16 +612,26 @@ pub(super) fn write_sweep<W: Write>(
         bucket.push(line);
     }
     if json {
-        let base = baseline.map(|b| b.to_string()).unwrap_or_else(|| "null".into());
+        let base = baseline
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "null".into());
         let _ = writeln!(out,
             "{{\"event\":\"{event}\",\"k\":{k},\"profile\":\"{base_prof}\",\"child_profile\":\"{child_prof}\",\"baseline_cost\":{base},\"wall_ms\":{wall:.3},\"ranked\":[{}],\"all_branch_scores\":[{}],\"incomplete\":[{}]}}",
             ranked.join(","), exhaustive.join(","), incomplete.join(","));
     } else {
-        let _ = writeln!(out, "{event} (k={k}, prof={base_prof}, child_prof={child_prof}, wall={wall:.1}ms)");
-        for (label, lines) in [("Ranked", ranked), ("All branches", exhaustive), ("Incomplete", incomplete)] {
-            if !lines.is_empty() { let _ = writeln!(out, "{label}\n{}", lines.join("\n")); }
+        let _ = writeln!(
+            out,
+            "{event} (k={k}, prof={base_prof}, child_prof={child_prof}, wall={wall:.1}ms)"
+        );
+        for (label, lines) in [
+            ("Ranked", ranked),
+            ("All branches", exhaustive),
+            ("Incomplete", incomplete),
+        ] {
+            if !lines.is_empty() {
+                let _ = writeln!(out, "{label}\n{}", lines.join("\n"));
+            }
         }
     }
     ranked_moves
 }
-

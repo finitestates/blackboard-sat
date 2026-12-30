@@ -18,7 +18,9 @@ pub(in crate::pilot) struct EvalEnv<'a> {
     pub(super) ranges: Option<&'a BTreeSet<String>>,
     pub(super) extra: Option<&'a mut extra::Extra>,
     pub fuel: (usize, usize),
-    pub(super) bulk: Option<&'a mut Bulk>,
+    pub is_probe: bool,
+    pub is_hook: bool,
+    pub(in crate::pilot) bulk: Option<&'a mut Bulk>,
     pub occ: Option<&'a mut Option<poly::OccCache>>,
     pub bindings: Option<&'a BTreeMap<String, Binding>>,
     pub scratch: Option<&'a mut Vec<i64>>,
@@ -234,7 +236,53 @@ impl Expr<'_, '_> {
                 .count();
             let (word, rest) = self.tail.split_at(len);
             self.tail = rest;
-            if matches!(word, "remaining_control_fuel" | "remaining_compute_fuel") {
+            if self.hook_mode
+                && matches!(
+                    word,
+                    "candidate_unsat"
+                        | "candidate_break"
+                        | "candidate_make"
+                        | "candidate_unsat_clause"
+                        | "candidate_value"
+                        | "var_active"
+                        | "var_pos_deg"
+                        | "var_neg_deg"
+                        | "var_bin_deg"
+                        | "lit_occ_count"
+                        | "lit_occ_clause"
+                        | "clause_len"
+                        | "clause_lit"
+                        | "unit_lit"
+                        | "binding_len"
+                        | "binding_lit"
+                        | "original_var"
+                        | "local_var"
+                        | "argmax_active"
+                        | "argmin_active"
+                        | "num_vars"
+                        | "clause_count"
+                        | "unit_count"
+                        | "is_2sat"
+                        | "is_horn"
+                        | "components"
+                        | "component_count"
+                        | "largest_component_n"
+                        | "largest_component_lits"
+                        | "remaining_control_fuel"
+                        | "remaining_compute_fuel"
+                        | "n"
+                )
+            {
+                return Err(format!("{word} is unavailable in Hook"));
+            }
+            if matches!(word, "is_node" | "is_probe" | "is_hook") {
+                self.work.tick(1);
+                match word {
+                    "is_probe" => i64::from(self.env.is_probe),
+                    "is_hook" => i64::from(self.env.is_hook || self.hook_mode),
+                    _ => i64::from(!self.env.is_probe && !self.env.is_hook && !self.hook_mode),
+                }
+            } else if matches!(word, "remaining_control_fuel" | "remaining_compute_fuel") {
                 if self.hook_mode {
                     return Err("Fuel is node-only".into());
                 }
@@ -369,8 +417,8 @@ impl Expr<'_, '_> {
             } else if matches!(word, "argmax_active" | "argmin_active" | "sum")
                 && self.tail.starts_with('(')
             {
-                if self.hook_mode {
-                    return Err("Array reductions are node-only".into());
+                if self.hook_mode && word != "sum" {
+                    return Err(format!("{word} is unavailable in Hook"));
                 }
                 self.consume('(')?;
                 let name = self.read_ident_arg()?;
@@ -472,9 +520,6 @@ impl Expr<'_, '_> {
                     let index = self.parse(0, depth + 1)?;
                     self.consume(')')?;
                     if scope == "scratch" {
-                        if self.hook_mode {
-                            return Err("scratch array is not available inside hooks".into());
-                        }
                         if self.validate_only {
                             0
                         } else {
@@ -507,9 +552,6 @@ impl Expr<'_, '_> {
                     self.memory.get(scope, &mut self.work)?
                 }
             } else if word == "scratch" && self.tail.starts_with('[') {
-                if self.hook_mode {
-                    return Err("scratch array is not available inside hooks".into());
-                }
                 self.consume('[')?;
                 let index = self.parse(0, depth + 1)?;
                 self.consume(']')?;
@@ -578,7 +620,8 @@ impl Expr<'_, '_> {
                     if cid < 0 || cid as usize >= f.num_clauses() {
                         return Err("Clause index out of range".into());
                     }
-                    crate::lit::MeteredFormula::new(f, &mut self.work).clause_len(cid as usize) as i64
+                    crate::lit::MeteredFormula::new(f, &mut self.work).clause_len(cid as usize)
+                        as i64
                 }
             } else if word == "clause_lit" && self.tail.starts_with('(') {
                 if self.hook_mode {
@@ -855,9 +898,6 @@ impl Expr<'_, '_> {
                     }
                 }
             } else if word == "scratch_len" {
-                if self.hook_mode {
-                    return Err("scratch_len is not available inside hooks".into());
-                }
                 if self.validate_only {
                     0
                 } else {
@@ -951,31 +991,6 @@ impl Expr<'_, '_> {
     }
 }
 
-pub(in crate::pilot) fn validate_hook_expr(
-    s: &str,
-    locals: &BTreeSet<String>,
-) -> Result<(), String> {
-    let vars = BTreeMap::new();
-    let mem = memory::Memory::default();
-    let mut env = EvalEnv::default();
-    let mut e = Expr {
-        metric: &mut unknown,
-        tail: s,
-        vars: &vars,
-        memory: &mem,
-        env: &mut env,
-        work: Work::default(),
-        validate_only: true,
-        hook_mode: true,
-        hook_locals: Some(locals),
-    };
-    e.parse(0, 0)?;
-    if !e.tail.is_empty() {
-        return Err("Unexpected register expression suffix".into());
-    }
-    Ok(())
-}
-
 pub(in crate::pilot) fn validate_expr(
     s: &str,
     locals: &BTreeSet<String>,
@@ -1031,6 +1046,7 @@ pub(in crate::pilot) fn value_in(
     w: &mut Work,
     metric: &mut dyn FnMut(&str, &mut Work) -> Result<i64, String>,
 ) -> Result<i64, String> {
+    let hook_mode = env.is_hook;
     let mut e = Expr {
         metric,
         tail: s,
@@ -1039,19 +1055,20 @@ pub(in crate::pilot) fn value_in(
         env,
         work: Work::default(),
         validate_only: false,
-        hook_mode: false,
+        hook_mode,
         hook_locals: None,
     };
-    let x = e.parse(0, 0)?;
+    let result = e.parse(0, 0);
+    *w += e.work;
+    let x = result?;
     if !e.tail.is_empty() {
         return Err("Unexpected register expression suffix".into());
     }
-    *w += e.work;
     Ok(x)
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Bulk {
+pub(in crate::pilot) struct Bulk {
     pub fuel: usize,
     pub remaining: Option<u64>,
     pub interrupted: Option<Work>,
@@ -1150,6 +1167,8 @@ impl Program {
                 scratch: Some(&mut self.scratch),
                 extra: Some(&mut self.extra),
                 fuel: (self.fuel, self.compute_fuel),
+                is_probe: self.in_probe,
+                is_hook: false,
                 bulk: Some(&mut self.bulk),
             };
             value_in(
@@ -1159,10 +1178,10 @@ impl Program {
                 &mut env,
                 &mut w,
                 &mut metric_fn,
-            )?
+            )
         };
         self.bill_work(ctx, "integer", w);
-        Ok(x)
+        x
     }
 
     pub(super) fn interpolate(&mut self, ctx: &Context, mut s: &str) -> Result<String, String> {
@@ -1205,7 +1224,6 @@ impl Program {
         self.control_bill(ctx, "int", 0);
         if !self.stopped {
             self.integers.declare(name, x)?;
-            self.binding_writes += 1;
         }
         Ok(())
     }
@@ -1232,7 +1250,6 @@ impl Program {
         self.control_bill(ctx, "set", 0);
         if !self.stopped {
             self.integers.assign(name, x)?;
-            self.binding_writes += 1;
         }
         Ok(())
     }
@@ -1247,7 +1264,9 @@ impl Program {
         depth: usize,
     ) -> Result<(), StepError> {
         if self.loop_vars.contains(name) {
-            return Err(format!("Loop variable '{name}' already bound by an enclosing loop").into());
+            return Err(
+                format!("Loop variable '{name}' already bound by an enclosing loop").into(),
+            );
         }
         let active;
         let iter: Box<dyn Iterator<Item = i64> + '_> = if lo.is_empty() && hi.is_empty() {
@@ -1275,6 +1294,7 @@ impl Program {
         // A fresh traversal must open its first body, even on a one-row formula.
         self.extra.cursor = None;
         self.loop_vars.insert(name.to_owned());
+        self.loop_depth += 1;
         for i in iter {
             self.control_bill(ctx, "for", 1);
             if self.stopped {
@@ -1287,13 +1307,22 @@ impl Program {
             };
             self.integers.pop();
             if let Err(e) = result {
-                self.breaking = false;
+                self.loop_depth -= 1;
                 self.ranges.remove(name);
                 self.loop_vars.remove(name);
                 return Err(e);
             }
-            if self.breaking {
-                self.breaking = false;
+            match self.flow {
+                Some(ControlExit::Break) => {
+                    self.flow = None;
+                    break;
+                }
+                Some(ControlExit::Continue) => {
+                    self.flow = None;
+                }
+                _ => {}
+            }
+            if self.flow.is_some() {
                 break;
             }
             if self.stopped
@@ -1305,6 +1334,7 @@ impl Program {
                 break;
             }
         }
+        self.loop_depth -= 1;
         self.extra.cursor = None;
         self.ranges.remove(name);
         self.loop_vars.remove(name);

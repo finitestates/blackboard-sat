@@ -56,9 +56,15 @@ eval-seq wrapped
 quit
 "#;
     let log = run_log(cnf, script, true);
-    assert!(!log.contains(r#""event":"error""#), "unexpected error:\n{log}");
+    assert!(
+        !log.contains(r#""event":"error""#),
+        "unexpected error:\n{log}"
+    );
     assert!(log.contains(r#""verdict":"SAT""#), "{log}");
-    assert!(log.contains(r#""event":"verify_model","message":"verified""#), "{log}");
+    assert!(
+        log.contains(r#""event":"verify_model","message":"verified""#),
+        "{log}"
+    );
     assert!(
         log.contains(r#""event":"tables","tables":[{"name":"hist","len":4,"nonzero":3}]"#),
         "{log}"
@@ -107,7 +113,10 @@ table visits --nonzero
 quit
 "#;
     let log = run_log(cnf, script, true);
-    assert!(!log.contains(r#""event":"error""#), "unexpected error:\n{log}");
+    assert!(
+        !log.contains(r#""event":"error""#),
+        "unexpected error:\n{log}"
+    );
     assert!(log.contains(r#""verdict":"UNSAT""#), "{log}");
     assert!(log.contains(r#""name":"visits""#), "{log}");
     assert!(log.contains(r#""entries":[{"index":0,"value":2}"#), "{log}");
@@ -166,7 +175,9 @@ quit
     );
     // --top 2 sorts by value desc, index asc => [3]=50, [5]=50 (truncated: true because 4 nonzero entries)
     assert!(
-        log_json.contains(r#""truncated":true,"entries":[{"index":3,"value":50},{"index":5,"value":50}]"#),
+        log_json.contains(
+            r#""truncated":true,"entries":[{"index":3,"value":50},{"index":5,"value":50}]"#
+        ),
         "{log_json}"
     );
     // --top=3 with range 0..100 clamps to len-1=7 => [3]=50, [5]=50, [7]=25
@@ -191,9 +202,19 @@ quit
     );
 
     // Also verify text mode output is clean and readable
-    let log_txt = run_log(cnf, "eval-seq set table.sc[2] = 7 ; solve-leaf\ntables\ntable sc --nonzero\nquit\n", false);
-    assert!(log_txt.contains("tables: sc(len=3, nonzero=1)"), "{log_txt}");
-    assert!(log_txt.contains("table sc (len=3, nonzero=1): [2]=7"), "{log_txt}");
+    let log_txt = run_log(
+        cnf,
+        "eval-seq set table.sc[2] = 7 ; solve-leaf\ntables\ntable sc --nonzero\nquit\n",
+        false,
+    );
+    assert!(
+        log_txt.contains("tables: sc(len=3, nonzero=1)"),
+        "{log_txt}"
+    );
+    assert!(
+        log_txt.contains("table sc (len=3, nonzero=1): [2]=7"),
+        "{log_txt}"
+    );
 }
 
 #[test]
@@ -224,31 +245,14 @@ fn v44_actionable_error_diagnostics_loop_vars_macro_context_and_try_commit() {
         "{log_overwrite}"
     );
 
-    // 4. Post-commit `try` refusal explains WHY recovery failed while preserving original error
-    let log_try_write = run_log(
-        cnf,
-        "macro bad_try = try { set search.tried = 1 ; solve-horn } else noop\neval-seq bad_try\nquit\n",
-        true,
-    );
-    assert!(
-        log_try_write.contains("in macro 'bad_try'")
-            && log_try_write.contains("not_horn")
-            && log_try_write.contains("not recovered by try: prior binding/register/table write already committed"),
-        "{log_try_write}"
-    );
-
-    // 5. Post-commit `try` refusal after a committed formula step
-    let log_try_step = run_log(
-        cnf,
-        "macro bad_step_try = try { assume 1 ; solve-horn } else noop\neval-seq bad_step_try\nquit\n",
-        true,
-    );
-    assert!(
-        log_try_step.contains("in macro 'bad_step_try'")
-            && log_try_step.contains("not_horn")
-            && log_try_step.contains("not recovered by try: prior formula step already committed"),
-        "{log_try_step}"
-    );
+    // Completed writes and formula steps survive a recoverable failure.
+    for primary in ["set search.tried = 1", "assume 1"] {
+        let log = run_log(cnf, &format!("macro go = try {{ {primary} ; solve-horn }} else set search.recovered = 1\neval-seq go\nregisters\n"), true);
+        assert!(
+            !log.contains(r#""event":"error""#) && log.contains(r#""recovered":1"#),
+            "{log}"
+        );
+    }
 
     // 6. Recovered `try` clears last_error_owner so a later error reports the actual failing macro
     let log_rec_then_err = run_log(
@@ -269,7 +273,7 @@ fn v44_actionable_error_diagnostics_loop_vars_macro_context_and_try_commit() {
         true,
     );
     assert!(
-        log_hook_err.contains("Loop variable 'h' already bound in hook"),
+        log_hook_err.contains("Loop variable 'h' already bound"),
         "{log_hook_err}"
     );
 }
@@ -320,7 +324,10 @@ registers
 quit
 "#;
     let log = run_log(cnf, script, true);
-    assert!(!log.contains(r#""event":"error""#), "unexpected error:\n{log}");
+    assert!(
+        !log.contains(r#""event":"error""#),
+        "unexpected error:\n{log}"
+    );
     assert!(log.contains(r#""total":6"#), "{log}");
     assert!(log.contains(r#""p":3"#), "{log}");
     assert!(log.contains(r#""hook_hits":3"#), "{log}");
@@ -328,12 +335,16 @@ quit
     // break outside a loop is rejected in both nodes and hooks
     let err_node = run_log(cnf, "eval-seq break\nquit\n", true);
     assert!(
-        err_node.contains("break is only allowed inside a for loop"),
+        err_node.contains("break and continue require a loop"),
         "{err_node}"
     );
-    let err_probe = run_log(cnf, "eval-seq for i = 1..2 do probe { break }\nquit\n", true);
+    let err_probe = run_log(
+        cnf,
+        "eval-seq for i = 1..2 do probe { break }\nquit\n",
+        true,
+    );
     assert!(
-        err_probe.contains("break cannot exit across a probe"),
+        err_probe.contains("break and continue require a loop"),
         "{err_probe}"
     );
     let err_hook = run_log(
@@ -342,7 +353,7 @@ quit
         true,
     );
     assert!(
-        err_hook.contains("break is only allowed inside a for loop in hook"),
+        err_hook.contains("break and continue require a loop"),
         "{err_hook}"
     );
 }
@@ -389,7 +400,10 @@ trace-policy policy count=64 only=search
 quit
 "#;
     let log = run_log(cnf, script, true);
-    assert!(!log.contains(r#""event":"error""#), "unexpected error:\n{log}");
+    assert!(
+        !log.contains(r#""event":"error""#),
+        "unexpected error:\n{log}"
+    );
 
     let traces: Vec<&str> = log
         .lines()
@@ -411,13 +425,28 @@ quit
     );
     // 3. only=search emits structured node_enter, restart, factor, split, and after with "data":{...}
     let search_trace = traces[2];
-    assert!(search_trace.contains(r#""kind":"node_enter""#), "{search_trace}");
-    assert!(search_trace.contains(r#""kind":"restart""#), "{search_trace}");
-    assert!(search_trace.contains(r#""kind":"factor""#), "{search_trace}");
+    assert!(
+        search_trace.contains(r#""kind":"node_enter""#),
+        "{search_trace}"
+    );
+    assert!(
+        search_trace.contains(r#""kind":"restart""#),
+        "{search_trace}"
+    );
+    assert!(
+        search_trace.contains(r#""kind":"factor""#),
+        "{search_trace}"
+    );
     assert!(search_trace.contains(r#""kind":"split""#), "{search_trace}");
     assert!(search_trace.contains(r#""kind":"after""#), "{search_trace}");
-    assert!(search_trace.contains(r#""data":{"hook":"hook","child":"#), "{search_trace}");
-    assert!(search_trace.contains(r#""split_kind":"factor""#), "{search_trace}");
+    assert!(
+        search_trace.contains(r#""data":{"hook":"hook","child":"#),
+        "{search_trace}"
+    );
+    assert!(
+        search_trace.contains(r#""split_kind":"factor""#),
+        "{search_trace}"
+    );
     assert!(search_trace.contains(r#""restart":1"#), "{search_trace}");
 }
 
@@ -427,9 +456,9 @@ fn v44_lexical_scoping_int_declares_and_set_mutates() {
     let script = r#"
 # Helper macro declares its own local `tmp` without colliding with caller's `tmp`,
 # yet can still `set` caller's `total` and be called repeatedly.
-macro bump_helper = {
+macro bump_helper(v) = {
   int tmp = 5 ;
-  set total = total + tmp
+  set scratch[0] = v + tmp
 }
 
 macro test_node_scope = {
@@ -448,8 +477,10 @@ macro test_node_scope = {
     set total = total + tmp
   } ;
   # Call helper macro twice: local `tmp` is hygienic and doesn't touch outer `tmp`
-  bump_helper ;
-  bump_helper ;
+  bump_helper({total}) ;
+  set total = scratch[0] ;
+  bump_helper({total}) ;
+  set total = scratch[0] ;
   # `probe` opens a lexical scope: inner `tmp` stays local while `set observed = ...` exports out
   int observed = 0 ;
   probe {
@@ -491,7 +522,10 @@ registers
 quit
 "#;
     let log = run_log(cnf, script, true);
-    assert!(!log.contains(r#""event":"error""#), "unexpected error:\n{log}");
+    assert!(
+        !log.contains(r#""event":"error""#),
+        "unexpected error:\n{log}"
+    );
     // inner_tmp = 1000 + 7 + 1 = 1008; outer tmp restored to 1000; v restored to 99;
     // total = (10 + 20 + 30 + 40) + 5 + 5 = 110; observed = 42
     assert!(log.contains(r#""inner_tmp":1008"#), "{log}");
@@ -549,7 +583,7 @@ quit
         true,
     );
     assert!(
-        set_loop_hook.contains("Cannot overwrite active loop variable 'i'"),
+        set_loop_hook.contains("Cannot overwrite read-only integer 'i'"),
         "{set_loop_hook}"
     );
 
@@ -620,9 +654,15 @@ registers
 quit
 "#;
     let log = run_log(cnf, script, true);
-    assert!(!log.contains(r#""event":"error""#), "unexpected error:\n{log}");
+    assert!(
+        !log.contains(r#""event":"error""#),
+        "unexpected error:\n{log}"
+    );
     assert!(log.contains(r#""verdict":"SAT""#), "{log}");
-    assert!(log.contains(r#""event":"verify_model","message":"verified""#), "{log}");
+    assert!(
+        log.contains(r#""event":"verify_model","message":"verified""#),
+        "{log}"
+    );
     // Comp A picked local 1 (orig 1, score 100)
     assert!(log.contains(r#""a_mx_local":1"#), "{log}");
     assert!(log.contains(r#""a_mx_orig":1"#), "{log}");
@@ -632,5 +672,3 @@ quit
     assert!(log.contains(r#""b_mn_local":1"#), "{log}");
     assert!(log.contains(r#""b_mn_orig":4"#), "{log}");
 }
-
-

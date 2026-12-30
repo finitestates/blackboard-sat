@@ -1,5 +1,5 @@
 //! Event counts from the bit solver. Work weights are modeled, never elapsed CPU time.
-use super::{Work, Formula, bit_leaf_inner};
+use super::{bit_leaf_inner, Formula, Work};
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeafStats {
@@ -24,7 +24,9 @@ impl LeafStats {
     pub fn merge(&mut self, rhs: &Self) {
         self.calls += rhs.calls;
         self.sat += rhs.sat;
-        for (a,b) in self.tiers.iter_mut().zip(rhs.tiers) { *a += b; }
+        for (a, b) in self.tiers.iter_mut().zip(rhs.tiers) {
+            *a += b;
+        }
         self.possible_blocks += rhs.possible_blocks;
         self.tested_blocks += rhs.tested_blocks;
         self.sieved_blocks += rhs.sieved_blocks;
@@ -44,15 +46,34 @@ impl LeafStats {
     }
 
     pub fn json(&self) -> String {
-        format!(concat!(
-            r#"{{"calls":{},"sat":{},"unsat":{},"tiers":[{},{},{}],"possible_blocks":{},"tested_blocks":{},"sieved_blocks":{},"unvisited_blocks":{},"#,
-            r#""top_visited":{},"mid_survivors":{},"partition_checks":{},"clause_checks":{},"mask_unions":{},"intersections":{},"early_breaks":{},"#,
-            r#""ticks":{},"mem_cost":{},"legacy_cost":{},"work":{}}}"#),
-            self.calls, self.sat, self.calls-self.sat, self.tiers[0], self.tiers[1], self.tiers[2],
-            self.possible_blocks, self.tested_blocks, self.sieved_blocks, self.unvisited(),
-            self.top_visited, self.mid_survivors, self.partition_checks, self.clause_checks,
-            self.mask_unions, self.intersections, self.early_breaks, self.work.ticks, self.work.cost(),
-            self.legacy.cost(), self.work.to_json_object())
+        format!(
+            concat!(
+                r#"{{"calls":{},"sat":{},"unsat":{},"tiers":[{},{},{}],"possible_blocks":{},"tested_blocks":{},"sieved_blocks":{},"unvisited_blocks":{},"#,
+                r#""top_visited":{},"mid_survivors":{},"partition_checks":{},"clause_checks":{},"mask_unions":{},"intersections":{},"early_breaks":{},"#,
+                r#""ticks":{},"mem_cost":{},"legacy_cost":{},"work":{}}}"#
+            ),
+            self.calls,
+            self.sat,
+            self.calls - self.sat,
+            self.tiers[0],
+            self.tiers[1],
+            self.tiers[2],
+            self.possible_blocks,
+            self.tested_blocks,
+            self.sieved_blocks,
+            self.unvisited(),
+            self.top_visited,
+            self.mid_survivors,
+            self.partition_checks,
+            self.clause_checks,
+            self.mask_unions,
+            self.intersections,
+            self.early_breaks,
+            self.work.ticks,
+            self.work.cost(),
+            self.legacy.cost(),
+            self.work.to_json_object()
+        )
     }
 
     pub fn summary(&self) -> String {
@@ -64,7 +85,10 @@ impl LeafStats {
 
 /// Same solver and model as bit_leaf_solve, with per-call counters.
 pub fn measured_leaf(f: &Formula) -> (Option<Vec<u8>>, LeafStats) {
-    let mut s = LeafStats { calls: 1, ..Default::default() };
+    let mut s = LeafStats {
+        calls: 1,
+        ..Default::default()
+    };
     let model = bit_leaf_inner(f, &mut s);
     s.sat = u64::from(model.is_some());
     // On a refutation every block outside the search loop was ruled out by the sieve.

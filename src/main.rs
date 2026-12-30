@@ -29,13 +29,18 @@ use std::time::Instant;
 use crate::alloc::TrackingAlloc;
 use crate::blackboard::GlobalBlackboard;
 use crate::lit::Formula;
-use crate::observatory::{formula_fingerprint, json_escape, FormulaSnap, ObsLevel, Observatory, ParsedTrace};
+use crate::observatory::{
+    formula_fingerprint, json_escape, FormulaSnap, ObsLevel, Observatory, ParsedTrace,
+};
 use crate::parallel::solve_parallel_detailed;
 use crate::reduce::{
     format_dimacs_model, parse_solver_model, reduce_with_config, FlFssMetric, LadderSpec,
     ReduceConfig, ReduceOutcome, WitnessFile, DEFAULT_FL_FSS_REACH,
 };
-use crate::rfs::{replay_to_node, solve_rfs_parallel_obs_at_depth, solve_rfs_parallel_obs_with_rod, RfsConfig, SatRodMode, SplitRule};
+use crate::rfs::{
+    replay_to_node, solve_rfs_parallel_obs_at_depth, solve_rfs_parallel_obs_with_rod, RfsConfig,
+    SatRodMode, SplitRule,
+};
 use crate::scheduler::SolveOutcome;
 
 #[global_allocator]
@@ -135,7 +140,10 @@ fn main() {
             "--strict-replay" => strict_replay = true,
             "--counterfactual" => counterfactual = true,
             "--pilot" => pilot_mode = true,
-            "--pilot-solo" => { pilot_mode = true; pilot_solo = true; },
+            "--pilot-solo" => {
+                pilot_mode = true;
+                pilot_solo = true;
+            }
             "--json" => json_mode = true,
             "--eval-all" => eval_all_branches = true,
             "--profile" => {
@@ -375,7 +383,10 @@ fn main() {
                 process::exit(2);
             });
             if pilot_mode && json_mode {
-                println!("{{\"event\":\"wrote_cnf\",\"path\":\"{}\"}}", json_escape(&op));
+                println!(
+                    "{{\"event\":\"wrote_cnf\",\"path\":\"{}\"}}",
+                    json_escape(&op)
+                );
             } else {
                 println!("c wrote replayed node CNF to {op}");
             }
@@ -441,8 +452,13 @@ fn main() {
                 start_in_tree: (replayed.depth > 0).then_some(replayed.subtree_flags),
                 max_mem_cost: pilot_cutoff_cost,
             };
-            let (outcome, rfs_stats, _rstats) =
-                solve_rfs_parallel_obs_at_depth(&replayed.formula, cfg, threads, obs.as_ref(), replayed.depth);
+            let (outcome, rfs_stats, _rstats) = solve_rfs_parallel_obs_at_depth(
+                &replayed.formula,
+                cfg,
+                threads,
+                obs.as_ref(),
+                replayed.depth,
+            );
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let peak_bytes = alloc::peak_bytes();
             let verdict = match &outcome {
@@ -553,7 +569,7 @@ fn main() {
         pilot::run_pilot(
             formula,
             pilot::PilotConfig {
-                    flight: Default::default(),
+                flight: Default::default(),
                 leaf_limit,
                 root_leaf,
                 fl_fss_reach,

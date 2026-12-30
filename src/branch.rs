@@ -232,7 +232,11 @@ impl BackdoorBrancher {
             let pw = self.pos_w[v] as u64;
             let nw = self.neg_w[v] as u64;
             let score = pw * nw * 4 + pw + nw + 1;
-            let lit = if pw >= nw { lit_pos(v) } else { lit_neg(lit_pos(v)) };
+            let lit = if pw >= nw {
+                lit_pos(v)
+            } else {
+                lit_neg(lit_pos(v))
+            };
             self.scored.push((score, v, lit));
         }
 
@@ -269,11 +273,11 @@ impl BackdoorBrancher {
 
         let take = k.min(self.scored.len());
         if self.scored.len() <= 32 {
-            self.scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            self.scored
+                .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         } else {
-            self.scored.select_nth_unstable_by(take - 1, |a, b| {
-                b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-            });
+            self.scored
+                .select_nth_unstable_by(take - 1, |a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             self.scored[..take].sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         }
         for i in 0..take {

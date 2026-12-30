@@ -126,7 +126,7 @@ fn selector_cost_includes_validation_and_is_deterministic() {
     let log=run(FORCED,"eval-all on\neval-seq eval-var 1\neval-seq eval-var @top-var\neval-seq eval-var @top-wave-var\neval-seq eval-var @top-wave-var\n");
     let rows = events(&log, "eval_seq");
     let values: Vec<_> = rows.iter().map(|r| count(r, "selector_cost")).collect();
-    assert!(values[0]>0 && values[1]>values[0]);
+    assert!(values[0] > 0 && values[1] > values[0]);
     assert!(values[1] > 0 && values[2] > values[1] && values[2] == values[3]);
     assert_eq!(count(rows[0], "mem_cost"), count(rows[1], "mem_cost"));
 }

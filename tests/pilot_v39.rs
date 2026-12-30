@@ -31,7 +31,10 @@ fn assert_audit_ok(log: &str) {
         .lines()
         .find(|l| l.contains(r#""event":"audit_work""#))
         .unwrap_or_else(|| panic!("audit_work missing in:\n{log}"));
-    assert!(line.contains(r#""consistent":true"#), "audit failed: {line}");
+    assert!(
+        line.contains(r#""consistent":true"#),
+        "audit failed: {line}"
+    );
     assert!(
         line.contains(r#""accounting_version":"fuel-v1""#),
         "expected fuel-v1 in audit: {line}"
@@ -87,7 +90,11 @@ fn planted_3sat(n: usize, m: usize, seed: u64) -> String {
             let neg = (next() & 1) == 1;
             let val = if neg { !truth(vars[i]) } else { truth(vars[i]) };
             sat |= val;
-            lits[i] = if neg { -(vars[i] as i64) } else { vars[i] as i64 };
+            lits[i] = if neg {
+                -(vars[i] as i64)
+            } else {
+                vars[i] as i64
+            };
         }
         if !sat {
             // Flip literal 0 so the clause is satisfied by the planted assignment.
@@ -151,7 +158,10 @@ fn v39_scratch_and_table_arrays_metered_and_bounded() {
         "eval-seq clear other\n",
     ] {
         let err = run_log(cnf, bad);
-        assert!(err.contains(r#""event":"error""#), "expected error for `{bad}`: {err}");
+        assert!(
+            err.contains(r#""event":"error""#),
+            "expected error for `{bad}`: {err}"
+        );
     }
 }
 
@@ -393,7 +403,10 @@ macro vsids = \
 
     // 3. Also verify SAT + witness lifting with Pilot-VSIDS on a planted 3-SAT instance.
     let sat_cnf = planted_3sat(24, 96, 0xCAFE_5678);
-    let sat_log = run_log(&sat_cnf, &format!("{vsids_defs}eval-seq vsids\naudit-work\n"));
+    let sat_log = run_log(
+        &sat_cnf,
+        &format!("{vsids_defs}eval-seq vsids\naudit-work\n"),
+    );
     assert!(!sat_log.contains(r#""event":"error""#), "{sat_log}");
     assert!(sat_log.contains(r#""verdict":"SAT""#), "{sat_log}");
     assert_audit_ok(&sat_log);
@@ -435,38 +448,24 @@ fn v39_true_integer_ucb1_bandit_with_isqrt() {
 }
 
 #[test]
-fn v39_hook_safety_and_eager_validation() {
+fn v39_hook_capabilities_are_checked_when_reached() {
     let cnf = "p cnf 3 2\n1 2 0\n2 3 0\n";
     for bad_hook in [
-        "set scratch[0] = 1",
+        "set path.x = 1",
         "set search.x = clause_len(0)",
         "set search.x = clause_lit(0, 0)",
         "set search.x = var_active(1)",
         "set search.x = num_vars",
-        "set search.x = get(scratch, 0)",
         "for i = 0..2 do { int i = 5 }",
     ] {
-        let log = run_log(
-            cnf,
-            &format!(
-                "macro leaf = solve-leaf\n\
-                 macro bad = {bad_hook}\n\
-                 eval-seq split 1 recurse leaf after bad\n"
-            ),
-        );
-        assert!(
-            log.contains(r#""event":"error""#),
-            "expected hook validation/runtime error for `{bad_hook}`: {log}"
-        );
+        let log = run_log(cnf, &format!("macro leaf = solve-leaf\nmacro bad = {bad_hook}\neval-seq split 1 recurse leaf after bad\n"));
+        assert!(log.contains(r#""event":"error""#), "{bad_hook}: {log}");
     }
-    // Direct bracket read of scratch inside hook must also be rejected eagerly.
-    let bad_bracket = run_log(
-        cnf,
-        "macro leaf = solve-leaf\n\
-         macro bad = set search.x = scratch[0]\n\
-         eval-seq split 1 recurse leaf after bad\n",
+    let log = run_log(cnf, "macro leaf = solve-leaf\nmacro good = { set scratch[0] = 1 ; if is_hook == 1 then set search.x = get(scratch, 0) else set path.y = 2 }\neval-seq split 1 recurse leaf after good\nregisters\n");
+    assert!(
+        !log.contains(r#""event":"error""#) && log.contains(r#""x":1"#),
+        "{log}"
     );
-    assert!(bad_bracket.contains(r#""event":"error""#), "{bad_bracket}");
 }
 
 #[test]
@@ -475,14 +474,14 @@ fn v39_both_arms_if_else_locals_and_cross_macro_int_visibility() {
     // Declare before `if` and update via `set` in both arms; caller `x` is visible in subsequent guards and macros.
     let log = run_log(
         cnf,
-        "macro check = if x == 7 then set search.from_macro = x else set search.from_macro = -1\n\
+        "macro check(v) = if v == 7 then set search.from_macro = v else set search.from_macro = -1\n\
          macro hook = int h = 0 ; if last_child_conflict == 1 then set h = 11 else set h = 22 ; set search.h = h\n\
          macro leaf = solve-leaf\n\
          macro go = \
            int x = 0 ; \
            if 1 == 1 then set x = 7 else set x = 9 ; \
            if x == 7 then set search.ok = 1 else set search.ok = 0 ; \
-           check ; \
+           check({x}) ; \
            split 1 recurse leaf after hook\n\
          eval-seq go\n\
          registers\n\
@@ -502,10 +501,7 @@ fn v39_both_arms_if_else_locals_and_cross_macro_int_visibility() {
     assert!(err_one_arm.contains(r#""event":"error""#), "{err_one_arm}");
 
     // Calling `check` without `x` defined in the caller must still fail eagerly.
-    let err_missing = run_log(
-        cnf,
-        "macro check = if x == 7 then noop\neval-seq check\n",
-    );
+    let err_missing = run_log(cnf, "macro check = if x == 7 then noop\neval-seq check\n");
     assert!(err_missing.contains(r#""event":"error""#), "{err_missing}");
 }
 
@@ -538,7 +534,10 @@ fn v39_direct_bracket_read_syntax_matches_get() {
 #[test]
 fn v39_shared_ranked_selector_cache_for_top_selectors() {
     let cnf = planted_3sat(30, 120, 0x1234_5678);
-    let one = run_log(&cnf, "eval-seq let a1 = @top-bal-var#1 ; noop\naudit-work\n");
+    let one = run_log(
+        &cnf,
+        "eval-seq let a1 = @top-bal-var#1 ; noop\naudit-work\n",
+    );
     let four = run_log(
         &cnf,
         "eval-seq let a1 = @top-bal-var#1 ; let a2 = @top-bal-var#2 ; let a3 = @top-bal-var#3 ; let a4 = @top-bal-var#4 ; \
@@ -549,8 +548,14 @@ fn v39_shared_ranked_selector_cache_for_top_selectors() {
     assert!(!four.contains(r#""event":"error""#), "{four}");
     assert_audit_ok(&one);
     assert_audit_ok(&four);
-    let row1 = one.lines().find(|l| l.contains(r#""event":"eval_seq""#)).unwrap();
-    let row4 = four.lines().find(|l| l.contains(r#""event":"eval_seq""#)).unwrap();
+    let row1 = one
+        .lines()
+        .find(|l| l.contains(r#""event":"eval_seq""#))
+        .unwrap();
+    let row4 = four
+        .lines()
+        .find(|l| l.contains(r#""event":"eval_seq""#))
+        .unwrap();
     let sel1 = field_u64(row1, "selector_cost");
     let sel4 = field_u64(row4, "selector_cost");
     // Shared ranked discovery means ranks #2..#4 pay only O(1) cache hits instead of 4x rescans.
@@ -608,4 +613,3 @@ fn v39_dynamic_rup_slice_and_recoverable_not_rup() {
     assert!(cd.contains(r#""verdict":"UNSAT""#), "{cd}");
     assert_audit_ok(&cd);
 }
-

@@ -259,7 +259,11 @@ fn test_end_to_end_differential_fuzz_against_bruteforce() {
             (n * 4) + (next_u64() % (n as u64)) as usize // threshold random 3-SAT
         };
         for _ in 0..m_extra {
-            let len = if case < 350 && next_u64() % 3 == 0 { 2 } else { 3 };
+            let len = if case < 350 && next_u64() % 3 == 0 {
+                2
+            } else {
+                3
+            };
             let mut cl = Vec::new();
             while cl.len() < len {
                 let v = (next_u64() % n as u64) as i32 + 1;
@@ -323,7 +327,10 @@ fn test_bve_bce_ple_witness_lifting_and_interleaved_els() {
     let (outcome, _stats, rstats, _bb) = solve_parallel_detailed(&f, 1);
     match outcome {
         SolveOutcome::Sat(model) => {
-            assert!(f.verify_model(&model), "reconstructed model failed verification!");
+            assert!(
+                f.verify_model(&model),
+                "reconstructed model failed verification!"
+            );
         }
         other => panic!("expected SAT, got {other:?}"),
     }
@@ -358,7 +365,6 @@ fn test_connected_component_factoring_sat_and_unsat() {
     let (out_unsat, _, _, _) = solve_parallel_detailed(&f_unsat, 1);
     assert!(matches!(out_unsat, SolveOutcome::Unsat));
 }
-
 
 #[test]
 fn test_rfs_and_bit_leaf_differential_fuzz() {
@@ -400,11 +406,20 @@ fn test_rfs_and_bit_leaf_differential_fuzz() {
         // 1. Direct bit_leaf_solve verification
         match bit_leaf_solve(&f) {
             Some(model) => {
-                assert!(expected_sat, "case {case}: bit_leaf_solve claimed SAT on UNSAT");
-                assert!(f.verify_model(&model), "case {case}: bit_leaf_solve invalid model");
+                assert!(
+                    expected_sat,
+                    "case {case}: bit_leaf_solve claimed SAT on UNSAT"
+                );
+                assert!(
+                    f.verify_model(&model),
+                    "case {case}: bit_leaf_solve invalid model"
+                );
             }
             None => {
-                assert!(!expected_sat, "case {case}: bit_leaf_solve claimed UNSAT on SAT");
+                assert!(
+                    !expected_sat,
+                    "case {case}: bit_leaf_solve claimed UNSAT on SAT"
+                );
             }
         }
 
@@ -412,16 +427,25 @@ fn test_rfs_and_bit_leaf_differential_fuzz() {
         for leaf_limit in [0usize, 7, 10] {
             let cfg = RfsConfig {
                 leaf_limit,
-                    ..RfsConfig::default()
+                ..RfsConfig::default()
             };
             let (out, _rfs_stats, _rstats) = solve_rfs(&f, cfg);
             match out {
                 SolveOutcome::Sat(model) => {
-                    assert!(expected_sat, "case {case} (leaf={leaf_limit}): RFS claimed SAT on UNSAT");
-                    assert!(f.verify_model(&model), "case {case} (leaf={leaf_limit}): RFS invalid model");
+                    assert!(
+                        expected_sat,
+                        "case {case} (leaf={leaf_limit}): RFS claimed SAT on UNSAT"
+                    );
+                    assert!(
+                        f.verify_model(&model),
+                        "case {case} (leaf={leaf_limit}): RFS invalid model"
+                    );
                 }
                 SolveOutcome::Unsat => {
-                    assert!(!expected_sat, "case {case} (leaf={leaf_limit}): RFS claimed UNSAT on SAT");
+                    assert!(
+                        !expected_sat,
+                        "case {case} (leaf={leaf_limit}): RFS claimed UNSAT on SAT"
+                    );
                 }
                 SolveOutcome::Interrupted => panic!("unexpected interrupt"),
             }
@@ -510,7 +534,11 @@ fn test_gate_aware_bve_differential_fuzz() {
             let max_src = n_in + g_idx;
             let pick_lit = |rng: &mut dyn FnMut() -> u64| -> i32 {
                 let v = (rng() % max_src as u64) as i32 + 1;
-                if rng() & 1 == 0 { v } else { -v }
+                if rng() & 1 == 0 {
+                    v
+                } else {
+                    -v
+                }
             };
             let a = pick_lit(&mut next_u64);
             let mut b = pick_lit(&mut next_u64);
@@ -576,7 +604,10 @@ fn test_gate_aware_bve_differential_fuzz() {
         match out {
             SolveOutcome::Sat(model) => {
                 assert!(expected_sat, "gate fuzz case {case}: claimed SAT on UNSAT");
-                assert!(f.verify_model(&model), "gate fuzz case {case}: invalid witness model");
+                assert!(
+                    f.verify_model(&model),
+                    "gate fuzz case {case}: invalid witness model"
+                );
             }
             SolveOutcome::Unsat => {
                 assert!(!expected_sat, "gate fuzz case {case}: claimed UNSAT on SAT");
@@ -584,7 +615,10 @@ fn test_gate_aware_bve_differential_fuzz() {
             SolveOutcome::Interrupted => panic!("unexpected interrupt"),
         }
     }
-    assert!(total_gate_bve > 0, "Expected gate-aware BVE to eliminate gates during fuzzing");
+    assert!(
+        total_gate_bve > 0,
+        "Expected gate-aware BVE to eliminate gates during fuzzing"
+    );
 }
 
 fn encode_sinz_amk(lits: &[i32], k: usize, next_var: &mut i32, cls: &mut Vec<Vec<i32>>) {
@@ -617,11 +651,16 @@ fn encode_sinz_amk(lits: &[i32], k: usize, next_var: &mut i32, cls: &mut Vec<Vec
 }
 
 fn encode_totalizer_am2_4(lits: [i32; 4], next_var: &mut i32, cls: &mut Vec<Vec<i32>>) {
-    let a1 = *next_var; *next_var += 1;
-    let a2 = *next_var; *next_var += 1;
-    let b1 = *next_var; *next_var += 1;
-    let b2 = *next_var; *next_var += 1;
-    let c3 = *next_var; *next_var += 1;
+    let a1 = *next_var;
+    *next_var += 1;
+    let a2 = *next_var;
+    *next_var += 1;
+    let b1 = *next_var;
+    *next_var += 1;
+    let b2 = *next_var;
+    *next_var += 1;
+    let c3 = *next_var;
+    *next_var += 1;
     // Left: lits[0] + lits[1] -> (a1, a2)
     cls.push(vec![-lits[0], a1]);
     cls.push(vec![-lits[1], a1]);
@@ -651,7 +690,11 @@ fn test_amk_sinz_counter_comp_unsat_and_xor_synth() {
         "Expected Sinz comp UNSAT at level 0, got: {}",
         rs_a.format_summary()
     );
-    assert!(rs_a.t1_amk_stabs >= 2, "Expected AM-k stabs extracted: {}", rs_a.format_summary());
+    assert!(
+        rs_a.t1_amk_stabs >= 2,
+        "Expected AM-k stabs extracted: {}",
+        rs_a.format_summary()
+    );
 
     // Case B: Sinz sum(x1..x4) == 2 (<= 2 and comp <= 2) + XOR(x1,x2,x3,x4) = 1 => UNSAT via 7f!
     let mut cls_b = Vec::new();
@@ -671,7 +714,11 @@ fn test_amk_sinz_counter_comp_unsat_and_xor_synth() {
         "Expected Sinz EO-2 + XOR=1 UNSAT at level 0, got: {}",
         rs_b.format_summary()
     );
-    assert!(rs_b.t1_amk_stabs >= 2, "Expected AM-k stabs extracted: {}", rs_b.format_summary());
+    assert!(
+        rs_b.t1_amk_stabs >= 2,
+        "Expected AM-k stabs extracted: {}",
+        rs_b.format_summary()
+    );
 }
 
 #[test]
@@ -696,7 +743,11 @@ fn test_amk_totalizer_bin_peel_and_xor_parity_gap() {
         "Expected Totalizer + Bin Peel + XOR Parity Gap UNSAT at level 0, got: {}",
         rs.format_summary()
     );
-    assert!(rs.t1_amk_stabs >= 1, "Expected Totalizer AM-2 stab extracted: {}", rs.format_summary());
+    assert!(
+        rs.t1_amk_stabs >= 1,
+        "Expected Totalizer AM-2 stab extracted: {}",
+        rs.format_summary()
+    );
 
     // SAT counterpart: Totalizer sum(x1..x4) <= 2 + (x1 \/ x2) + (x3 \/ x4) + XOR(x1..x4) = 0 => SAT!
     let mut cls_sat = Vec::new();
@@ -866,12 +917,23 @@ fn test_oneway_bin_differential_fuzz_against_bruteforce() {
         }
     }
 
-    assert!(total_units > 0, "Expected one-way failed literals to fire during fuzz");
-    assert!(total_sub > 0, "Expected one-way subsumptions to fire during fuzz");
-    assert!(total_str > 0, "Expected one-way strengthenings to fire during fuzz");
-    assert!(total_trd > 0, "Expected one-way TRD deletions to fire during fuzz");
+    assert!(
+        total_units > 0,
+        "Expected one-way failed literals to fire during fuzz"
+    );
+    assert!(
+        total_sub > 0,
+        "Expected one-way subsumptions to fire during fuzz"
+    );
+    assert!(
+        total_str > 0,
+        "Expected one-way strengthenings to fire during fuzz"
+    );
+    assert!(
+        total_trd > 0,
+        "Expected one-way TRD deletions to fire during fuzz"
+    );
 }
-
 
 #[test]
 fn test_tier3_oneway_bin_transitive_reduction() {
@@ -906,7 +968,11 @@ fn test_tier3_oneway_bin_transitive_reduction() {
     cfg.enable_bce = false;
     cfg.enable_horn = false;
     let (out, stats) = reduce_with_config(&f, &bb, cfg);
-    assert!(stats.t3_oneway_trd >= 2, "Expected >= 2 TRD deletions, got: {}", stats.format_summary());
+    assert!(
+        stats.t3_oneway_trd >= 2,
+        "Expected >= 2 TRD deletions, got: {}",
+        stats.format_summary()
+    );
     match out {
         ReduceOutcome::Reduced(red_f, _) => {
             // Verify exact model-set equivalence across all 2^6 = 64 assignments!
@@ -921,7 +987,6 @@ fn test_tier3_oneway_bin_transitive_reduction() {
         _ => panic!("Expected reduced formula, got non-Reduced outcome"),
     }
 }
-
 
 #[test]
 fn test_tier3_polarity_autarky_multi_var_blocks_and_lifting() {
@@ -971,7 +1036,10 @@ fn test_tier3_polarity_autarky_multi_var_blocks_and_lifting() {
             model[6] = 1;
             assert!(red_f.verify_model(&model));
             undo.reconstruct(&bb, 6, &mut model);
-            assert!(f.verify_model(&model), "Lifted autarky model failed verification!");
+            assert!(
+                f.verify_model(&model),
+                "Lifted autarky model failed verification!"
+            );
         }
         ReduceOutcome::Sat(m) => {
             assert!(f.verify_model(&m));
@@ -1018,7 +1086,6 @@ fn test_tier3_polarity_autarky_multi_var_blocks_and_lifting() {
     }
 }
 
-
 #[test]
 fn test_tier3_forward_subsumption_and_asymmetric_ssr_cycle() {
     use blackboard_sat::reduce::{reduce_with_config, ReduceConfig};
@@ -1031,11 +1098,11 @@ fn test_tier3_forward_subsumption_and_asymmetric_ssr_cycle() {
     //   5. (-6, 7, 8), (-6, 7, -8), (-6, -7, 8), (-6, -7, -8) -> UNSAT at level 0!
     let cls = vec![
         vec![1, 2],
-        vec![1, 2, 3, 4],     // forward subsumed by (1, 2)
+        vec![1, 2, 3, 4], // forward subsumed by (1, 2)
         vec![1, 2, 5],
-        vec![-1, 2, 5, 6],    // asymmetric SSR with (1, 2, 5) -> (2, 5, 6)
-        vec![-2, 5, 6],       // symmetric SSR with (2, 5, 6) -> (5, 6)
-        vec![-5, 6],          // with (5, 6) -> unit 6!
+        vec![-1, 2, 5, 6], // asymmetric SSR with (1, 2, 5) -> (2, 5, 6)
+        vec![-2, 5, 6],    // symmetric SSR with (2, 5, 6) -> (5, 6)
+        vec![-5, 6],       // with (5, 6) -> unit 6!
         vec![-6, 7, 8],
         vec![-6, 7, -8],
         vec![-6, -7, 8],
@@ -1056,9 +1123,21 @@ fn test_tier3_forward_subsumption_and_asymmetric_ssr_cycle() {
     cfg.enable_bce = false;
     cfg.enable_horn = false;
     let (out, stats) = reduce_with_config(&f, &bb, cfg);
-    assert!(matches!(out, ReduceOutcome::Unsat), "stats={}", stats.format_summary());
-    assert!(stats.t3_fwd_subsumed >= 1, "Expected forward subsumption, stats={}", stats.format_summary());
-    assert!(stats.t3_ssr_lits >= 2, "Expected asymmetric SSR strengthenings, stats={}", stats.format_summary());
+    assert!(
+        matches!(out, ReduceOutcome::Unsat),
+        "stats={}",
+        stats.format_summary()
+    );
+    assert!(
+        stats.t3_fwd_subsumed >= 1,
+        "Expected forward subsumption, stats={}",
+        stats.format_summary()
+    );
+    assert!(
+        stats.t3_ssr_lits >= 2,
+        "Expected asymmetric SSR strengthenings, stats={}",
+        stats.format_summary()
+    );
 }
 
 #[test]
@@ -1126,11 +1205,16 @@ fn test_subsumption_ssr_and_autarky_differential_fuzz() {
         }
     }
 
-    assert!(total_sub > 0, "Expected forward subsumption to fire during fuzz");
+    assert!(
+        total_sub > 0,
+        "Expected forward subsumption to fire during fuzz"
+    );
     assert!(total_ssr > 0, "Expected asymmetric SSR to fire during fuzz");
-    assert!(total_aut > 0, "Expected autarky elimination to fire during fuzz");
+    assert!(
+        total_aut > 0,
+        "Expected autarky elimination to fire during fuzz"
+    );
 }
-
 
 #[test]
 fn test_tier3_vivification_and_unbounded_bin_side_bve() {
@@ -1147,9 +1231,9 @@ fn test_tier3_vivification_and_unbounded_bin_side_bve() {
         vec![1, 2, 4],
         vec![-4, 2, 5],
         vec![-4, -5, -3],
-        vec![1, 2, 3],    // vivified to (1, 2)!
+        vec![1, 2, 3], // vivified to (1, 2)!
         vec![-5, 6],
-        vec![1, 2, 6],    // AT-deleted because -1 /\ -2 -> 4 -> 5 -> 6!
+        vec![1, 2, 6], // AT-deleted because -1 /\ -2 -> 4 -> 5 -> 6!
         vec![-1, 7, 8],
         vec![-2, -7, 8],
         vec![3, 7, -8],
@@ -1215,7 +1299,6 @@ fn test_tier3_vivification_and_unbounded_bin_side_bve() {
         ReduceOutcome::Unsat => assert!(!brute_force_sat(&f_bve)),
     }
 }
-
 
 #[test]
 fn test_tier3_fl_probe_failed_lit_backbone_and_equiv() {
@@ -1285,7 +1368,8 @@ fn test_tier3_fl_probe_failed_lit_backbone_and_equiv() {
         ReduceOutcome::Sat(m) => assert!(f.verify_model(&m)),
         ReduceOutcome::Reduced(red_f, undo) => {
             // Confirm reduced formula is SAT and lifts cleanly
-            let (rfs_out, _, _) = blackboard_sat::rfs::solve_rfs(&red_f, blackboard_sat::rfs::RfsConfig::default());
+            let (rfs_out, _, _) =
+                blackboard_sat::rfs::solve_rfs(&red_f, blackboard_sat::rfs::RfsConfig::default());
             match rfs_out {
                 SolveOutcome::Sat(mut m) => {
                     undo.reconstruct(&bb, 16, &mut m);
@@ -1363,7 +1447,6 @@ fn test_fl_probe_differential_fuzz() {
     assert!(total_fl_bins > 0, "Expected fl_probe HBR bins during fuzz");
 }
 
-
 #[test]
 fn test_clause3_case_split_unit_and_equiv_and_vivify_3rd_order() {
     use blackboard_sat::reduce::{reduce_with_config, ReduceConfig};
@@ -1411,7 +1494,11 @@ fn test_clause3_case_split_unit_and_equiv_and_vivify_3rd_order() {
         "Expected 3-clause case-split unit and equiv, stats={}",
         stats.format_summary()
     );
-    assert_eq!(bb.eval_lit(lit_pos(4)), 1, "Expected +4 forced by 3-clause case-split");
+    assert_eq!(
+        bb.eval_lit(lit_pos(4)),
+        1,
+        "Expected +4 forced by 3-clause case-split"
+    );
     assert_eq!(
         bb.find_equiv_rep(lit_pos(7)),
         bb.find_equiv_rep(lit_pos(8)),
@@ -1419,7 +1506,9 @@ fn test_clause3_case_split_unit_and_equiv_and_vivify_3rd_order() {
     );
     match out {
         ReduceOutcome::Sat(m) => assert!(f.verify_model(&m)),
-        ReduceOutcome::Reduced(red_f, _) => assert_eq!(brute_force_sat(&f), brute_force_sat(&red_f)),
+        ReduceOutcome::Reduced(red_f, _) => {
+            assert_eq!(brute_force_sat(&f), brute_force_sat(&red_f))
+        }
         ReduceOutcome::Unsat => panic!("Formula is SAT!"),
     }
 
@@ -1455,12 +1544,13 @@ fn test_clause3_case_split_unit_and_equiv_and_vivify_3rd_order() {
         stats_v3.format_summary()
     );
     match out_v3 {
-        ReduceOutcome::Reduced(red_f, _) => assert_eq!(brute_force_sat(&f_v3), brute_force_sat(&red_f)),
+        ReduceOutcome::Reduced(red_f, _) => {
+            assert_eq!(brute_force_sat(&f_v3), brute_force_sat(&red_f))
+        }
         ReduceOutcome::Sat(m) => assert!(f_v3.verify_model(&m)),
         ReduceOutcome::Unsat => panic!("Formula is SAT!"),
     }
 }
-
 
 #[test]
 fn test_conditional_pure_lit_unit_and_pr_binary() {
@@ -1530,7 +1620,6 @@ fn test_conditional_pure_lit_unit_and_pr_binary() {
     //    which means Check 2 is the real workhorse!). Still verify Check 1 is 100% sound on fuzz!
 }
 
-
 #[test]
 fn test_selective_double_lookahead_depth2_failed_lit() {
     use blackboard_sat::fl_probe::{fl_probe_in_tree, FlProbeScratch};
@@ -1560,7 +1649,10 @@ fn test_selective_double_lookahead_depth2_failed_lit() {
     assert_eq!(res.failed_lits, 0, "Expected 0 depth-1 failed literals");
     assert_eq!(res.backbone_units, 0, "Expected 0 depth-1 backbone units");
     assert_eq!(res.equivs, 0, "Expected 0 depth-1 equivs");
-    assert_eq!(res.dl_units, 1, "Expected selective double lookahead to derive -1");
+    assert_eq!(
+        res.dl_units, 1,
+        "Expected selective double lookahead to derive -1"
+    );
     assert_eq!(
         bb.eval_lit(lit_neg(blackboard_sat::lit::lit_pos(1))),
         1,
@@ -1600,14 +1692,18 @@ fn test_selective_double_lookahead_binary_and_cross_polarity_harvest() {
     let res_bin = fl_probe_in_tree(&f_bin, &bb_bin, &mut scratch);
     assert!(!res_bin.unsat);
     assert_eq!(res_bin.dl_units, 0, "+1 should not be refuted");
-    assert!(res_bin.dl_bins >= 1, "Expected depth-2 retained binary (-1 v -4)");
+    assert!(
+        res_bin.dl_bins >= 1,
+        "Expected depth-2 retained binary (-1 v -4)"
+    );
     let mut bins = Vec::new();
     let mut cur = 0usize;
     bb_bin.read_bins_since(&mut cur, &mut bins);
     let neg1 = lit_neg(lit_pos(1));
     let neg4 = lit_neg(lit_pos(4));
     assert!(
-        bins.iter().any(|&(a, b)| (a == neg1 && b == neg4) || (a == neg4 && b == neg1)),
+        bins.iter()
+            .any(|&(a, b)| (a == neg1 && b == neg4) || (a == neg4 && b == neg1)),
         "Expected (-1, -4) on GlobalBlackboard, got {:?}",
         bins
     );
@@ -1633,7 +1729,18 @@ fn test_selective_double_lookahead_binary_and_cross_polarity_harvest() {
     let bb_unit = Arc::new(GlobalBlackboard::new(f_unit.num_vars));
     let res_unit = fl_probe_in_tree(&f_unit, &bb_unit, &mut scratch);
     assert!(!res_unit.unsat);
-    assert!(res_unit.dl_units >= 1, "Expected dl_units>=1, got fl={} bb={} eq={} cpr={} dl_u={} dl_b={} c3_b={} ev(-4)={}", res_unit.failed_lits, res_unit.backbone_units, res_unit.equivs, res_unit.cpr_units, res_unit.dl_units, res_unit.dl_bins, res_unit.c3_bins, bb_unit.eval_lit(neg4));
+    assert!(
+        res_unit.dl_units >= 1,
+        "Expected dl_units>=1, got fl={} bb={} eq={} cpr={} dl_u={} dl_b={} c3_b={} ev(-4)={}",
+        res_unit.failed_lits,
+        res_unit.backbone_units,
+        res_unit.equivs,
+        res_unit.cpr_units,
+        res_unit.dl_units,
+        res_unit.dl_bins,
+        res_unit.c3_bins,
+        bb_unit.eval_lit(neg4)
+    );
     assert_eq!(bb_unit.eval_lit(neg4), 1, "Expected -4 published as unit");
 
     // 3. Depth-2 Cross-Polarity Equivalence (`double_lookahead_equiv_sound`, Theorem 16e):
@@ -1644,7 +1751,10 @@ fn test_selective_double_lookahead_binary_and_cross_polarity_harvest() {
     let bb_eq = Arc::new(GlobalBlackboard::new(f_eq.num_vars));
     let res_eq = fl_probe_in_tree(&f_eq, &bb_eq, &mut scratch);
     assert!(!res_eq.unsat);
-    assert!(res_eq.equivs >= 1, "Expected depth-2 cross-polarity equivalence 1 <-> -4");
+    assert!(
+        res_eq.equivs >= 1,
+        "Expected depth-2 cross-polarity equivalence 1 <-> -4"
+    );
     assert_eq!(
         bb_eq.find_equiv_rep(lit_pos(4)),
         neg1,
@@ -1657,12 +1767,23 @@ fn test_custom_ladder_spec_and_soundness() {
     use blackboard_sat::reduce::{LadderSpec, PassId};
     use blackboard_sat::rfs::{solve_rfs, RfsConfig, SplitRule};
 
-    assert_eq!(LadderSpec::parse("default").unwrap(), LadderSpec::default_ladder());
+    assert_eq!(
+        LadderSpec::parse("default").unwrap(),
+        LadderSpec::default_ladder()
+    );
     assert_eq!(LadderSpec::parse("none").unwrap().as_slice(), &[PassId::T0]);
     assert_eq!(LadderSpec::parse("t0").unwrap().as_slice(), &[PassId::T0]);
     assert_eq!(
-        LadderSpec::parse("fl1, vivify, dl, ple").unwrap().as_slice(),
-        &[PassId::T0, PassId::Fl1, PassId::Vivify, PassId::Dl, PassId::Ple]
+        LadderSpec::parse("fl1, vivify, dl, ple")
+            .unwrap()
+            .as_slice(),
+        &[
+            PassId::T0,
+            PassId::Fl1,
+            PassId::Vivify,
+            PassId::Dl,
+            PassId::Ple
+        ]
     );
     assert!(LadderSpec::parse("ple,ple").is_err());
     assert!(LadderSpec::parse("not_a_pass").is_err());
@@ -1670,14 +1791,23 @@ fn test_custom_ladder_spec_and_soundness() {
     assert_eq!(SplitRule::parse("default").unwrap(), SplitRule::SpCube4);
     assert_eq!(SplitRule::parse("sp-cube4").unwrap(), SplitRule::SpCube4);
     assert_eq!(SplitRule::parse("sp-tau4").unwrap(), SplitRule::SpTau4);
-    assert_eq!(SplitRule::parse("beam2-tau4").unwrap(), SplitRule::Beam2Tau4);
+    assert_eq!(
+        SplitRule::parse("beam2-tau4").unwrap(),
+        SplitRule::Beam2Tau4
+    );
     assert_eq!(SplitRule::parse("beam-tau2").unwrap(), SplitRule::Beam2Tau4);
     assert_eq!(SplitRule::parse("up-big").unwrap(), SplitRule::UpBig);
     assert_eq!(SplitRule::parse("big-ms").unwrap(), SplitRule::BigMs);
-    assert_eq!(SplitRule::parse("polar-heavy").unwrap(), SplitRule::PolarHeavy);
+    assert_eq!(
+        SplitRule::parse("polar-heavy").unwrap(),
+        SplitRule::PolarHeavy
+    );
     assert_eq!(SplitRule::parse("asymm-ms").unwrap(), SplitRule::AsymmMs);
     assert_eq!(SplitRule::parse("sym-ms").unwrap(), SplitRule::SymMs);
-    assert_eq!(SplitRule::parse("vanilla-ms").unwrap(), SplitRule::VanillaMs);
+    assert_eq!(
+        SplitRule::parse("vanilla-ms").unwrap(),
+        SplitRule::VanillaMs
+    );
     assert!(SplitRule::parse("bogus").is_err());
 
     let ladders = [
@@ -1728,12 +1858,12 @@ fn test_custom_ladder_spec_and_soundness() {
             let split_rule = split_rules[(case + li) % split_rules.len()];
             let cfg = RfsConfig {
                 leaf_limit: 0,
-                    trace_depth: None,
+                trace_depth: None,
                 ladder: Some(ladder),
                 split_rule,
-                    fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
-        ..RfsConfig::default()
-        };
+                fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+                ..RfsConfig::default()
+            };
             let (out, _, _) = solve_rfs(&f, cfg);
             match out {
                 SolveOutcome::Sat(model) => {
@@ -1825,10 +1955,8 @@ fn test_selective_triple_lookahead_depth3_failed_lit() {
             assert_eq!(model[1], 0, "Every model must set x1 = false");
         }
         ReduceOutcome::Reduced(red_f, undo) => {
-            let (rfs_out, _, _) = blackboard_sat::rfs::solve_rfs(
-                &red_f,
-                blackboard_sat::rfs::RfsConfig::default(),
-            );
+            let (rfs_out, _, _) =
+                blackboard_sat::rfs::solve_rfs(&red_f, blackboard_sat::rfs::RfsConfig::default());
             match rfs_out {
                 SolveOutcome::Sat(mut m) => {
                     undo.reconstruct(&bb2, f.num_vars, &mut m);
@@ -1898,17 +2026,29 @@ fn test_bit_leaf_3tier_swar_up_to_22_vars() {
 
             match bit_leaf_solve(&f) {
                 Some(model) => {
-                    assert!(ref_sat, "n={n} rep={rep}: bit_leaf_solve claimed SAT on UNSAT");
-                    assert!(f.verify_model(&model), "n={n} rep={rep}: invalid leaf model");
+                    assert!(
+                        ref_sat,
+                        "n={n} rep={rep}: bit_leaf_solve claimed SAT on UNSAT"
+                    );
+                    assert!(
+                        f.verify_model(&model),
+                        "n={n} rep={rep}: invalid leaf model"
+                    );
                 }
                 None => {
-                    assert!(!ref_sat, "n={n} rep={rep}: bit_leaf_solve claimed UNSAT on SAT");
+                    assert!(
+                        !ref_sat,
+                        "n={n} rep={rep}: bit_leaf_solve claimed UNSAT on SAT"
+                    );
                 }
             }
         }
     }
 
-    assert!(sat_seen > 0 && unsat_seen > 0, "Expected both SAT and UNSAT cases");
+    assert!(
+        sat_seen > 0 && unsat_seen > 0,
+        "Expected both SAT and UNSAT cases"
+    );
 }
 
 #[test]
@@ -1931,9 +2071,17 @@ fn test_articulation_scratch_cut_balance() {
     let mut art_work = blackboard_sat::work::Work::default();
     let ms = art.compute_cut_balance(&f_root, &mut art_work);
     assert!(art_work.ticks > 0);
-    assert_eq!(ms[1], 4, "DFS root cut-vertex 1 must have min_side=4, got {:?}", ms);
+    assert_eq!(
+        ms[1], 4,
+        "DFS root cut-vertex 1 must have min_side=4, got {:?}",
+        ms
+    );
     for v in 2..=9 {
-        assert_eq!(ms[v], 0, "Non-cut var {v} must have min_side=0, got {:?}", ms);
+        assert_eq!(
+            ms[v], 0,
+            "Non-cut var {v} must have min_side=0, got {:?}",
+            ms
+        );
     }
 
     // 2. Same topology with internal (non-root) cut-vertex 5: {1,2,3,4,5} and {5,6,7,8,9}.
@@ -1949,10 +2097,18 @@ fn test_articulation_scratch_cut_balance() {
     ];
     let f_int = Formula::parse_dimacs(&make_dimacs(9, &cls_int)).unwrap();
     let ms_int = art.compute_cut_balance(&f_int, &mut art_work);
-    assert_eq!(ms_int[5], 4, "Internal cut-vertex 5 must have min_side=4, got {:?}", ms_int);
+    assert_eq!(
+        ms_int[5], 4,
+        "Internal cut-vertex 5 must have min_side=4, got {:?}",
+        ms_int
+    );
     for v in 1..=9 {
         if v != 5 {
-            assert_eq!(ms_int[v], 0, "Non-cut var {v} must have min_side=0, got {:?}", ms_int);
+            assert_eq!(
+                ms_int[v], 0,
+                "Non-cut var {v} must have min_side=0, got {:?}",
+                ms_int
+            );
         }
     }
 
@@ -1962,7 +2118,11 @@ fn test_articulation_scratch_cut_balance() {
     let f_2conn = Formula::parse_dimacs(&make_dimacs(9, &cls_2conn)).unwrap();
     let ms_2conn = art.compute_cut_balance(&f_2conn, &mut art_work);
     for v in 1..=9 {
-        assert_eq!(ms_2conn[v], 0, "2-connected graph must have no cut-vertices, got {:?}", ms_2conn);
+        assert_eq!(
+            ms_2conn[v], 0,
+            "2-connected graph must have no cut-vertices, got {:?}",
+            ms_2conn
+        );
     }
 
     // 4. Three 4-var petals sharing cut-vertex 5: comp_total = 10, each petal has 3 other vars,
@@ -1980,7 +2140,11 @@ fn test_articulation_scratch_cut_balance() {
     ];
     let f_3petal = Formula::parse_dimacs(&make_dimacs(10, &cls_3petal)).unwrap();
     let ms_3petal = art.compute_cut_balance(&f_3petal, &mut art_work);
-    assert_eq!(ms_3petal[5], 6, "3-petal cut-vertex 5 must have min_side=6, got {:?}", ms_3petal);
+    assert_eq!(
+        ms_3petal[5], 6,
+        "3-petal cut-vertex 5 must have min_side=6, got {:?}",
+        ms_3petal
+    );
 }
 
 #[test]
@@ -2020,7 +2184,9 @@ fn test_coupled_bridge_bve_protection_and_cut_split() {
             }
         }
         // Ensure satisfied by planted assignment
-        let sat = cl.iter().any(|&l| (l > 0) == planted[l.unsigned_abs() as usize]);
+        let sat = cl
+            .iter()
+            .any(|&l| (l > 0) == planted[l.unsigned_abs() as usize]);
         if !sat {
             cl[0] = -cl[0];
         }
@@ -2069,7 +2235,10 @@ fn test_coupled_bridge_bve_protection_and_cut_split() {
     );
     match out {
         SolveOutcome::Sat(model) => {
-            assert!(f.verify_model(&model), "Model failed verification on coupled bridge!");
+            assert!(
+                f.verify_model(&model),
+                "Model failed verification on coupled bridge!"
+            );
         }
         _ => panic!("Planted coupled-bridge formula must be SAT!"),
     }
@@ -2185,9 +2354,7 @@ fn test_wave_2sat_and_renamable_horn_sat_captures() {
         Some("t3_fl_2sat_capture"),
         "Expected surviving-wave pure 2-SAT capture"
     );
-    let model_2sat = res_2sat
-        .sat_model
-        .expect("Expected captured 2-SAT model");
+    let model_2sat = res_2sat.sat_model.expect("Expected captured 2-SAT model");
     assert!(
         f_2sat.verify_model(&model_2sat),
         "Captured wave 2-SAT model failed verification"
@@ -2259,7 +2426,10 @@ fn test_wave_2sat_and_renamable_horn_sat_captures() {
     let (out, stats) = reduce_with_config(&f_rh, &bb_end, cfg);
     match out {
         ReduceOutcome::Sat(m) => {
-            assert!(f_rh.verify_model(&m), "Lifted wave Renamable-Horn model invalid");
+            assert!(
+                f_rh.verify_model(&m),
+                "Lifted wave Renamable-Horn model invalid"
+            );
             assert_eq!(
                 stats.solved_by,
                 Some("t3_fl_renhorn_capture"),
@@ -2267,7 +2437,10 @@ fn test_wave_2sat_and_renamable_horn_sat_captures() {
                 stats.format_summary()
             );
         }
-        _ => panic!("Expected Sat via t3_fl_renhorn_capture, got {}", stats.format_summary()),
+        _ => panic!(
+            "Expected Sat via t3_fl_renhorn_capture, got {}",
+            stats.format_summary()
+        ),
     }
 }
 
@@ -2338,9 +2511,9 @@ fn test_up_big_and_polar_heavy_split_soundness() {
                 trace_depth: None,
                 ladder: Some(none_ladder),
                 split_rule: rule,
-                    fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
-        ..RfsConfig::default()
-        };
+                fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+                ..RfsConfig::default()
+            };
             let (out, stats, _) = solve_rfs(&f, cfg);
             match out {
                 SolveOutcome::Sat(model) => {
@@ -2412,7 +2585,11 @@ fn test_logical_compiler_witness_roundtrip_and_model_parsing() {
     let mut compiled_sat_cases = 0usize;
     for case in 0..30 {
         let full_mode = case < 10;
-        let n = if full_mode { 60 } else { 26 + (next_u64() as usize % 8) };
+        let n = if full_mode {
+            60
+        } else {
+            26 + (next_u64() as usize % 8)
+        };
         let m = if full_mode { 246 } else { n * 3 };
         let planted: Option<Vec<bool>> = if full_mode {
             None
@@ -2462,10 +2639,16 @@ fn test_logical_compiler_witness_roundtrip_and_model_parsing() {
         let (outcome, _) = reduce_with_config(&orig, &bb, rcfg);
         match outcome {
             ReduceOutcome::Sat(model) => {
-                assert!(orig.verify_model(&model), "Root SAT model invalid on case {case}");
+                assert!(
+                    orig.verify_model(&model),
+                    "Root SAT model invalid on case {case}"
+                );
             }
             ReduceOutcome::Unsat => {
-                assert!(planted.is_none(), "Planted SAT reported UNSAT on case {case}");
+                assert!(
+                    planted.is_none(),
+                    "Planted SAT reported UNSAT on case {case}"
+                );
             }
             ReduceOutcome::Reduced(rf, undo) => {
                 let (compacted, l2g) = rf.compact_dense();
@@ -2494,7 +2677,10 @@ fn test_logical_compiler_witness_roundtrip_and_model_parsing() {
                         compiled_sat_cases += 1;
                     }
                     SolveOutcome::Unsat => {
-                        assert!(planted.is_none(), "Planted SAT compiled to UNSAT on case {case}");
+                        assert!(
+                            planted.is_none(),
+                            "Planted SAT compiled to UNSAT on case {case}"
+                        );
                     }
                     SolveOutcome::Interrupted => panic!("Unexpected Interrupted"),
                 }
@@ -2607,9 +2793,9 @@ fn test_stateless_parallel_rfs_soundness_and_space_conservation() {
         trace_depth: None,
         ladder: Some(none_ladder),
         split_rule: SplitRule::UpBig,
-            fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+        fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
         ..RfsConfig::default()
-        };
+    };
     let (out_sat, st_sat, _) = solve_rfs_parallel(&f_and_sat, cfg_full, 4);
     match out_sat {
         SolveOutcome::Sat(m) => {
@@ -2632,9 +2818,6 @@ fn test_stateless_parallel_rfs_soundness_and_space_conservation() {
     );
 }
 
-
-
-
 // ============================================================================
 // v32 Structural Remediation Regression Tests
 // ============================================================================
@@ -2642,7 +2825,9 @@ fn test_stateless_parallel_rfs_soundness_and_space_conservation() {
 #[test]
 fn test_v32_empty_clause_dimacs_roundtrip() {
     use blackboard_sat::blackboard::GlobalBlackboard;
-    use blackboard_sat::reduce::{reduce_with_config, ReduceConfig, ReduceOutcome, ReduceStopReason};
+    use blackboard_sat::reduce::{
+        reduce_with_config, ReduceConfig, ReduceOutcome, ReduceStopReason,
+    };
     use std::sync::Arc;
 
     let orig_dimacs = "p cnf 1 1\n0\n";
@@ -2749,8 +2934,8 @@ fn test_v32_lazy_ms_prefix_and_xor_rref_budget() {
             trace_depth: None,
             ladder: Some(LadderSpec::parse("none").unwrap()),
             split_rule: rule,
-                fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
-        ..RfsConfig::default()
+            fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+            ..RfsConfig::default()
         };
         let (out, stats, _) = solve_rfs(&f, cfg);
         match out {
@@ -2808,8 +2993,8 @@ p cnf 7 9
             trace_depth: None,
             ladder: Some(LadderSpec::parse("none").unwrap()),
             split_rule: SplitRule::VanillaMs,
-                fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
-        ..RfsConfig::default()
+            fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+            ..RfsConfig::default()
         };
         let (out, stats, _) = solve_rfs_parallel(&f, cfg, threads);
         assert!(
@@ -2863,9 +3048,9 @@ fn test_v32_thread_and_queue_caps_enforced() {
         trace_depth: None,
         ladder: Some(LadderSpec::parse("none").unwrap()),
         split_rule: SplitRule::VanillaMs,
-            fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+        fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
         ..RfsConfig::default()
-        };
+    };
     let (out, stats, _) = solve_rfs_parallel(&f, cfg, 2);
     match out {
         SolveOutcome::Sat(m) => assert!(f.verify_model(&m)),
@@ -2923,11 +3108,7 @@ fn test_v32_reduce_stop_reasons_and_terminal_sizes() {
 
     // 2. Early leaf bailout
     let bb2 = Arc::new(GlobalBlackboard::new(f_fp.num_vars));
-    let (out2, st2) = reduce_with_config(
-        &f_fp,
-        &bb2,
-        ReduceConfig::full().with_leaf_bailout(6),
-    );
+    let (out2, st2) = reduce_with_config(&f_fp, &bb2, ReduceConfig::full().with_leaf_bailout(6));
     assert!(matches!(out2, ReduceOutcome::Reduced(_, _)));
     assert_eq!(st2.stop_reason, ReduceStopReason::LeafBailout);
     assert!(st2.format_summary().contains("stop=leaf_bailout"));
@@ -3023,9 +3204,9 @@ fn test_v33_observatory_jsonl_schema_and_pass_events() {
     use blackboard_sat::observatory::{
         formula_fingerprint, FormulaSnap, ObsLevel, Observatory, ParsedTrace, SCHEMA_VERSION,
     };
-    use blackboard_sat::work::ACCOUNTING_VERSION;
     use blackboard_sat::reduce::LadderSpec;
     use blackboard_sat::rfs::{solve_rfs_obs, RfsConfig, SplitRule};
+    use blackboard_sat::work::ACCOUNTING_VERSION;
 
     struct SharedBuf(Arc<Mutex<Vec<u8>>>);
     impl Write for SharedBuf {
@@ -3083,9 +3264,9 @@ fn test_v33_observatory_jsonl_schema_and_pass_events() {
         trace_depth: None,
         ladder: Some(LadderSpec::parse("t0,fl1").unwrap()),
         split_rule: SplitRule::UpBig,
-            fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+        fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
         ..RfsConfig::default()
-        };
+    };
     let (out, rfs_stats, _rstats) = solve_rfs_obs(&f, cfg, Some(&obs));
     let verdict = match out {
         SolveOutcome::Sat(_) => "sat",
@@ -3105,13 +3286,19 @@ fn test_v33_observatory_jsonl_schema_and_pass_events() {
 
     let jsonl = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
     let lines: Vec<&str> = jsonl.lines().collect();
-    assert!(lines.len() >= 5, "Expected >= 5 JSONL lines, got {}", lines.len());
+    assert!(
+        lines.len() >= 5,
+        "Expected >= 5 JSONL lines, got {}",
+        lines.len()
+    );
     assert!(lines[0].contains("\"type\":\"run_header\""));
     assert!(lines[0].contains(&format!("\"schema_version\":\"{SCHEMA_VERSION}\"")));
     assert!(lines[0].contains(&format!("\"accounting_version\":\"{ACCOUNTING_VERSION}\"")));
     assert!(lines.iter().any(|l| l.contains("\"type\":\"node_enter\"")));
     assert!(lines.iter().any(|l| l.contains("\"type\":\"pass_end\"")));
-    assert!(lines.iter().any(|l| l.contains("\"type\":\"branch_split\"")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"type\":\"branch_split\"")));
     assert!(lines.iter().any(|l| l.contains("\"type\":\"node_exit\"")));
     assert!(lines.last().unwrap().contains("\"type\":\"run_footer\""));
     assert!(lines.last().unwrap().contains("\"host_telemetry\":{"));
@@ -3192,9 +3379,9 @@ fn test_v33_replay_and_counterfactual_hash_verification() {
         trace_depth: None,
         ladder: Some(LadderSpec::parse("none").unwrap()),
         split_rule: SplitRule::SpCube4,
-            fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+        fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
         ..RfsConfig::default()
-        };
+    };
     let (_out, rfs_stats, _) = solve_rfs_obs(&f, cfg, Some(&obs));
     obs.emit_run_footer(
         "unsat",
@@ -3230,16 +3417,16 @@ fn test_v33_replay_and_counterfactual_hash_verification() {
         replayed.verified_hops
     );
     assert_eq!(
-        replayed.formula_hash,
-        trace.node_hashes[&target],
+        replayed.formula_hash, trace.node_hashes[&target],
         "Replayed node formula hash must match trace node_enter hash"
     );
 
     // Tampering with the expected hash must be rejected.
     let mut bad_trace = trace.clone();
-    bad_trace
-        .node_hashes
-        .insert(target.clone(), "00000000000000000000000000000000".to_string());
+    bad_trace.node_hashes.insert(
+        target.clone(),
+        "00000000000000000000000000000000".to_string(),
+    );
     assert!(
         replay_to_node(&f, &bad_trace, &target).is_err(),
         "Replay must fail when a node formula_hash does not match"
@@ -3251,9 +3438,9 @@ fn test_v33_replay_and_counterfactual_hash_verification() {
         trace_depth: None,
         ladder: Some(LadderSpec::parse("t0").unwrap()),
         split_rule: SplitRule::VanillaMs,
-            fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+        fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
         ..RfsConfig::default()
-        };
+    };
     let (cf_out, cf_stats, _) = solve_rfs(&replayed.formula, cf_cfg);
     if let SolveOutcome::Sat(model) = cf_out {
         assert!(
@@ -3330,9 +3517,9 @@ fn test_v33_parallel_node_path_alignment() {
         trace_depth: None,
         ladder: Some(LadderSpec::parse("none").unwrap()),
         split_rule: SplitRule::SpTau4,
-            fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
+        fl_fss_reach: Some(blackboard_sat::reduce::DEFAULT_FL_FSS_REACH),
         ..RfsConfig::default()
-        };
+    };
     let (_out, rfs_stats, _) = solve_rfs_parallel_obs(&f, cfg, 2, Some(&obs));
     obs.emit_run_footer(
         "unsat",
@@ -3353,7 +3540,10 @@ fn test_v33_parallel_node_path_alignment() {
         trace.node_hashes.keys().any(|k| k.starts_with("0.b")),
         "Expected parallel worker child node_paths starting with 0.b"
     );
-    assert!(!rfs_stats.work.is_zero(), "Parallel RFS must merge worker Work");
+    assert!(
+        !rfs_stats.work.is_zero(),
+        "Parallel RFS must merge worker Work"
+    );
 }
 
 #[test]
@@ -3443,15 +3633,30 @@ fn test_v34_fss_gate_soundness_and_observatory_replay() {
                 }
             }
         }
-        let l0 = if (next_u64() & 1) == 0 { vars[0] as i32 } else { -(vars[0] as i32) };
-        let l1 = if (next_u64() & 1) == 0 { vars[1] as i32 } else { -(vars[1] as i32) };
-        let l2 = if (next_u64() & 1) == 0 { vars[2] as i32 } else { -(vars[2] as i32) };
+        let l0 = if (next_u64() & 1) == 0 {
+            vars[0] as i32
+        } else {
+            -(vars[0] as i32)
+        };
+        let l1 = if (next_u64() & 1) == 0 {
+            vars[1] as i32
+        } else {
+            -(vars[1] as i32)
+        };
+        let l2 = if (next_u64() & 1) == 0 {
+            vars[2] as i32
+        } else {
+            -(vars[2] as i32)
+        };
         dimacs.push_str(&format!("{l0} {l1} {l2} 0\n"));
     }
     let f = Formula::parse_dimacs(&dimacs).unwrap();
 
     // Verify ReduceConfig::full() defaults to Some(75.0)
-    assert_eq!(ReduceConfig::full().fl_fss_reach, Some(DEFAULT_FL_FSS_REACH));
+    assert_eq!(
+        ReduceConfig::full().fl_fss_reach,
+        Some(DEFAULT_FL_FSS_REACH)
+    );
 
     // Solve with FSS gate ON (v34 default) + Observatory trace
     let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -3477,7 +3682,7 @@ fn test_v34_fss_gate_soundness_and_observatory_replay() {
         split_rule: SplitRule::SpCube4,
         fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
         ..RfsConfig::default()
-        };
+    };
     let (out_gated, stats_gated, _) = solve_rfs_parallel_obs(&f, cfg_gated, 1, Some(&obs));
 
     // Solve with FSS gate OFF (v33 baseline)
@@ -3488,7 +3693,7 @@ fn test_v34_fss_gate_soundness_and_observatory_replay() {
         split_rule: SplitRule::SpCube4,
         fl_fss_reach: None,
         ..RfsConfig::default()
-        };
+    };
     let (out_ungated, _stats_ungated, _) = solve_rfs_parallel_obs(&f, cfg_ungated, 1, None);
 
     match (&out_gated, &out_ungated) {
@@ -3516,7 +3721,10 @@ fn test_v34_fss_gate_soundness_and_observatory_replay() {
         stats_gated.peak_os_threads,
     );
     let jsonl = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
-    assert!(jsonl.contains(&format!("\"solver_version\":\"{}\"", blackboard_sat::observatory::SOLVER_VERSION)));
+    assert!(jsonl.contains(&format!(
+        "\"solver_version\":\"{}\"",
+        blackboard_sat::observatory::SOLVER_VERSION
+    )));
     assert!(jsonl.contains("\"fl_reach\":75"));
     let trace = ParsedTrace::parse_jsonl(&jsonl).expect("v34 trace must parse cleanly");
     assert_eq!(trace.fl_reach, Some(75.0));
@@ -3553,24 +3761,44 @@ fn test_v35_pilot_io_cube_cover_and_parity_cut_soundness() {
     let missing_one = parse_cube_specs("1 2 | 1 -2 | -1 2").unwrap();
     assert_eq!(
         check_cube_partition_cover(&missing_one),
-        CubeCover::Imperfect { missing: 1, overlap: 0, total: 4 }
+        CubeCover::Imperfect {
+            missing: 1,
+            overlap: 0,
+            total: 4
+        }
     );
 
     let overlapping = parse_cube_specs("1 | 2 | -1 -2").unwrap();
     assert_eq!(
         check_cube_partition_cover(&overlapping),
-        CubeCover::Imperfect { missing: 0, overlap: 1, total: 4 }
+        CubeCover::Imperfect {
+            missing: 0,
+            overlap: 1,
+            total: 4
+        }
     );
 
     // 2. Equivalence/parity cut soundness: F is SAT iff F[v2:=+v1] or F[v2:=-v1] is SAT
-    let dimacs = "p cnf 5 7\n1 2 3 0\n-1 -2 4 0\n2 -3 5 0\n-2 3 -5 0\n1 -4 5 0\n-1 4 -5 0\n3 4 5 0\n";
+    let dimacs =
+        "p cnf 5 7\n1 2 3 0\n-1 -2 4 0\n2 -3 5 0\n-2 3 -5 0\n1 -4 5 0\n-1 4 -5 0\n3 4 5 0\n";
     let f = Formula::parse_dimacs(dimacs).unwrap();
     let cfg = RfsConfig::default();
-    let orig_sat = matches!(solve_rfs_parallel_obs(&f, cfg, 1, None).0, SolveOutcome::Sat(_));
-    let eq_sat = substitute_equiv(&f, 1, 2, false)
-        .is_some_and(|fe| matches!(solve_rfs_parallel_obs(&fe, cfg, 1, None).0, SolveOutcome::Sat(_)));
-    let neq_sat = substitute_equiv(&f, 1, 2, true)
-        .is_some_and(|fn_| matches!(solve_rfs_parallel_obs(&fn_, cfg, 1, None).0, SolveOutcome::Sat(_)));
+    let orig_sat = matches!(
+        solve_rfs_parallel_obs(&f, cfg, 1, None).0,
+        SolveOutcome::Sat(_)
+    );
+    let eq_sat = substitute_equiv(&f, 1, 2, false).is_some_and(|fe| {
+        matches!(
+            solve_rfs_parallel_obs(&fe, cfg, 1, None).0,
+            SolveOutcome::Sat(_)
+        )
+    });
+    let neq_sat = substitute_equiv(&f, 1, 2, true).is_some_and(|fn_| {
+        matches!(
+            solve_rfs_parallel_obs(&fn_, cfg, 1, None).0,
+            SolveOutcome::Sat(_)
+        )
+    });
     assert_eq!(orig_sat, eq_sat || neq_sat);
 
     // 3. End-to-end scripted pilot IO session (cands, probe, eval-branch, eval-eq, branch, undo, quit)
@@ -3613,10 +3841,18 @@ fn test_v35_substitute_equiv_units_and_pilot_bounds_safety() {
     let cfg = RfsConfig::default();
 
     for (v1, v2) in [(1, 2), (2, 1), (1, 4), (2, 3)] {
-        let eq_sat = substitute_equiv(&f_unsat, v1, v2, false)
-            .is_some_and(|fe| matches!(solve_rfs_parallel_obs(&fe, cfg, 1, None).0, SolveOutcome::Sat(_)));
-        let neq_sat = substitute_equiv(&f_unsat, v1, v2, true)
-            .is_some_and(|fn_| matches!(solve_rfs_parallel_obs(&fn_, cfg, 1, None).0, SolveOutcome::Sat(_)));
+        let eq_sat = substitute_equiv(&f_unsat, v1, v2, false).is_some_and(|fe| {
+            matches!(
+                solve_rfs_parallel_obs(&fe, cfg, 1, None).0,
+                SolveOutcome::Sat(_)
+            )
+        });
+        let neq_sat = substitute_equiv(&f_unsat, v1, v2, true).is_some_and(|fn_| {
+            matches!(
+                solve_rfs_parallel_obs(&fn_, cfg, 1, None).0,
+                SolveOutcome::Sat(_)
+            )
+        });
         assert!(
             !eq_sat && !neq_sat,
             "substitute_equiv({v1}, {v2}) must preserve UNSAT when formula has unit_lits"
@@ -3756,12 +3992,16 @@ fn test_v35_pilot_xor3_clause_cut_sweep_and_json_mode() {
             "clausesplit violated soundness on trial {trial}"
         );
     }
-    assert!(saw_sat && saw_unsat, "Expected both SAT and UNSAT random trials");
+    assert!(
+        saw_sat && saw_unsat,
+        "Expected both SAT and UNSAT random trials"
+    );
 
     // 2. Unit contradiction & tautology edge cases on add_clause_to_formula
     let f_unit = Formula::parse_dimacs("p cnf 3 1\n1 0\n").unwrap();
     assert!(add_clause_to_formula(&f_unit, &[lit_from_dimacs(-1)]).is_none());
-    let f_taut = add_clause_to_formula(&f_unit, &[lit_from_dimacs(2), lit_from_dimacs(-2)]).unwrap();
+    let f_taut =
+        add_clause_to_formula(&f_unit, &[lit_from_dimacs(2), lit_from_dimacs(-2)]).unwrap();
     assert_eq!(f_taut.num_clauses(), f_unit.num_clauses());
 
     // 3. End-to-end strict NDJSON session exercising every new operator + sweep
@@ -3807,7 +4047,11 @@ quit\n";
     );
     let transcript = String::from_utf8(out_buf).unwrap();
     let lines: Vec<&str> = transcript.lines().collect();
-    assert!(lines.len() >= 18, "Expected >= 18 NDJSON lines, got {}", lines.len());
+    assert!(
+        lines.len() >= 18,
+        "Expected >= 18 NDJSON lines, got {}",
+        lines.len()
+    );
     for (idx, line) in lines.iter().enumerate() {
         assert!(
             line.starts_with('{') && line.ends_with('}') && line.contains("\"event\":"),
@@ -3836,12 +4080,12 @@ quit\n";
     }
 }
 
-
-
 #[test]
 fn test_pilot_er_and_resolve_soundness() {
     use blackboard_sat::lit::{lit_neg, lit_pos};
-    use blackboard_sat::rfs::{define_and, define_or, define_xor2, resolve_var, solve_rfs, RfsConfig};
+    use blackboard_sat::rfs::{
+        define_and, define_or, define_xor2, resolve_var, solve_rfs, RfsConfig,
+    };
     use blackboard_sat::scheduler::SolveOutcome;
 
     let cfg = RfsConfig::default();
@@ -3866,7 +4110,8 @@ p cnf 5 6
     assert!(matches!(solve_rfs(&f_or, cfg).0, SolveOutcome::Sat(_)));
 
     // define_and: z <-> (-1 /\ -2) -> ~z <-> (1 \/ 2), rewrites (1 2 3) and (1 2 4)
-    let (f_and, z_and, rew_and) = define_and(&f_sat, lit_neg(lit_pos(1)), lit_neg(lit_pos(2))).unwrap();
+    let (f_and, z_and, rew_and) =
+        define_and(&f_sat, lit_neg(lit_pos(1)), lit_neg(lit_pos(2))).unwrap();
     assert_eq!(z_and, 6);
     assert_eq!(rew_and, 2);
     assert!(matches!(solve_rfs(&f_and, cfg).0, SolveOutcome::Sat(_)));
@@ -4060,10 +4305,19 @@ quit\n";
         &mut out_buf,
     );
     let transcript = String::from_utf8(out_buf).unwrap();
-    let ready_count = transcript.lines().filter(|l| l.contains("\"event\":\"ready\"")).count();
+    let ready_count = transcript
+        .lines()
+        .filter(|l| l.contains("\"event\":\"ready\""))
+        .count();
     // 1 startup ready + 9 non-quit commands = 10 ready sentinels
-    assert_eq!(ready_count, 10, "Expected 10 ready sentinels, got {ready_count}:\n{transcript}");
-    assert!(transcript.contains("\"v1\":1,\"v2\":2"), "Expected (1,2) in 4-clause pairs:\n{transcript}");
+    assert_eq!(
+        ready_count, 10,
+        "Expected 10 ready sentinels, got {ready_count}:\n{transcript}"
+    );
+    assert!(
+        transcript.contains("\"v1\":1,\"v2\":2"),
+        "Expected (1,2) in 4-clause pairs:\n{transcript}"
+    );
     assert!(transcript.contains("\"event\":\"mark\",\"name\":\"start\""));
     assert!(transcript.contains("\"event\":\"marks\",\"names\":[\"start\"]"));
     assert!(transcript.contains("goto:start(k6_root)"));
@@ -4076,14 +4330,19 @@ fn test_v36_sat_rod_bounded_and_ballistic_soundness() {
 
     assert_eq!(SatRodMode::parse("off").unwrap(), SatRodMode::Off);
     assert_eq!(SatRodMode::parse("16").unwrap(), SatRodMode::Budget(16));
-    assert_eq!(SatRodMode::parse("ballistic").unwrap(), SatRodMode::Ballistic);
+    assert_eq!(
+        SatRodMode::parse("ballistic").unwrap(),
+        SatRodMode::Ballistic
+    );
     assert!(SatRodMode::parse("bogus").is_err());
 
     // Build a deterministic 60-var planted 3-SAT instance + an UNSAT PHP-like/3-SAT instance.
     let mut sat_dimacs = String::from("p cnf 60 250\n");
     let mut rng: u64 = 0x5A7_B0D_1234;
     let next_u64 = |st: &mut u64| -> u64 {
-        *st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *st = st
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         *st
     };
     let mut assign = [false; 61];
@@ -4166,8 +4425,13 @@ fn test_v36_sat_rod_bounded_and_ballistic_soundness() {
         t0_unsat.push_str(&format!("{i} {} {} 0\n", i + 1, i + 2));
     }
     let f_t0_unsat = Formula::parse_dimacs(&t0_unsat).unwrap();
-    let (out_t0, _, _, rep_t0) =
-        solve_rfs_parallel_obs_with_rod(&f_t0_unsat, RfsConfig::default(), 1, None, SatRodMode::Ballistic);
+    let (out_t0, _, _, rep_t0) = solve_rfs_parallel_obs_with_rod(
+        &f_t0_unsat,
+        RfsConfig::default(),
+        1,
+        None,
+        SatRodMode::Ballistic,
+    );
     assert!(matches!(out_t0, SolveOutcome::Unsat));
     assert!(!rep_t0.unwrap().hit);
 
@@ -4177,8 +4441,13 @@ fn test_v36_sat_rod_bounded_and_ballistic_soundness() {
         sparse_sat.push_str(&format!("{a} {} {} 0\n", a + 1, a + 2));
     }
     let f_sparse = Formula::parse_dimacs(&sparse_sat).unwrap();
-    let (out_sp, _, _, _) =
-        solve_rfs_parallel_obs_with_rod(&f_sparse, RfsConfig::default(), 1, None, SatRodMode::Ballistic);
+    let (out_sp, _, _, _) = solve_rfs_parallel_obs_with_rod(
+        &f_sparse,
+        RfsConfig::default(),
+        1,
+        None,
+        SatRodMode::Ballistic,
+    );
     match out_sp {
         SolveOutcome::Sat(m) => assert!(f_sparse.verify_model(&m)),
         other => panic!("expected SAT on sparse formula with 1T ballistic, got {other:?}"),
@@ -4187,7 +4456,7 @@ fn test_v36_sat_rod_bounded_and_ballistic_soundness() {
 
 #[test]
 fn test_v36_pilot_faithful_in_tree_profile_cutoff_wave_vars_and_preview_er() {
-    use blackboard_sat::observatory::{Observatory, ObsLevel, ParsedTrace};
+    use blackboard_sat::observatory::{ObsLevel, Observatory, ParsedTrace};
     use blackboard_sat::pilot::{run_pilot_io, PilotConfig, PilotProfileMode};
     use blackboard_sat::rfs::{replay_to_node, solve_rfs_obs, RfsConfig, SplitRule};
     use std::io::Cursor;
@@ -4216,14 +4485,23 @@ fn test_v36_pilot_faithful_in_tree_profile_cutoff_wave_vars_and_preview_er() {
         }
         let cl: Vec<i32> = vs
             .iter()
-            .map(|&v| if (next_u64() & 1) == 0 { v as i32 } else { -(v as i32) })
+            .map(|&v| {
+                if (next_u64() & 1) == 0 {
+                    v as i32
+                } else {
+                    -(v as i32)
+                }
+            })
             .collect();
         clauses.push(cl);
     }
     let f = Formula::parse_dimacs(&make_dimacs(n, &clauses)).unwrap();
 
     // Record obs-v1 trace to find a genuine mid-search node (depth >= 1).
-    let trace_path = std::env::temp_dir().join(format!("bb_v36_pilot_profile_test_{}.jsonl", std::process::id()));
+    let trace_path = std::env::temp_dir().join(format!(
+        "bb_v36_pilot_profile_test_{}.jsonl",
+        std::process::id()
+    ));
     let trace_path_str = trace_path.to_string_lossy().to_string();
     let obs = Arc::new(Observatory::from_file(&trace_path_str, ObsLevel::Nodes).unwrap());
     let cfg = RfsConfig {
@@ -4233,7 +4511,16 @@ fn test_v36_pilot_faithful_in_tree_profile_cutoff_wave_vars_and_preview_er() {
     };
     let snap = blackboard_sat::observatory::FormulaSnap::of(&f);
     let root_hash = blackboard_sat::observatory::formula_fingerprint(&f);
-    obs.emit_run_header(&root_hash, snap, Some(42), cfg.split_rule.name(), None, cfg.leaf_limit, 1, cfg.fl_fss_reach);
+    obs.emit_run_header(
+        &root_hash,
+        snap,
+        Some(42),
+        cfg.split_rule.name(),
+        None,
+        cfg.leaf_limit,
+        1,
+        cfg.fl_fss_reach,
+    );
     let (out, stats, _) = solve_rfs_obs(&f, cfg, Some(&obs));
     obs.emit_run_footer(
         match out {
@@ -4307,25 +4594,46 @@ quit
     let lines: Vec<&str> = transcript.lines().collect();
 
     // Verify startup status has depth:1 and non-full profile
-    let status_line = lines.iter().find(|l| l.contains("\"event\":\"status\"")).unwrap();
-    assert!(status_line.contains("\"depth\":1"), "Expected depth:1 in {status_line}");
+    let status_line = lines
+        .iter()
+        .find(|l| l.contains("\"event\":\"status\""))
+        .unwrap();
+    assert!(
+        status_line.contains("\"depth\":1"),
+        "Expected depth:1 in {status_line}"
+    );
     assert!(
         status_line.contains("\"profile\":\"low\"") || status_line.contains("\"profile\":\"tree\""),
         "Expected in-tree profile (low/tree) at replayed depth=1, got: {status_line}"
     );
 
     // Verify profile override to full works
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"profile\",\"mode\":\"full\",\"effective\":\"full\"")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("\"event\":\"profile\",\"mode\":\"full\",\"effective\":\"full\"")));
 
     // Verify wave-vars and wave --balanced
-    let wv_count = lines.iter().filter(|l| l.contains("\"event\":\"wave_vars\"") && l.contains("\"worst_deficit\":") && l.contains("\"both_open\":")).count();
-    assert_eq!(wv_count, 2, "Expected 2 wave_vars events (wave-vars + wave --balanced)");
+    let wv_count = lines
+        .iter()
+        .filter(|l| {
+            l.contains("\"event\":\"wave_vars\"")
+                && l.contains("\"worst_deficit\":")
+                && l.contains("\"both_open\":")
+        })
+        .count();
+    assert_eq!(
+        wv_count, 2,
+        "Expected 2 wave_vars events (wave-vars + wave --balanced)"
+    );
 
     // Verify preview-er
-    assert!(lines.iter().any(|l| l.contains("\"event\":\"preview_er\"") && l.contains("\"rewritten_clauses\":") && l.contains("\"d_deficit\":")));
+    assert!(lines.iter().any(|l| l.contains("\"event\":\"preview_er\"")
+        && l.contains("\"rewritten_clauses\":")
+        && l.contains("\"d_deficit\":")));
 
     // Also verify cutoff on the splitting root formula `f` (guaranteed to split):
-    let cut_script = "autopilot\ncutoff 1\nautopilot\ncutoff off\ncutoff 0.001x\neval-var 1\ncutoff off\nquit\n";
+    let cut_script =
+        "autopilot\ncutoff 1\nautopilot\ncutoff off\ncutoff 0.001x\neval-var 1\ncutoff off\nquit\n";
     let mut cut_buf = Vec::new();
     run_pilot_io(
         f.clone(),
@@ -4340,9 +4648,22 @@ quit
     );
     let cut_transcript = String::from_utf8(cut_buf).unwrap();
     let cut_lines: Vec<&str> = cut_transcript.lines().collect();
-    assert!(cut_lines.iter().any(|l| l.contains("\"event\":\"autopilot\",\"verdict\":\"CUTOFF\"")), "Expected CUTOFF on autopilot with cutoff=1");
-    assert!(cut_lines.iter().any(|l| l.contains("\"event\":\"eval_var\"") && l.contains("\"verdict\":\"CUTOFF\"")), "Expected CUTOFF on eval-var with cutoff=0.001x");
+    assert!(
+        cut_lines
+            .iter()
+            .any(|l| l.contains("\"event\":\"autopilot\",\"verdict\":\"CUTOFF\"")),
+        "Expected CUTOFF on autopilot with cutoff=1"
+    );
+    assert!(
+        cut_lines
+            .iter()
+            .any(|l| l.contains("\"event\":\"eval_var\"") && l.contains("\"verdict\":\"CUTOFF\"")),
+        "Expected CUTOFF on eval-var with cutoff=0.001x"
+    );
 
     // Verify every command ended with ready at step 0 (preview-er and evals did not mutate stack)
-    assert!(lines.last().unwrap().contains("\"event\":\"ready\",\"step\":0"));
+    assert!(lines
+        .last()
+        .unwrap()
+        .contains("\"event\":\"ready\",\"step\":0"));
 }

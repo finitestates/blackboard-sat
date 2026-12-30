@@ -491,7 +491,10 @@ pub fn oneway_binary_implication_reduce(
                     f.clause(cid)
                 };
                 scratch.work.tick(cl.len() as u64);
-                cl.contains(&s) && cl.iter().any(|&v| v != s && scratch.visited[v as usize] == ep)
+                cl.contains(&s)
+                    && cl
+                        .iter()
+                        .any(|&v| v != s && scratch.visited[v as usize] == ep)
             };
             if can_drop {
                 let mi = if scratch.mod_idx[cid] != u32::MAX {

@@ -84,10 +84,7 @@ fn independent_selector_and_combined_caps_are_resumable() {
         assert!(count(evals[0], "selector_cost") > 0);
         let resumed = events(&log, "resume")[0];
         assert!(resumed.contains(r#""verdict":"SAT""#));
-        assert_eq!(
-            count(resumed, "total_cost"),
-            count(evals[1], "total_cost")
-        );
+        assert_eq!(count(resumed, "total_cost"), count(evals[1], "total_cost"));
     }
 }
 #[test]

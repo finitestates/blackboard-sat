@@ -2,7 +2,6 @@
 //! candidate-model verification (`try-model`), and cube-cover verification (`cubesplit`).
 use super::*;
 
-
 /// Lazily built per-formula occurrence-list, degree, and polynomial-class cache.
 /// Cleared automatically whenever `Program::formula_gen` advances or `probe` restores.
 #[derive(Clone)]

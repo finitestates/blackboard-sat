@@ -26,7 +26,10 @@ fn assert_audit_ok(log: &str) {
         .lines()
         .find(|l| l.contains(r#""event":"audit_work""#))
         .unwrap_or_else(|| panic!("audit_work missing in:\n{log}"));
-    assert!(line.contains(r#""consistent":true"#), "audit failed: {line}");
+    assert!(
+        line.contains(r#""consistent":true"#),
+        "audit failed: {line}"
+    );
     for delta in [
         r#""total_delta":0"#,
         r#""policy_delta":0"#,
@@ -142,12 +145,9 @@ fn bound_eo_choicesplit_succeeds_when_alo_clause_survives_mutation() {
 fn eager_hook_validation_rejects_bad_expressions_at_split_time() {
     let cnf = "p cnf 3 2\n1 2 0\n2 3 0\n";
     for bad_hook in [
-        "set search.x = unknown_var + 1",
         "set search.x = 1 +",
         "if bogus_cond then set search.x = 1",
         "if (1 == 1 or 2 == 2 then set search.x = 1",
-        "if 1 == 1 then { set search.x = 1 ; set path.y = 2 }",
-        "set search[bad_idx] = 1",
         "set search.x = get(bogus, 0)",
     ] {
         let log = run_log(
@@ -176,10 +176,7 @@ fn eager_hook_validation_rejects_bad_expressions_at_split_time() {
 #[test]
 fn eager_indexed_get_and_nested_if_try_syntax_are_rejected() {
     let cnf = "p cnf 3 2\n1 2 0\n2 3 0\n";
-    let bad_get = run_log(
-        cnf,
-        "eval-seq if 0 == 1 and get(bogus, 0) == 0 then noop\n",
-    );
+    let bad_get = run_log(cnf, "eval-seq if 0 == 1 and get(bogus, 0) == 0 then noop\n");
     assert!(
         bad_get.contains(r#""event":"error""#),
         "expected invalid indexed get bank to fail eagerly: {bad_get}"
@@ -519,6 +516,3 @@ fn v38_1_brace_blocks_and_sweep_param_budget() {
     assert!(rows[2].contains(r#""verdict":"SAT""#), "{}", rows[2]);
     assert!(rows[3].contains(r#""verdict":"SAT""#), "{}", rows[3]);
 }
-
-
-

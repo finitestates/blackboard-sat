@@ -1,7 +1,12 @@
 //! Formula status reporting, structural diffing, and Pilot help rendering.
 use super::*;
 
-pub(super) fn write_status<W: Write>(out: &mut W, frame: &PilotFrame, depth: usize, cfg: &PilotConfig) {
+pub(super) fn write_status<W: Write>(
+    out: &mut W,
+    frame: &PilotFrame,
+    depth: usize,
+    cfg: &PilotConfig,
+) {
     let f = &frame.formula;
     let (snap, a_tot, a2, deficit, fl_open, m2_eff) =
         formula_metrics(f, cfg.fl_fss_reach, cfg.fl_fss_metric);
@@ -66,7 +71,6 @@ pub(super) fn write_status<W: Write>(out: &mut W, frame: &PilotFrame, depth: usi
     }
 }
 
-
 pub(super) struct DiffMetrics {
     pub(super) n: usize,
     pub(super) m: usize,
@@ -76,10 +80,24 @@ pub(super) struct DiffMetrics {
     pub(super) fl_open: bool,
 }
 
-pub(super) fn compute_diff_metrics(f: &Formula, reach: Option<f64>, metric: FlFssMetric) -> DiffMetrics {
+pub(super) fn compute_diff_metrics(
+    f: &Formula,
+    reach: Option<f64>,
+    metric: FlFssMetric,
+) -> DiffMetrics {
     let (snap, _, _, fss_deficit, fl_open, _) = formula_metrics(f, reach, metric);
-    let m3 = snap.clauses.saturating_sub(snap.bins).saturating_sub(f.unit_lits.len());
-    DiffMetrics { n: snap.vars, m: snap.clauses, m2: snap.bins, m3, fss_deficit, fl_open }
+    let m3 = snap
+        .clauses
+        .saturating_sub(snap.bins)
+        .saturating_sub(f.unit_lits.len());
+    DiffMetrics {
+        n: snap.vars,
+        m: snap.clauses,
+        m2: snap.bins,
+        m3,
+        fss_deficit,
+        fl_open,
+    }
 }
 
 pub(super) struct FormulaDiff {
@@ -121,7 +139,11 @@ pub(super) fn canonical_bins(f: &Formula) -> BTreeSet<(i32, i32)> {
         if cl.len() == 2 {
             let da = lit_to_dimacs(cl[0]);
             let db = lit_to_dimacs(cl[1]);
-            if da <= db { out.insert((da, db)); } else { out.insert((db, da)); }
+            if da <= db {
+                out.insert((da, db));
+            } else {
+                out.insert((db, da));
+            }
         }
     }
     out
@@ -145,7 +167,9 @@ pub(super) fn binary_equivs(bins: &BTreeSet<(i32, i32)>) -> BTreeSet<(usize, usi
     for &(a, b) in bins {
         let ua = a.unsigned_abs() as usize;
         let ub = b.unsigned_abs() as usize;
-        if ua == ub { continue; }
+        if ua == ub {
+            continue;
+        }
         let (u, v) = if ua < ub { (ua, ub) } else { (ub, ua) };
         let ui = u as i32;
         let vi = v as i32;
@@ -165,22 +189,33 @@ pub(super) fn binary_equivs(bins: &BTreeSet<(i32, i32)>) -> BTreeSet<(usize, usi
     out
 }
 
-pub(super) fn xor3_blocks(f: &Formula) -> (BTreeSet<(usize, usize, usize, u8)>, BTreeSet<(usize, usize, usize, u8)>) {
+pub(super) fn xor3_blocks(
+    f: &Formula,
+) -> (
+    BTreeSet<(usize, usize, usize, u8)>,
+    BTreeSet<(usize, usize, usize, u8)>,
+) {
     let mut triples: BTreeMap<(usize, usize, usize), u8> = BTreeMap::new();
     for ci in 0..f.num_clauses() {
         let cl = f.clause(ci);
-        if cl.len() != 3 { continue; }
+        if cl.len() != 3 {
+            continue;
+        }
         let mut items = [
             (lit_var(cl[0]), lit_is_neg(cl[0])),
             (lit_var(cl[1]), lit_is_neg(cl[1])),
             (lit_var(cl[2]), lit_is_neg(cl[2])),
         ];
         items.sort_by_key(|x| x.0);
-        if items[0].0 == items[1].0 || items[1].0 == items[2].0 { continue; }
+        if items[0].0 == items[1].0 || items[1].0 == items[2].0 {
+            continue;
+        }
         let mask_bit = (usize::from(items[0].1) << 2)
             | (usize::from(items[1].1) << 1)
             | usize::from(items[2].1);
-        *triples.entry((items[0].0, items[1].0, items[2].0)).or_insert(0) |= 1u8 << mask_bit;
+        *triples
+            .entry((items[0].0, items[1].0, items[2].0))
+            .or_insert(0) |= 1u8 << mask_bit;
     }
     // Even parity (x1^x2^x3 == 0) forbids odd-negation patterns: 0b001, 0b010, 0b100, 0b111 => mask 0b1001_0110 = 0x96
     // Odd  parity (x1^x2^x3 == 1) forbids even-negation patterns: 0b000, 0b011, 0b101, 0b110 => mask 0b0110_1001 = 0x69
@@ -200,7 +235,9 @@ pub(super) fn xor3_blocks(f: &Formula) -> (BTreeSet<(usize, usize, usize, u8)>, 
 }
 
 pub(super) fn is_strict_subset_sorted(small: &[i32], big: &[i32]) -> bool {
-    if small.len() >= big.len() { return false; }
+    if small.len() >= big.len() {
+        return false;
+    }
     small.iter().all(|x| big.binary_search(x).is_ok())
 }
 
@@ -236,7 +273,10 @@ pub(super) fn compute_formula_diff(
     let mut new_candidates: Vec<Vec<i32>> = added_bins.iter().map(|&(a, b)| vec![a, b]).collect();
     new_candidates.extend(added_long.iter().cloned());
     for nc in &new_candidates {
-        if let Some(old_cl) = removed_long.iter().find(|rc| is_strict_subset_sorted(nc, rc)) {
+        if let Some(old_cl) = removed_long
+            .iter()
+            .find(|rc| is_strict_subset_sorted(nc, rc))
+        {
             shortened.push((old_cl.clone(), nc.clone()));
         }
     }
@@ -245,8 +285,10 @@ pub(super) fn compute_formula_diff(
     let (_, tri_cur, dia_cur) = discover_motifs(cur, 0);
     let (xc_base, xp_base) = xor3_blocks(base);
     let (xc_cur, xp_cur) = xor3_blocks(cur);
-    let new_xor3_complete: Vec<(usize, usize, usize, u8)> = xc_cur.difference(&xc_base).copied().collect();
-    let new_xor3_partial: Vec<(usize, usize, usize, u8)> = xp_cur.difference(&xp_base).copied().collect();
+    let new_xor3_complete: Vec<(usize, usize, usize, u8)> =
+        xc_cur.difference(&xc_base).copied().collect();
+    let new_xor3_partial: Vec<(usize, usize, usize, u8)> =
+        xp_cur.difference(&xp_base).copied().collect();
 
     FormulaDiff {
         m_base,
@@ -269,17 +311,29 @@ pub(super) fn compute_formula_diff(
 }
 
 pub(super) fn json_int_slice(xs: &[i32]) -> String {
-    let inner = xs.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+    let inner = xs
+        .iter()
+        .map(|x| x.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
     format!("[{inner}]")
 }
 
 pub(super) fn json_usize_slice(xs: &[usize]) -> String {
-    let inner = xs.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+    let inner = xs
+        .iter()
+        .map(|x| x.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
     format!("[{inner}]")
 }
 
 pub(super) fn json_str_slice(xs: &[String]) -> String {
-    let inner = xs.iter().map(|s| format!("\"{}\"", json_escape(s))).collect::<Vec<_>>().join(",");
+    let inner = xs
+        .iter()
+        .map(|s| format!("\"{}\"", json_escape(s)))
+        .collect::<Vec<_>>()
+        .join(",");
     format!("[{inner}]")
 }
 
@@ -329,8 +383,8 @@ pub(super) fn write_help<W: Write>(out: &mut W) {
          solo [on|off]                Disable native search and expose open branches\n  \
          macro NAME = STEPS | macros  Define or list session programs\n  \
          expand-seq STEPS             Preview concrete steps without committing or searching\n  \
-         repeat N STEP                Commit up to N iterations, stopping on convergence\n  \
-         while [N] EXPR do STEP       Repeat STEP while EXPR holds (default bound 256, stops on fixpoint)\n  \
+         repeat N do STEP             Run STEP N times\n  \
+         while EXPR do STEP           Repeat while EXPR holds; loop STEP runs until exit or fuel stop\n  \
          noop                         Zero-cost no-op step inside conditional or loop bodies\n  \
          if EXPR then A [else if ... else B] Compound predicates: and, or, not/!, (...), [!]has @SEL, METRIC OP X\n  \
          seq <c1> ; <c2> [; ...]      Commit multi-step rewrite/pass macro (@top-var|jw|bal-var|big-var|bve-var|bve-shrink|cut-var|wave|wave-var|er|bva|bridge|eq|sim-eq|xor3|xor3-miss, @split:<rule>)\n  \
@@ -409,4 +463,3 @@ pub(super) fn write_help<W: Write>(out: &mut W) {
          help | quit"
     );
 }
-

@@ -16,7 +16,11 @@ struct UnaryNode {
 
 #[inline]
 fn canon_pair(a: Lit, b: Lit) -> (Lit, Lit) {
-    if a <= b { (a, b) } else { (b, a) }
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
 }
 
 #[inline]
@@ -133,7 +137,10 @@ pub fn extract_amk_counters(
                 if lit_var(s) == lit_var(x) || already_lifted {
                     continue;
                 }
-                if impl_in.get(&s).is_some_and(|ins| ins.len() == 1 && ins[0] == x) {
+                if impl_in
+                    .get(&s)
+                    .is_some_and(|ins| ins.len() == 1 && ins[0] == x)
+                {
                     let id = nodes.len();
                     nodes.push(UnaryNode {
                         inputs: vec![x],
@@ -197,16 +204,25 @@ pub fn extract_amk_counters(
                     if id_a == id_b {
                         continue;
                     }
-                    let key = if id_a < id_b { (id_a, id_b) } else { (id_b, id_a) };
+                    let key = if id_a < id_b {
+                        (id_a, id_b)
+                    } else {
+                        (id_b, id_a)
+                    };
                     if seen_merges.contains(&key) {
                         continue;
                     }
                     let node_a = &nodes[id_a];
                     let node_b = &nodes[id_b];
                     let total_in = node_a.inputs.len() + node_b.inputs.len();
-                    let prev_len = by_first_out.get(&c1).map_or(0, |&id| nodes[id].inputs.len());
+                    let prev_len = by_first_out
+                        .get(&c1)
+                        .map_or(0, |&id| nodes[id].inputs.len());
                     work.tick((node_a.inputs.len() * node_b.inputs.len()) as u64);
-                    if total_in <= prev_len || total_in > MAX_INPUTS || !inputs_disjoint(&node_a.inputs, &node_b.inputs) {
+                    if total_in <= prev_len
+                        || total_in > MAX_INPUTS
+                        || !inputs_disjoint(&node_a.inputs, &node_b.inputs)
+                    {
                         continue;
                     }
                     // Ensure `c1` is not one of the input variables.
@@ -237,10 +253,9 @@ pub fn extract_amk_counters(
                         if seed_i == 0 || seed_j == 0 || seed_j > node_b.out.len() {
                             break;
                         }
-                        let Some(cands) = tern_out.get(&canon_pair(
-                            node_a.out[seed_i - 1],
-                            node_b.out[seed_j - 1],
-                        )) else {
+                        let Some(cands) = tern_out
+                            .get(&canon_pair(node_a.out[seed_i - 1], node_b.out[seed_j - 1]))
+                        else {
                             break;
                         };
 
@@ -353,7 +368,13 @@ pub fn extract_amk_counters(
     let multi_nodes: Vec<usize> = nodes
         .iter()
         .enumerate()
-        .filter_map(|(idx, nd)| if nd.inputs.len() >= 2 && nd.out.len() >= 2 { Some(idx) } else { None })
+        .filter_map(|(idx, nd)| {
+            if nd.inputs.len() >= 2 && nd.out.len() >= 2 {
+                Some(idx)
+            } else {
+                None
+            }
+        })
         .collect();
 
     // 4a. Sinz final step: multi-input node A + single literal x with `(~A.out[k-1] \/ ~x)`.
@@ -443,7 +464,10 @@ pub fn extract_amk_counters(
         let (ref li, ki) = candidates[i];
         work.tick(candidates.len() as u64);
         let subsumed = candidates.iter().enumerate().any(|(j, (lj, kj))| {
-            i != j && *kj == ki && lj.len() > li.len() && li.iter().all(|l| lj.binary_search(l).is_ok())
+            i != j
+                && *kj == ki
+                && lj.len() > li.len()
+                && li.iter().all(|l| lj.binary_search(l).is_ok())
         });
         if subsumed {
             continue;
