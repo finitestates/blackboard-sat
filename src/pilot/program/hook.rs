@@ -14,6 +14,7 @@ struct Hook<'a> {
     work: &'a mut Work,
     writes: Vec<String>,
     flow: Option<ControlExit>,
+    error_stack: Option<Vec<String>>,
 }
 
 pub(in crate::pilot) fn run_hook(
@@ -37,6 +38,7 @@ pub(in crate::pilot) fn run_hook(
         work,
         writes: Vec::new(),
         flow: None,
+        error_stack: None,
     };
     for (formal, value) in formals.iter().zip(args) {
         let value = value
@@ -45,16 +47,39 @@ pub(in crate::pilot) fn run_hook(
         hook.ints.declare(formal, value)?;
     }
     let stmts = ast::parse_seq_with_locals(body, &hook.ints.keys_set())?;
-    hook.exec(&stmts)?;
+    if let Err(error) = hook.exec(&stmts) {
+        let stack = hook
+            .error_stack
+            .as_ref()
+            .unwrap_or(&hook.stack)
+            .join(" -> ");
+        return Err(format!("in Hook [{stack}]: {error}"));
+    }
     Ok(hook.writes)
+}
+
+fn consume_fuel(fuel: &mut usize, n: usize) -> Result<(), String> {
+    *fuel = fuel
+        .checked_sub(n)
+        .ok_or("Hook exceeded 65536 operations")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn charge_accepts_exact_remaining_budget() {
+        let mut fuel = 3;
+        super::consume_fuel(&mut fuel, 3).unwrap();
+        assert_eq!(fuel, 0);
+        assert!(super::consume_fuel(&mut fuel, 1).is_err());
+        assert_eq!(fuel, 0);
+    }
 }
 
 impl Hook<'_> {
     fn charge(&mut self, n: usize) -> Result<(), String> {
-        self.fuel = self
-            .fuel
-            .checked_sub(n)
-            .ok_or("Hook exceeded 65536 operations")?;
+        consume_fuel(&mut self.fuel, n)?;
         self.work.tick(n as u64);
         Ok(())
     }
@@ -98,10 +123,16 @@ impl Hook<'_> {
             if self.flow.is_some() {
                 break;
             }
-            self.charge(1)?;
-            trace::hook_start(*self.work);
-            self.step(stmt)
-                .map_err(|e| format!("in hook '{}': {e}", self.stack.join(" -> ")))?;
+            let result = self.charge(1).and_then(|_| {
+                trace::hook_start(*self.work);
+                self.step(stmt)
+            });
+            if let Err(error) = result {
+                if self.error_stack.is_none() {
+                    self.error_stack = Some(self.stack.clone());
+                }
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -211,6 +242,8 @@ impl Hook<'_> {
                         | "restart"
                         | "solve"
                         | "solve-leaf"
+                        | "solve-2sat"
+                        | "solve-horn"
                         | "probe"
                 ) {
                     return Err(format!("{op} is unavailable in Hook"));
@@ -250,7 +283,22 @@ impl Hook<'_> {
                 self.memory.decay(name, a, b, 0, len, self.work, true)?;
                 self.writes.push(format!("decay table.{name} {a}/{b}"));
             }
-            _ => return Err("Operation is unavailable in Hook".into()),
+            other => {
+                let op = match other {
+                    ast::Stmt::Solve { leaf: true } => "solve-leaf",
+                    ast::Stmt::Solve { leaf: false } => "solve",
+                    ast::Stmt::Solve2Sat => "solve-2sat",
+                    ast::Stmt::SolveHorn => "solve-horn",
+                    ast::Stmt::Restart => "restart",
+                    ast::Stmt::Probe(_) => "probe",
+                    ast::Stmt::Split(spec) => &spec.op,
+                    ast::Stmt::Extra(op, _) => op,
+                    ast::Stmt::SymChain { .. } => "sym-chain",
+                    ast::Stmt::TryModel { .. } => "try-model",
+                    _ => "statement",
+                };
+                return Err(format!("{op} is unavailable in Hook"));
+            }
         }
         Ok(())
     }

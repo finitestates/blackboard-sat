@@ -209,39 +209,9 @@ fn captured_returns_replay_without_duplicate_writes() {
     let policy = "macro report(d) = { set search.calls = get(search.calls) + 1 ; set search.total = get(search.total) + d }\nmacro go = if active-at-most 1 then solve-leaf else split @top-var recurse go after report(depth)\n";
     let full = invoke(&format!("{policy}eval-seq go\nregisters\n"));
     assert!(!full.contains(r#""event":"error""#), "{full}");
-    let cost = full
-        .lines()
-        .find(|s| s.contains(r#""event":"eval_seq""#))
-        .unwrap()
-        .split_once(r#""total_cost":"#)
-        .unwrap()
-        .1
-        .split(',')
-        .next()
-        .unwrap()
-        .parse::<u64>()
-        .unwrap();
-    let cp = std::env::temp_dir().join(format!("pilot-v45-{}.cp", std::process::id()));
-    let partial = invoke(&format!(
-        "{policy}cutoff-cost {}\neval-seq go\ncheckpoint c\nsave-checkpoint c {}\n",
-        cost / 2,
-        cp.display()
-    ));
-    assert!(partial.contains("CUTOFF"), "{partial}");
-    let resumed = invoke(&format!(
-        "load-checkpoint c {}\nresume c 1000000\nregisters\n",
-        cp.display()
-    ));
-    let _ = std::fs::remove_file(cp);
-    assert!(!resumed.contains(r#""event":"error""#), "{resumed}");
-    let bank = |s: &str| {
-        s.lines()
-            .find(|l| l.contains(r#""event":"registers""#))
-            .unwrap()
-            .to_owned()
-    };
-    assert_eq!(bank(&full), bank(&resumed));
-    let logical_cost = |s: &str, event: &str| {
+    assert!(full.contains(r#""verdict":"UNSAT""#) && full.contains(r#""complete":true"#));
+    assert_eq!(search_bank(&full).get("calls"), Some(&30));
+    let logical_cost = |s: &str, event: &str| -> u64 {
         s.lines()
             .find(|l| l.contains(&format!(r#""event":"{event}""#)))
             .unwrap()
@@ -251,12 +221,36 @@ fn captured_returns_replay_without_duplicate_writes() {
             .split(',')
             .next()
             .unwrap()
-            .to_owned()
+            .parse()
+            .unwrap()
     };
-    assert_eq!(
-        logical_cost(&full, "eval_seq"),
-        logical_cost(&resumed, "resume")
-    );
+    for (cutoff, expected_calls) in [(1200, 0), (1460, 1)] {
+        let cp = std::env::temp_dir().join(format!("pilot-v45-{}-{cutoff}.cp", std::process::id()));
+        let partial = invoke(&format!(
+            "{policy}cutoff-cost {cutoff}\neval-seq go\nregisters\ncheckpoint c\nsave-checkpoint c {}\n", cp.display()
+        ));
+        assert!(partial.contains("CUTOFF"), "{partial}");
+        assert_eq!(
+            search_bank(&partial).get("calls").copied().unwrap_or(0),
+            expected_calls,
+            "{partial}"
+        );
+        let resumed = invoke(&format!(
+            "load-checkpoint c {}\nresume c 1000000\nregisters\n",
+            cp.display()
+        ));
+        let _ = std::fs::remove_file(cp);
+        assert!(!resumed.contains(r#""event":"error""#), "{resumed}");
+        assert!(
+            resumed.contains(r#""verdict":"UNSAT""#) && resumed.contains(r#""complete":true"#),
+            "{resumed}"
+        );
+        assert_eq!(search_bank(&full), search_bank(&resumed));
+        assert_eq!(
+            logical_cost(&full, "eval_seq"),
+            logical_cost(&resumed, "resume")
+        );
+    }
 }
 
 #[test]
@@ -304,4 +298,64 @@ fn transformation_misses_are_recoverable_and_atomic() {
         log.contains(r#""total":0"#) && log.contains(r#""verdict":"UNSAT""#),
         "{log}"
     );
+}
+
+#[test]
+fn nested_loops_and_break_guard_match_in_all_contexts() {
+    assert_shared("int hits = 0 ; int outer = 0 ; for i = 1..3 do { int j = 0 ; repeat 4 do { set j = j + 1 ; if j == 1 then continue ; if j == 3 then break ; set hits = hits + 1 } ; set outer = outer + 1 } ; set scratch[0] = hits ; set scratch[1] = outer", (3, 3));
+    assert_shared(
+        "int x = 1 ; while 1 / x > 0 do { set x = 0 ; break } ; set scratch[0] = x",
+        (0, 0),
+    );
+    let log = run("eval-seq int x = 0 ; while 1 / x > 0 do break\nquit\n");
+    assert!(log.contains(r#""event":"error""#), "{log}");
+}
+
+#[test]
+fn hook_errors_identify_reached_instruction_and_stack_once() {
+    let log = run("macro inner = solve-horn\nmacro h = inner\nmacro child = solve-leaf\neval-seq split 1 recurse child after h\nquit\n");
+    assert!(log.contains("solve-horn is unavailable in Hook"), "{log}");
+    assert_eq!(log.matches("in Hook [").count(), 1, "{log}");
+    assert!(log.contains("h -> inner"), "{log}");
+    let log = run("macro h = if is_hook == 1 then noop else solve-horn\nmacro child = solve-leaf\neval-seq split 1 recurse child after h\nquit\n");
+    assert!(!log.contains(r#""event":"error""#), "{log}");
+}
+
+#[test]
+fn helper_boundaries_and_permission_order() {
+    for exit in ["break", "continue"] {
+        let log = run(&format!(
+            "macro helper = {exit}\neval-seq repeat 2 do helper\nquit\n"
+        ));
+        assert!(log.contains(r#""event":"error""#), "{log}");
+    }
+    let log = run("macro helper = loop { return }\neval-seq repeat 1 do { helper ; set search.sentinel = get(search.sentinel) + 1 }\nregisters\nquit\n");
+    assert_eq!(search_bank(&log).get("sentinel"), Some(&1), "{log}");
+    let log = run("macro h = set path.x = 1 / 0\nmacro child = solve-leaf\neval-seq split 1 recurse child after h\nquit\n");
+    assert!(
+        log.contains("path") && !log.contains("division by zero"),
+        "{log}"
+    );
+    let log = run("eval-seq try { probe { set search.x = 1 / 0 } } else set search.fallback = 1\nregisters\nquit\n");
+    assert!(
+        log.contains(r#""event":"error""#) && !log.contains(r#""fallback":1"#),
+        "{log}"
+    );
+}
+
+#[test]
+fn captured_values_are_frozen_and_scratch_is_fresh() {
+    let log = run("macro report(saved) = { if scratch[0] != 0 then set search.bad = 1 ; set scratch[0] = 99 ; if get(search.seed) == 7 then { set search.saved0 = saved ; set search.live0 = get(search.seed) } else { set search.saved1 = saved ; set search.live1 = get(search.seed) } ; set search.seed = get(search.seed) + 1 }\nmacro child = solve-leaf\neval-seq set search.seed = 7 ; split 1 recurse child after report(get(search.seed))\nregisters\nquit\n");
+    assert!(!log.contains(r#""event":"error""#), "{log}");
+    let bank = search_bank(&log);
+    for (key, value) in [
+        ("saved0", 7),
+        ("saved1", 7),
+        ("live0", 7),
+        ("live1", 8),
+        ("seed", 9),
+    ] {
+        assert_eq!(bank.get(key), Some(&value), "{log}");
+    }
+    assert_eq!(bank.get("bad").copied().unwrap_or(0), 0);
 }
