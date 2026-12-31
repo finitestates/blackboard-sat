@@ -310,7 +310,7 @@ eval-seq pass fl1,dl ; solve-leaf
         let move_tk = count(row, "move_cost");
         let sel_tk = count(row, "selector_cost");
         let down_tk = count(row, "downstream_cost");
-        let cache_tk = count(row, "mem_cost");
+        let cache_tk = count(row, "solver_cost");
         let total_tk = count(row, "total_cost");
         assert!(move_tk > 0, "row {idx} must bill move_cost > 0: {row}");
         if idx < 2 {
@@ -322,7 +322,7 @@ eval-seq pass fl1,dl ; solve-leaf
         assert_eq!(
             cache_tk,
             move_tk + down_tk,
-            "work-v7 mem_cost conservation violated on row {idx}: {row}"
+            "work-v7 solver_cost conservation violated on row {idx}: {row}"
         );
         assert_eq!(
             total_tk,

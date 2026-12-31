@@ -142,7 +142,7 @@ fn try_does_not_swallow_selector_cutoff() {
     let log = run_log(
         &cnf,
         "macro leaf = solve-leaf\n\
-         cutoff-selector 80\n\
+         cutoff-cost 80\n\
          macro go = try split @top-wave recurse leaf else solve-leaf\n\
          eval-seq go\n\
          audit-work\n\
@@ -311,7 +311,7 @@ fn minimum_signed_literal_cannot_overflow() {
 }
 #[test]
 fn failed_verification_checks_solver_before_fallback() {
-    let log = flight("cutoff 1\ncutoff-selector 1\neval-seq try sym-break 1:2 else solve-leaf");
+    let log = flight("cutoff 1\ncutoff-cost 1\neval-seq try sym-break 1:2 else solve-leaf");
     assert!(
         log.contains(r#""kind":"total""#)
             && log.contains(r#""last_operation":"sym-break""#)

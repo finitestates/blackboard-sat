@@ -83,9 +83,9 @@ def score(args, case):
         reason = "verdict_mismatch"
     elif base["profile"] != move["profile"]:
         reason = "profile_mismatch"
-    elif min(base["mem_cost"], move["total_cost"]) <= 0:
+    elif min(base["solver_cost"], move["total_cost"]) <= 0:
         reason = "zero_cost"
-    ratio = move["total_cost"] / base["mem_cost"] if reason == "compared" else None
+    ratio = move["total_cost"] / base["solver_cost"] if reason == "compared" else None
     return dict(case, status=reason, ratio=ratio, hash=by_name["status"]["hash"],
                 baseline=base, policy=move, budget=by_name["cutoff"]["effective_cost"])
 

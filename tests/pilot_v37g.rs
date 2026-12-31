@@ -59,7 +59,7 @@ fn portfolio_restarts_accounts_and_stops() {
     assert!(!r.contains("f(2)"));
     assert_eq!(count(r, "native_calls"), 0);
     let attempts: Vec<_> = r.split("\"call\":").skip(1).collect();
-    for k in ["mem_cost", "selector_cost", "total_cost"] {
+    for k in ["solver_cost", "selector_cost", "total_cost"] {
         assert_eq!(
             count(r, k),
             attempts.iter().map(|s| count(s, k)).sum::<u64>()
@@ -75,7 +75,7 @@ fn portfolio_restarts_accounts_and_stops() {
 fn portfolio_respects_session_limits_and_rejects_assumptions() {
     let log = solo(
         EO,
-        &format!("{POLICY}cutoff-total 1\nportfolio p:5000 p:5000\n"),
+        &format!("{POLICY}cutoff-cost 1\nportfolio p:5000 p:5000\n"),
     );
     let row = events(&log, "portfolio")[0];
     assert_eq!(row.matches("\"call\":").count(), 1);
@@ -166,7 +166,7 @@ fn ranked_groups_and_pressure_tiebreak() {
 fn profile_tracks_misses_cache_hits_and_overshoot() {
     let log = solo(
         EO,
-        &format!("{POLICY}eval-seq p\ncutoff-total 1\neval-seq p\n"),
+        &format!("{POLICY}eval-seq p\ncutoff-cost 1\neval-seq p\n"),
     );
     let rows = events(&log, "eval_seq");
     let p = rows[0].split_once("\"policy_profile\":").unwrap().1;

@@ -232,7 +232,7 @@ fn track_window_checkpoint_resume_preserves_exact_total_cost() {
         &cnf,
         &format!(
             "{policy}\
-             cutoff-total {cut}\n\
+             cutoff-cost {cut}\n\
              eval-seq go\n\
              checkpoint mid\n\
              resume mid 1000000\n\

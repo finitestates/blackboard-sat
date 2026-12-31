@@ -302,7 +302,7 @@ impl Program {
                 }
             }
             "decay" => {
-                if self.in_probe {
+                if self.in_probe() {
                     return Err("decay cannot write persistent tables in probe".into());
                 }
                 let (t, ratio) = args

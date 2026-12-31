@@ -92,11 +92,11 @@ fn named_composition_is_session_local_and_bounded() {
 #[test]
 fn relative_split_matches_direct_scoring_and_respects_budget() {
     let log = run("eval-all on\neval-var @top-var\neval-seq eval-var @top-var\neval-seq eval-var -1 ; pass t0\ncutoff 1\neval-seq pass t0 ; eval-var @top-wave-var\n");
-    let rows: Vec<_> = log.lines().filter(|s| s.contains("\"mem_cost\"")).collect();
+    let rows: Vec<_> = log.lines().filter(|s| s.contains("\"solver_cost\"")).collect();
     assert_eq!(rows.len(), 4, "{log}");
     for key in [
         "verdict",
-        "mem_cost",
+        "solver_cost",
         "move_cost",
         "downstream_cost",
         "child_profile",

@@ -142,8 +142,8 @@ pub struct RfsConfig {
     /// the given `SubtreeFlags` instead of running root-only passes (`ReduceConfig::full()`).
     /// Used by `--replay --counterfactual` and `--pilot` at mid-search nodes.
     pub start_in_tree: Option<SubtreeFlags>,
-    /// Optional cooperative `MemCost` cutoff budget (returns `SolveOutcome::Interrupted` once reached).
-    pub max_mem_cost: Option<u64>,
+    /// Optional cooperative `SolverCost` cutoff budget (returns `SolveOutcome::Interrupted` once reached).
+    pub max_solver_cost: Option<u64>,
 }
 
 impl Default for RfsConfig {
@@ -157,7 +157,7 @@ impl Default for RfsConfig {
             fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
             fl_fss_metric: FlFssMetric::Raw,
             start_in_tree: None,
-            max_mem_cost: None,
+            max_solver_cost: None,
         }
     }
 }
@@ -4101,7 +4101,7 @@ fn solve_rfs_node(
     obs: Option<&Arc<Observatory>>,
     node_path: &str,
 ) -> (SolveOutcome, Option<ReduceStats>) {
-    if cfg.max_mem_cost.is_some_and(|lim| stats.work.cost() >= lim) {
+    if cfg.max_solver_cost.is_some_and(|lim| stats.work.cost() >= lim) {
         return (SolveOutcome::Interrupted, None);
     }
     stats.nodes += 1;
@@ -4274,7 +4274,7 @@ fn solve_rfs_node(
             if depth > 0 {
                 stats.tree_reduce.merge_counts(&rs);
             }
-            if cfg.max_mem_cost.is_some_and(|lim| stats.work.cost() >= lim) {
+            if cfg.max_solver_cost.is_some_and(|lim| stats.work.cost() >= lim) {
                 if let Some(o) = obs {
                     o.emit_node_exit(
                         node_path,
@@ -4402,7 +4402,7 @@ fn solve_rfs_node(
         let mut combined = vec![0u8; work_num_vars + 1];
         let mut prod_open = 1.0_f64;
         for (ci, (sub_f, local_to_global)) in components.into_iter().enumerate() {
-            if cfg.max_mem_cost.is_some_and(|lim| stats.work.cost() >= lim) {
+            if cfg.max_solver_cost.is_some_and(|lim| stats.work.cost() >= lim) {
                 stats.space_closed += weight * (1.0 - prod_open);
                 if let Some(o) = obs {
                     o.emit_node_exit(
@@ -4418,8 +4418,8 @@ fn solve_rfs_node(
             }
             let mut comp_stats = RfsStats::default();
             let mut comp_cfg = cfg;
-            if let Some(lim) = cfg.max_mem_cost {
-                comp_cfg.max_mem_cost = Some(lim.saturating_sub(stats.work.cost()));
+            if let Some(lim) = cfg.max_solver_cost {
+                comp_cfg.max_solver_cost = Some(lim.saturating_sub(stats.work.cost()));
             }
             let child_path = if obs.is_some() {
                 format!("{node_path}.c{ci}")
@@ -5076,7 +5076,7 @@ pub fn solve_rfs_parallel_obs_at_depth(
     } else {
         0
     };
-    if threads <= 1 || cfg.max_mem_cost.is_some() {
+    if threads <= 1 || cfg.max_solver_cost.is_some() {
         return solve_serial_at_depth(formula, cfg, obs, depth);
     }
     let budget = ThreadBudget::new(threads);
@@ -8124,9 +8124,9 @@ pub fn solve_rfs_parallel_obs_with_rod(
         return (out, stats, rstats, None);
     }
 
-    if threads <= 1 || cfg.max_mem_cost.is_some() {
+    if threads <= 1 || cfg.max_solver_cost.is_some() {
         let (rod_model, rod_work, rod_fl, visits) =
-            run_rod(formula, rod_mode, cfg.fl_fss_reach, None, cfg.max_mem_cost);
+            run_rod(formula, rod_mode, cfg.fl_fss_reach, None, cfg.max_solver_cost);
         if let Some(o) = obs {
             o.emit_rod(
                 &rod_mode.label(),
@@ -8158,7 +8158,7 @@ pub fn solve_rfs_parallel_obs_with_rod(
             );
         }
         let mut rest = cfg;
-        rest.max_mem_cost = cfg.max_mem_cost.map(|limit| limit.saturating_sub(rod_cost));
+        rest.max_solver_cost = cfg.max_solver_cost.map(|limit| limit.saturating_sub(rod_cost));
         let (out, mut rs, rstats) = solve_rfs_obs(formula, rest, obs);
         rs.work += rod_work;
         let report = SatRodReport {

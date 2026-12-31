@@ -4237,7 +4237,7 @@ quit\n";
 }
 
 #[test]
-fn test_xor_mem_cost_determinism() {
+fn test_xor_solver_cost_determinism() {
     use blackboard_sat::rfs::{solve_rfs_parallel_obs, RfsConfig};
 
     let cnf = "\

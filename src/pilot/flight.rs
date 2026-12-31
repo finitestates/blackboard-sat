@@ -352,7 +352,6 @@ pub(super) fn portfolio<W: Write>(
         }
         let mut local = cfg.clone();
         let lim = limit.map(|n| n.saturating_sub(solver));
-        local.flight.selector = cfg.flight.selector.map(|n| n.saturating_sub(selectors));
         local.flight.total = Some(
             budget.min(
                 cfg.flight
@@ -434,7 +433,7 @@ pub(super) fn portfolio<W: Write>(
                 ));
             }
         }
-        attempts.push(format!(r#"{{"call":"{}","budget":{},"verdict":"{}","logical_verdict":"{}","mem_cost":{},"solver_cost":{},"selector_cost":{},"total_cost":{},"policy_nodes":{}{extra},"profile":{}}}"#,json_escape(&name),local.flight.total.unwrap(),verdict,verdict,cost,cost,run.selector_cost,total,run.policy_nodes,run.profile_json(&local,lim)));
+        attempts.push(format!(r#"{{"call":"{}","budget":{},"verdict":"{}","logical_verdict":"{}","solver_cost":{},"selector_cost":{},"total_cost":{},"policy_nodes":{}{extra},"profile":{}}}"#,json_escape(&name),local.flight.total.unwrap(),verdict,verdict,cost,run.selector_cost,total,run.policy_nodes,run.profile_json(&local,lim)));
         model = run.witness;
         if model.is_some() {
             verdict = "SAT";
@@ -469,7 +468,7 @@ pub(super) fn portfolio<W: Write>(
     if cfg.json_mode {
         let _ = writeln!(
             out,
-            r#"{{"event":"portfolio","verdict":"{verdict}","logical_verdict":"{verdict}","mem_cost":{solver},"solver_cost":{solver},"selector_cost":{selectors},"total_cost":{total},"native_calls":{native},"model_available":{},"planning_work":{plan},"attempts":[{attempts}]}}"#,
+            r#"{{"event":"portfolio","verdict":"{verdict}","logical_verdict":"{verdict}","solver_cost":{solver},"selector_cost":{selectors},"total_cost":{total},"native_calls":{native},"model_available":{},"planning_work":{plan},"attempts":[{attempts}]}}"#,
             model.is_some()
         );
     } else {

@@ -58,15 +58,15 @@ def main():
     parser.add_argument("--binary", default=DEFAULT_BINARY)
     parser.add_argument("--macro", action="append", default=[])
     parser.add_argument("--policies", required=True)
-    parser.add_argument("--cutoff-cost", "--cutoff-total", dest="cutoff_total", type=int)
+    parser.add_argument("--cutoff-cost", dest="cutoff_cost", type=int)
     parser.add_argument("--penalty", type=int, metavar="K",
-                        help="score undecided cases at K times --cutoff-total")
+                        help="score undecided cases at K times --cutoff-cost")
     args = parser.parse_args()
     penalty_cost = None
     if args.penalty is not None:
-        if args.penalty < 1 or args.cutoff_total is None:
-            parser.error("--penalty needs a positive multiplier and --cutoff-total")
-        penalty_cost = args.penalty * args.cutoff_total
+        if args.penalty < 1 or args.cutoff_cost is None:
+            parser.error("--penalty needs a positive multiplier and --cutoff-cost")
+        penalty_cost = args.penalty * args.cutoff_cost
     names = args.policies.split()
     if len(names) < 2 or len(set(names)) != len(names):
         parser.error("supply two or more distinct policies")
@@ -74,10 +74,10 @@ def main():
            for x in args.macro + [args.policies]):
         parser.error("use one line per definition")
     commands = ["macro " + x for x in args.macro]
-    if args.cutoff_total is not None:
-        if args.cutoff_total <= 0:
+    if args.cutoff_cost is not None:
+        if args.cutoff_cost <= 0:
             parser.error("expected a positive cutoff")
-        commands.append(f"cutoff-cost {args.cutoff_total}")
+        commands.append(f"cutoff-cost {args.cutoff_cost}")
     commands.extend(["compare-policy " + args.policies, "quit", ""])
     files = sorted({f for p in args.inputs for f in
                     (p.rglob("*.cnf") if p.is_dir() else [p]) if not f.is_dir()})

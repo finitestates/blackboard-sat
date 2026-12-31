@@ -61,7 +61,7 @@ fn section<'a>(row: &'a str, key: &str) -> &'a str {
 fn reconcile(row: &str) {
     assert_eq!(
         count(row, "total_cost"),
-        count(row, "mem_cost") + count(row, "selector_cost")
+        count(row, "solver_cost") + count(row, "selector_cost")
     );
     let w = section(profile(row), "policy_work");
     let cost = count(w, "ticks");
@@ -79,7 +79,7 @@ fn cone_reuse_bills_lookup_without_second_scan() {
         1
     );
     assert!(count(section(profile(r[0]), "cone-lookup"), "cost") > 0);
-    assert!(count(r[0], "mem_cost") < count(r[1], "mem_cost"));
+    assert!(count(r[0], "solver_cost") < count(r[1], "solver_cost"));
     assert_eq!(
         count(section(profile(r[2]), "cone-lookup"), "cache_hits"),
         0
@@ -128,7 +128,7 @@ fn portfolio_cartesian_ranges_charge_planning_once() {
 }
 #[test]
 fn portfolio_validates_limits_before_launch() {
-    let log=run_pilot(EO,true,"macro q(R) = solve-leaf\nportfolio q R=1..3 budget=0\nportfolio q R=1..513 budget=1,2\nportfolio q R=1..2:0 budget=1\nportfolio q X=1 budget=1\ncutoff-selector 1\nportfolio q R=1..4 budget=50000\n");
+    let log=run_pilot(EO,true,"macro q(R) = solve-leaf\nportfolio q R=1..3 budget=0\nportfolio q R=1..513 budget=1,2\nportfolio q R=1..2:0 budget=1\nportfolio q X=1 budget=1\ncutoff-cost 1\nportfolio q R=1..4 budget=50000\n");
     assert_eq!(events(&log, "error").len(), 4);
     let r = events(&log, "portfolio")[0];
     assert!(r.contains("\"attempts\":[]") && r.contains("CUTOFF"));
@@ -147,7 +147,7 @@ fn arithmetic_precedence_comparison_and_fractional_division() {
 }
 #[test]
 fn arithmetic_cost_is_exact_and_short_circuits() {
-    let log=solo(EO,"eval-seq if depth + 1 == 1 or 1 / 0 == 1 then solve-leaf\ncutoff-selector 2\neval-seq if depth + 1 == 1 then solve-leaf\n");
+    let log=solo(EO,"eval-seq if depth + 1 == 1 or 1 / 0 == 1 then solve-leaf\ncutoff-cost 2\neval-seq if depth + 1 == 1 then solve-leaf\n");
     let rows = events(&log, "eval_seq");
     for row in &rows {
         assert!(count(section(profile(row), "arithmetic"), "cost") > 0);
@@ -261,7 +261,7 @@ fn child_order_is_charged_before_any_restriction() {
     let r = events(&log, "expand_seq")[0];
     let cost = count(r, "selector_cost");
     let limit = cost - 1;
-    let log=solo(EO,&format!("{POLICY}cutoff-selector {limit}\neval-seq choicesplit @smallest-eo order=degree recurse p\n"));
+    let log=solo(EO,&format!("{POLICY}cutoff-cost {limit}\neval-seq choicesplit @smallest-eo order=degree recurse p\n"));
     let r = events(&log, "eval_seq")[0];
     assert!(r.contains("CUTOFF"));
     assert_eq!(count(r, "policy_splits"), 0);

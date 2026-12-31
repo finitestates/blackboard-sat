@@ -169,7 +169,7 @@ fn main() {
                 match args[i].parse::<u64>() {
                     Ok(v) => pilot_cutoff_cost = Some(v),
                     Err(_) => {
-                        eprintln!("Invalid --cutoff '{}': expected integer MemCost", args[i]);
+                        eprintln!("Invalid --cutoff '{}': expected integer SolverCost", args[i]);
                         process::exit(2);
                     }
                 }
@@ -450,7 +450,7 @@ fn main() {
                 fl_fss_reach,
                 fl_fss_metric,
                 start_in_tree: (replayed.depth > 0).then_some(replayed.subtree_flags),
-                max_mem_cost: pilot_cutoff_cost,
+                max_solver_cost: pilot_cutoff_cost,
             };
             let (outcome, rfs_stats, _rstats) = solve_rfs_parallel_obs_at_depth(
                 &replayed.formula,
@@ -693,7 +693,7 @@ fn main() {
             split_rule,
             fl_fss_reach,
             fl_fss_metric,
-            max_mem_cost: pilot_cutoff_cost,
+            max_solver_cost: pilot_cutoff_cost,
             ..RfsConfig::default()
         };
         let (outcome, rfs_stats, rstats, sat_rod_report) =

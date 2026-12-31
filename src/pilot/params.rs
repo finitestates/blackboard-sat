@@ -247,7 +247,7 @@ pub fn sweep<W: Write>(
         if local.json_mode {
             let _ = writeln!(
                 out,
-                r#"{{"event":"sweep_param","call":"{call}","verdict":"{}","mem_cost":{cost},"solver_cost":{cost},"selector_cost":{},"total_cost":{total},"native_calls":{},"policy_nodes":{},"selector_ns":{},"wall_ms":{:.3},"policy_profile":{},"by_depth":{},{}}}"#,
+                r#"{{"event":"sweep_param","call":"{call}","verdict":"{}","solver_cost":{cost},"selector_cost":{},"total_cost":{total},"native_calls":{},"policy_nodes":{},"selector_ns":{},"wall_ms":{:.3},"policy_profile":{},"by_depth":{},{}}}"#,
                 s.verdict(),
                 run.selector_cost,
                 run.native_calls,

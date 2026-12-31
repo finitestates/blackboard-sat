@@ -70,11 +70,11 @@ def audit(tmp, args):
     r = pilot(tiny,"eval-all on\neval-var 1\ncutoff 1\neval-var 1\nsweep 1")
     full, partial = ev(r,"eval_var")
     check("all-branch completion", partial["verdict"]=="CUTOFF" or partial.get("complete") is False
-          or partial["mem_cost"]==full["mem_cost"],
-          f"full={full['mem_cost']}, limited={partial['mem_cost']}, verdict={partial['verdict']}")
+          or partial["solver_cost"]==full["solver_cost"],
+          f"full={full['solver_cost']}, limited={partial['solver_cost']}, verdict={partial['verdict']}")
     rank = [v for v in ev(r,"sweep")[0]["ranked"] if v["move"]=="var:1"]
     check("partial score excluded from ratios", not rank or rank[0].get("ratio") is None
-          or rank[0]["mem_cost"]==full["mem_cost"], rank)
+          or rank[0]["solver_cost"]==full["solver_cost"], rank)
     r = pilot(tiny,"branch 1 | -1 2 | -1 -2\nnext\nnext")
     labels = [s["label"] for s in ev(r,"status")]
     check("next reaches third sibling", any("b2" in s for s in labels),labels)
@@ -83,8 +83,8 @@ def audit(tmp, args):
           [ev(r,"pass")[0]["cum_cost"],ev(r,"status")[-1]["cum_cost"]])
     r = pilot(tiny,"eval-split vanilla-ms",0)
     score = ev(r,"eval_split")[0]
-    check("split total includes opening move", score["move_cost"]>0 and score["mem_cost"]==score["move_cost"]+score["downstream_cost"],
-          f"nodes={score['nodes']}, cost={score['mem_cost']}")
+    check("split total includes opening move", score["move_cost"]>0 and score["solver_cost"]==score["move_cost"]+score["downstream_cost"],
+          f"nodes={score['nodes']}, cost={score['solver_cost']}")
 
     opts = ["--leaf-limit",0,"--ladder","none","--split","vanilla-ms"]
     pair = cnf("pair",[[1,2,3],[4,5,6]])
@@ -176,7 +176,7 @@ def audit(tmp, args):
                for name in ("def_or", "def_and", "def_xor", "resolve", "pass")]
     check("Pilot scores include the opening rewrite or pass",
           all(e["complete"] and e["move_cost"] > 0 and
-              e["mem_cost"] == e["move_cost"] + e["downstream_cost"] for e in records),
+              e["solver_cost"] == e["move_cost"] + e["downstream_cost"] for e in records),
           [e["move_cost"] for e in records])
 
     nodes = tmp/"nodes.jsonl"

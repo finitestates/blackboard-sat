@@ -60,11 +60,11 @@ fn policy_restarts_at_children_and_keeps_sibling_verdicts_separate() {
         assert_eq!(count(row, "leaf_calls"), 2);
         assert_eq!(count(row, "native_calls"), 0);
         assert_eq!(
-            count(row, "mem_cost"),
+            count(row, "solver_cost"),
             count(row, "move_cost") + count(row, "downstream_cost")
         );
     }
-    assert_eq!(count(rows[1], "mem_cost"), count(rows[2], "mem_cost"));
+    assert_eq!(count(rows[1], "solver_cost"), count(rows[2], "solver_cost"));
     let states: Vec<_> = log.lines().filter(|l| l.contains("\"hash\"")).collect();
     assert_eq!(states.len(), 2);
     assert_eq!(states[0], states[1]);
@@ -83,7 +83,7 @@ fn one_budget_preserves_earlier_sat_during_exhaustive_search() {
     assert!(rows[0].contains(r#""verdict":"CUTOFF""#));
     assert!(rows[0].contains(r#""complete":false,"logical_verdict":"SAT""#));
     assert!(count(rows[0], "total_cost") >= limit);
-    assert_eq!(count(rows[1], "mem_cost"), 0);
+    assert_eq!(count(rows[1], "solver_cost"), 0);
     assert_eq!(count(rows[1], "selector_ns"), 0);
 }
 

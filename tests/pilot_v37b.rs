@@ -97,7 +97,7 @@ fn repeated_schur_autopilot_cost_is_stable() {
         .filter(|l| l.contains("\"event\":\"autopilot\""))
         .map(|l| {
             assert!(l.contains("\"verdict\":\"UNSAT\""));
-            l.split("\"mem_cost\":")
+            l.split("\"solver_cost\":")
                 .nth(1)
                 .unwrap()
                 .split(',')

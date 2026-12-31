@@ -47,7 +47,7 @@ fn val(s: &str, k: &str) -> u64 {
 fn reconcile(row: &str) {
     let p = after(row, "policy_profile");
     let t = val(row, "selector_cost");
-    assert_eq!(val(row, "total_cost"), t + val(row, "mem_cost"));
+    assert_eq!(val(row, "total_cost"), t + val(row, "solver_cost"));
     assert_eq!(val(p, "billed_policy_cost"), t);
     assert_eq!(val(after(p, "policy_work"), "ticks"), t);
 }

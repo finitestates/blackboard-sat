@@ -238,7 +238,7 @@ p cnf 14 16
         cnf_sat,
         &format!(
             "macro comp_solve = pass t0 ; if n <= 1 then solve-leaf else split @top-var recurse comp_solve\n\
-             cutoff-total {cut}\n\
+             cutoff-cost {cut}\n\
              eval-seq factor recurse comp_solve\n\
              checkpoint fcp\n\
              save-checkpoint fcp {}\n",
@@ -252,7 +252,7 @@ p cnf 14 16
         cnf_sat,
         &format!(
             "load-checkpoint fcp {}\n\
-             cutoff-total off\n\
+             cutoff-cost off\n\
              resume fcp 10000000\n\
              verify-model\n\
              audit-work\n",
@@ -349,7 +349,7 @@ fn v40_cubesplit_rule_explicit_rup_cover_rejection_and_checkpoint_parity() {
         &php,
         &format!(
             "macro s = pass t0 ; if n <= 4 then solve-leaf else cubesplit @split:sp-cube4 recurse s\n\
-             cutoff-total {cut}\n\
+             cutoff-cost {cut}\n\
              eval-seq s\n\
              checkpoint ccp\n\
              save-checkpoint ccp {}\n",
@@ -361,7 +361,7 @@ fn v40_cubesplit_rule_explicit_rup_cover_rejection_and_checkpoint_parity() {
         &php,
         &format!(
             "load-checkpoint ccp {}\n\
-             cutoff-total off\n\
+             cutoff-cost off\n\
              resume ccp 10000000\n\
              audit-work\n",
             cp_path.display()
@@ -766,7 +766,7 @@ macro step = \
     let paused = run_log(
         &php,
         &format!(
-            "{policy}cutoff-total {cut}\neval-seq step\ncheckpoint rcp\nsave-checkpoint rcp {}\n",
+            "{policy}cutoff-cost {cut}\neval-seq step\ncheckpoint rcp\nsave-checkpoint rcp {}\n",
             cp_path.display()
         ),
     );
@@ -776,7 +776,7 @@ macro step = \
     let resumed = run_log(
         &php,
         &format!(
-            "load-checkpoint rcp {}\ncutoff-total off\nresume rcp 10000000\nregisters\naudit-work\n",
+            "load-checkpoint rcp {}\ncutoff-cost off\nresume rcp 10000000\nregisters\naudit-work\n",
             cp_path.display()
         ),
     );

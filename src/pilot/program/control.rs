@@ -1076,6 +1076,7 @@ pub(in crate::pilot) struct Bulk {
 
 impl Program {
     pub(super) fn control_bill(&mut self, ctx: &Context, label: &str, ticks: u64) {
+        if self.in_hook() { return; }
         self.selector_cache.profile.bill(
             label,
             &self.selector_cache.owner,
@@ -1089,6 +1090,7 @@ impl Program {
     }
 
     pub(super) fn bill_work(&mut self, ctx: &Context, label: &str, w: Work) {
+        if self.in_hook() { self.work += w; return; }
         self.selector_cache.profile.bill(
             label,
             &self.selector_cache.owner,
@@ -1132,6 +1134,7 @@ impl Program {
     }
 
     pub(super) fn integer(&mut self, ctx: &Context, s: &str) -> Result<i64, String> {
+        if self.in_hook() { return self.integer_hook(s); }
         let mut w = Work::default();
         let x = {
             let formula = &self.formula;
@@ -1160,15 +1163,15 @@ impl Program {
                 )
             };
             let mut env = EvalEnv {
-                formula: Some(formula),
+                formula: (!self.in_hook()).then_some(formula),
                 ranges: Some(&self.ranges),
                 occ: Some(&mut self.occ_cache),
                 bindings: Some(&self.bindings),
                 scratch: Some(&mut self.scratch),
                 extra: Some(&mut self.extra),
                 fuel: (self.fuel, self.compute_fuel),
-                is_probe: self.in_probe,
-                is_hook: false,
+                is_probe: self.mode == ExecMode::Probe,
+                is_hook: self.mode == ExecMode::Hook,
                 bulk: Some(&mut self.bulk),
             };
             value_in(
@@ -1296,6 +1299,11 @@ impl Program {
         self.loop_vars.insert(name.to_owned());
         self.loop_depth += 1;
         for i in iter {
+            if self.in_hook() {
+                self.fuel = self.fuel.checked_sub(1).ok_or("Hook exceeded 65536 operations")?;
+                self.compute_fuel = self.fuel;
+                self.work.tick(1);
+            }
             self.control_bill(ctx, "for", 1);
             if self.stopped {
                 break;

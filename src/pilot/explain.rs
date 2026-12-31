@@ -323,8 +323,8 @@ pub(super) fn explain_move_run(
             });
         };
         let mut scfg = rfs_cfg;
-        if let Some(l) = scfg.max_mem_cost {
-            scfg.max_mem_cost = Some(l.saturating_sub(opening_cost));
+        if let Some(l) = scfg.max_solver_cost {
+            scfg.max_solver_cost = Some(l.saturating_sub(opening_cost));
         }
         let (out, stats) = solve_with_explain_obs(&tf, scfg, &mut pass_cost, &mut decisive, None);
         let mut tot = opening;
@@ -484,7 +484,7 @@ pub(super) fn explain_move_run(
                 if let Some(l) = lim {
                     let mut now_tot = opening;
                     now_tot += downstream;
-                    bcfg.max_mem_cost = Some(l.saturating_sub(now_tot.cost()));
+                    bcfg.max_solver_cost = Some(l.saturating_sub(now_tot.cost()));
                 }
                 let (out, stats) = solve_with_explain_obs(
                     &bf,
@@ -603,11 +603,11 @@ pub(super) fn write_sweep<W: Write>(
         };
         let (v, n, sp) = (score.verdict(), score.nodes, score.splits);
         let line = if json {
-            format!("{{\"move\":\"{}\",\"verdict\":\"{v}\",\"nodes\":{n},\"splits\":{sp},\"mem_cost\":{tk},{},\"ratio\":{}}}",
+            format!("{{\"move\":\"{}\",\"verdict\":\"{v}\",\"nodes\":{n},\"splits\":{sp},\"solver_cost\":{tk},{},\"ratio\":{}}}",
                 json_escape(&name), score.details(), ratio.as_deref().unwrap_or("null"))
         } else {
             let suffix = ratio.map(|r| format!(" ({r}x)")).unwrap_or_default();
-            format!("  {name:26} -> {v:6} | Nodes={n:4} Splits={sp:4} MemCost={tk:11}{suffix}")
+            format!("  {name:26} -> {v:6} | Nodes={n:4} Splits={sp:4} SolverCost={tk:11}{suffix}")
         };
         bucket.push(line);
     }

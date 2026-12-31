@@ -132,7 +132,6 @@ pub struct FlightLimits {
     compute: usize,
     sample: Option<u64>,
     max_depth: usize,
-    selector: Option<u64>,
     total: Option<u64>,
 }
 impl Default for FlightLimits {
@@ -142,7 +141,6 @@ impl Default for FlightLimits {
             compute: 262144,
             sample: None,
             max_depth: 256,
-            selector: None,
             total: None,
         }
     }
@@ -152,7 +150,6 @@ impl FlightLimits {
         limit
             .into_iter()
             .chain(self.total)
-            .chain(self.selector)
             .min()
     }
     fn stop(self, limit: Option<u64>, solver: u64, selectors: u64) -> Option<&'static str> {
@@ -165,7 +162,7 @@ impl FlightLimits {
         } else if limit == Some(cap) {
             "cutoff"
         } else {
-            "selector_cutoff"
+            "cutoff"
         })
     }
     fn solver_limit(self, limit: Option<u64>, selectors: u64) -> Option<u64> {
@@ -426,7 +423,7 @@ fn make_rfs_cfg(
     frame: &PilotFrame,
     cfg: &PilotConfig,
     is_child: bool,
-    max_mem_cost: Option<u64>,
+    max_solver_cost: Option<u64>,
 ) -> RfsConfig {
     RfsConfig {
         leaf_limit: cfg.leaf_limit,
@@ -437,7 +434,7 @@ fn make_rfs_cfg(
         fl_fss_reach: cfg.fl_fss_reach,
         fl_fss_metric: cfg.fl_fss_metric,
         start_in_tree: active_in_tree_flags(frame, cfg, is_child),
-        max_mem_cost,
+        max_solver_cost,
     }
 }
 
@@ -557,7 +554,7 @@ fn json_branches(per: &[(String, String, u64, u64, u64)]) -> String {
             s.push(',');
         }
         s.push_str(&format!(
-            "{{\"label\":\"{}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{}}}",
+            "{{\"label\":\"{}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"solver_cost\":{}}}",
             json_escape(lbl),
             json_escape(v),
             n,
@@ -816,8 +813,8 @@ impl Score {
     }
 
     fn solve(&mut self, f: &Formula, mut cfg: RfsConfig) -> (&'static str, u64, u64) {
-        if let Some(limit) = cfg.max_mem_cost {
-            cfg.max_mem_cost = Some(limit.saturating_sub(self.cost()));
+        if let Some(limit) = cfg.max_solver_cost {
+            cfg.max_solver_cost = Some(limit.saturating_sub(self.cost()));
         }
         let (out, stats, _) = solve_rfs_parallel_obs(f, cfg, 1, None);
         self.nodes += stats.nodes;
@@ -867,7 +864,7 @@ fn eval_branches(
             break;
         }
         let before = score.cost();
-        if cfg.max_mem_cost.is_some_and(|lim| before >= lim) {
+        if cfg.max_solver_cost.is_some_and(|lim| before >= lim) {
             score.stopped = true;
             break;
         }

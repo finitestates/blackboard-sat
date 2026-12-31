@@ -46,8 +46,8 @@ class CollectionTests(unittest.TestCase):
         root = report["modes"]["root"]
         self.assertEqual(root["leaf"]["calls"], 1)
         self.assertEqual(root["leaf"]["tiers"], [1, 0, 0])
-        self.assertEqual(root["leaf"]["mem_cost"], root["leaf"]["work"]["ticks"])
-        self.assertGreater(root["cost"], root["leaf"]["mem_cost"])
+        self.assertEqual(root["leaf"]["solver_cost"], root["leaf"]["work"]["ticks"])
+        self.assertGreater(root["cost"], root["leaf"]["solver_cost"])
         self.assertEqual(report["modes"]["native"]["leaf"]["calls"], 0)
 
     def test_adaptive_thresholds_and_shared_leaf_work(self):
@@ -150,7 +150,7 @@ class CollectionTests(unittest.TestCase):
         for result in (sat, unsat):
             self.assertEqual(result["native_calls"], 0)
             self.assertEqual(result["move_cost"] + result["downstream_cost"],
-                             result["mem_cost"])
+                             result["solver_cost"])
 
     def test_recursive_collection_and_symbolic_policy(self):
         sub = self.root / "inner dir"
@@ -161,15 +161,15 @@ class CollectionTests(unittest.TestCase):
         for row in report["rows"]:
             self.assertTrue(row["policy"]["steps"][0].startswith("def-or1:"))
             self.assertIn("selector_ns", row["policy"])
-            self.assertEqual(row["policy"]["mem_cost"],
+            self.assertEqual(row["policy"]["solver_cost"],
                              row["policy"]["move_cost"] + row["policy"]["downstream_cost"])
-            self.assertEqual(row["ratio"], row["policy"]["total_cost"] / row["baseline"]["mem_cost"])
+            self.assertEqual(row["ratio"], row["policy"]["total_cost"] / row["baseline"]["solver_cost"])
 
     def test_cutoff_leaves_reference_complete_and_excludes_ratios(self):
         report = self.batch("--policy", "pass t0", "--cutoff", "0", self.small)
         row = report["rows"][0]
         self.assertEqual(row["baseline"]["verdict"], "SAT")
-        self.assertEqual(row["policy"]["mem_cost"], 0)
+        self.assertEqual(row["policy"]["solver_cost"], 0)
         self.assertEqual(row["status"], "cutoff")
         self.assertIsNone(row["ratio"])
         self.assertIsNone(report["summary"]["geomean_ratio"])
@@ -198,7 +198,7 @@ class CollectionTests(unittest.TestCase):
         # The last MS child has opposite units. v6 charges each inspected
         # input unit and publication, including the one that conflicts.
         self.assertEqual(result["summary"]["counts"], {"compared": len(expected)})
-        self.assertGreater(result["rows"][-1]["policy"]["mem_cost"], 0)
+        self.assertGreater(result["rows"][-1]["policy"]["solver_cost"], 0)
         self.assertIsNotNone(result["rows"][-1]["ratio"])
         # A different source CNF must fail before a score can enter the statistics.
         bad = self.batch("--policy", "pass t0", "--replay", self.small, trace, code=1)
@@ -271,7 +271,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         self.assertTrue(log["audit_work"][0]["consistent"])
         cp = self.cnf.with_suffix(".pilotcp")
         cut_limit = log["eval_seq"][0]["total_cost"] // 2
-        self.fly(f"cutoff-total {cut_limit}\n" + policy + f"checkpoint c\nsave-checkpoint c {cp}")
+        self.fly(f"cutoff-cost {cut_limit}\n" + policy + f"checkpoint c\nsave-checkpoint c {cp}")
         resumed = self.fly(f"load-checkpoint c {cp}\nresume c 10000")["resume"][0]
         self.assertEqual(resumed["policy_profile"], log["eval_seq"][0]["policy_profile"])
         self.assertEqual(resumed["total_cost"], log["eval_seq"][0]["total_cost"])
@@ -351,7 +351,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
                     self.assertEqual(log["eval_seq"][0]["verdict"], "SAT")
                     self.assertEqual(log["verify_model"][0]["message"], "verified")
                     self.assertTrue(log["audit_work"][0]["consistent"])
-            self.fly(f"cutoff-total 5000\n{policy}\ncheckpoint c\nsave-checkpoint c {cp}")
+            self.fly(f"cutoff-cost 5000\n{policy}\ncheckpoint c\nsave-checkpoint c {cp}")
             resumed = self.fly(f"load-checkpoint c {cp}\nresume c 1000000\nverify-model\naudit-work")
             for key in ("verdict", "total_cost", "policy_profile"):
                 self.assertEqual(resumed["resume"][0][key], log["eval_seq"][0][key])
@@ -383,7 +383,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         self.assertTrue(log["audit_work"][0]["consistent"])
         cp = self.cnf.with_suffix(".pilotcp")
         limit = log["eval_seq"][0]["total_cost"] * 2 // 3
-        self.fly(f"cutoff-total {limit}\n{policy}\ncheckpoint c\nsave-checkpoint c {cp}")
+        self.fly(f"cutoff-cost {limit}\n{policy}\ncheckpoint c\nsave-checkpoint c {cp}")
         restored = self.fly(f"load-checkpoint c {cp}\nresume c 100000\nverify-model")
         self.assertEqual(restored["resume"][0]["total_cost"], log["eval_seq"][0]["total_cost"])
 
@@ -593,7 +593,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         cmd = "eval-seq set search.a = 2 ; solve-leaf"
         row = self.fly(cmd)["eval_seq"][0]
         cap = max(row["solver_cost"], row["selector_cost"])
-        for key in ("cutoff", "cutoff-selector", "cutoff-total", "cutoff-cost"):
+        for key in ("cutoff", "cutoff-cost"):
             cut = self.fly(f"{key} {cap}\n{cmd}")["eval_seq"][0]
             self.assertEqual(cut["verdict"], "CUTOFF")
             self.assertEqual(cut["cutoff_info"]["kind"], "total")
@@ -655,7 +655,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         self.assertGreater(bank["leaf"], 0)
         self.assertLessEqual(bank["leaf"], child["solver_cost"])
         path = self.cnf.with_suffix(".pilotcp")
-        self.fly(policy + f"cutoff-total {full['total_cost']//2}\neval-seq main\n"
+        self.fly(policy + f"cutoff-cost {full['total_cost']//2}\neval-seq main\n"
                  f"checkpoint c\nsave-checkpoint c {path}")
         resumed = self.fly(f"load-checkpoint c {path}\nresume c 100000")["resume"][0]
         self.assertEqual(resumed["policy_profile"], profile)
@@ -761,7 +761,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         full = self.fly(policy + "eval-seq main")["eval_seq"][0]
         path = self.cnf.with_suffix(".pilotcp")
         for limit in (50, full["total_cost"] // 3, full["total_cost"] // 2):
-            cut = self.fly(policy + f"cutoff-total {limit}\neval-seq main\ncheckpoint c\n"
+            cut = self.fly(policy + f"cutoff-cost {limit}\neval-seq main\ncheckpoint c\n"
                            f"save-checkpoint c {path}")
             self.assertEqual(cut["eval_seq"][0]["verdict"], "CUTOFF")
             log = self.fly(f"load-checkpoint x {path}\nresume x 100000\naudit-work")
@@ -817,7 +817,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         self.assertGreater(raw(outer)["ticks"], 0)
         self.assertGreater(raw(bounded)["ticks"], 0)
         self.assertLess(raw(bounded)["ticks"], raw(outer)["ticks"])
-        self.assertGreater(cached["mem_cost"], plain["mem_cost"])
+        self.assertGreater(cached["solver_cost"], plain["solver_cost"])
         self.assertTrue(log["audit_work"][0]["consistent"])
 
     def test_diff_alignment_and_cost_attribution(self):
@@ -862,7 +862,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         self.cnf.write_text("p cnf 4 3\n-1 0\n1 2 3 0\n1 3 4 0\n")
         policy = "macro g = fixpoint compact ; if m2 == m then scc else compact plain\n"
         log = self.fly(policy + "eval-seq normalize fixpoint g\naudit-work\n"
-                       "cutoff-selector 1\neval-seq normalize fixpoint g\naudit-work")
+                       "cutoff-cost 1\neval-seq normalize fixpoint g\naudit-work")
         solved, cut = log["eval_seq"]
         self.assertEqual(solved["verdict"], "SAT")
         self.assertIn("scc", solved["policy_profile"]["costs"])
@@ -911,7 +911,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         full = self.fly(policy + "eval-seq rootstep")["eval_seq"][0]
         self.assertGreater(full["leaf_calls"], 0)
         limit = full["move_cost"] + full["selector_cost"] - 1
-        cut = self.fly(policy + f"cutoff-total {limit}\neval-seq rootstep\ncheckpoint c\nsave-checkpoint c {path}")
+        cut = self.fly(policy + f"cutoff-cost {limit}\neval-seq rootstep\ncheckpoint c\nsave-checkpoint c {path}")
         self.assertEqual(cut["eval_seq"][0]["verdict"], "CUTOFF")
         restored = self.fly(f"load-checkpoint d {path}\nresume d 100000\naudit-work")
         for k in ("total_cost", "logical_verdict", "policy_profile", "leaf_calls"):
@@ -938,7 +938,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         log = self.fly("macro small = if active-at-most 2 then noop else solve-leaf\n"
                        "trace-policy 1 small\neval-seq small\naudit-work\n"
                        "macro g = fixpoint compact ; if active-at-most 8 then scc solve\n"
-                       "eval-seq normalize fixpoint g\ncutoff-selector 1\neval-seq small")
+                       "eval-seq normalize fixpoint g\ncutoff-cost 1\neval-seq small")
         trace = log["trace_policy"][0]
         self.assertIn("ticks=", trace["trace"][0]["detail"])
         leaf, solved, cut = log["eval_seq"]
@@ -1055,7 +1055,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         log = self.fly("\n".join("eval-seq normalize" + mode + " fixpoint compact"
                                  for mode in modes))
         plain, binary, lengths, active, combined, full = [
-            r["mem_cost"] for r in log["eval_seq"]]
+            r["solver_cost"] for r in log["eval_seq"]]
         self.assertEqual(full, combined)
         for partial in (binary, lengths, active):
             self.assertGreater(partial, plain)
@@ -1093,7 +1093,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
             sys.executable, Path(__file__).with_name("compare_policies.py"),
             "--binary", BINARY, "--macro", "a = solve-leaf", "--macro", "b = solve-leaf",
             "--macro", "c = normalize fixpoint compact ; solve-leaf", "--policies", "a b c",
-            "--cutoff-total", str(cap), "--penalty", "3", self.cnf], text=True)
+            "--cutoff-cost", str(cap), "--penalty", "3", self.cnf], text=True)
         report = json.loads(output)
         case = report["cases"][0]
         self.assertTrue(case["agreement"])
@@ -1114,7 +1114,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
                        "residual_m2 == 1 and residual_m3 == 1 and residual_long == 1 "
                        "and residual_all_binary == 0 then solve-leaf\naudit-work")
         plain, cached, guarded = log["eval_seq"]
-        self.assertGreater(cached["mem_cost"], plain["mem_cost"])
+        self.assertGreater(cached["solver_cost"], plain["solver_cost"])
         self.assertEqual(guarded["leaf_calls"], 1)
         self.assertTrue(log["audit_work"][0]["consistent"])
 
@@ -1179,10 +1179,10 @@ class PilotDiagnosticsTests(unittest.TestCase):
                   "macro fly = norm ; if n <= 3 then solve-leaf else split @top-var recurse fly\n"
                   "macro direct = pass t0 ; if n <= 3 then solve-leaf else split @top-var recurse direct\n")
         rows = self.fly(policy + "eval-seq --model direct\naudit-work\neval-seq --model fly\naudit-work\n"
-                        "cutoff-total 30\neval-seq --model fly\naudit-work\ncheckpoint a\n"
+                        "cutoff-cost 30\neval-seq --model fly\naudit-work\ncheckpoint a\n"
                         f"save-checkpoint a {path}")
         native, recipe, cut = rows["eval_seq"]
-        for key in ("total_cost", "mem_cost", "selector_cost", "logical_verdict", "model", "splits"):
+        for key in ("total_cost", "solver_cost", "selector_cost", "logical_verdict", "model", "splits"):
             self.assertEqual(native[key], recipe[key])
         self.assertEqual(recipe["native_calls"], 0)
         self.assertGreater(recipe["splits"], 0)
@@ -1205,9 +1205,9 @@ class PilotDiagnosticsTests(unittest.TestCase):
                         "eval-seq let round = 1 ; if active round then normalize fixpoint round\naudit-work")
         native, macro = rows["eval_seq"]
         self.assertEqual(native["total_cost"], macro["total_cost"])
-        self.assertGreater(macro["mem_cost"], 0)
+        self.assertGreater(macro["solver_cost"], 0)
         costs = macro["policy_profile"]["costs"]
-        self.assertEqual(sum(costs[k]["cost"] for k in ("normalize:init", "compact", "scc")), macro["mem_cost"])
+        self.assertEqual(sum(costs[k]["cost"] for k in ("normalize:init", "compact", "scc")), macro["solver_cost"])
         self.assertNotIn("pass:t0", costs)
         self.assertTrue(all(a["consistent"] for a in rows["audit_work"]))
 
@@ -1226,7 +1226,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
             self.assertGreater(costs[key]["cost"], 0)
         self.assertEqual(costs["int"]["calls"], 1)
         self.assertEqual(costs["set"]["calls"], 2)
-        cut = self.fly("cutoff-selector 12\neval-seq for i = 1..256 do noop ; solve-leaf\naudit-work")
+        cut = self.fly("cutoff-cost 12\neval-seq for i = 1..256 do noop ; solve-leaf\naudit-work")
         self.assertEqual(cut["eval_seq"][0]["verdict"], "CUTOFF")
         self.assertTrue(cut["audit_work"][0]["consistent"])
 
@@ -1247,9 +1247,9 @@ class PilotDiagnosticsTests(unittest.TestCase):
         self.assertGreater(e["policy_profile"]["costs"]["sym-chain"]["cost"], 0)
         self.assertTrue(log["audit_work"][0]["consistent"])
         explicit = self.fly("eval-seq " + " ; ".join(e["expanded"]))["eval_seq"][0]
-        self.assertEqual(e["mem_cost"], explicit["mem_cost"])
+        self.assertEqual(e["solver_cost"], explicit["solver_cost"])
         self.assertGreater(e["selector_cost"], explicit["selector_cost"])
-        cut = self.fly(f"cutoff-total 500\neval-seq {chain} ; solve-leaf\naudit-work")
+        cut = self.fly(f"cutoff-cost 500\neval-seq {chain} ; solve-leaf\naudit-work")
         self.assertEqual(cut["eval_seq"][0]["verdict"], "CUTOFF")
         self.assertTrue(cut["audit_work"][0]["consistent"])
 
@@ -1289,7 +1289,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         self.assertEqual(rows["fallbacks"][0]["total"], 1)
         self.assertTrue(rows["audit_work"][0]["consistent"])
         limit = full["total_cost"] // 2
-        cut = self.fly(policy + f"cutoff-total {limit}\neval-seq go\ncheckpoint c\nsave-checkpoint c {path}")
+        cut = self.fly(policy + f"cutoff-cost {limit}\neval-seq go\ncheckpoint c\nsave-checkpoint c {path}")
         self.assertEqual(cut["eval_seq"][0]["verdict"], "CUTOFF")
         disk = self.fly(f"load-checkpoint d {path}\nresume d 100000\nfallbacks\naudit-work")
         for key in ("total_cost", "policy_profile", "branches", "logical_verdict"):
@@ -1301,7 +1301,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         for sel in ("@top-wave", "@top-wave-var"):
             with self.subTest(selector=sel):
                 call = f"eval-seq split {sel} recurse leaf"
-                rows = self.fly(f"macro leaf = solve-leaf\n{call}\ncutoff-selector 80\n"
+                rows = self.fly(f"macro leaf = solve-leaf\n{call}\ncutoff-cost 80\n"
                                 f"{call}\naudit-work\nresume-latest 100000\naudit-work")
                 full, cut = rows["eval_seq"]
                 self.assertEqual(cut["policy_splits"], 0)
@@ -1317,7 +1317,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         clauses = [f"{i} {j} 0\n" for i in range(1, 5) for j in range(5, 9)]
         self.cnf.write_text("p cnf 8 16\n" + "".join(clauses))
         body = "eval-seq if has @top-bva then solve-leaf else solve-leaf"
-        rows = self.fly(f"{body}\ncutoff-total 160\n{body}\naudit-work")
+        rows = self.fly(f"{body}\ncutoff-cost 160\n{body}\naudit-work")
         full, cut = rows["eval_seq"]
         self.assertLess(cut["selector_cost"], full["selector_cost"])
         self.assertEqual(cut["leaf_calls"], 0)
@@ -1417,13 +1417,13 @@ class PilotDiagnosticsTests(unittest.TestCase):
             self.assertLessEqual(a["total_cost"], b["total_cost"])
             self.assertLessEqual(a["tree_coverage"], b["tree_coverage"])
         for row in points:
-            self.assertEqual(row["mem_cost"] + row["selector_cost"], row["total_cost"])
+            self.assertEqual(row["solver_cost"] + row["selector_cost"], row["total_cost"])
 
     def test_budget_metrics_use_live_caps_and_bill_subtraction(self):
-        rows = self.fly("cutoff 5000\ncutoff-total 3000\ncutoff-selector 900\n"
-                        "eval-seq if remaining_solver_cost == 900 and remaining_selector_cost == 898 "
+        rows = self.fly("cutoff-cost 900\n"
+                        "eval-seq if remaining_total_cost == 900 and remaining_total_cost == 898 "
                         "and remaining_total_cost == 896 then solve-leaf\naudit-work\n"
-                        "cutoff off\ncutoff-total off\ncutoff-selector off\n"
+                        "cutoff off\n"
                         "eval-seq if remaining_total_cost > 1000000000 then solve-leaf")
         limited, unlimited = rows["eval_seq"]
         self.assertEqual(limited["policy_profile"]["costs"]["arithmetic"]["cost"], 6)
@@ -1438,7 +1438,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
                "macro middle = if remaining_total_cost < 140 then split 3 recurse leaf "
                "else split 4 recurse leaf\n"
                "macro go = if remaining_total_cost < 140 then split 1 recurse middle "
-               "else split 2 recurse middle\nsample-total 1\ncutoff-total 110\n"
+               "else split 2 recurse middle\nsample-total 1\ncutoff-cost 110\n"
                "eval-seq go\nresume-latest 120\ncheckpoint twice\n"
                f"save-checkpoint twice {path}\nresume twice 10000")
         rows = self.fly(cmd)
@@ -1484,7 +1484,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
                   "macro start = sym-break 1:2 3:4 ; split 1 recurse leaf\n")
         full = self.fly(policy + "eval-seq --model start")["eval_seq"][0]
         cap = full["by_depth"][0]["profile"]["costs"]["sym-break"]["cost"] + full["by_depth"][0]["profile"]["costs"]["active-vars"]["cost"] + 1
-        rows = self.fly(policy + f"cutoff-total {cap}\neval-seq start\ncheckpoint a\n"
+        rows = self.fly(policy + f"cutoff-cost {cap}\neval-seq start\ncheckpoint a\n"
                         f"save-checkpoint a {path}")
         self.assertEqual(rows["eval_seq"][0]["frontier"]["max_pending_depth"], 1)
         restored = self.fly(f"load-checkpoint a {path}\nresume a 50000\nmodel\nverify-model\naudit-work")
@@ -1516,7 +1516,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         self.cnf.write_text("p cnf 5 6\n1 2 3 0\n-1 -2 0\n-2 -3 0\n-1 -3 0\n-1 4 0\n-4 5 0\n")
         full = self.fly("macro f = solve-leaf\neval-all on\n"
                         "eval-seq choicesplit @smallest-eo recurse f")["eval_seq"][0]
-        cap = full["selector_cost"] + full["branches"][0]["mem_cost"] + 1
+        cap = full["selector_cost"] + full["branches"][0]["solver_cost"] + 1
         rows = self.fly(f"macro f = solve-leaf\neval-all on\ncutoff-cost {cap}\n"
                         "eval-seq choicesplit @smallest-eo recurse f\naudit-work")
         cut = rows["eval_seq"][0]
@@ -1530,7 +1530,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
                         "solve-leaf\naudit-work")
         cut = rows["eval_seq"][0]
         self.assertEqual(cut["cutoff_info"]["last_operation"], "fl-local:cands")
-        self.assertEqual(cut["cutoff_info"]["last_operation_cost"], cut["mem_cost"])
+        self.assertEqual(cut["cutoff_info"]["last_operation_cost"], cut["solver_cost"])
         self.assertTrue(rows["audit_work"][0]["consistent"])
 
     def test_grid_stats_do_not_change_planning_work(self):

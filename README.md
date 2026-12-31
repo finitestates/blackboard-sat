@@ -151,7 +151,7 @@ Detailed historical benchmark tables (v30–v36) and ongoing experimental result
 
 ```bash
 cargo test --release
-python3 scripts/audit_v36.py --trials 100
+python3 scripts/audit_cli.py --trials 100
 python3 scripts/test_eval_collection.py --binary target/release/blackboard_sat
 python3 scripts/work_guard.py target/release/blackboard_sat
 ```

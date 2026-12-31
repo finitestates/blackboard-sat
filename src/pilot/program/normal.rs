@@ -927,53 +927,28 @@ fn validate(expr: &CondExpr) -> Result<(), String> {
 }
 impl Runner<'_> {
     fn number(&self, f: &Formula, n: &Number, w: &mut Work) -> Result<f64, String> {
-        if matches!(n, Number::Binary(..)) {
-            w.tick(1);
-        }
-        match n {
-            Number::Value(v) => Ok(*v),
-            Number::Metric(x) => {
-                if let Some(v) = self.memory.numeric(x, w)? {
-                    return Ok(v);
-                }
-                require(x, self.metrics)?;
-                if x == "nodes_since_scc" {
-                    w.tick(1);
-                    return Ok(self.node.saturating_sub(*self.graph_node) as f64);
-                }
-                if x == "cost_since_scc" {
-                    w.tick(1);
-                    return Ok(self
-                        .cost
-                        .saturating_add(self.prior)
-                        .saturating_add(*self.selectors)
-                        .saturating_sub(*self.graph_cost) as f64);
-                }
-                Ok(operand(x, f, self.metrics, self.history, w))
+        let mut state = w;
+        eval_number_with(n, &mut state, &mut |w, x| {
+            if let Some(v) = self.memory.numeric(x, w)? { return Ok(v); }
+            require(x, self.metrics)?;
+            if x == "nodes_since_scc" {
+                w.tick(1);
+                return Ok(self.node.saturating_sub(*self.graph_node) as f64);
             }
-            Number::Binary(op, l, r) => {
-                let a = self.number(f, l, w)?;
-                let b = self.number(f, r, w)?;
-                let v = match op {
-                    '+' => a + b,
-                    '-' => a - b,
-                    '*' => a * b,
-                    '/' => a / b,
-                    '%' => a % b,
-                    _ => unreachable!(),
-                };
-                if v.is_finite() {
-                    Ok(v)
-                } else {
-                    Err("Invalid normalization arithmetic".into())
-                }
+            if x == "cost_since_scc" {
+                w.tick(1);
+                return Ok(self.cost.saturating_add(self.prior).saturating_add(*self.selectors)
+                    .saturating_sub(*self.graph_cost) as f64);
             }
-        }
+            Ok(operand(x, f, self.metrics, self.history, w))
+        }, &mut |w| w.tick(1), |e| e)
     }
     fn condition(&mut self, ctx: &ReduceCtx, e: &CondExpr, owner: &str) -> Result<bool, String> {
-        if self.stopped {
-            return Ok(false);
-        }
+        eval_cond_with(e, self, &mut |p, c| p.condition_leaf(ctx, c, owner),
+            &|p| p.stopped, &mut |p, op| trace::record(p.node, p.depth, "short_circuit", 0, || op.into()))
+    }
+
+    fn condition_leaf(&mut self, ctx: &ReduceCtx, e: &CondExpr, owner: &str) -> Result<bool, String> {
         Ok(match e {
             CondExpr::AtMost(k) => {
                 let mut w = Work::default();
@@ -988,37 +963,6 @@ impl Runner<'_> {
                     || format!("active-at-most {k} = {ok} ticks={}", w.ticks),
                 );
                 ok
-            }
-            CondExpr::Not(a) => {
-                let v = self.condition(ctx, a, owner)?;
-                if self.stopped {
-                    return Ok(false);
-                }
-                !v
-            }
-            CondExpr::And(a, b) => {
-                let v = self.condition(ctx, a, owner)?;
-                if self.stopped {
-                    return Ok(false);
-                }
-                if v {
-                    self.condition(ctx, b, owner)?
-                } else {
-                    trace::record(self.node, self.depth, "short_circuit", 0, || "and".into());
-                    false
-                }
-            }
-            CondExpr::Or(a, b) => {
-                let v = self.condition(ctx, a, owner)?;
-                if self.stopped {
-                    return Ok(false);
-                }
-                if v {
-                    trace::record(self.node, self.depth, "short_circuit", 0, || "or".into());
-                    true
-                } else {
-                    self.condition(ctx, b, owner)?
-                }
             }
             CondExpr::Compare { lhs, op, rhs } => {
                 let mut w = Work::new(1);

@@ -117,7 +117,7 @@ p cnf 4 7
 
 #[test]
 fn has_selector_caches_on_unchanged_formula_without_double_counting() {
-    // 1. Positive `if has @top-bva then bva @top-bva` must bill identical selector_cost and mem_cost
+    // 1. Positive `if has @top-bva then bva @top-bva` must bill identical selector_cost and solver_cost
     //    as direct `bva @top-bva` (no double counting!).
     let cmds = "\
 macro direct = bva @top-bva ; solve-leaf
@@ -138,13 +138,13 @@ eval-seq guarded
     );
     assert!(count(evals[1], "selector_cost") > 0, "{log}");
     assert_eq!(
-        count(evals[0], "mem_cost"),
-        count(evals[1], "mem_cost"),
+        count(evals[0], "solver_cost"),
+        count(evals[1], "solver_cost"),
         "{log}"
     );
     assert_eq!(
         count(evals[1], "total_cost"),
-        count(evals[1], "mem_cost") + count(evals[1], "selector_cost")
+        count(evals[1], "solver_cost") + count(evals[1], "selector_cost")
     );
 
     // 2. Polarity flip after `has`: `if has @top-wave then split -@top-wave recurse ...`
@@ -224,7 +224,7 @@ expand-seq if has @top-var then pass t0 ; if has @top-var then pass t0
     // 3. Selector cutoff triggered inside `has @top-wave` must stop before running either arm.
     let cut_cmds = "\
 macro leaf = solve-leaf
-cutoff-selector 1
+cutoff-cost 1
 eval-seq if has @top-wave then split @top-wave recurse leaf else pass t0
 ";
     let clog = run_solo(BVA_CNF, cut_cmds);
@@ -232,11 +232,11 @@ eval-seq if has @top-wave then split @top-wave recurse leaf else pass t0
     let ceval = events(&clog, "eval_seq")[0];
     assert!(ceval.contains(r#""verdict":"CUTOFF""#), "{ceval}");
     assert!(
-        ceval.contains(r#""stop_reason":"selector_cutoff""#),
+        ceval.contains(r#""stop_reason":"total_cutoff""#),
         "{ceval}"
     );
     assert_eq!(count(ceval, "policy_splits"), 0, "{ceval}");
-    assert_eq!(count(ceval, "mem_cost"), 0, "{ceval}");
+    assert_eq!(count(ceval, "solver_cost"), 0, "{ceval}");
     assert!(count(ceval, "selector_cost") > 0, "{ceval}");
 }
 
@@ -256,11 +256,11 @@ verify-model
     assert!(ev.contains("eq(1==2)") && ev.contains("eq(1!=2)"), "{ev}");
     assert_eq!(count(ev, "native_calls"), 0, "{ev}");
     assert_eq!(count(ev, "policy_splits"), 1, "{ev}");
-    assert!(count(ev, "mem_cost") > 0, "{ev}");
+    assert!(count(ev, "solver_cost") > 0, "{ev}");
     assert_eq!(
-        count(ev, "mem_cost"),
+        count(ev, "solver_cost"),
         count(ev, "move_cost") + count(ev, "downstream_cost"),
-        "move + downstream must equal mem_cost: {ev}"
+        "move + downstream must equal solver_cost: {ev}"
     );
     assert!(
         events(&log, "verify_model")[0].contains("verified"),
@@ -279,11 +279,11 @@ eval-seq er_eq
     assert!(uev.contains(r#""verdict":"UNSAT""#), "{uev}");
     assert_eq!(count(uev, "native_calls"), 0, "{uev}");
     assert!(
-        count(uev, "mem_cost") > 0 && count(uev, "selector_cost") > 0,
+        count(uev, "solver_cost") > 0 && count(uev, "selector_cost") > 0,
         "{uev}"
     );
     assert_eq!(
-        count(uev, "mem_cost"),
+        count(uev, "solver_cost"),
         count(uev, "move_cost") + count(uev, "downstream_cost"),
         "{uev}"
     );
@@ -301,9 +301,9 @@ eval-seq er_eq
         let xev = events(&xlog, "eval_seq")[0];
         assert!(xev.contains(r#""verdict":"SAT""#), "{split_cmd}: {xev}");
         assert_eq!(count(xev, "native_calls"), 0, "{xev}");
-        assert!(count(xev, "mem_cost") > 0, "{xev}");
+        assert!(count(xev, "solver_cost") > 0, "{xev}");
         assert_eq!(
-            count(xev, "mem_cost"),
+            count(xev, "solver_cost"),
             count(xev, "move_cost") + count(xev, "downstream_cost"),
             "{xev}"
         );
@@ -330,9 +330,9 @@ verify-model
         "{cev}"
     );
     assert_eq!(count(cev, "native_calls"), 0, "{cev}");
-    assert!(count(cev, "mem_cost") > 0, "{cev}");
+    assert!(count(cev, "solver_cost") > 0, "{cev}");
     assert_eq!(
-        count(cev, "mem_cost"),
+        count(cev, "solver_cost"),
         count(cev, "move_cost") + count(cev, "downstream_cost"),
         "{cev}"
     );
@@ -383,8 +383,8 @@ macro go = eqsplit 1 2 recurse fin
     let res = events(&res_log, "resume")[0];
     assert!(res.contains(r#""verdict":"SAT""#), "{res}");
     assert_eq!(
-        count(res, "mem_cost"),
-        count(base, "mem_cost"),
+        count(res, "solver_cost"),
+        count(base, "solver_cost"),
         "{res}\n{base}"
     );
     assert_eq!(

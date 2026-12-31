@@ -373,7 +373,7 @@ macro vsids = \
     let paused = run_log(
         &unsat_cnf,
         &format!(
-            "{vsids_defs}cutoff-total {cut}\neval-seq vsids\ncheckpoint mid\nsave-checkpoint mid {}\n",
+            "{vsids_defs}cutoff-cost {cut}\neval-seq vsids\ncheckpoint mid\nsave-checkpoint mid {}\n",
             cp_path.display()
         ),
     );
@@ -383,7 +383,7 @@ macro vsids = \
     let resumed = run_log(
         &unsat_cnf,
         &format!(
-            "load-checkpoint mid {}\ncutoff-total off\nresume mid 10000000\nregisters\naudit-work\n",
+            "load-checkpoint mid {}\ncutoff-cost off\nresume mid 10000000\nregisters\naudit-work\n",
             cp_path.display()
         ),
     );

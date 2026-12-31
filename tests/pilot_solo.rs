@@ -179,7 +179,7 @@ fn both_solo_var_forms_charge_the_satisfied_child_and_stop() {
         .collect();
     assert_eq!(rows.len(), 3, "{log}");
     let cost = |row: &str| {
-        row.split_once(r#""mem_cost":"#)
+        row.split_once(r#""solver_cost":"#)
             .unwrap()
             .1
             .split(',')

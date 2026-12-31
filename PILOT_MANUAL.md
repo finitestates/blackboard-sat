@@ -630,7 +630,7 @@ audit-work
 
 Start with `blackboard_sat --pilot-solo --json problem.cnf`. A positive cap admits a completed answer at exactly that cost (`ticks <= limit`). A zero cap stops before the first instruction. Over-budget completion gives `CUTOFF` and `complete: false`. Check `complete` before comparing results. In exhaustive mode a prior branch may have a logical witness while the requested traversal remains incomplete.
 
-Use `cutoff-cost` alone to inspect the setting and `cutoff-cost off` to clear it. The older `cutoff-total` spelling sets the same slot. The `cutoff` and `cutoff-selector` compatibility settings also constrain combined expenditure. The lowest enabled cap wins. Clear all three settings when switching experiments in the same session. The stop reason identifies the originating setting. The diagnostic scope is total.
+Use `cutoff-cost` alone to inspect the setting and `cutoff-cost off` to clear it. The `cutoff` command also supports a baseline-relative ratio and sets the same cap. The diagnostic scope is total.
 
 ### Read the result
 
@@ -657,11 +657,11 @@ Use `remaining_total_cost` to steer a policy. The old solver and selector remain
 Solo keeps completed search progress where a frontier is available. It replays an interrupted node from its input. An interrupted opening or final return without a frontier can rerun from the root. Scratch, an array cursor and partially executed updates do not form a continuation. A resumed cost describes the logical run. Timing also includes replay overhead.
 * Use `checkpoint a`, `save-checkpoint a FILE`, `load-checkpoint a FILE` and `resume a EXTRA_COST`. Raise fuel first for a fuel stop. The file header is `Pilot-v45-typed-misses-v2`. Files from older binaries require their original reader.
 
-The `cost_model` label `MemCost` can still appear in JSON. Interpret the work object using `accounting_version`. A tick is a deterministic unit of work, with no conversion to time or bytes.
+Interpret the work object using `accounting_version`. A tick is a deterministic unit of work, with no conversion to time or bytes.
 
 | Metric | Value immediately before the condition |
 | --- | --- |
-| `remaining_solver_cost`, `remaining_selector_cost`, `remaining_total_cost` | Remaining work under the tightest cap. Disabled clocks return a large sentinel value |
+| `remaining_total_cost` | Remaining work under the tightest cap. Disabled clocks return a large sentinel value |
 | `solver_cost`, `selector_cost`, `total_cost` | Cumulative costs including the current prefix |
 | `selector_fraction` | Selector cost divided by total cost, initially zero |
 | `policy_nodes` | Prior policy invocations, excluding the current invocation |
