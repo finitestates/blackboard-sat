@@ -3,7 +3,8 @@
 use super::*;
 
 mod expr;
-pub(super) use expr::builtin;
+mod reductions;
+pub(super) use expr::{builtin, reduction_name};
 pub(in crate::pilot) use expr::{parse_expr, ExprAst};
 use expr::{BinOp, ReduceKind};
 pub(in crate::pilot) const MAX_FOR_ITERS: u64 = 65_536;
@@ -318,9 +319,9 @@ impl Expr<'_, '_> {
                 self.work.tick(1);
                 self.scoped(&def.body, &vars, self.depth + 1)?
             }
-            ActiveReduce { kind, var, body } => self.reduce(*kind, var, Some(body), None)?,
+            Reduce(r) => self.eval_reduce(r)?,
             TableReduce { kind, table, range } => {
-                self.reduce(*kind, table, None, range.as_ref())?
+                self.table_reduce(*kind, table, range.as_ref())?
             }
             Get { scope, index } => {
                 let scope = scope.as_str();
@@ -360,11 +361,23 @@ impl Expr<'_, '_> {
             }
         })
     }
-    fn reduce(
+    fn reduction_step(&mut self) -> Result<(), String> {
+        let gate = self
+            .env
+            .bulk
+            .as_deref_mut()
+            .ok_or("Reduction requires a compute budget")?;
+        if gate.fuel == 0 || gate.remaining.is_some_and(|cap| self.work.cost() > cap) {
+            gate.interrupted = Some(self.work);
+            return Err("Interrupted array reduction".into());
+        }
+        gate.fuel -= 1;
+        Ok(())
+    }
+    fn table_reduce(
         &mut self,
         kind: ReduceKind,
         name: &str,
-        body: Option<&ExprAst>,
         range: Option<&(Box<ExprAst>, Box<ExprAst>)>,
     ) -> Result<i64, String> {
         if let Some((lo, hi)) = range {
@@ -378,12 +391,7 @@ impl Expr<'_, '_> {
             }
             let mut total = 0i64;
             for i in lo..=hi {
-                let gate = self.env.bulk.as_deref_mut().ok_or("sum requires a node")?;
-                if gate.fuel == 0 || gate.remaining.is_some_and(|cap| self.work.cost() > cap) {
-                    gate.interrupted = Some(self.work);
-                    return Err("Interrupted array reduction".into());
-                }
-                gate.fuel -= 1;
+                self.reduction_step()?;
                 let x = self.memory.table_get(name, i, &mut self.work)?;
                 self.work.tick(1);
                 total = total.checked_add(x).ok_or("Array sum overflow")?;
@@ -394,15 +402,7 @@ impl Expr<'_, '_> {
         if self.hook_mode {
             return Err("Active reduction is unavailable in Hook".into());
         }
-        let mut inline = body.map(|ast| {
-            let mut vars = self.vars.clone();
-            vars.insert(name.into(), 0);
-            (ast, vars)
-        });
         if self.validate_only {
-            if let Some((ast, vars)) = inline {
-                self.scoped(ast, &vars, self.depth)?;
-            }
             return Ok(0);
         }
         let ids = self
@@ -414,21 +414,8 @@ impl Expr<'_, '_> {
         let has_compact = self.memory.frames.iter().any(|f| !f.ids.is_empty());
         let (mut best, mut score) = (0i64, 0);
         for &v in ids.iter() {
-            let gate = self
-                .env
-                .bulk
-                .as_deref_mut()
-                .ok_or("active reduction requires a node")?;
-            if gate.fuel == 0 || gate.remaining.is_some_and(|cap| self.work.cost() > cap) {
-                gate.interrupted = Some(self.work);
-                return Err("Interrupted array reduction".into());
-            }
-            gate.fuel -= 1;
-            let x = if let Some((src, vars)) = &mut inline {
-                *vars.get_mut(name).unwrap() = v;
-
-                self.scoped(src, vars, self.depth)?
-            } else {
+            self.reduction_step()?;
+            let x = {
                 let lookup = if has_compact {
                     let mut orig = v;
                     for f in self.memory.frames.iter().rev() {
@@ -453,20 +440,15 @@ impl Expr<'_, '_> {
             };
             self.work.tick(1);
 
-            match kind {
-                ReduceKind::Count => best += i64::from(x != 0),
-                ReduceKind::Sum => best = best.checked_add(x).ok_or("Active sum overflow")?,
-                _ if best == 0
-                    || if kind == ReduceKind::ArgMax {
-                        x > score
-                    } else {
-                        x < score
-                    } =>
-                {
-                    best = v;
-                    score = x
+            if best == 0
+                || if kind == ReduceKind::ArgMax {
+                    x > score
+                } else {
+                    x < score
                 }
-                _ => {}
+            {
+                best = v;
+                score = x
             }
         }
         Ok(best)

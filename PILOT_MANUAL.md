@@ -1,4 +1,4 @@
-# Pilot language specification · exp/46-b
+# Pilot language specification · exp/46-c
 
 Pilot programs inspect a CNF, transform it and decide how to search its residual formula. This reference describes the `fuel-v1` interpreter. See [Pilot changelog](PILOT_CHANGELOG.md) for release notes, migration guidance and the original experiments.
 
@@ -181,18 +181,62 @@ In an ordinary `set`, use scalar policy metrics directly. Examples include `set 
 
 A brace expression such as `{k+1}` can also compute an operand at execution time.
 
-### Active iteration and reductions
+### Reduction domains
 
-Each operator visits active IDs in ascending order. The single-expression form binds `_` to the current ID. Use a named variable to refer to an outer ID in a nested reduction, as in `>/(i, </(j, j - i))`. Outside an implicit reduction, `_` alone has no integer value. Pipeline bindings still work with `var(_)` and `lit(_)`.
+A reduction visits one element at a time and returns one signed integer. Put the domain between the operator and the opening parenthesis. Without a domain, Pilot visits active variable IDs in ascending order.
 
-| Implicit | Explicit | Named equivalent | Result |
-| --- | --- | --- | --- |
-| `>/(pos(_))` | `>/(v, pos(v))` | `argmax(v, pos(v))` | ID with the largest score |
-| `</(neg(_))` | `</(v, neg(v))` | `argmin(v, neg(v))` | ID with the smallest score |
-| `+/(pos(_))` | `+/(v, pos(v))` | `sum(v, pos(v))` or `sum_active(v, pos(v))` | Checked signed sum |
-| `#/(bdeg(_)>0)` | `#/(v, bdeg(v)>0)` | `count(v, bdeg(v)>0)` or `cnt(v, bdeg(v)>0)` | Number of nonzero results |
+| Domain | Elements in visit order | Example |
+| --- | --- | --- |
+| `[active]` | Active variable IDs | `>/(pos(_)*neg(_))` |
+| `[clauses]` | Zero-based clause IDs, excluding the separate unit list | `+/[clauses](clause_len(_))` |
+| `[occ(l)]` | Clause IDs in the occurrence list for signed literal `l` | `#/[occ(-1)](clause_len(_)==2)` |
+| `[clause(c)]` | Signed DIMACS literals in clause `c`, in stored order | `#/[clause(0)](lit_sign(_)>0)` |
+| `[lo..hi]` | Inclusive ascending integers, at most 65,536 elements | `+/[1..10](_*_)` returns 385 |
 
-All four return zero for an empty active set. Ties choose the lowest ID. Pilot compiles the body once and charges one tick and one unit of compute fuel per ID in addition to the body cost. A score of `-1` in the example one-liner ranks below every nonnegative score. If every variable scores `-1`, the lowest ID still wins.
+Pilot evaluates domain arguments once, before binding the current element. A descending range is empty. Ranges work in nodes, probes and return hooks. The four formula domains are unavailable in hooks. Occurrence literals must be nonzero and within the formula's variable space. Clause IDs must be in `0..clause_count-1`.
+
+The implicit topic `_` refers to the innermost implicit reduction. In `+/[clauses](#/[clause(_)](1))`, the inner domain reads the outer clause ID and the inner count visits that clause's literals. Use an explicit name to keep both elements visible, as in `+/[clauses](c, #/[clause(c)](lit_sign(_)>0))`. Outside an implicit reduction, `_` alone has no integer value. Pipeline bindings still work with `var(_)` and `lit(_)`.
+
+### Operators and filters
+
+| Operator | Named examples | Result |
+| --- | --- | --- |
+| `>/(pos(_))` | `argmax(v, pos(v))` | Element with the largest score |
+| `</(neg(_))` | `argmin(v, neg(v))` | Element with the smallest score |
+| `>>/(pos(_))` | | Largest score |
+| `<</(neg(_))` | | Smallest score |
+| `+/(pos(_))` | `sum(v, pos(v))`, `sum_active(v, pos(v))` | Checked signed sum |
+| `#/(bdeg(_)>0)` | `count(v, bdeg(v)>0)`, `cnt(v, bdeg(v)>0)` | Number of nonzero results |
+| `&/(_>0)` | `all[1..5](_>0)` | 1 if every result is nonzero, stops at the first zero |
+| `\|/(bdeg(_)>0)` | `any(bdeg(_)>0)` | 1 if any result is nonzero, stops at the first nonzero |
+
+Use `PRED => BODY` to skip the body when the predicate is zero. Each visited element consumes one compute fuel unit and one tick, plus the cost of the expressions actually evaluated. An empty or fully filtered domain returns 0 except for `&/` and `all`, which return 1.
+
+```text
+eval-seq n<=14 ? leaf : split >/(bdeg(_)>0 => pos(_)*neg(_)) || split @top-var
+```
+
+If no variable occurs in a binary clause, the filtered selector returns zero and the fallback runs. Assigning a score of `-1` instead would still select the first variable when all scores are equal. Zero is also a valid clause ID or range element. Check eligibility separately with `any` if that distinction matters.
+
+### Tie-breaking and ranked selection
+
+Use one to eight keys in brackets with `>/` or `</`. Pilot compares the keys left to right. The first difference decides, and a complete tie preserves visit order. For example, `>/([bdeg(_), pos(_)*neg(_), -_])` prefers a high binary degree, then a high polarity product, then a low ID. With the default rank of 1, Pilot evaluates later keys only to resolve ties. The tuple belongs to the selector and cannot be stored as a value.
+
+Append `#K` directly to the operator, before the domain. Ranks run from 1 to 16. For example, `>/#2[active](v, bdeg(v)>0 => [pos(v)*neg(v), -v])` returns the second eligible variable in score order, or zero if fewer than two qualify. Equal scores occupy separate ranks. For ranks above 1 Pilot evaluates every eligible key and keeps only the best K candidates. Named forms also accept modifiers, as in `argmin#2[1..5](_)`. The original one-name table selectors and three-argument table sum keep their meanings.
+
+### A weighted occurrence heuristic
+
+Run these lines in a session or a `--pilot-file` script. The integer Jeroslow–Wang-style score gives a binary clause weight 256 and a ternary clause weight 128. The shift is capped at 10, so every longer clause contributes at least 1.
+
+```text
+fn p(l) = +/[occ(l)](1024 >> min(10, clause_len(_)))
+fn jw(v) = p(v) + p(-v)
+eval-seq --model t0 ; n<=14 ? leaf : solve-2sat || choicesplit @tightest-eo || split >/(bdeg(_)>0 => [jw(_), bdeg(_)]) || split >/(jw(_))
+```
+
+The first scored split considers only variables in binary clauses. If that set is empty, the second scored split considers all active variables.
+
+### Active iteration and table reductions
 
 ```text
 eval-seq for v = active do set table.score[v] = var_pos_deg(v) ; decay table.score 1/2 ; set search.best = argmax_active(score) ; set search.mass = sum(score,1,num_vars) ; pass t0

@@ -1,12 +1,41 @@
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::pilot) enum ReduceKind {
     ArgMax,
     ArgMin,
     Sum,
     Count,
+    MaxVal,
+    MinVal,
+    All,
+    Any,
 }
+#[derive(Clone, Debug)]
+pub(in crate::pilot) enum Domain {
+    Active,
+    Clauses,
+    Occ(Box<ExprAst>),
+    Clause(Box<ExprAst>),
+    Range(Box<ExprAst>, Box<ExprAst>),
+}
+#[derive(Clone, Debug)]
+pub(in crate::pilot) enum ReduceBody {
+    Single(Box<ExprAst>),
+    Tuple(Vec<ExprAst>),
+}
+#[derive(Clone, Debug)]
+pub(in crate::pilot) struct Reduction {
+    pub kind: ReduceKind,
+    pub rank: usize,
+    pub domain: Domain,
+    pub var: String,
+    pub filter: Option<Box<ExprAst>>,
+    pub body: ReduceBody,
+}
+pub(super) const MAX_KEYS: usize = 8;
+pub(super) const MAX_RANK: usize = 16;
+
 #[derive(Clone, Copy, Debug)]
 pub(in crate::pilot) enum BinOp {
     Or,
@@ -49,11 +78,7 @@ pub(in crate::pilot) enum ExprAst {
         table: String,
         range: Option<(Box<Self>, Box<Self>)>,
     },
-    ActiveReduce {
-        kind: ReduceKind,
-        var: String,
-        body: Box<Self>,
-    },
+    Reduce(Box<Reduction>),
 }
 use ExprAst::*;
 use ReduceKind::*;
@@ -108,8 +133,15 @@ fn reduction(name: &str) -> Option<ReduceKind> {
         "argmin_active" | "</" => ArgMin,
         "sum" | "sum_active" | "+/" => Sum,
         "count" | "#/" => Count,
+        ">>/" => MaxVal,
+        "<</" => MinVal,
+        "&/" | "all" => All,
+        "|/" | "any" => Any,
         _ => return None,
     })
+}
+pub(in crate::pilot::program) fn reduction_name(name: &str) -> bool {
+    reduction(canonical(name.split_once('#').map_or(name, |(op, _)| op))).is_some()
 }
 pub(in crate::pilot::program) fn builtin(name: &str) -> bool {
     let n = canonical(name);
@@ -155,50 +187,129 @@ impl<'a> Parser<'a> {
             Err(format!("Expected identifier argument, got '{word}'"))
         }
     }
-    fn reduce(&mut self, name: &str, kind: ReduceKind, d: u8) -> Result<ExprAst, String> {
-        let shorthand = name.ends_with('/');
+    fn domain(&mut self, d: u8) -> Result<Domain, String> {
         let start = self.tail;
-        let var = if shorthand {
-            let word = self.token();
-            if self.eat(",") {
-                if !identifier(word) {
-                    return Err("Expected reduction variable".into());
-                }
-                word.to_string()
+        let word = self.token();
+        if matches!(word, "active" | "clauses") && self.eat("]") {
+            return Ok(if word == "active" {
+                Domain::Active
             } else {
-                self.tail = start;
-                "_".into()
+                Domain::Clauses
+            });
+        }
+        if matches!(word, "occ" | "clause") && self.eat("(") {
+            let arg = Box::new(self.parse(0, d)?);
+            self.need(")")?;
+            self.need("]")?;
+            return Ok(if word == "occ" {
+                Domain::Occ(arg)
+            } else {
+                Domain::Clause(arg)
+            });
+        }
+        // The expression parser stops at the first unconsumed top-level '..'.
+        self.tail = start;
+        let lo = self.parse(0, d)?;
+        if !self.eat("..") {
+            return Err("Unknown reduction domain".into());
+        }
+        let hi = self.parse(0, d)?;
+        self.need("]")?;
+        Ok(Domain::Range(Box::new(lo), Box::new(hi)))
+    }
+    fn reduce(&mut self, name: &str, kind: ReduceKind, d: u8) -> Result<ExprAst, String> {
+        let select = matches!(kind, ArgMax | ArgMin);
+        let ranked = self.tail.starts_with('#');
+        let rank = if ranked {
+            if !select {
+                return Err("Ranked selection '#K' is only valid for >/ and </".into());
             }
+            let rest = &self.tail[1..];
+            let len = rest.bytes().take_while(u8::is_ascii_digit).count();
+            self.tail = &rest[len..];
+            rest[..len]
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=MAX_RANK).contains(n))
+                .ok_or("Reduction rank must be in 1..=16")?
         } else {
-            let var = self.ident(false)?;
-            if matches!(kind, ArgMax | ArgMin) && self.eat(")") {
+            1
+        };
+        let explicit_domain = self.eat("[");
+        let domain = if explicit_domain {
+            self.domain(d)?
+        } else {
+            Domain::Active
+        };
+        self.need("(")?;
+        let start = self.tail;
+        let word = self.token();
+        let table_form = !explicit_domain && !ranked && !name.ends_with('/') && identifier(word);
+        if table_form && select && self.eat(")") {
+            return Ok(TableReduce {
+                kind,
+                table: word.into(),
+                range: None,
+            });
+        }
+        let var = if identifier(word) && self.eat(",") {
+            word.to_string()
+        } else {
+            self.tail = start;
+            self.topics += 1;
+            "_".into()
+        };
+        let mut filter = None;
+        let mut single = None;
+        if !self.tail.trim_start().starts_with('[') {
+            let first = Box::new(self.parse(0, d)?);
+            if self.eat("=>") {
+                filter = Some(first)
+            } else if table_form && name == "sum" && var != "_" && self.eat(",") {
+                let hi = Box::new(self.parse(0, d)?);
+                self.need(")")?;
                 return Ok(TableReduce {
                     kind,
                     table: var,
-                    range: None,
+                    range: Some((first, hi)),
                 });
+            } else {
+                single = Some(first)
             }
-            self.need(",")?;
-            var
-        };
-        if var == "_" {
-            self.topics += 1
         }
-        let body = Box::new(self.parse(0, d)?);
+        let body = if let Some(e) = single {
+            ReduceBody::Single(e)
+        } else if self.eat("[") {
+            if !select {
+                return Err("Lexicographic tuples are only valid for >/ and </".into());
+            }
+            let mut keys = Vec::new();
+            loop {
+                if keys.len() == MAX_KEYS || self.tail.trim_start().starts_with(']') {
+                    return Err("Expected 1..=8 tuple keys".into());
+                }
+                keys.push(self.parse(0, d)?);
+                if self.eat("]") {
+                    break;
+                }
+                self.need(",")?;
+            }
+            ReduceBody::Tuple(keys)
+        } else {
+            ReduceBody::Single(Box::new(self.parse(0, d)?))
+        };
         if var == "_" {
             self.topics -= 1
         }
-        if name == "sum" && self.eat(",") {
-            let hi = Box::new(self.parse(0, d)?);
-            self.need(")")?;
-            return Ok(TableReduce {
-                kind,
-                table: var,
-                range: Some((body, hi)),
-            });
-        }
         self.need(")")?;
-        Ok(ActiveReduce { kind, var, body })
+        Ok(Reduce(Box::new(Reduction {
+            kind,
+            rank,
+            domain,
+            var,
+            filter,
+            body,
+        })))
     }
     fn primary(&mut self, d: u8) -> Result<ExprAst, String> {
         if self.eat("(") {
@@ -212,9 +323,8 @@ impl<'a> Parser<'a> {
         if self.eat("!") {
             return Ok(Not(Box::new(self.parse(8, d)?)));
         }
-        for op in [">/", "</", "+/", "#/"] {
+        for op in [">>/", "<</", ">/", "</", "+/", "#/", "&/", "|/"] {
             if self.eat(op) {
-                self.need("(")?;
                 return self.reduce(op, reduction(op).unwrap(), d);
             }
         }
@@ -247,12 +357,14 @@ impl<'a> Parser<'a> {
                 index,
             });
         }
-        if !self.eat("(") {
-            return Ok(Ident(word.into()));
-        }
         let name = canonical(word);
         if let Some(kind) = reduction(name) {
-            return self.reduce(name, kind, d);
+            if self.tail.starts_with('#') || self.tail.trim_start().starts_with(['[', '(']) {
+                return self.reduce(name, kind, d);
+            }
+        }
+        if !self.eat("(") {
+            return Ok(Ident(word.into()));
         }
         if name == "get" {
             let i = self.tail.find([',', ')']).ok_or("Expected register")?;

@@ -3294,13 +3294,25 @@ fn tokenize_cond(words: &[&str]) -> Vec<String> {
                 cur = &cur[1..];
                 continue;
             }
+            // Keep reduction prefixes and optional ranks together inside guards.
+            if cur.starts_with(">>/")
+                || cur.starts_with("<</")
+                || cur.starts_with(">/")
+                || cur.starts_with("</")
+            {
+                let end = cur.find(['[', '(']).unwrap_or(cur.len());
+                out.push(cur[..end].into());
+                cur = &cur[end..];
+                continue;
+            }
             if let Some(idx) = cur.find(['(', ')', '[', ']', '<', '>', '=', '!']) {
                 if idx > 0 {
                     out.push(cur[..idx].into());
                 }
                 let rest = &cur[idx..];
-                let width = if matches!(rest.as_bytes().get(..2),
-                    Some(b"<=" | b">=" | b"==" | b"!=" | b"<<" | b">>")
+                let width = if matches!(
+                    rest.as_bytes().get(..2),
+                    Some(b"<=" | b">=" | b"==" | b"!=" | b"<<" | b">>" | b"=>")
                 ) {
                     2
                 } else {
@@ -3405,7 +3417,7 @@ fn is_dsl_metric_expr(m: &str) -> bool {
         return true;
     }
     if let Some((head, _)) = m.split_once('(') {
-        return head == "get" || is_dsl_fn_name(head);
+        return head == "get" || is_dsl_fn_name(head) || control::reduction_name(head);
     }
     false
 }
@@ -3781,6 +3793,21 @@ impl CondParser<'_> {
                 self.next();
                 let inner = self.parse_bracket_args("Missing ']' in array index")?;
                 let full = format!("{name}[{inner}]");
+                control::validate_expr(&full, self.locals, &mut is_known_metric)?;
+                Number::Metric(full)
+            }
+            name if control::reduction_name(name) && matches!(self.peek(), Some("[" | "(")) => {
+                let mut full = name.to_owned();
+                if self.peek() == Some("[") {
+                    self.next();
+                    let domain = self.parse_bracket_args("Missing ']' in reduction domain")?;
+                    full.push_str(&format!("[{domain}]"));
+                }
+                if self.next() != Some("(") {
+                    return Err("Expected reduction body".into());
+                }
+                let body = self.parse_call_args("Missing ')' in reduction")?;
+                full.push_str(&format!("({body})"));
                 control::validate_expr(&full, self.locals, &mut is_known_metric)?;
                 Number::Metric(full)
             }
