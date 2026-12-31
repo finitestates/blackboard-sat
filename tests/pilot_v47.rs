@@ -305,7 +305,7 @@ fn scale_formula_and_policy_independently() {
                 slot_peak(),
                 alloc::peak_bytes().saturating_sub(base)
             );
-            assert_eq!(slot_peak(), 4 * depth + 7);
+            assert_eq!(slot_peak(), 4 * (depth as usize).next_power_of_two() + 8);
         }
     }
     for n in [100, 1000, 10000] {
@@ -368,4 +368,59 @@ eval-seq split 1 recurse child after empty
     assert_eq!(intrinsic, 109);
     assert_eq!(costs[2] - costs[3], intrinsic);
     assert_eq!(costs[4] - costs[5], 2 * intrinsic);
+}
+
+#[test]
+fn storage_refusals_are_atomic_and_recoverable() {
+    for command in [
+        "set scratch[1024] = 1".to_owned(),
+        "set table.large[1024] = 1".to_owned(),
+        format!("normalize {}compact", "fixpoint ".repeat(80)),
+        format!("if {}is_horn == 1 then noop", "not ".repeat(600)),
+        "probe { int x = down(10) }".to_owned(),
+    ] {
+        let log=run(&format!("{DEFS}set-live-slots 64\neval-seq try {{ {command} }} else set search.bad = 1\neval-seq set search.ok = 1\nregisters\n"));
+        assert!(
+            log.contains("storage requested")
+                && log.contains(r#""ok":1"#)
+                && !log.contains(r#""bad":1"#),
+            "{command}: {log}"
+        );
+    }
+}
+
+#[test]
+fn frozen_tables_and_hook_writes_share_the_return_budget() {
+    let script = "macro child = solve-leaf
+macro h = { set search.bad = 1 ; set table.x[0] = 9 }
+set-live-slots 60
+eval-seq set table.x[1023] = 7 ; split 1 recurse child after h
+registers
+set-live-slots default
+eval-seq set search.ok = 1
+registers
+";
+    let log = run(script);
+    assert!(
+        log.contains("storage requested")
+            && !log.contains(r#""bad":1"#)
+            && log.contains(r#""ok":1"#),
+        "{log}"
+    );
+}
+
+#[test]
+fn session_definitions_share_one_source_pool() {
+    let mut script = "macro keep = set search.kept = 7\n".to_owned();
+    let body = "x".repeat(950_000);
+    for i in 0..8 {
+        script.push_str(&format!("macro fill{i} = {body}\n"));
+    }
+    script.push_str(&format!("macro keep = {body}\neval-seq keep\nregisters\n"));
+    let log = run(&script);
+    assert!(
+        log.contains("Policy storage requested") && log.contains(r#""kept":7"#),
+        "{}",
+        &log[log.len().saturating_sub(500)..]
+    );
 }

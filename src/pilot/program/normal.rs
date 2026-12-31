@@ -12,15 +12,22 @@ enum Op {
     Macro(String, Vec<usize>),
 }
 impl Op {
-    fn parse<'a>(text: &'a str, macros: &'a Macros) -> Result<Vec<Self>, String> {
+    fn parse<'a>(
+        text: &'a str,
+        macros: &'a Macros,
+        held: usize,
+        limit: usize,
+    ) -> Result<Vec<Self>, String> {
         enum Task<'a> {
             Read(&'a str, usize),
             Leave(&'a str),
         }
+        reserve_slots(held + 1, limit)?;
         let mut active = BTreeSet::new();
         let mut queue = vec![Task::Read(text, 0)];
         let mut code = vec![Self::Compact(false)];
         let mut bytes = 0usize;
+        let mut guard_slots = 0usize;
         while let Some(task) = queue.pop() {
             let (text, id) = match task {
                 Task::Leave(name) => {
@@ -41,6 +48,13 @@ impl Op {
                     "Normalization requested {bytes} scan bytes, available 67108864"
                 ));
             }
+            if let Some((test, _)) = text
+                .strip_prefix("if ")
+                .and_then(|s| s.split_once(" then "))
+            {
+                guard_slots += test.len().div_ceil(4);
+                reserve_slots(held + guard_slots + code.len(), limit)?;
+            }
             let mut child = |s: &'a str| -> Result<usize, String> {
                 let next = code.len();
                 if next >= 262_144 {
@@ -49,6 +63,10 @@ impl Op {
                         next + 1
                     ));
                 }
+                reserve_slots(held + guard_slots + next + 1, limit)?;
+                queue
+                    .try_reserve(2)
+                    .map_err(|_| "Normalization queue allocation failed")?;
                 code.try_reserve(1)
                     .map_err(|_| "Normalization allocation failed")?;
                 code.push(Self::Compact(false));
@@ -190,7 +208,10 @@ impl Runner<'_> {
         code: &[Op],
         owner: &str,
     ) -> Result<Option<Tier0Step>, String> {
-        let mut todo = vec![(0, owner, false)];
+        let mut todo = Vec::new();
+        todo.try_reserve_exact(code.len() + 1)
+            .map_err(|_| "Normalization task allocation failed")?;
+        todo.push((0, owner, false));
         while let Some((id, owner, recheck)) = todo.pop() {
             if recheck {
                 if !self.clean {
@@ -435,7 +456,7 @@ impl Program {
             .map_or((false, spec), |s| (true, s));
         let (cached, spec) = Cache::parse(spec)?;
         self.metrics.retain(|k, _| !known(k));
-        let op = Op::parse(spec, ctx.macros)?;
+        let op = Op::parse(spec, ctx.macros, self.bulk.held, self.bulk.slots)?;
         let mut runner = Runner {
             track,
             cached,

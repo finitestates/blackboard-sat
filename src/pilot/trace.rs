@@ -30,6 +30,8 @@ struct Log {
     loop_guards: bool,
     rows: VecDeque<String>,
     truncated: bool,
+    storage: usize,
+    failure: Option<String>,
     node: u64,
     depth: usize,
     native: bool,
@@ -42,6 +44,22 @@ struct Log {
     conflicts: u64,
 }
 thread_local! {static LOG:RefCell<Option<Log>>=const{RefCell::new(None)};}
+impl Log {
+    fn admit(&mut self, n: usize) -> bool {
+        if self.failure.is_some() {
+            return false;
+        }
+        let free = (16usize * 1024 * 1024).saturating_sub(self.storage);
+        if n > free {
+            self.failure = Some(format!(
+                "Trace storage requested {n} bytes, available {free}"
+            ));
+            return false;
+        }
+        self.storage += n;
+        true
+    }
+}
 struct Reset;
 impl Drop for Reset {
     fn drop(&mut self) {
@@ -86,6 +104,9 @@ pub(super) fn begin(node: u64, depth: usize, formula: &Formula, work: &Work, sel
         l.node = node;
         l.depth = depth;
         if l.compare && node < l.count {
+            if !l.admit(1024 + l.path.iter().map(|s| s.len() + 1).sum::<usize>()) {
+                return false;
+            }
             l.nodes.push(Node {
                 path: l.path.join("/"),
                 input: formula_fingerprint(formula),
@@ -124,7 +145,7 @@ pub(super) fn end(p: &program::Program) {
     LOG.with(|cell| {
         let mut slot = cell.borrow_mut();
         let Some(l) = slot.as_mut() else { return };
-        if !l.compare || l.node >= l.count {
+        if !l.compare || l.node >= l.count || !l.admit(4096 + p.memory.slots() * 1024) {
             return;
         }
         let n = l.nodes.last_mut().unwrap();
@@ -223,7 +244,7 @@ pub(crate) fn primitive(
             l.scc_cost += cost;
             l.equivs += equivs as u64;
         }
-        if node < l.count {
+        if node < l.count && l.admit(8) {
             l.nodes.last_mut().unwrap().steps.push(step)
         }
         true
@@ -332,7 +353,7 @@ fn record_inner(
             return;
         }
         if l.tail > 0 && l.rows.len() == l.tail {
-            l.rows.pop_front();
+            if let Some(row)=l.rows.pop_front(){ l.storage-=row.len(); }
             l.truncated = true;
         }
         if msg.len() > 512 {
@@ -348,10 +369,11 @@ fn record_inner(
             Some(make_data) => format!(r#","data":{}"#, make_data()),
             None => String::new(),
         };
-        l.rows.push_back(format!(
+        let row=format!(
             r#"{{"node":{node},"depth":{depth},"kind":"{kind}","cost":{cost},"detail":"{}"{data_suffix}}}"#,
             json_escape(&msg)
-        ));
+        );
+        if l.admit(row.len()){l.rows.push_back(row)}
     })
 }
 fn evaluate(
@@ -372,7 +394,11 @@ fn evaluate(
         return Err("Cannot trace exploratory policies".into());
     }
     let run = search::Search::evaluate(&p, frame, cfg, macros, limit, None, true)?;
-    Ok((run, LOG.with(|c| c.take().unwrap())))
+    let log = LOG.with(|c| c.take().unwrap());
+    if let Some(err) = log.failure {
+        return Err(err);
+    }
+    Ok((run, log))
 }
 fn count(s: &str) -> Result<u64, String> {
     s.parse()
@@ -695,12 +721,17 @@ struct Strategy {
 pub(super) fn decision(mem: &memory::Memory, d: usize) {
     LOG.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let Some(l) = slot.as_mut().and_then(|x| x.learning.as_mut()) else {
+        let Some(log) = slot.as_mut() else { return };
+        let Some(l) = log.learning.as_ref() else {
             return;
         };
         let arm = mem
             .get(&l.arm, &mut Work::default())
             .expect("validated arm");
+        if !l.strategies.contains_key(&arm) && !log.admit(256) {
+            return;
+        }
+        let l = log.learning.as_mut().unwrap();
         // A previous sibling can have left undecided descendants.
         l.nested.truncate(d + 1);
         l.owners.truncate(d);
@@ -751,6 +782,7 @@ pub(super) fn write(key: &str, old: i64, v: i64, hook: bool, work: Work) {
         } else {
             0
         };
+        if log.learning.as_ref().is_some_and(|l|!l.registers.contains_key(key)) && !log.admit(256+key.len()){return}
         if let Some(l) = log.learning.as_mut() {
             let r = l.registers.entry(key.into()).or_default();
             if r.writes == 0 {

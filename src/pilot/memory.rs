@@ -28,6 +28,29 @@ impl Default for IntScopes {
     }
 }
 
+// Admission follows logical growth even for an exact-size disk restore.
+pub(super) fn array_slots(len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        len.next_power_of_two().div_ceil(32)
+    }
+}
+impl Memory {
+    pub(super) fn slots(&self) -> usize {
+        self.path.len()
+            + self.search.len()
+            + self.tables.len()
+            + self
+                .tables
+                .values()
+                .map(|v| array_slots(v.len()))
+                .sum::<usize>()
+            + self.trail.len().div_ceil(32)
+            + self.frames.len()
+    }
+}
+
 impl IntScopes {
     pub(in crate::pilot) fn new() -> Self {
         Self {
@@ -212,7 +235,7 @@ pub(super) fn scratch_set(
         let grow = (idx + 1 - scratch.len()) as u64;
         w.tick(grow);
         scratch
-            .try_reserve(grow as usize)
+            .try_reserve_exact((idx + 1).next_power_of_two() - scratch.len())
             .map_err(|_| "Scratch allocation failed")?;
         scratch.resize(idx + 1, 0);
     }
@@ -344,11 +367,18 @@ impl Memory {
             .or_insert_with(|| Arc::new(Vec::new()));
         // Arc::make_mut preserves Trail History snapshot isolation while allowing O(1)
         // in-place updates within a node; logical billing is independent of refcounts.
-        let vec = Arc::make_mut(arc);
+        if Arc::get_mut(arc).is_none() {
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(arc.len().max(idx + 1))
+                .map_err(|_| "Table copy allocation failed")?;
+            copy.extend_from_slice(arc);
+            *arc = Arc::new(copy);
+        }
+        let vec = Arc::get_mut(arc).unwrap();
         if idx >= vec.len() {
             let grow = (idx + 1 - vec.len()) as u64;
             w.tick(grow);
-            vec.try_reserve(grow as usize)
+            vec.try_reserve_exact((idx + 1).next_power_of_two() - vec.len())
                 .map_err(|_| "Table allocation failed")?;
             vec.resize(idx + 1, 0);
         }
@@ -432,9 +462,7 @@ impl Memory {
                 bulk.interrupted = Some(*w);
                 return Err("Array growth exceeded compute fuel".into());
             }
-            let extra = (index as usize + 1)
-                .div_ceil(32)
-                .saturating_sub(len.div_ceil(32));
+            let extra = array_slots(index as usize + 1).saturating_sub(array_slots(len));
             reserve_slots(bulk.held + extra, bulk.slots)?;
             bulk.fuel -= growth;
         }
@@ -488,6 +516,12 @@ impl Memory {
                     metric,
                 )?;
                 let v = program::control::eval_expr(rhs, vars, self, env, w, metric)?;
+                if !self.tables.contains_key(tname) {
+                    if let Some(b) = env.bulk.as_deref_mut() {
+                        reserve_slots(b.held + 1, b.slots)?;
+                        b.held += 1;
+                    }
+                }
                 let len = self.tables.get(tname).map_or(0, |v| v.len());
                 Self::charge_growth(env, index, len, w)?;
                 self.table_set(tname, index, v, w, hook)
@@ -506,7 +540,7 @@ impl Memory {
                 )?;
                 let slot = indexed(scope, index, w)?;
                 let v = program::control::eval_expr(rhs, vars, self, env, w, metric)?;
-                self.assign_bank(&slot, v, w, hook)
+                self.assign_bank(&slot, v, w, hook, env)
             }
             AssignTarget::Named(full) => {
                 let (scope, _) = key(full)?;
@@ -514,7 +548,7 @@ impl Memory {
                     return Err("Hooks may only update search registers".into());
                 }
                 let v = program::control::eval_expr(rhs, vars, self, env, w, metric)?;
-                self.assign_bank(full, v, w, hook)
+                self.assign_bank(full, v, w, hook, env)
             }
         }
     }
@@ -525,6 +559,7 @@ impl Memory {
         v: i64,
         w: &mut Work,
         hook: bool,
+        env: &program::control::EvalEnv<'_>,
     ) -> Result<String, String> {
         let (scope, name) = key(lhs)?;
         let bank = if scope == "path" {
@@ -533,6 +568,11 @@ impl Memory {
             &mut self.search
         };
         let old = bank.get(name).copied();
+        if old.is_none() {
+            if let Some(b) = env.bulk.as_ref() {
+                reserve_slots(b.held + 1, b.slots)?;
+            }
+        }
         // A named register is a native scalar, independent of its spelling
         // and the interpreter’s snapshot representation.
         w.tick(1);

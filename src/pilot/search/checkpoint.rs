@@ -3,7 +3,43 @@
 use super::*;
 use std::fmt::Write as _;
 use std::io::Read;
-use std::str::Lines;
+// The decode pool is separate from saved execution limits. Debit collection
+// headers before reading entries and wire strings before copying them.
+struct Lines<'a> {
+    input: std::str::Lines<'a>,
+    remaining: usize,
+    slots: usize,
+}
+impl<'a> Lines<'a> {
+    fn next(&mut self) -> Option<&'a str> {
+        self.input.next()
+    }
+    fn take(&mut self, n: usize) -> Result<()> {
+        self.remaining = self.remaining.checked_sub(n).ok_or_else(|| {
+            format!(
+                "Checkpoint storage requested {n} bytes, available {}",
+                self.remaining
+            )
+        })?;
+        Ok(())
+    }
+}
+impl Disk for String {
+    fn put(&self, out: &mut String) {
+        out.push_str(self);
+        out.push('\n')
+    }
+    fn get(l: &mut Lines<'_>) -> Result<Self> {
+        let s = l.next().ok_or("Truncated checkpoint")?;
+        l.take(s.len())?;
+        let mut result = String::new();
+        result
+            .try_reserve_exact(s.len())
+            .map_err(|_| "Checkpoint string allocation failed")?;
+        result.push_str(s);
+        Ok(result)
+    }
+}
 
 type Result<T> = std::result::Result<T, String>;
 const V47: &str = "Pilot-v47-resource-limits-v1";
@@ -22,7 +58,7 @@ macro_rules! scalar {
         }
     )*}
 }
-scalar!(i64, bool, u8, u32, u64, u128, usize, f64, String);
+scalar!(i64, bool, u8, u32, u64, u128, usize, f64);
 // Share the frozen hook call between siblings without changing its wire representation.
 impl Disk for Arc<str> {
     fn put(&self, s: &mut String) {
@@ -34,6 +70,7 @@ impl Disk for Arc<str> {
         if value.len() > 8_388_608 {
             return Err("Invalid hook capture length".into());
         }
+        lines.take(value.len())?;
         Ok(Arc::from(value))
     }
 }
@@ -61,6 +98,7 @@ impl<T: Disk> Disk for Vec<T> {
         if count > MAX as usize {
             return Err("Invalid checkpoint count".into());
         }
+        l.take(count.saturating_mul(32))?;
         for _ in 0..count {
             v.try_reserve(1)
                 .map_err(|_| "Checkpoint allocation failed")?;
@@ -83,6 +121,7 @@ impl<K: Ord + Disk, V: Disk> Disk for BTreeMap<K, V> {
         if count > MAX as usize / 2 {
             return Err("Invalid checkpoint map count".into());
         }
+        l.take(count.saturating_mul(128))?;
         for _ in 0..count {
             if v.insert(K::get(l)?, V::get(l)?).is_some() {
                 return Err("Duplicate checkpoint key".into());
@@ -267,6 +306,8 @@ impl Disk for memory::Bank {
         if n > 65_536 {
             return Err("Invalid register count".into());
         }
+        reserve_slots(n, l.slots)?;
+        l.take(n * 128)?;
         let mut b = BTreeMap::new();
         for _ in 0..n {
             let key = String::get(l)?;
@@ -287,7 +328,10 @@ impl Disk for memory::TrailLits {
         if n > 4096 {
             return Err("Invalid trail depth".into());
         }
-        let mut v = Vec::with_capacity(n);
+        l.take(n * 8)?;
+        let mut v = Vec::new();
+        v.try_reserve_exact(n)
+            .map_err(|_| "Checkpoint trail allocation failed")?;
         for _ in 0..n {
             v.push(i64::get(l)?);
         }
@@ -314,6 +358,8 @@ impl Disk for memory::Memory {
         if n > memory::MAX_TABLES {
             return Err("Invalid table count".into());
         }
+        let mut held = path.len() + search.len() + n;
+        reserve_slots(held, l.slots)?;
         let mut tables = BTreeMap::new();
         for _ in 0..n {
             let name = String::get(l)?;
@@ -322,6 +368,9 @@ impl Disk for memory::Memory {
             if len > memory::MAX_ARRAY_LEN {
                 return Err("Invalid table length".into());
             }
+            held += memory::array_slots(len);
+            reserve_slots(held, l.slots)?;
+            l.take(len * 8)?;
             let mut v = Vec::new();
             v.try_reserve_exact(len)
                 .map_err(|_| "Checkpoint table allocation failed")?;
@@ -550,7 +599,12 @@ impl Search {
         if search.memory.frames.len() != search.visits.len() {
             return Err("Inconsistent decision depth".into());
         }
+        reserve_slots(n + search.memory.slots(), cfg.live_slots)?;
         let mut edges = Vec::new();
+        l.take(n * 128)?;
+        edges
+            .try_reserve_exact(n)
+            .map_err(|_| "Checkpoint frontier allocation failed")?;
         for _ in 0..n {
             edges.push((usize::get(l)?, BranchStep::get(l)?, bool::get(l)?));
         }
@@ -573,6 +627,7 @@ impl Search {
             prior: Default::default(),
             previous: None,
             undo: std::mem::take(&mut p.undo),
+            retained: p.undo_slots,
         });
         let mut trail_lits: Vec<i64> = Vec::new();
         for d in 1..=depth {
@@ -668,7 +723,9 @@ impl Search {
                 prior.solver_limit,
                 prior.clone(),
             )?;
+            let retained = trail.retained + trail.prior.memory.slots() + p.undo_slots;
             trail = Arc::new(Trail {
+                retained,
                 prior,
                 previous: Some((trail, step)),
                 undo: std::mem::take(&mut p.undo),
@@ -677,6 +734,10 @@ impl Search {
         if search.stack.len() != n {
             return Err("Unordered checkpoint".into());
         }
+        reserve_slots(
+            search.frontier_slots() + search.memory.slots() + trail.retained,
+            cfg.live_slots,
+        )?;
         Ok(search)
     }
 }
@@ -747,9 +808,14 @@ impl Checkpoint {
         if crate::observatory::checkpoint_digest(bytes) != digest {
             return Err("Checkpoint checksum mismatch".into());
         }
-        let mut lines = std::str::from_utf8(bytes)
+        let input = std::str::from_utf8(bytes)
             .map_err(|_| "Invalid checkpoint")?
             .lines();
+        let mut lines = Lines {
+            input,
+            remaining: 256 * 1024 * 1024,
+            slots: 262_144,
+        };
         let l = &mut lines;
         let (hook_fuel, live_slots) = match l.next() {
             Some(VERSION) => (65_536, 262_144),
@@ -759,6 +825,7 @@ impl Checkpoint {
         if hook_fuel == 0 || !(1..=262_144).contains(&live_slots) {
             return Err("Invalid checkpoint resource settings".into());
         }
+        l.slots = live_slots;
         if l.next() != Some("and-feedback-2") {
             return Err("Unsupported v40 checkpoint layout".into());
         }
@@ -788,6 +855,7 @@ impl Checkpoint {
             if key.starts_with("fn ") {
                 macros.define_fn(&source)?;
             } else {
+                macros.admit_definition(key.len() + source.len())?;
                 macros.definitions.insert(key, source);
             }
         }

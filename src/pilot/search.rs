@@ -9,7 +9,11 @@ use diagnostics::OpenStats;
 
 // Live DFS and checkpoint replay must dispatch the same anonymous policy.
 fn policy_source<'a>(name: &'a str, root_source: &'a str) -> &'a str {
-    if name == "__root__" { root_source } else { name }
+    if name == "__root__" {
+        root_source
+    } else {
+        name
+    }
 }
 
 #[derive(Clone)]
@@ -17,6 +21,8 @@ struct Trail {
     prior: History,
     previous: Option<(Arc<Trail>, BranchStep)>,
     undo: UndoStack,
+    // Derived on replay. Only one charge per ancestor, regardless of siblings.
+    retained: usize,
 }
 
 impl Trail {
@@ -159,6 +165,26 @@ pub(super) struct Search {
 }
 
 impl Search {
+    fn frontier_slots(&self) -> usize {
+        // Edges at the same depth share a path, trail and frozen hook.
+        // Policy names are owned by individual edges.
+        let mut held = self.stack.len() + self.visits.len();
+        let mut edges = self.stack.as_slice();
+        while let Some(e) = edges.first() {
+            let count = edges.partition_point(|other| other.depth == e.depth);
+            held += count * e.policy.as_ref().map_or(0, |s| s.len().div_ceil(128))
+                + e.path.len()
+                + e.trail_lits.len().div_ceil(32)
+                + e.after.as_ref().map_or(0, |s| s.len().div_ceil(128));
+            edges = &edges[count..];
+        }
+        for v in &self.visits {
+            held += v.path.len()
+                + v.trail.len().div_ceil(32)
+                + v.after.as_ref().map_or(0, |s| s.len().div_ceil(128));
+        }
+        held
+    }
     fn observe(&mut self, conflict: bool) {
         self.recent = (self.recent << 1) | u32::from(conflict);
         self.samples = (self.samples + 1).min(32);
@@ -354,7 +380,20 @@ impl Search {
         after: Option<Arc<str>>,
         d: usize,
         trail: Arc<Trail>,
-    ) {
+        cfg: &PilotConfig,
+    ) -> Result<(), String> {
+        let per_edge = 1 + policy.as_ref().map_or(0, |s| s.len().div_ceil(128));
+        let held = self.frontier_slots()
+            + self.memory.slots()
+            + trail.retained
+            + after.as_ref().map_or(0, |s| s.len().div_ceil(128));
+        reserve_slots(
+            held.saturating_add(per_edge.saturating_mul(choice.width())),
+            cfg.live_slots,
+        )?;
+        self.stack
+            .try_reserve(choice.width())
+            .map_err(|_| "Frontier allocation failed")?;
         trace::decision(&self.memory, d);
         self.policy_splits += 1;
         self.score.splits += 1;
@@ -452,6 +491,7 @@ impl Search {
                 ready: None,
             });
         }
+        Ok(())
     }
 
     fn incomplete(&mut self, f: &Formula, reason: &'static str, d: usize, count: u64) {
@@ -636,6 +676,7 @@ impl Search {
                 prior: Default::default(),
                 previous: None,
                 undo: new_root.undo.clone(),
+                retained: new_root.undo_slots,
             });
             if new_root.stopped {
                 self.score.stopped = true;
@@ -671,7 +712,8 @@ impl Search {
                     new_root.after.clone(),
                     0,
                     trail,
-                );
+                    cfg,
+                )?;
                 return Ok(true);
             }
             if let Some(reason) = cfg
@@ -785,6 +827,7 @@ impl Search {
                 prior: Default::default(),
                 previous: None,
                 undo: root.undo.clone(),
+                retained: root.undo_slots,
             });
             if root.stopped {
                 s.score.stopped = true;
@@ -814,7 +857,8 @@ impl Search {
                     root.after.clone(),
                     0,
                     trail,
-                );
+                    cfg,
+                )?;
                 if !cfg.solo && root.recurse.is_none() {
                     s.score.splits = 0;
                 }
@@ -923,6 +967,14 @@ impl Search {
             trace::edge(d, &edge.step);
             self.memory.path = edge.path.clone();
             let step_lit = edge.step.decision_lit();
+            reserve_slots(
+                self.frontier_slots()
+                    + edge.trail.retained
+                    + self.memory.slots()
+                    + 2
+                    + edge.after.as_ref().map_or(0, |s| s.len().div_ceil(128)),
+                cfg.live_slots,
+            )?;
             let mut next_trail = (*edge.trail_lits).clone();
             next_trail.push(step_lit);
             self.memory.trail = Arc::new(next_trail);
@@ -1013,6 +1065,7 @@ impl Search {
                     prior: self.prior(cfg.flight, limit),
                     previous: Some((edge.trail.clone(), edge.step.clone())),
                     undo: Default::default(),
+                    retained: edge.trail.retained + edge.trail.prior.memory.slots(),
                 };
                 if formula.input_lits() == 0 && (cfg.solo || edge.policy.is_some() || d > 1) {
                     self.score.sat = true;
@@ -1038,8 +1091,16 @@ impl Search {
                         explored_siblings: vec![],
                     };
                     let prior = trail.prior.clone();
-                    let mut p = Program::run_with_prior(&cf, cfg, macros, policy_source(name, root_source), limit, prior)
-                        .map_err(|e| format!("Policy {name} at depth {d}: {e}"))?;
+                    let mut p = Program::run_reserved(
+                        &cf,
+                        cfg,
+                        macros,
+                        policy_source(name, root_source),
+                        limit,
+                        prior,
+                        self.frontier_slots() + trail.retained,
+                    )
+                    .map_err(|e| format!("Policy {name} at depth {d}: {e}"))?;
                     if p.exploratory {
                         return Err(format!(
                             "Policy {name} used a non-preserving move at depth {d}"
@@ -1052,6 +1113,7 @@ impl Search {
                     }
                     self.record(&p, d);
                     self.score.downstream += p.work;
+                    trail.retained += p.undo_slots;
                     trail.undo = std::mem::take(&mut p.undo);
                     if p.restart {
                         if self.do_restart(frame, cfg, macros, root_source, limit)? {
@@ -1081,7 +1143,15 @@ impl Search {
                             );
                         } else {
                             self.observe(false);
-                            self.split(p.formula, choice, p.recurse, p.after, d, Arc::new(trail));
+                            self.split(
+                                p.formula,
+                                choice,
+                                p.recurse,
+                                p.after,
+                                d,
+                                Arc::new(trail),
+                                cfg,
+                            )?;
                             continue;
                         }
                     } else {
@@ -1176,8 +1246,16 @@ impl Search {
                     if let Some(name) = v.after {
                         let start = Instant::now();
                         let mut w = Work::new(1);
-                        let writes =
-                            super::program::run_hook(&mut self.memory, macros, &name, &mut w, cfg);
+                        let retained =
+                            self.frontier_slots() + edge.trail.retained + name.len().div_ceil(128);
+                        let writes = super::program::run_hook(
+                            &mut self.memory,
+                            macros,
+                            &name,
+                            &mut w,
+                            cfg,
+                            retained,
+                        );
                         let hook_name = name.split('(').next().unwrap_or(&name);
                         let profile = &mut self
                             .depths

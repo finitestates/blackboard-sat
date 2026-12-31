@@ -998,6 +998,9 @@ pub fn run_pilot(initial: Formula, cfg: PilotConfig) {
 pub use repl::{run_pilot_io, run_pilot_io_with_status};
 
 thread_local! {
+    // Keep an emergency message outside the user-controlled pool. The first
+    // successful check reserves it, a refusal transfers it to the caller.
+    static STORAGE_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static SLOT_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1010,11 +1013,43 @@ pub fn slot_peak() -> usize {
 }
 
 fn reserve_slots(request: usize, limit: usize) -> Result<(), String> {
-    if request > limit {
+    STORAGE_ERROR.with(|slot| -> Result<(), String> {
+        use std::fmt::Write;
+        let mut buffer = slot.borrow_mut();
+        if buffer.capacity() < 256 {
+            buffer
+                .try_reserve_exact(256)
+                .map_err(|_| "Diagnostic allocation failed")?;
+        }
+        if request > limit {
+            let _ = write!(
+                buffer,
+                "Interpreter storage requested {request} slots, available {limit}"
+            );
+            return Err(std::mem::take(&mut *buffer));
+        }
+        Ok(())
+    })?;
+    SLOT_PEAK.set(SLOT_PEAK.get().max(request));
+    Ok(())
+}
+
+// Temporary expansions share the single-command byte limit. Append in
+// place so a repeated tuple never materializes a vector of decimal strings.
+fn append_source(out: &mut String, part: &str, word: bool) -> Result<(), String> {
+    let space = word && !out.is_empty();
+    let extra = part.len().saturating_add(usize::from(space));
+    let requested = out.len().saturating_add(extra);
+    if requested > 1_048_576 {
         return Err(format!(
-            "Interpreter storage requested {request} slots, available {limit}"
+            "Expansion storage requested {requested} bytes, available 1048576"
         ));
     }
-    SLOT_PEAK.set(SLOT_PEAK.get().max(request));
+    out.try_reserve(extra)
+        .map_err(|_| "Expansion allocation failed")?;
+    if space {
+        out.push(' ')
+    }
+    out.push_str(part);
     Ok(())
 }

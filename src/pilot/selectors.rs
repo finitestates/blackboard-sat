@@ -848,6 +848,30 @@ impl From<StepError> for String {
 }
 
 impl SelectorValue {
+    pub(super) fn append_operands(
+        &self,
+        op: &str,
+        out: &mut String,
+        negate: bool,
+    ) -> Result<(), String> {
+        let pair;
+        let values = match self {
+            Self::Lits(xs) => xs,
+            _ => {
+                pair = self.operands(op);
+                &pair
+            }
+        };
+        for (i, &value) in values.iter().enumerate() {
+            let v = if negate && i + 1 == values.len() {
+                value.checked_neg().ok_or("Invalid selector literal")?
+            } else {
+                value
+            };
+            append_source(out, &v.to_string(), true)?;
+        }
+        Ok(())
+    }
     // Defer ER polarity until the consuming operation is known.
     pub(super) fn operands(&self, op: &str) -> Vec<i64> {
         match self {
@@ -1566,7 +1590,7 @@ pub(super) fn probe_selector(
                 return Ok(None);
             }
             c.profile.rows.get_mut(&key).unwrap().misses += u64::from(value.is_none());
-            c.values.insert((sel.to_owned(), rank), value.clone());
+            c.remember(sel, rank, &value, cfg)?;
             return Ok(value);
         }
         *cost += w.cost();
@@ -1591,7 +1615,7 @@ pub(super) fn probe_selector(
                 return Ok(None);
             }
             c.profile.rows.get_mut(&key).unwrap().misses += u64::from(value.is_none());
-            c.values.insert((sel.to_owned(), rank), value.clone());
+            c.remember(sel, rank, &value, cfg)?;
             return Ok(value);
         }
         let value = flight::group(cur, sel, idx, &mut w, &mut Default::default(), cap);
@@ -1618,7 +1642,7 @@ pub(super) fn probe_selector(
                 };
                 c.profile.bill(&key, &c.owner, w, cost, true);
                 c.profile.rows.get_mut(&key).unwrap().misses += u64::from(hit.is_none());
-                c.values.insert((sel.to_owned(), rank), hit.clone());
+                c.remember(sel, rank, &hit, cfg)?;
                 return Ok(hit);
             }
         }
@@ -1677,7 +1701,7 @@ pub(super) fn probe_selector(
             }
             c.profile.rows.get_mut(&key).unwrap().misses += u64::from(val.is_none());
             c.scratch.ranked.insert(sel.to_owned(), Arc::new(list));
-            c.values.insert((sel.to_owned(), rank), val.clone());
+            c.remember(sel, rank, &val, cfg)?;
         } else {
             *cost += base_w.cost();
         }
@@ -1799,7 +1823,7 @@ pub(super) fn probe_selector(
             return Ok(None);
         }
         c.profile.rows.get_mut(&key).unwrap().misses += u64::from(val.is_none());
-        c.values.insert((sel.to_string(), rank), val.clone());
+        c.remember(sel, rank, &val, cfg)?;
     } else {
         *cost += base_w.cost();
     }
@@ -1829,11 +1853,11 @@ pub(super) fn resolve_seq_selectors_cached(
     if !rest.contains('@') {
         return Ok(rest.to_string());
     }
-    let mut out_tokens: Vec<String> = Vec::new();
+    let mut out_tokens = String::new();
     for tok in rest.split_whitespace() {
         let raw = tok.strip_prefix('-').unwrap_or(tok);
         if !raw.starts_with('@') {
-            out_tokens.push(tok.to_string());
+            append_source(&mut out_tokens, tok, true)?;
             continue;
         }
         let (sel, rank, negate) = parse_selector_token(tok)?;
@@ -1852,14 +1876,7 @@ pub(super) fn resolve_seq_selectors_cached(
                 format!("Selector '{raw}' found no candidate"),
             )
         })?;
-        out_tokens.extend(val.operands(op).into_iter().map(|v| v.to_string()));
-        if negate {
-            let last = out_tokens.last_mut().unwrap();
-            *last = (-last
-                .parse::<i64>()
-                .map_err(|_| "Invalid selector literal")?)
-            .to_string();
-        }
+        val.append_operands(op, &mut out_tokens, negate)?;
     }
-    Ok(out_tokens.join(" "))
+    Ok(out_tokens)
 }

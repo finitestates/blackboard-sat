@@ -141,11 +141,14 @@ impl<'a> Fold<'a> {
         }
     }
     fn append(&mut self, value: i64, space: usize) -> Result<(), String> {
-        machine::admit(self.slots + 1, space)?;
-        self.prefix
-            .try_reserve(1)
-            .map_err(|_| "Key allocation failed")?;
-        self.slots += 1;
+        if self.prefix.len() == self.prefix.capacity() {
+            let growth = self.prefix.len().max(1);
+            machine::admit(self.slots + growth, space)?;
+            self.prefix
+                .try_reserve_exact(growth)
+                .map_err(|_| "Key allocation failed")?;
+            self.slots += growth;
+        }
         self.prefix.push(value);
         Ok(())
     }
@@ -209,7 +212,7 @@ impl<'a> Fold<'a> {
                     } else if (x > self.prefix[i]) == max {
                         self.acc = self.elem;
                         self.prefix[i] = x;
-                        self.slots -= self.prefix.len() - i - 1;
+                        // Truncation keeps the backing allocation charged.
                         self.prefix.truncate(i + 1)
                     }
                     self.stage = Visit;
@@ -254,18 +257,21 @@ impl<'a> Fold<'a> {
                                 maximize: max,
                             };
                             if n < r.rank {
-                                machine::admit(self.slots + 1, space)?;
-                                self.heap
-                                    .try_reserve(1)
-                                    .map_err(|_| "Rank allocation failed")?;
-                                self.slots += 1;
+                                if n == self.heap.capacity() {
+                                    let growth = n.max(1).min(r.rank - n);
+                                    machine::admit(self.slots + growth, space)?;
+                                    self.heap
+                                        .try_reserve_exact(growth)
+                                        .map_err(|_| "Rank allocation failed")?;
+                                    self.slots += growth;
+                                }
                                 self.heap.push(candidate);
                             } else {
                                 let mut worst = self.heap.peek_mut().unwrap();
                                 if candidate < *worst {
                                     *worst = candidate
                                 }
-                                self.slots -= keys.len();
+                                self.slots -= keys.len().next_power_of_two();
                             }
                         }
                     }

@@ -25,6 +25,7 @@ pub(super) struct Caller {
     depth: usize,
     owner: String,
     prior: usize,
+    active_payload: usize,
 }
 
 pub(super) enum Pending {
@@ -48,7 +49,7 @@ impl Program {
         id: usize,
     ) -> Result<(), StepError> {
         let topic = self.bindings.get("_");
-        let extra = topic.map_or(0, |t| (t.bytes() as usize).div_ceil(256));
+        let extra = topic.map_or(0, |t| t.slots("_"));
         reserve_slots(self.bulk.held + extra + 2, self.bulk.slots)?;
         self.suspended += extra;
         stack.push(Scope(topic.cloned(), extra));
@@ -81,6 +82,10 @@ impl Program {
         let tail = matches!(stack.as_slice(), [.., Leave(_), Check]);
         if tail {
             stack.pop();
+            if let Some(Leave(saved)) = stack.last_mut() {
+                self.suspended = self.suspended - saved.active_payload + payload;
+                saved.active_payload = payload;
+            }
             self.call_stack.pop();
             self.selector_cache.owner = name.into();
             self.integers = Default::default();
@@ -92,6 +97,7 @@ impl Program {
             self.suspended += self.integers.slots + payload;
             stack.push(Leave(Caller {
                 prior,
+                active_payload: payload,
                 integers: std::mem::take(&mut self.integers),
                 loops: std::mem::take(&mut self.loop_vars),
                 ranges: std::mem::take(&mut self.ranges),
@@ -145,28 +151,41 @@ impl Program {
     ) -> Result<(), StepError> {
         let outer = self.suspended;
         let limit = ctx.config.live_slots.min(262_144);
-        let mut stack = vec![Seq(code, id, 0)];
+        reserve_slots(outer + self.memory.slots() + self.integers.slots + 1, limit)?;
+        let mut stack = Vec::new();
+        stack
+            .try_reserve_exact(1)
+            .map_err(|_| "Statement allocation failed")?;
+        stack.push(Seq(code, id, 0));
         let mut error = None;
         while let Some(task) = stack.pop() {
             if error.is_none() && !self.transfer() {
                 let held = self.suspended
-                    + stack.len()
+                    + stack.capacity()
                     + self.integers.slots
-                    + self.scratch.len().div_ceil(32)
-                    + self
-                        .memory
-                        .tables
-                        .values()
-                        .map(|t| t.len().div_ceil(32))
-                        .sum::<usize>()
-                    + self.memory.path.len()
-                    + self.memory.search.len()
+                    + memory::array_slots(self.scratch.len())
+                    + self.memory.slots()
+                    + self.output_slots
+                    + self.undo_slots
+                    + self.binding_slots
+                    + self.selector_cache.slots
                     + self.hook_writes.len()
                     + self.profile_slots;
-                self.bulk.held = held;
-                if let Err(msg) = reserve_slots(held + 6, limit) {
+                let needed = stack.len() + 6;
+                let grow = if needed > stack.capacity() {
+                    needed.next_power_of_two() - stack.capacity()
+                } else {
+                    0
+                };
+                self.bulk.held = held + grow;
+                self.selector_cache.held = self.bulk.held;
+                if let Err(msg) = reserve_slots(self.bulk.held, limit) {
                     error = Some(StepError::Fatal(msg))
-                } else if stack.try_reserve(6).is_err() {
+                } else if grow > 0
+                    && stack
+                        .try_reserve_exact(stack.capacity() + grow - stack.len())
+                        .is_err()
+                {
                     error = Some(StepError::Fatal("Statement allocation failed".into()))
                 }
             }
@@ -193,17 +212,14 @@ impl Program {
                     Scope(old, extra) => {
                         self.suspended -= extra;
                         self.validated.remove("_");
-                        if let Some(topic) = old {
-                            self.bindings.insert("_".into(), topic);
-                        } else {
-                            self.bindings.remove("_");
-                        }
+                        self.restore_topic(old);
                         self.integers.pop()
                     }
                     Local => self.integers.pop(),
                     LeaveLoop(name) => {
                         self.loop_depth -= 1;
                         if let Some(name) = name {
+                            self.suspended -= name.len().div_ceil(32);
                             self.extra.cursor = None;
                             self.ranges.remove(&name);
                             self.loop_vars.remove(&name);
@@ -238,7 +254,7 @@ impl Program {
                         stack.push(Check);
                         self.bulk = control::Bulk {
                             slots: limit,
-                            held: self.bulk.held + 1 + usize::from(pc + 1 < code[id].len()),
+                            held: self.bulk.held,
                             fuel: if self.in_hook() {
                                 self.fuel
                             } else {
@@ -296,6 +312,7 @@ impl Program {
                             if self.stopped {
                                 return Ok(());
                             }
+                            reserve_slots(self.bulk.held + 1 + name.len().div_ceil(128), limit)?;
                             self.integers.push();
                             stack.push(For(code.clone(), id, name.clone(), iter));
                             stack.push(Local);
@@ -309,9 +326,10 @@ impl Program {
             if let Err(e) = result {
                 error = Some(match e {
                     StepError::Fatal(msg)
-                        if !["in Node [", "in Probe [", "in Hook ["]
-                            .iter()
-                            .any(|s| msg.starts_with(s)) =>
+                        if !msg.starts_with("Interpreter storage requested")
+                            && !["in Node [", "in Probe [", "in Hook ["]
+                                .iter()
+                                .any(|s| msg.starts_with(s)) =>
                     {
                         let context = if self.in_hook() {
                             "Hook"

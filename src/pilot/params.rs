@@ -299,12 +299,19 @@ pub(super) fn grid<'a>(
         }
     }
     let mut calls = vec![vec![]];
+    let width = params.len();
     for p in params {
         let vals = grid
             .get(p)
             .ok_or_else(|| format!("Missing parameter {p}"))?;
         if calls.len().saturating_mul(vals.len()) > 1024 {
             return Err("Sweep exceeds 1024 trials".into());
+        }
+        let slots = calls.len() * vals.len() * width;
+        if slots > 524_288 {
+            return Err(format!(
+                "Sweep storage requested {slots} slots, available 524288"
+            ));
         }
         let mut next = vec![];
         for prefix in calls {
@@ -318,7 +325,15 @@ pub(super) fn grid<'a>(
         calls = next;
     }
     let mut names = Vec::with_capacity(calls.len());
+    let mut bytes = 0usize;
     for args in calls {
+        bytes =
+            bytes.saturating_add(name.len() + 2 + args.iter().map(|s| s.len() + 1).sum::<usize>());
+        if bytes > 8_388_608 {
+            return Err(format!(
+                "Sweep storage requested {bytes} bytes, available 8388608"
+            ));
+        }
         let call = format!("{}({})", name, args.join(","));
         names.push(call);
     }

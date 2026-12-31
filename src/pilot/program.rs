@@ -46,6 +46,15 @@ impl Default for BranchStep {
 }
 
 impl SplitKind {
+    pub(super) fn width(&self) -> usize {
+        match self {
+            Self::Choice(v) => v.len(),
+            Self::Ms(v) => v.len(),
+            Self::Cubes(v) => v.len(),
+            Self::Factor(v, _) => v.len(),
+            _ => 2,
+        }
+    }
     pub(super) fn component(&self, step: &BranchStep) -> Option<Arc<Formula>> {
         match (self, step) {
             (Self::Factor(parts, _), BranchStep::Component { index, .. }) => {
@@ -342,6 +351,7 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
     {
         return Err("Expected a non-reserved macro name and a nonempty body".into());
     }
+    macros.admit_definition(signature.len() + body.len())?;
     macros
         .definitions
         .retain(|k, _| k.split('(').next() != Some(name));
@@ -356,6 +366,9 @@ pub(in crate::pilot) struct Binding {
     formula_gen: u64,
 }
 impl Binding {
+    fn slots(&self, name: &str) -> usize {
+        1 + name.len().div_ceil(128) + (self.bytes() as usize).div_ceil(256)
+    }
     fn bytes(&self) -> u64 {
         match &self.value {
             None => 0,
@@ -459,6 +472,9 @@ pub(super) struct Program {
     pub exploratory: bool,
     suspended: usize,
     profile_slots: usize,
+    output_slots: usize,
+    pub(super) undo_slots: usize,
+    binding_slots: usize,
     hook_limit: usize,
     fuel: usize,
     compute_fuel: usize,
@@ -539,7 +555,7 @@ impl flow::FlowRunner for NodeFlow<'_, '_> {
         self.program.assign_statement(self.ctx, args, rhs)
     }
     fn clear(&mut self) -> Result<(), StepError> {
-        self.program.scratch.clear();
+        self.program.scratch = Vec::new();
         self.program.control_bill(self.ctx, "clear", 1);
         Ok(())
     }
@@ -610,6 +626,9 @@ impl flow::FlowRunner for NodeFlow<'_, '_> {
         if p.stopped {
             return Ok(());
         }
+        let extra = name.len().div_ceil(32);
+        reserve_slots(p.bulk.held + extra, p.bulk.slots)?;
+        p.suspended += extra;
         if matches!(iter, Items::Range(_)) {
             p.ranges.insert(name.into());
         }
@@ -735,6 +754,9 @@ impl Program {
             exploratory: false,
             suspended: 0,
             profile_slots: 0,
+            output_slots: 0,
+            undo_slots: 0,
+            binding_slots: 0,
             hook_limit: config.hook_fuel,
             fuel: config.flight.control,
             compute_fuel: config.flight.compute,
@@ -785,7 +807,21 @@ impl Program {
         limit: Option<u64>,
         prior: History,
     ) -> Result<Self, String> {
+        Self::run_reserved(frame, config, macros, text, limit, prior, 0)
+    }
+
+    pub(super) fn run_reserved(
+        frame: &PilotFrame,
+        config: &PilotConfig,
+        macros: &Macros,
+        text: &str,
+        limit: Option<u64>,
+        prior: History,
+        retained: usize,
+    ) -> Result<Self, String> {
+        reserve_slots(retained + prior.memory.slots() * 2, config.live_slots)?;
         let mut state = Self::new_state(frame, config, text, limit, &prior);
+        state.suspended = retained + prior.memory.slots();
         let ctx = Context {
             frame,
             config,
@@ -802,10 +838,21 @@ impl Program {
             ctx.prior.selectors,
         );
         if let Err(err) = state.execute(&ctx, text, 0) {
-            let msg: String = err.into();
+            let mut msg: String = err.into();
+            if msg.len() > 8192 {
+                let mut end = 8189;
+                while !msg.is_char_boundary(end) {
+                    end -= 1
+                }
+                msg.truncate(end);
+                msg.push('…');
+            }
+            if msg.starts_with("Interpreter storage requested") {
+                return Err(msg);
+            }
             return Err(match state.last_error_owner {
                 Some(owner) if owner != "root" && !msg.contains(&format!("in macro '{owner}'")) => {
-                    format!("in macro '{owner}': {msg}")
+                    format!("in macro '{owner:.128}': {msg}")
                 }
                 _ => msg,
             });
@@ -815,7 +862,7 @@ impl Program {
         profile.compute_used = (config.flight.compute - state.compute_fuel) as u64;
         trace::end(&state);
         state.integers.clear();
-        state.scratch.clear();
+        state.scratch = Vec::new();
         state.occ_cache = None;
         state.extra = Default::default();
         state.loop_vars.clear();
@@ -823,6 +870,7 @@ impl Program {
         // A retained root/checkpoint needs the counters, never the scratch.
         state.selector_cache.scratch = Default::default();
         state.selector_cache.values.clear();
+        state.selector_cache.slots = 0;
         state.bindings.clear();
         Ok(state)
     }
@@ -987,6 +1035,37 @@ impl Program {
     }
 
     fn eval_cond(&mut self, ctx: &Context, spent: &Work, expr: &CondExpr) -> Result<bool, String> {
+        let saved = self.bulk.held;
+        let nodes = match expr {
+            CondExpr::Code(c) => &c[..],
+            _ => std::slice::from_ref(expr),
+        };
+        let numeric = nodes
+            .iter()
+            .filter_map(|c| match c {
+                CondExpr::Compare { lhs, rhs, .. } => Some([lhs, rhs]),
+                _ => None,
+            })
+            .flatten()
+            .map(|n| match n {
+                Number::Code(c) => c.len(),
+                _ => 1,
+            })
+            .max()
+            .unwrap_or(0);
+        let extra = nodes.len().div_ceil(8) + numeric.div_ceil(16);
+        reserve_slots(saved + extra, self.bulk.slots)?;
+        self.bulk.held += extra;
+        let result = self.eval_cond_reserved(ctx, spent, expr);
+        self.bulk.held = saved;
+        result
+    }
+    fn eval_cond_reserved(
+        &mut self,
+        ctx: &Context,
+        spent: &Work,
+        expr: &CondExpr,
+    ) -> Result<bool, String> {
         if self.in_hook() {
             return eval_cond_tree(expr, &mut |c| self.eval_cond_leaf(ctx, spent, c));
         }
@@ -1252,6 +1331,10 @@ impl Program {
         neg: bool,
     ) -> Result<Binding, StepError> {
         let start = Instant::now();
+        reserve_slots(
+            self.bulk.held + self.bindings[key].slots(key),
+            self.bulk.slots,
+        )?;
         let mut b = self.bindings[key].clone();
         let w = Work::new(1 + b.bytes() / 8);
         // A failed read is still work. In particular a rejected negation
@@ -1302,7 +1385,7 @@ impl Program {
         if self.bindings.is_empty() || args.is_empty() {
             return Ok(args.to_string());
         }
-        let mut out = Vec::new();
+        let mut out = String::new();
         for tok in args.split_whitespace() {
             let key = tok.strip_prefix('-').unwrap_or(tok);
             if self.bindings.contains_key(key) {
@@ -1316,12 +1399,12 @@ impl Program {
                         format!("Binding '{key}' has no candidate"),
                     )
                 })?;
-                out.extend(value.operands(op).into_iter().map(|x| x.to_string()));
+                value.append_operands(op, &mut out, false)?;
             } else {
-                out.push(tok.to_string());
+                append_source(&mut out, tok, true)?;
             }
         }
-        Ok(out.join(" "))
+        Ok(out)
     }
 
     fn execute(&mut self, ctx: &Context, text: &str, depth: usize) -> Result<(), StepError> {
@@ -1338,18 +1421,46 @@ impl Program {
         depth: usize,
     ) -> Result<(), StepError> {
         // Only the topic binding has block scope; preserve named let bindings.
-        let topic = self.bindings.get("_").cloned();
+        let topic = self.bindings.get("_");
+        let saved = self.suspended;
+        self.suspended = self.bulk.held + topic.map_or(0, |v| (v.bytes() as usize).div_ceil(256));
+        reserve_slots(self.suspended, self.bulk.slots)?;
+        let topic = topic.cloned();
         self.integers.push();
         let result = self.execute_stmts(ctx, stmts, id, depth);
+        self.suspended = saved;
         // A cached active check describes the inner value, not the restored topic.
         self.validated.remove("_");
-        if let Some(topic) = topic {
-            self.bindings.insert("_".into(), topic);
-        } else {
-            self.bindings.remove("_");
-        }
+        self.restore_topic(topic);
         self.integers.pop();
         result
+    }
+
+    fn output(&mut self, expanded: bool, line: String) -> Result<(), String> {
+        self.bulk.held = self.bulk.held.max(self.selector_cache.held);
+        let extra = 1 + line.len().div_ceil(128);
+        reserve_slots(self.bulk.held + extra, self.bulk.slots)?;
+        let out = if expanded {
+            &mut self.expanded
+        } else {
+            &mut self.steps
+        };
+        out.try_reserve(1)
+            .map_err(|_| "Policy output allocation failed")?;
+        out.push(line);
+        self.output_slots += extra;
+        self.bulk.held += extra;
+        Ok(())
+    }
+
+    fn restore_topic(&mut self, topic: Option<Binding>) {
+        if let Some(old) = self.bindings.remove("_") {
+            self.binding_slots -= old.slots("_")
+        }
+        if let Some(topic) = topic {
+            self.binding_slots += topic.slots("_");
+            self.bindings.insert("_".into(), topic);
+        }
     }
 
     fn assign_statement(
@@ -1376,6 +1487,7 @@ impl Program {
             return Err("set is unavailable for persistent memory in Probe (read-only)".into());
         }
         if self.in_hook() {
+            self.reserve_hook_write()?;
             let mut env = control::EvalEnv {
                 fns: Some(&ctx.macros.fns),
                 scratch: Some(&mut self.scratch),
@@ -1524,6 +1636,16 @@ impl Program {
         Ok(())
     }
 
+    fn reserve_hook_write(&mut self) -> Result<(), String> {
+        if self.hook_writes.len() <= 512 {
+            reserve_slots(self.bulk.held + 1, self.bulk.slots)?;
+            self.hook_writes
+                .try_reserve(1)
+                .map_err(|_| "Hook log allocation failed")?;
+            self.bulk.held += 1;
+        }
+        Ok(())
+    }
     fn record_hook_write(&mut self, update: String) {
         if self.hook_writes.len() < 512 {
             self.hook_writes.push(update)
@@ -1532,6 +1654,7 @@ impl Program {
         }
     }
     fn hook_decay(&mut self, ctx: &Context, args: &str) -> Result<(), StepError> {
+        self.reserve_hook_write()?;
         let (name, ratio) = args
             .split_once(char::is_whitespace)
             .ok_or("Expected decay table.NAME A/B")?;
@@ -1740,6 +1863,7 @@ impl Program {
         }
         if let ast::Stmt::ParamCall(call) = stmt {
             let body = params::bind(ctx.macros, call)?;
+            reserve_slots(self.bulk.held + body.len().div_ceil(4), self.bulk.slots)?;
             let stmts = ctx.macros.compile(call, &body, &BTreeSet::new())?;
             self.enter_macro(stack, call, stmts, body.len().div_ceil(4))?;
             return Ok(());
@@ -1798,8 +1922,8 @@ impl Program {
                 } else {
                     Finish::Native
                 });
-                self.expanded.push(op.into());
-                self.steps.push(op.into());
+                self.output(true, op.into())?;
+                self.output(false, op.into())?;
             }
             ast::Stmt::Solve2Sat | ast::Stmt::SolveHorn => {
                 let is_2sat = matches!(stmt, ast::Stmt::Solve2Sat);
@@ -1815,7 +1939,7 @@ impl Program {
                 let cost = after.cost() - spent.cost();
                 self.work += w;
                 self.selector_cache.profile.charge(op, &self.owner, cost);
-                self.expanded.push(op.into());
+                self.output(true, op.into())?;
                 match res {
                     Err(reason) => {
                         return Err(StepError::Target(
@@ -1826,11 +1950,11 @@ impl Program {
                     Ok(Some(m)) => {
                         self.model = Some(m);
                         self.terminal = Some("SAT");
-                        self.steps.push(format!("{op}:sat"));
+                        self.output(false, format!("{op}:sat"))?;
                     }
                     Ok(None) => {
                         self.terminal = Some("UNSAT");
-                        self.steps.push(format!("{op}:unsat"));
+                        self.output(false, format!("{op}:unsat"))?;
                     }
                 }
                 self.check_budget(ctx, &after);
@@ -1846,6 +1970,7 @@ impl Program {
                     self.graph_cost,
                 );
                 let saved_formula = self.formula.clone();
+                let saved_undo_slots = self.undo_slots;
                 let saved_undo = std::mem::take(&mut self.undo);
                 let saved_model = self.model.take();
                 let saved_exploratory = self.exploratory;
@@ -1853,12 +1978,17 @@ impl Program {
                 let saved_formula_gen = self.formula_gen;
                 let saved_occ = self.occ_cache.take();
                 let saved_extra = std::mem::take(&mut self.extra);
+                reserve_slots(self.bulk.held + self.binding_slots, self.bulk.slots)?;
+                let saved_binding_slots = self.binding_slots;
+                let saved_output_slots = self.output_slots;
                 let saved_bindings = self.bindings.clone();
                 let saved_metrics = self.metrics.clone();
+                let saved_sel_slots = std::mem::take(&mut self.selector_cache.slots);
                 let saved_sel_values = std::mem::take(&mut self.selector_cache.values);
                 let saved_sel_scratch = std::mem::take(&mut self.selector_cache.scratch);
                 let saved_validated = std::mem::take(&mut self.validated);
                 let saved_steps = self.steps.len();
+                let saved_expanded = self.expanded.len();
                 let saved_removed = self.removed;
 
                 let mut snap_w = transform_work(&self.formula, Some(&self.formula));
@@ -1868,9 +1998,11 @@ impl Program {
                     self.occ_cache = saved_occ;
                     self.extra = saved_extra;
                     self.selector_cache.values = saved_sel_values;
+                    self.selector_cache.slots = saved_sel_slots;
                     self.selector_cache.scratch = saved_sel_scratch;
                     self.validated = saved_validated;
                     self.undo = saved_undo;
+                    self.undo_slots = saved_undo_slots;
                     self.model = saved_model;
                     self.terminal = saved_terminal;
                     return Ok(());
@@ -1944,6 +2076,7 @@ impl Program {
                 ) = saved_history;
                 self.formula = saved_formula;
                 self.undo = saved_undo;
+                self.undo_slots = saved_undo_slots;
                 self.model = saved_model;
                 self.exploratory = saved_exploratory;
                 self.terminal = saved_terminal;
@@ -1951,10 +2084,17 @@ impl Program {
                 self.occ_cache = saved_occ;
                 self.extra = saved_extra;
                 self.bindings = saved_bindings;
+                self.binding_slots = saved_binding_slots;
                 self.metrics = saved_metrics;
                 self.selector_cache.values = saved_sel_values;
+                self.selector_cache.slots = saved_sel_slots;
                 self.selector_cache.scratch = saved_sel_scratch;
                 self.validated = saved_validated;
+                self.output_slots = saved_output_slots
+                    + self.expanded[saved_expanded..]
+                        .iter()
+                        .map(|s| 1 + s.len().div_ceil(128))
+                        .sum::<usize>();
                 self.steps.truncate(saved_steps);
                 self.removed = saved_removed;
 
@@ -1971,7 +2111,7 @@ impl Program {
                 if let Some(m) = promoted_model {
                     self.model = Some(m);
                     self.terminal = Some("SAT");
-                    self.steps.push("probe:sat".into());
+                    self.output(false, "probe:sat".into())?;
                 }
             }
             ast::Stmt::TryModel { source, range } => {
@@ -2039,8 +2179,8 @@ impl Program {
                 if let Some(m) = model_opt {
                     self.model = Some(m);
                     self.terminal = Some("SAT");
-                    self.expanded.push("try-model".into());
-                    self.steps.push("try-model:sat".into());
+                    self.output(true, "try-model".into())?;
+                    self.output(false, "try-model:sat".into())?;
                 } else {
                     return Err(StepError::Target(
                         "unsat_model",
@@ -2055,8 +2195,8 @@ impl Program {
                     return Err("Cannot restart inside probe { ... }".into());
                 }
                 self.restart = true;
-                self.expanded.push("restart".into());
-                self.steps.push("restart".into());
+                self.output(true, "restart".into())?;
+                self.output(false, "restart".into())?;
             }
             ast::Stmt::Split(spec) => {
                 if self.in_probe() {
@@ -2066,12 +2206,17 @@ impl Program {
                 let after = if let Some(hook) = &spec.after {
                     let (name, args, body) = params::hook_call(hook, ctx.macros)?;
                     let formals = params::hook_formals(ctx.macros, name)?;
+                    let payload = name.len().div_ceil(128)
+                        + formals
+                            .iter()
+                            .map(|s| 1 + s.len().div_ceil(128))
+                            .sum::<usize>();
+                    reserve_slots(self.bulk.held + payload, self.bulk.slots)?;
                     let locals = formals.iter().map(|s| (*s).to_owned()).collect();
                     ctx.macros
                         .compile(name, body, &locals)
                         .map_err(|e| format!("in hook '{name}': {e}"))?;
-                    reserve_slots(self.bulk.held + args.len(), self.bulk.slots)?;
-                    self.bulk.held += args.len();
+                    self.bulk.held += payload;
                     let mut values = Vec::new();
                     values
                         .try_reserve_exact(args.len())
@@ -2138,8 +2283,8 @@ impl Program {
                     if let Some(h) = &self.after {
                         line.push_str(&format!(" after {h}"));
                     }
-                    self.steps.push(line.clone());
-                    self.expanded.push(line);
+                    self.output(false, line.clone())?;
+                    self.output(true, line)?;
                     return Ok(());
                 }
                 let cs_is_bound_eo =
@@ -2307,8 +2452,8 @@ impl Program {
                     if let Some(h) = &self.after {
                         line.push_str(&format!(" after {h}"));
                     }
-                    self.steps.push(line.clone());
-                    self.expanded.push(line);
+                    self.output(false, line.clone())?;
+                    self.output(true, line)?;
                     return Ok(());
                 }
                 let start = Instant::now();
@@ -2453,8 +2598,8 @@ impl Program {
                 if let Some(h) = &self.after {
                     line.push_str(&format!(" after {h}"));
                 }
-                self.steps.push(line.clone());
-                self.expanded.push(line);
+                self.output(false, line.clone())?;
+                self.output(true, line)?;
             }
             ast::Stmt::Let { name, expr } => {
                 let key = expr.strip_prefix('-').unwrap_or(expr);
@@ -2499,7 +2644,14 @@ impl Program {
                     if self.stopped {
                         return Ok(());
                     }
+                    let count = spec.split_whitespace().count();
+                    reserve_slots(
+                        self.bulk.held + 1 + name.len().div_ceil(128) + count.div_ceil(32),
+                        self.bulk.slots,
+                    )?;
                     let mut ls = vec![];
+                    ls.try_reserve_exact(count)
+                        .map_err(|_| "Binding allocation failed")?;
                     for tok in spec.split_whitespace() {
                         let d = tok
                             .parse::<i64>()
@@ -2533,7 +2685,13 @@ impl Program {
                     self.validated.remove(name.as_str());
                     self.control_bill(ctx, "invalidate", 1);
                 }
-                self.bindings.insert(name.clone(), binding);
+                self.bulk.held = self.bulk.held.max(self.selector_cache.held);
+                let extra = binding.slots(name);
+                reserve_slots(self.bulk.held + extra, self.bulk.slots)?;
+                self.binding_slots += extra;
+                if let Some(old) = self.bindings.insert(name.clone(), binding) {
+                    self.binding_slots -= old.slots(name);
+                }
                 self.check_budget(ctx, &spent);
             }
             ast::Stmt::Noop => {}
@@ -2580,7 +2738,22 @@ impl Program {
                     }
                 }
                 let line = format!("{op} {expanded}").trim_end().to_string();
-                self.expanded.push(line.clone());
+                // Retain a conservative reconstruction allowance for the lifetime
+                // of this node, including attempted passes with empty output.
+                let undo = match op.as_str() {
+                    "assume" => expanded.split_whitespace().count().div_ceil(4),
+                    "subst" => 1,
+                    "resolve" | "pass" | "fl-local" | "normalize" => {
+                        1 + self.formula.num_vars.div_ceil(4)
+                            + self.formula.num_clauses().div_ceil(4)
+                            + self.formula.input_lits().div_ceil(32)
+                    }
+                    _ => 0,
+                };
+                reserve_slots(self.bulk.held + undo, self.bulk.slots)?;
+                self.undo_slots += undo;
+                self.bulk.held += undo;
+                self.output(true, line.clone())?;
                 if op == "eval-var" {
                     if self.in_probe() {
                         return Err("Cannot use eval-var inside probe { ... }".into());
@@ -2591,7 +2764,7 @@ impl Program {
                         return Err("Expected eval-var LITERAL".into());
                     }
                     self.branch = Some(SplitKind::Lit(lits[0]));
-                    self.steps.push(line);
+                    self.output(false, line)?;
                     return Ok(());
                 }
                 if op == "assume" {
@@ -2658,7 +2831,7 @@ impl Program {
                         hit,
                     );
                     self.check_budget(ctx, &spent);
-                    self.steps.push(line);
+                    self.output(false, line)?;
                     return Ok(());
                 }
                 let is_rup_add = op == "add-clause"
@@ -3046,10 +3219,11 @@ impl Program {
                                 );
                             }
                             self.selector_cache.values.clear();
+                            self.selector_cache.slots = 0;
                             self.selector_cache.scratch = Default::default();
                         }
                         self.work += w;
-                        self.steps.push(label);
+                        self.output(false, label)?;
                     }
                     SeqStepOutcome::Terminal(v, w, label) => {
                         if op == "pass" || op == "normalize" {
@@ -3057,7 +3231,7 @@ impl Program {
                         }
                         self.terminal = Some(v);
                         self.work += w;
-                        self.steps.push(label);
+                        self.output(false, label)?;
                     }
                 }
             }

@@ -7,6 +7,7 @@ pub(in crate::pilot) fn run_hook(
     call: &str,
     work: &mut Work,
     config: &PilotConfig,
+    retained: usize,
 ) -> Result<Vec<String>, String> {
     let (name, args, body) = params::hook_call(call, macros)?;
     let formals = params::hook_formals(macros, name)?;
@@ -36,7 +37,10 @@ pub(in crate::pilot) fn run_hook(
         .iter()
         .map(|name| 1 + name.len().div_ceil(128))
         .sum::<usize>();
-    reserve_slots(capture_slots, config.live_slots)?;
+    reserve_slots(
+        retained + capture_slots + 2 * mem.slots(),
+        config.live_slots,
+    )?;
     let prior = History::default();
     let ctx = Context {
         frame: &frame,
@@ -46,6 +50,7 @@ pub(in crate::pilot) fn run_hook(
         prior: prior.clone(),
     };
     let mut prog = Program::new_state(&frame, config, call, None, &prior);
+    prog.suspended = retained + mem.slots();
     prog.mode = ExecMode::Hook;
     prog.fuel = config.hook_fuel;
     prog.compute_fuel = config.hook_fuel;

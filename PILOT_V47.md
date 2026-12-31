@@ -7,6 +7,8 @@ The input was the GitHub source archive for `finitestates/blackboard-sat` at `d4
 ```sh
 cargo build --release --bin blackboard_sat
 python3 tests/v46/compare.py target/release/blackboard_sat
+python3 tests/v46/storage.py target/release/blackboard_sat
+python3 tests/v46/billing_boundaries.py target/release/blackboard_sat
 cargo test --test pilot_v47 -- --test-threads=1 --nocapture
 cargo test --release --test pilot_v47 -- --test-threads=1 --nocapture
 ```
@@ -27,6 +29,18 @@ The opening example in `scripts/pilot-recursion.pilot` returns 10000, 100000 and
 ### Billing issue for review
 
 The original interpreter bills some interrupted work twice. With the script in `tests/v46/interrupted` the partial reduction performs six ticks. Both `int` and `set` bill those six ticks at their own evaluation site and again in `array-reduction`. The reference totals for the four interrupted statements are 12, 12, 0 and 7. Removing the interruption charge changes the totals to 6, 6, 0 and 0 because a failed condition can exit before its local work is posted. This patch preserves the original sites and totals. A single-charge rule for these cases requires a decision about changing historical cutoff and replay costs. The regression fixture makes that decision visible.
+
+### Options for interrupted billing
+
+No change to `fuel-v1` is included in the storage follow-up. The four fixtures expose different ownership of the work counter. An expression used by `int` or `set` posts its work on the way out. A failed guard can skip the normal posting site. The interruption handler cannot assume every caller has already posted.
+
+| Option | Effect on old runs | Implication for evaluation |
+| --- | --- | --- |
+| Keep `fuel-v1` | Preserves the recorded 12, 12, 0, 7 totals, profile categories and cutoff boundaries | Comparisons with v46 remain valid. Interrupted costs can include duplicate work or omit work. |
+| Change existing billing in place | Old scripts and checkpoints could spend a different amount before a cutoff | A resumed run could combine costs from two rules. Reusing the same accounting label would obscure that difference. |
+| Introduce a separate accounting version | Old checkpoints and scripts retain their current rule. Experiments explicitly select the new rule | Use one posting site per expression, including errors. Keep the interruption signal separate from the work delta. Version the persisted setting and refuse incompatible comparisons. |
+
+The third option is the recommended route if exactly-once billing takes priority. The first two reductions would each contribute six ticks instead of twelve. The read-only comparison in `tests/v46/billing_boundaries.py` checks seven combined cutoffs. At cutoff 7 both binaries report 12 ticks and `total_cutoff` for the first two statements. At cutoff 12 they report the same 12 ticks and `compute_fuel`. With a six-tick charge and cutoff 7 the total would fit, but the compute allowance would still be exhausted. That distinction matters to anyone choosing which budget to increase on resume. The two guard cases require independent attribution tests. Dropping the interruption charge alone loses all seven ticks of the last guard. Before switching defaults, compare both versions around each cutoff, check profile row totals, and replay old and new saves in fresh processes.
 
 ## Execution and progress
 
@@ -62,16 +76,43 @@ Hooks start from copy-on-write search memory, fresh scratch and frozen captures.
 
 ## Live space and measurement
 
-The configured slot ceiling is `min(live_slots, 262144)` per interpreter, independent of fuel. It is a fixed base for small formulas. It also bounds the tracked part on larger formulas. Slot admission uses logical counts rather than allocator measurements.
+The baseline for this accounting revision is [6fac4c8](https://github.com/finitestates/blackboard-sat/commit/6fac4c8b425e9e3505912d6ad8843c683b0fb35c). The execution pool has S = min(live_slots, 262144) slots. Budget decisions use counts, with no RSS sample or global allocator counter. The diagnostic high-water mark is the largest accepted request on the current thread. A reservation uses the sum of retained charges and the proposed growth. An expression drops its buffers on exit. Scope and call cleanup restore the previous counters on unwinding.
 
-- At statement dispatch, sum suspended charges, pending tasks, integer declarations, scratch and table lengths rounded up separately in groups of 32 elements, path and search register counts, retained hook write entries and macro profile charges. Reserve six slots of dispatch headroom. A declaration costs one plus its name bytes rounded up in units of 128. A new macro invocation profile key uses the same rule.
-- Suspended calls retain caller locals, name bytes rounded up in units of 64 and, for a parameter expansion, expanded source bytes rounded up in groups of four. A saved topic adds its binding payload rounded up in units of 256 bytes. A direct final call can reuse the pending return. Scheduling captures adds one slot per value while evaluating arguments.
-- Expression admission adds the lengths of the task, local, intermediate value and fold stacks, plus all retained scores and heap candidates across nested folds. An insertion reserves its candidate before replacing the worst. Each expression owns its transient vectors and releases them on every exit. The public per-thread peak counter is diagnostic only.
-- The limit leaves more than six times the measured slot requirement of the 10000-deep non-tail example. The default hook allowance is intentionally smaller than the work in the full example. The script raises it to 500000.
+| Object | Slot rule |
+| --- | --- |
+| Expression continuations, values, locals and folds | Sum allocated capacities. Each starts empty and doubles from one. A pop keeps capacity charged. |
+| Ranking | Add the capacities of all active key prefixes, retained score vectors and candidate heaps. Heap capacity doubles up to K. A truncated prefix stays charged. |
+| Statement stack | Reserve room for six entries beyond the pending length. Round up to a power of two when growing. Include suspended caller locals and scope payloads. |
+| Integers, output lines, profile invocation keys | One plus the byte length of the name or line rounded up in groups of 128. Caller names use 64-byte groups and parameterized code uses four-byte groups. |
+| Arrays and registers | Round each positive length to a power of two, then divide by 32 and round up. Add one per table, register and decision frame, plus the trail length in groups of 32. The first hook or child dispatch includes the incoming and working banks even when both still share backing memory. |
+| Bindings and cached selectors | One plus the key length in groups of 128 bytes and the tuple length in groups of 32 values. The suspended scope also retains the saved topic. |
+| Conditions | One per eight Boolean nodes plus one per 16 nodes of the largest numeric operand, rounded up separately. Nested evaluation inherits the charge. |
+| Normalization | One per expanded operation plus one per four bytes of guard text, rounded up per guard. |
+| Undo allowance | One per four assumptions, one per substitution. For resolution, pass, local probing and normalization reserve 1 + ceil(n/4) + ceil(m/4) + ceil(L/32) using the current formula before execution. Retain the estimate even if the step has no undo output. |
+| Search | Count edges, visits, owned policy name chunks, shared sibling path and capture payloads, trail snapshots and reconstruction allowances. Rebuild derived charges on replay without adding fields to the wire format. |
+| Hook | Add the frozen call in 128-byte groups, the declared parameters and the retained write count. Include parent frontier charges in the return budget. |
 
-For original input size `F = 1 + n + m + L`, workers T and admitted policy data P, the native bound stays O(T·F). Shared code contributes O(P). The tracked worker stacks, formula views, tables and locals target O(F + P + S) for slot ceiling S. With fixed S this gives O(P + T·(F + P)) including the native solver. Fixed P reduces this to O(T·F). Caller-retained output and explicitly saved checkpoints are additional. A higher execution allowance alone cannot raise the slot ceiling.
+Separate limits bound compilation and diagnostics. The session admits 8 MiB of definition source with 64 bytes per entry, including the outgoing definition during replacement. Scope snapshot copies have 16 MiB per compilation with 64 bytes plus spelling per key. Expansion of interpolated targets, bindings and selector operands stops at 1 MiB. Sweeps allow 524288 argument slots and 8 MiB of expanded calls. Trace comparison and retained row accounting have a 16 MiB pool. A 256-byte thread-local reserve carries a slot exhaustion message. The 64 MiB disk reader has a 256 MiB logical decode budget, with 32 bytes per generic vector entry, 128 per map entry or frontier record, eight per table or trail element, and the actual lengths of strings. Register and table counts also use the saved slot bound.
 
-**Coverage limitation.** This is a logical high-water counter, not a complete allocator reservation system. Compilation and cache checks are separate from runtime slots. Spare vector capacity, all string copies, every copy-on-write clone, some guard temporaries, solver undo records, pending frontier payloads, trace data and error construction do not all pass through one fallible reservation. Source checks apply per unit, not to the sum of session definitions. Consequently the measurements below do not establish an aggregate pre-allocation guarantee for every interpreter allocation or a proof of the full worker bound under adversarial input.
+For formula size F, admitted policy size P, workers T, slot ceiling S and the sum B of fixed compilation and diagnostic allowances, the native solver stays O(T·F). The accounted storage targets O(P + T·(F + P + S + B)). The fixed pools do not grow with fuel. Explicitly saved checkpoints and caller-retained output are additional.
+
+**Scope of the guarantee.** The accounting units describe admission, not exact resident bytes. Some Rust collections still allocate internally, including ordered-map nodes, reference-counted headers and formatting buffers. The fixed decode and reconstruction charges are estimates. They do not establish a fallible reservation before every allocation or prove the whole-worker bound for arbitrary scripts. Large transformations and tight replay settings can now be refused even if v46 accepted them. The checkpoint headers and work categories are unchanged.
+
+### Boundary checks
+
+`tests/v46/storage.py` finds the first successful setting in fresh processes. Each smaller test checks for a storage error, then executes a valid command in the same session. It repeats the first successful setting and the next higher value. The thresholds below refer to that script, which uses different expressions from the opening example.
+
+| Fixture | First admitted slots |
+| --- | ---: |
+| Tail recurrence, 2000 steps | 19 |
+| Scalar stream, 5000 visits | 16 |
+| Non-tail recursion at depth 200 | 1032 |
+| Same recursion inside a probe | 1040 |
+| Nested ranked selection | 224 |
+| Scratch index 1024 | 72 |
+| Guard with 600 negations | 87 |
+| Normalization with 80 fixpoints | 100 |
+| Two child returns with a 1024-entry table | 90 |
 
 ### Measurements
 
@@ -79,21 +120,22 @@ The integration test installs `TrackingAlloc`, resets the peak immediately befor
 
 | Workload | Logical peak slots | Debug peak bytes above entry |
 | --- | ---: | ---: |
-| Tail calls 100 / 100000 | 9 / 9 | 19253 / 19328 |
-| Squares 100 / 100000 | 9 / 9 | 19175 / 19250 |
-| Non-tail depth 100 / 1000 / 10000 | 407 / 4007 / 40007 | 28342 / 171705 / 2629308 |
-| Rank 17 / 500 on 1000 elements | 39 / 1005 | 19391 / 49639 |
-| Expression terms 100 / 1000 / 10000 | 204 / 2004 / 20004 | 33640 / 254774 / 3282854 |
-| 4 or 1000 variables, depth 100 / 1000 | 407 / 4007 | 28254 / 171617 |
-| 10000 variables, depth 100 / 1000 | 407 / 4007 | 240380 / 240380 |
+| Tail calls 100 / 100000 | 22 / 22 | 19509 / 19328 |
+| Squares 100 / 100000 | 21 / 21 | 19175 / 19250 |
+| Non-tail depth 100 / 1000 / 10000 | 520 / 4104 / 65544 | 28742 / 172105 / 2629708 |
+| Rank 17 / 500 on 1000 elements | 50 / 1016 | 19391 / 36919 |
+| Expression terms 100 / 1000 / 10000 | 267 / 2059 / 32779 | 33952 / 255086 / 3283166 |
+| 4 variables, depth 100 / 1000 | 520 / 4104 | 28910 / 172017 |
+| 1000 variables, depth 100 / 1000 | 520 / 4104 | 28654 / 172017 |
+| 10000 variables, depth 100 / 1000 | 520 / 4104 | 240380 / 240380 |
 
-The formula test uses one clause containing variables 1 and n. The startup peak dominates both depths at n = 10000. The 75-byte difference between short and long streams includes the longer input spelling. The stack subprocess uses a 1048576-byte Rust thread stack. It compiles 10000 nested `abs` calls, evaluates deep non-tail recursion, handles 1024 nested blocks and 2000 Boolean negations, rejects malformed input and executes another command before dropping the session. The stack size is a tested upper bound on required space for this fixture, not a direct measurement of bytes used.
+The formula test uses one clause containing variables 1 and n. The startup peak dominates both depths at n = 10000. The first invocation on each test thread also reserves 256 bytes for diagnostic text. This explains the difference between the first two small-formula measurements at depth 100. The 75-byte difference between the short and long streams includes the longer input spelling. The stack subprocess uses a 1048576-byte Rust thread stack. It compiles 10000 nested `abs` calls, evaluates deep non-tail recursion, handles 1024 nested blocks and 2000 Boolean negations, rejects malformed input and executes another command before dropping the session. The stack size is a tested upper bound on required space for this fixture, not a direct measurement of bytes used.
 
 For an allocator baseline, the same standalone driver linked each debug library, parsed `tests/v46/u.cnf` and defined the three opening functions. The driver recorded the peak immediately after `run_pilot_io` returned, with a new output buffer for each row.
 
 | Admitted v46 expression | v46 bytes | v47 bytes |
 | --- | ---: | ---: |
-| `down(20)` | 21380 | 19156 |
+| `down(20)` | 21380 | 19412 |
 | `tally_steps(20,0)` | 21414 | 19246 |
 | `squares(100)` | 21399 | 19175 |
 | `squares(65536)` | 21467 | 19243 |
@@ -109,12 +151,12 @@ All commands below exited zero on x86_64 Linux with Rust 1.91.1. No compiler war
 | --- | --- |
 | `cargo check --all-targets` | Passed |
 | `cargo test --no-run` | Passed |
-| `cargo test` | 323 tests passed, plus the child process |
-| `cargo test --release` | 323 tests passed, plus the child process |
+| `cargo test` | 326 tests passed, plus the child process |
+| `cargo test --release` | 326 tests passed, plus the child process |
 | `cargo build --release --bin blackboard_sat` | Passed |
 | `python3 scripts/work_guard.py target/release/blackboard_sat` | Passed, including 2079 logical + 104 replay = 2183 physical ticks |
 | `python3 scripts/test_eval_collection.py --binary target/release/blackboard_sat` | 102 tests passed |
 | `python3 scripts/audit_cli.py --trials 100` | Zero failed checks |
 | `git diff --check` | Passed |
 
-The distribution includes a full source directory and a Linux x86_64 executable. From the extracted source directory, run `python3 ../verification/differential.py target/release/blackboard_sat /path/to/v46` to repeat the additional seeded comparison. The standalone patch includes the binary checkpoint fixture. Apply it with `git apply Pilot-v47.patch` at the pinned revision. The passing checks leave the allocation coverage and interrupted billing issues above open for review.
+The branch contains the source and test fixtures. The previous packaged build corresponds to the baseline commit. Rebuild from this branch to test the revised limits.

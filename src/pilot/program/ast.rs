@@ -320,6 +320,9 @@ pub(super) fn parse_seq_with_locals<'a>(
             text.len()
         ));
     }
+    // Charge each materialized scope snapshot before cloning its keys.
+    let mut copies = 0usize;
+    charge_locals(&mut copies, initial)?;
     let mut pending = vec![Pending {
         input: text,
         locals: Arc::new(initial.clone()),
@@ -352,11 +355,14 @@ pub(super) fn parse_seq_with_locals<'a>(
         for step in split_seq_top_level(input)? {
             out.try_reserve(1)
                 .map_err(|_| "Statement allocation failed")?;
-            out.push(parse_step(step, &mut pending, &mut locals)?)
+            out.push(parse_step(step, &mut pending, &mut locals, &mut copies)?)
         }
         if out.is_empty() {
             return Err("Expected at least one sequence step".into());
         }
+        blocks
+            .try_reserve(1)
+            .map_err(|_| "Block allocation failed")?;
         blocks.push(out);
     }
     Ok(blocks)
@@ -454,10 +460,23 @@ fn condition(src: &str, locals: &BTreeSet<String>) -> Result<IfCond, String> {
     }
 }
 
+fn charge_locals(used: &mut usize, names: &BTreeSet<String>) -> Result<(), String> {
+    for name in names {
+        *used = used.saturating_add(64 + name.len());
+        if *used > 16_777_216 {
+            return Err(format!(
+                "Compilation scope storage requested {used} bytes, available 16777216"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_step<'a>(
     step: &'a str,
     pending: &mut Vec<Pending<'a>>,
     locals: &mut Arc<BTreeSet<String>>,
+    copies: &mut usize,
 ) -> Result<Stmt, String> {
     let step = step.trim();
     if step.is_empty() {
@@ -586,6 +605,9 @@ fn parse_step<'a>(
                 return Err("Invalid integer name".into());
             }
             let expr = compile_expr(expr, locals)?;
+            if Arc::strong_count(locals) > 1 {
+                charge_locals(copies, locals)?;
+            }
             Arc::make_mut(locals).insert(name.to_owned());
             Ok(Stmt::Int {
                 name: name.to_owned(),
@@ -610,6 +632,7 @@ fn parse_step<'a>(
                     .filter(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty())
                     .ok_or("Expected LOW..HIGH")?
             };
+            charge_locals(copies, locals)?;
             let mut body_locals = locals.clone();
             Arc::make_mut(&mut body_locals).insert(name.to_owned());
             let body = parse_seq_depth(body_src, pending, &mut body_locals)?;

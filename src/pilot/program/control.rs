@@ -1088,11 +1088,11 @@ impl Program {
             if self.stopped {
                 return Ok(out);
             }
-            out.push_str(a);
-            out.push_str(&x.to_string());
+            append_source(&mut out, a, false)?;
+            append_source(&mut out, &x.to_string(), false)?;
             s = tail;
         }
-        out.push_str(s);
+        append_source(&mut out, s, false)?;
         Ok(out)
     }
 

@@ -43,6 +43,22 @@ impl<const N: usize> From<[(String, String); N]> for Macros {
     }
 }
 impl Macros {
+    // A replacement coexists with the previous value until validation completes.
+    // Include a fixed header for short definitions so entry count is bounded too.
+    pub(in crate::pilot) fn admit_definition(&self, payload: usize) -> Result<(), String> {
+        let requested = self
+            .definitions
+            .iter()
+            .map(|(k, v)| 64 + k.len() + v.len())
+            .chain(self.fns.values().map(|f| 64 + f.source.len()))
+            .fold(payload.saturating_add(64), usize::saturating_add);
+        if requested > 8_388_608 {
+            return Err(format!(
+                "Policy storage requested {requested} bytes, available 8388608"
+            ));
+        }
+        Ok(())
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -55,6 +71,9 @@ impl Macros {
     ) -> Result<ast::Code, String> {
         if !locals.is_empty() {
             // A visible-name set may be much larger than the interpolated instruction.
+            return Ok(Arc::new(ast::parse_seq_with_locals(body, locals)?));
+        }
+        if body.len() + name.len() + 1 > 1_048_576 {
             return Ok(Arc::new(ast::parse_seq_with_locals(body, locals)?));
         }
         let key = format!("{name}\0{body}");
@@ -95,6 +114,7 @@ impl Macros {
                 source.len()
             ));
         }
+        self.admit_definition(source.len())?;
         let (sig, body) = source
             .split_once('=')
             .ok_or("Expected fn NAME(params) = expression")?;

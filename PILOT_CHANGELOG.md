@@ -8,6 +8,7 @@ Use the [language specification](PILOT_MANUAL.md) for current syntax, limits and
 - Recursive hook helpers share the configured return allowance. Hook register and table changes commit on success. Formula access remains unavailable on return.
 - Inclusive ranges stream to completion, short circuit or interruption. Wide parameters, captures and ranked tuples use dynamic storage. Static normalization cycles fail at compilation.
 - Default saves keep the v46 layout. Nondefault hook or storage settings select a versioned extension. Search decision depth and `fuel-v1` remain separate controls.
+- Live accounting includes retained expression capacity, nested scores, control stacks, guard temporaries, copy-on-write banks, selector results and the pending search frontier. Session source, expansion, diagnostic and checkpoint decoding limits protect separate pools.
 - See [compatibility and resource measurements](PILOT_V47.md) before merging.
 
 ## Release guide

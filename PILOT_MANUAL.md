@@ -738,7 +738,9 @@ Pilot separately limits logical work, execution and live storage. Compilation ha
 | `set-live-slots N` | Tighten the live interpreter limit to 1 through 262144 slots. Raising fuel leaves this limit unchanged. |
 | `set-live-slots` or `set-live-slots default` | Show the limit or restore 262144. |
 
-Use the same commands in a batch script. Rust callers can set `PilotConfig.hook_fuel`, `PilotConfig.live_slots`, `flight.control` and `flight.compute`. The slot limit applies to the interpreter's tracked state. It is not a process memory limit.
+Use the same commands in a batch script. Rust callers can set `PilotConfig.hook_fuel`, `PilotConfig.live_slots`, `flight.control` and `flight.compute`. The slot limit applies to the interpreter's tracked state. The cost includes capacity retained after popping a frame, scores in nested rankings, caller state, pending returns, register and array snapshots, guards, output and reconstruction allowances. A hook can require space for both its input and its modified table. An interrupted probe still holds the parent state. Raising fuel leaves these costs unchanged.
+
+Definitions share 8 MiB including 64 bytes per entry. A replacement must fit alongside the old definition so that rejection preserves the original. One command and one substituted target each have a 1 MiB limit. A scope-copy budget of 16 MiB bounds compilation. See [the resource report](PILOT_V47.md#live-space-and-measurement) for the formulas, measured boundaries and coverage limits. Replaying an older checkpoint can fail admission under the stricter storage checks. A storage refusal does not select the fallback arm of `try`.
 
 ```text
 fn down(x) = x == 0 ? 0 : 1 + down(x-1)

@@ -108,8 +108,32 @@ pub(super) struct Cache {
     pub ceiling: Option<u64>,
     pub scratch: adaptive::Scratch,
     pub values: BTreeMap<(String, usize), Option<SelectorValue>>,
+    pub slots: usize,
+    pub held: usize,
     pub profile: Profile,
     pub owner: String,
+}
+
+impl Cache {
+    pub fn remember(
+        &mut self,
+        sel: &str,
+        rank: usize,
+        value: &Option<SelectorValue>,
+        cfg: &PilotConfig,
+    ) -> Result<(), String> {
+        let slots = 1
+            + sel.len().div_ceil(128)
+            + match value {
+                Some(SelectorValue::Lits(lits)) => lits.len().div_ceil(32),
+                _ => 0,
+            };
+        reserve_slots(self.held + slots, cfg.live_slots)?;
+        self.values.insert((sel.into(), rank), value.clone());
+        self.held += slots;
+        self.slots += slots;
+        Ok(())
+    }
 }
 
 // A binary (!a OR !b) is evidence of mutual exclusion, even for signed choices.

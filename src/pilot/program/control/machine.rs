@@ -49,14 +49,18 @@ impl Expr<'_, '_> {
         let mut keys = 0;
         macro_rules! used {
             () => {
-                tasks.len() + locals.len() + values.len() + folds.len() + keys
+                tasks.capacity() + locals.capacity() + values.capacity() + folds.capacity() + keys
             };
         }
         macro_rules! push {
             ($v:ident,$x:expr) => {{
-                reserve_slots(held + used!() + 1, limit)?;
-                $v.try_reserve(1)
-                    .map_err(|_| "Expression allocation failed")?;
+                if $v.len() == $v.capacity() {
+                    // Exact policy capacity, independent of allocator rounding.
+                    let growth = $v.len().max(1);
+                    reserve_slots(held + used!() + growth, limit)?;
+                    $v.try_reserve_exact(growth)
+                        .map_err(|_| "Expression allocation failed")?;
+                }
                 $v.push($x)
             }};
         }
