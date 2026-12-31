@@ -364,15 +364,30 @@ fields!(
     unknown,
     coverage
 );
-fields!(
-    FlightLimits,
-    control,
-    compute,
-    sample,
-    max_depth,
-    selector,
-    total
-);
+// Keep the retired selector slot on disk for Pilot-v43-fuel-v1 compatibility.
+impl Disk for FlightLimits {
+    fn put(&self, s: &mut String) {
+        self.control.put(s);
+        self.compute.put(s);
+        self.sample.put(s);
+        self.max_depth.put(s);
+        None::<u64>.put(s);
+        self.total.put(s);
+    }
+
+    fn get(l: &mut Lines<'_>) -> Result<Self> {
+        let control = Disk::get(l)?;
+        let compute = Disk::get(l)?;
+        let sample = Disk::get(l)?;
+        let max_depth = Disk::get(l)?;
+        let selector: Option<u64> = Disk::get(l)?;
+        let total: Option<u64> = Disk::get(l)?;
+        Ok(Self {
+            control, compute, sample, max_depth,
+            total: selector.into_iter().chain(total).min(),
+        })
+    }
+}
 fields!(SubtreeFlags, has_xor, has_amo, low_structure);
 fields!(
     ResidualSummary,

@@ -416,10 +416,10 @@ fn clause_present(f: &Formula, target: &[Lit], w: &mut Work) -> bool {
     false
 }
 
-#[derive(Clone)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ExecMode { Node, Probe, Hook }
 
+#[derive(Clone)]
 pub(super) struct Program {
     extra: extra::Extra,
     pub memory: memory::Memory,

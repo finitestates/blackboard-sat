@@ -1505,10 +1505,6 @@ impl ReplSession {
                         // Only an interrupted node is re-executed with the enlarged limits.
                         limits.control = limits.control.max(cfg.flight.control);
                         limits.compute = limits.compute.max(cfg.flight.compute);
-                        limits.selector = limits.selector.map(|v| {
-                            v.max(cp.cost.saturating_add(cp.selectors))
-                                .saturating_add(n)
-                        });
                         limits.total = limits.total.map(|v| {
                             v.max(cp.selectors.saturating_add(cp.cost))
                                 .saturating_add(n)
