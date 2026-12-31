@@ -42,8 +42,7 @@ impl Disk for String {
 }
 
 type Result<T> = std::result::Result<T, String>;
-const V47: &str = "Pilot-v47-resource-limits-v1";
-const VERSION: &str = "Pilot-v45-typed-misses-v2";
+const VERSION: &str = "Pilot-v48-fuel-v2";
 const MAX: u64 = 64 * 1024 * 1024;
 
 trait Disk: Sized {
@@ -442,7 +441,7 @@ fields!(
     unknown,
     coverage
 );
-// Keep the retired selector slot on disk for Pilot-v43-fuel-v1 compatibility.
+// The flight layout reserves one empty selector field.
 impl Disk for FlightLimits {
     fn put(&self, s: &mut String) {
         self.control.put(s);
@@ -746,13 +745,9 @@ impl Checkpoint {
         let mut text = String::new();
         let s = &mut text;
         let cfg = &self.config;
-        if cfg.hook_fuel == 65_536 && cfg.live_slots == 262_144 {
-            VERSION.to_string().put(s);
-        } else {
-            V47.to_string().put(s);
-            cfg.hook_fuel.put(s);
-            cfg.live_slots.put(s);
-        }
+        VERSION.to_string().put(s);
+        cfg.hook_fuel.put(s);
+        cfg.live_slots.put(s);
         "and-feedback-2".to_string().put(s);
         self.initial.put(s);
         self.hash.put(s);
@@ -818,9 +813,11 @@ impl Checkpoint {
         };
         let l = &mut lines;
         let (hook_fuel, live_slots) = match l.next() {
-            Some(VERSION) => (65_536, 262_144),
-            Some(V47) => (usize::get(l)?, usize::get(l)?),
-            _ => return Err("Unsupported checkpoint version".into()),
+            Some(VERSION) => (usize::get(l)?, usize::get(l)?),
+            Some("Pilot-v45-typed-misses-v2" | "Pilot-v47-resource-limits-v1") => {
+                return Err("Unsupported checkpoint version (fuel-v1). This build requires fuel-v2. Resume with v47 or start a fresh evaluation.".into())
+            }
+            _ => return Err("Unsupported checkpoint version. Expected Pilot-v48-fuel-v2".into()),
         };
         if hook_fuel == 0 || !(1..=262_144).contains(&live_slots) {
             return Err("Invalid checkpoint resource settings".into());
@@ -937,7 +934,7 @@ mod resource_settings {
         for settings in ["0\n64", "1\n0", "1\n262145", "18446744073709551616\n64"] {
             let path =
                 std::env::temp_dir().join(format!("pilot-invalid-{}.cp", std::process::id()));
-            let mut data = format!("{V47}\n{settings}\nand-feedback-2\n").into_bytes();
+            let mut data = format!("{VERSION}\n{settings}\nand-feedback-2\n").into_bytes();
             data.extend_from_slice(&crate::observatory::checkpoint_digest(&data));
             std::fs::write(&path, data).unwrap();
             let mut output = Vec::new();

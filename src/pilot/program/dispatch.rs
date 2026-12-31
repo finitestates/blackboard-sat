@@ -124,12 +124,12 @@ impl Program {
             self.fuel = self.fuel.min(self.bulk.fuel)
         }
         self.compute_fuel = self.compute_fuel.min(self.bulk.fuel);
-        if let Some(partial) = self.bulk.interrupted.take() {
+        if std::mem::take(&mut self.bulk.interrupted) {
             if self.in_hook() {
                 return Err(self.hook_exhausted().into());
             }
-            // Retain the v46 interruption boundary and its profile category.
-            self.bill_work(ctx, "array-reduction", partial);
+            // The statement already posted its work. Only propagate the stop.
+            // The combined cutoff check below retains precedence.
             if !self.stopped {
                 self.stopped = true;
                 self.stop_reason = Some("compute_fuel")
@@ -264,13 +264,13 @@ impl Program {
                                 v.saturating_sub(spent.cost())
                                     .saturating_sub(ctx.prior.selectors + self.selector_cost)
                             }),
-                            interrupted: None,
+                            interrupted: false,
                         };
                         if self.in_hook() {
                             trace::hook_start(self.work)
                         }
                         let result = self.execute_stmt(ctx, stmt, spent, depth, &code, &mut stack);
-                        let interrupted = self.bulk.interrupted.is_some();
+                        let interrupted = self.bulk.interrupted;
                         self.settle(ctx)?;
                         if !interrupted {
                             result?

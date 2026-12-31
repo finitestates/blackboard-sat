@@ -1,5 +1,7 @@
 # Pilot v47 implementation and verification
 
+> Historical report for [exp/v47](https://github.com/finitestates/blackboard-sat/tree/exp/v47). Run the commands below on that branch. See [v48](PILOT_V48.md) for the billing change.
+
 ## Reproduce the comparison
 
 The input was the GitHub source archive for `finitestates/blackboard-sat` at `d4743bf80c1b3d24f21765378d248111665cafab` on `exp/46-c`. The v46 reference was built before source edits with Rust 1.91.1 on x86_64 Linux, using the repository release profile (optimization level 3, thin LTO, one codegen unit). Its binary SHA-256 was `6a5d7144a869c5bf96d6bf0c3228ccde2ce1407ec1a8f03e501954c621893979`. No kernel, proof, dependency or Cargo profile changes are required.

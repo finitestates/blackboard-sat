@@ -229,7 +229,7 @@ impl Expr<'_, '_> {
                             if gate.fuel == 0
                                 || gate.remaining.is_some_and(|cap| self.work.cost() > cap)
                             {
-                                gate.interrupted = Some(self.work);
+                                gate.interrupted = true;
                                 return Err("Interrupted function call".into());
                             }
                             gate.fuel -= 1;

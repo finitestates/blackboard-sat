@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 import subprocess
 
-from eval_collection import DEFAULT_BINARY
+from eval_collection import ACCOUNTING_VERSION, DEFAULT_BINARY
 
 
 def geomean(values):
@@ -13,6 +13,9 @@ def geomean(values):
 
 
 def summarize(cases, names, penalty_cost):
+    if any(row.get("audit", {}).get("accounting_version") != ACCOUNTING_VERSION
+           for case in cases for row in case["rows"]):
+        raise ValueError("Policy comparisons require fuel-v2 results")
     summary = {}
     for i, name in enumerate(names):
         stats = dict(sat=0, unsat=0, cutoff=0, incomplete=0, wins=0, ties=0, losses=0)
@@ -101,8 +104,11 @@ def main():
             parser.error(f"{path} unexpected policy order")
         for row in rows:
             failed |= row["verified"] is False or not row["audit"]["consistent"]
-    summary = summarize(results, names, penalty_cost)
-    print(json.dumps(dict(summary=summary, cases=results, penalty_cost=penalty_cost,
+    try:
+        summary = summarize(results, names, penalty_cost)
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(json.dumps(dict(accounting_version=ACCOUNTING_VERSION, summary=summary, cases=results, penalty_cost=penalty_cost,
                           complete_agreement=all(c["complete_agreement"] for c in results))))
     return int(failed)
 

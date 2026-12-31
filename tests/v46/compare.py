@@ -33,25 +33,47 @@ def run(binary, script, directory):
     return json.dumps(rows, indent=2) + "\n"
 
 
+def expected_v2(script):
+    """Apply only the explicit migration deltas to the immutable v46 records."""
+    events = json.loads((ROOT / (script + ".json")).read_text())
+    for event in events:
+        if "accounting_version" in event:
+            assert event["accounting_version"] == "fuel-v1"
+            event["accounting_version"] = "fuel-v2"
+    if script == "interrupted":
+        rows = [r for r in events if r["event"] == "eval_seq"]
+        assert [r["logical_cost"] for r in rows] == [12, 12, 0, 7]
+        changes = [("integer", 6), ("set", 6), ("arithmetic", 15), ("arithmetic", 7)]
+        for row, (op, cost) in zip(rows, changes):
+            for key in ("total_cost", "logical_cost", "physical_total_cost", "selector_cost"):
+                row[key] = cost
+            row["total_work"]["ticks"] = cost
+            for profile in (row["policy_profile"], row["by_depth"][0]["profile"]):
+                profile["billed_policy_cost"] = profile["policy_work"]["ticks"] = cost
+                profile["last_operation"] = op
+                costs = profile["costs"]
+                old = costs.pop("array-reduction")
+                costs[op] = dict(old, cost=cost)
+                costs["macro:root"].update(calls=1, cost=cost)
+    return events
+
+
 def compare(binary):
     with tempfile.TemporaryDirectory() as directory:
         checkpoint = Path(directory) / "v46.cp"
         for script in ["policy", "resume", "sat", "returns", "interrupted"]:
             observed = run(binary, script, directory)
-            expected = (ROOT / (script + ".json")).read_text()
-            if observed != expected:
+            expected = json.dumps(expected_v2(script), indent=2) + "\n"
+            if json.loads(observed) != json.loads(expected):
                 raise AssertionError("".join(difflib.unified_diff(
                     expected.splitlines(True), observed.splitlines(True),
                     fromfile="v46/" + script, tofile="current/" + script,
                 )))
             if script == "policy":
-                header = checkpoint.read_bytes().splitlines()[0]
-                if header != b"Pilot-v45-typed-misses-v2":
+                header = checkpoint.read_bytes().splitlines()[:3]
+                if header != [b"Pilot-v48-fuel-v2", b"65536", b"262144"]:
                     raise AssertionError(header)
-                # Test the current writer as well as the genuine legacy fixture.
-                if run(binary, "resume", directory) != (ROOT / "resume.json").read_text():
-                    raise AssertionError("Fresh checkpoint replay diverged")
-                checkpoint.write_bytes((ROOT / "legacy.cp").read_bytes())
+                # The next script loads this save in an independent process.
 
 
 def replay_boundaries(binary):

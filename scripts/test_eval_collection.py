@@ -62,15 +62,15 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual(modes["adaptive"]["leaf"], modes[expected]["leaf"])
             self.assertNotEqual(modes["fixed14"]["cost"], modes["fixed22"]["cost"])
 
-    def test_fuel_v1_journal_validation(self):
+    def test_fuel_v2_journal_validation(self):
         import analyze_observatory as obs
         path = self.root / "versioned.jsonl"
         w = {"ticks": 24}
-        events = [dict(type="run_header", step=0, accounting_version="fuel-v1"),
+        events = [dict(type="run_header", step=0, accounting_version="fuel-v2"),
                   dict(type="run_footer", step=1, work_delta=w, total_work=dict(w))]
         path.write_text("\n".join(map(json.dumps, events)))
         self.assertEqual(obs.load_trace(path)["footer"]["total_work"]["ticks"], 24)
-        bad_events = [dict(type="run_header", step=0, accounting_version="fuel-v1"),
+        bad_events = [dict(type="run_header", step=0, accounting_version="fuel-v2"),
                       dict(type="run_footer", step=1, work_delta={"ticks": 24, "cl_v": 1}, total_work=dict(w))]
         path.write_text("\n".join(map(json.dumps, bad_events)))
         with self.assertRaises(SystemExit):
@@ -83,8 +83,8 @@ class CollectionTests(unittest.TestCase):
                                "--observe", path], capture_output=True, text=True)
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
-        self.assertEqual(trace["header"]["accounting_version"], "fuel-v1")
-        self.assertEqual(trace["header"]["solver_version"], "v47")
+        self.assertEqual(trace["header"]["accounting_version"], "fuel-v2")
+        self.assertEqual(trace["header"]["solver_version"], "v48")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
         gate_work = [e for e in trace["events"] if e["type"] == "work" and e["op"] == "active_vars"]
@@ -99,7 +99,7 @@ class CollectionTests(unittest.TestCase):
         import analyze_observatory as analyzer
         _, path = self.trace()
         trace = analyzer.load_trace(path)
-        self.assertEqual(trace["header"]["accounting_version"], "fuel-v1")
+        self.assertEqual(trace["header"]["accounting_version"], "fuel-v2")
         self.assertEqual(analyzer.extract_clock_series(trace)[-1][0],
                          trace["footer"]["total_work"]["ticks"])
         records = [json.loads(line) for line in path.read_text().splitlines()]
@@ -205,8 +205,20 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(bad["summary"]["counts"], {"error": len(expected)})
         self.assertIsNone(bad["summary"]["win_rate"])
 
+    def test_accounting_versions_cannot_be_mixed(self):
+        import compare_policies
+        current = {"accounting_version": "fuel-v2"}
+        for old in ({}, {"accounting_version": "fuel-v1"}):
+            with self.assertRaisesRegex(ValueError, "accounting"):
+                runner.summarize([dict(status="compared", baseline=old, policy=current)])
+            with self.assertRaisesRegex(ValueError, "fuel-v2"):
+                compare_policies.summarize([{"rows": [{"audit": current}, {"audit": old}]}],
+                                           ["base", "other"], None)
+
     def test_summary_excludes_incomplete_and_orders_regressions(self):
-        rows = [dict(cnf=str(i), ratio=r, status="compared", policy={"selector_ns": 3, "selector_cost": 7})
+        rows = [dict(cnf=str(i), ratio=r, status="compared",
+                     baseline={"accounting_version": "fuel-v2"},
+                     policy={"accounting_version": "fuel-v2", "selector_ns": 3, "selector_cost": 7})
                 for i, r in enumerate((0.25, 1, 2, 4))]
         summary = runner.summarize(rows + [{"status": "cutoff", "ratio": None}])
         self.assertAlmostEqual(summary["geomean_ratio"], 2 ** 0.25)
@@ -499,7 +511,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         path = self.cnf.with_suffix(".checkpoint")
         self.fly(f"cutoff-cost 1\neval-seq solve-leaf\ncheckpoint c\nsave-checkpoint c {path}")
         data = path.read_bytes()
-        self.assertTrue(data.startswith(b"Pilot-v45-typed-misses-v2\n"))
+        self.assertTrue(data.startswith(b"Pilot-v48-fuel-v2\n"))
         import hashlib
         prior = b"Pilot-v42-work-v12-a\n"
         path.write_bytes(prior + hashlib.sha256(prior).digest())
@@ -535,7 +547,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
                 c = full["total_cost"]
                 self.assertTrue(full["complete"])
                 self.assertEqual(c, full["total_work"]["ticks"])
-                self.assertEqual(full["accounting_version"], "fuel-v1")
+                self.assertEqual(full["accounting_version"], "fuel-v2")
                 if name == "factor":
                     self.assertEqual([r["verdict"] for r in full["branches"]], ["SAT", "SAT"])
                 for cap in (1, 5, 10, 50, c-1, c, c+1):
@@ -1348,7 +1360,7 @@ class PilotDiagnosticsTests(unittest.TestCase):
         rows = self.fly("eval-seq if n + 1 > 2 then solve-leaf\ncutoff 1\naudit-work\naudit-work")
         first, second = rows["audit_work"]
         self.assertEqual(first, second)
-        self.assertEqual(first["accounting_version"], "fuel-v1")
+        self.assertEqual(first["accounting_version"], "fuel-v2")
         self.assertEqual(first["total_cost"], rows["eval_seq"][0]["total_cost"])
         for key in ("total", "operation", "macro", "policy", "depth"):
             self.assertEqual(first[key + "_delta"], 0)

@@ -1114,33 +1114,35 @@ impl Program {
         match expr {
             CondExpr::Compare { lhs, op, rhs } => {
                 // Charge actual operands and the comparison once.
-                let extended = true;
                 let mut w = Work::default();
                 let start = Instant::now();
-                let value = self.numeric(ctx, lhs, &mut w, extended)?;
-                let threshold = self.numeric(ctx, rhs, &mut w, extended)?;
-                let before = self.selector_cost;
-                if extended {
+                // Keep completed operands and the partial operand together.
+                // Only a reached comparison earns its own tick.
+                let operands = self.numeric(ctx, lhs, &mut w, true).and_then(|value| {
+                    let threshold = self.numeric(ctx, rhs, &mut w, true)?;
                     w.tick(1);
-                    self.selector_cache.profile.bill(
-                        "arithmetic",
-                        &self.selector_cache.owner,
-                        w,
-                        &mut self.selector_cost,
-                        false,
-                    );
-                    self.selectors += start.elapsed();
-                    trace::record_guard(
-                        ctx.prior.nodes,
-                        ctx.frame.depth,
-                        "policy_guard",
-                        self.selector_cost - before,
-                        !self.loop_vars.is_empty(),
-                        || format!("{lhs:?}={value} {op:?} {rhs:?}={threshold}"),
-                    );
-                    if self.check_budget(ctx, spent) {
-                        return Ok(false);
-                    }
+                    Ok((value, threshold))
+                });
+                let before = self.selector_cost;
+                self.selector_cache.profile.bill(
+                    "arithmetic",
+                    &self.selector_cache.owner,
+                    w,
+                    &mut self.selector_cost,
+                    false,
+                );
+                self.selectors += start.elapsed();
+                let (value, threshold) = operands?;
+                trace::record_guard(
+                    ctx.prior.nodes,
+                    ctx.frame.depth,
+                    "policy_guard",
+                    self.selector_cost - before,
+                    !self.loop_vars.is_empty(),
+                    || format!("{lhs:?}={value} {op:?} {rhs:?}={threshold}"),
+                );
+                if self.check_budget(ctx, spent) {
+                    return Ok(false);
                 }
                 Ok(match op {
                     CmpOp::Lt => value < threshold,
@@ -1693,7 +1695,7 @@ impl Program {
         );
         self.fuel = self.fuel.min(self.bulk.fuel);
         self.compute_fuel = self.fuel;
-        if self.bulk.interrupted.is_some() {
+        if self.bulk.interrupted {
             return Err(self.hook_exhausted().into());
         }
         result

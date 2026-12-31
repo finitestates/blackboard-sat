@@ -257,7 +257,7 @@ impl Expr<'_, '_> {
             .as_deref_mut()
             .ok_or("Reduction requires a compute budget")?;
         if gate.fuel == 0 || gate.remaining.is_some_and(|cap| self.work.cost() > cap) {
-            gate.interrupted = Some(self.work);
+            gate.interrupted = true;
             return Err("Interrupted array reduction".into());
         }
         gate.fuel -= 1;
@@ -953,7 +953,8 @@ pub(in crate::pilot) struct Bulk {
     pub held: usize,
     pub fuel: usize,
     pub remaining: Option<u64>,
-    pub interrupted: Option<Work>,
+    // Callers own the work delta, including on an early return.
+    pub interrupted: bool,
 }
 
 impl Program {

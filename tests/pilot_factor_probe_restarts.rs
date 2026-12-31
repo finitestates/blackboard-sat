@@ -34,8 +34,8 @@ fn assert_audit_ok(log: &str) {
         "audit failed: {line}"
     );
     assert!(
-        line.contains(r#""accounting_version":"fuel-v1""#),
-        "expected fuel-v1 in audit: {line}"
+        line.contains(r#""accounting_version":"fuel-v2""#),
+        "expected fuel-v2 in audit: {line}"
     );
     for delta in [
         r#""total_delta":0"#,

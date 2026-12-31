@@ -2,6 +2,13 @@
 
 Use the [language specification](PILOT_MANUAL.md) for current syntax, limits and behavior. This archive preserves the release notes and examples from the manual at [1dd2b2d](https://github.com/finitestates/blackboard-sat/blob/1dd2b2d8b88daa598288882549ea248f9ea81fe5/PILOT_MANUAL.md). Commands, checkpoint formats and measurement rules in older entries describe their own versions.
 
+## v48 · Breaking change to fuel accounting
+
+- `fuel-v2` replaces `fuel-v1` for all runs. Interrupted statements now post their own work exactly once. Guard evaluation includes completed operands and partial work, even when the comparison is never reached.
+- The four interrupted regression cases change from 12, 12, 0 and 7 ticks to 6, 6, 15 and 7 ticks. Recheck tight budgets and regenerate historical baselines. The [verification notes](PILOT_V48.md) explain each case.
+- The new `Pilot-v48-fuel-v2` checkpoint format always saves both hook and storage settings. Older saves require [exp/v47](https://github.com/finitestates/blackboard-sat/tree/exp/v47) or their original binary. There is no compatibility switch.
+- Collection and comparison tools exclude incompatible accounting versions. See [migration guidance](PILOT_MANUAL.md#moving-from-v47-to-v48).
+
 ## v47 · Stack-safe Pilot evaluation
 
 - Compiled integer expressions, conditions, statement blocks and normalization recipes use indexed nodes. Explicit continuations handle function calls, macro helpers, scoped loops and lazy reduction keys.
@@ -15,6 +22,8 @@ Use the [language specification](PILOT_MANUAL.md) for current syntax, limits and
 
 | Release | Changes |
 | --- | --- |
+| v48 | Exactly-once interrupted billing and versioned checkpoint break |
+| v47 | Stack-safe execution and explicit resource limits |
 | v43 | Single tick counter, cumulative caps, subtree ticks and checkpoint replay |
 | v40-a | Full partition enumeration, compact components, adjustable fuel, active scans and incremental candidate models |
 | v40 | Factoring, cube covers, probes, verification, restarts and polynomial exits |

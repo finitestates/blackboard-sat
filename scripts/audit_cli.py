@@ -197,6 +197,7 @@ def audit(tmp, args):
     for label, rows in [("missing version", [header, *one[1:]]),
                         ("old version", [dict(header, accounting_version="work-v1"), *one[1:]]),
                         ("previous billing", [dict(header, accounting_version="work-v12-a"), *one[1:]]),
+                        ("fuel-v1", [dict(header, accounting_version="fuel-v1"), *one[1:]]),
                         ("missing footer", one[:-1])]:
         write_rows(rows)
         report = analyze("--compare", tmp/"one.jsonl", other)

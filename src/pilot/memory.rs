@@ -451,7 +451,6 @@ impl Memory {
         env: &mut program::control::EvalEnv<'_>,
         index: i64,
         len: usize,
-        w: &Work,
     ) -> Result<(), String> {
         if index < 0 || index as u64 >= MAX_ARRAY_LEN as u64 {
             return Ok(());
@@ -459,7 +458,7 @@ impl Memory {
         let growth = (index as usize + 1).saturating_sub(len);
         if let Some(bulk) = env.bulk.as_deref_mut() {
             if growth > bulk.fuel {
-                bulk.interrupted = Some(*w);
+                bulk.interrupted = true;
                 return Err("Array growth exceeded compute fuel".into());
             }
             let extra = array_slots(index as usize + 1).saturating_sub(array_slots(len));
@@ -499,7 +498,7 @@ impl Memory {
                 let len = buf.len();
                 // Release the scratch borrow before charging its growth.
                 let _ = buf;
-                Self::charge_growth(env, index, len, w)?;
+                Self::charge_growth(env, index, len)?;
                 let buf = env
                     .scratch
                     .as_deref_mut()
@@ -523,7 +522,7 @@ impl Memory {
                     }
                 }
                 let len = self.tables.get(tname).map_or(0, |v| v.len());
-                Self::charge_growth(env, index, len, w)?;
+                Self::charge_growth(env, index, len)?;
                 self.table_set(tname, index, v, w, hook)
             }
             AssignTarget::IndexedBank(scope, idx_expr) => {

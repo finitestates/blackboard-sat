@@ -157,7 +157,7 @@ fn effects_are_checked_at_use() {
     }
 }
 #[test]
-fn legacy_disk_golden() {
+fn historical_golden_with_v2_deltas() {
     assert!(Command::new("python3")
         .args(["tests/v46/compare.py", env!("CARGO_BIN_EXE_blackboard_sat")])
         .status()
@@ -171,7 +171,7 @@ fn nondefault_limits_survive_disk_resume() {
     ok(&format!("set-hook-fuel 120000\nset-live-slots 30000\nmacro child = solve-leaf\nmacro h = set search.result = +/[1..70000](1)\ncutoff-cost 1\neval-seq split 1 recurse child after h\ncheckpoint c\nsave-checkpoint c {path}\n"));
     assert!(std::fs::read(&file)
         .unwrap()
-        .starts_with(b"Pilot-v47-resource-limits-v1\n120000\n30000\n"));
+        .starts_with(b"Pilot-v48-fuel-v2\n120000\n30000\n"));
     let log = ok(&format!(
         "set-hook-fuel 1\nmacro h = noop\nload-checkpoint c {path}\nresume c 1000000\nregisters\n"
     ));

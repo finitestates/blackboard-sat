@@ -1,4 +1,4 @@
-"""Read-only comparison of the four interrupted v46 cases at seven cutoffs."""
+"""Check v48 costs on the historical interruption script around both cutoffs."""
 import json
 from pathlib import Path
 import subprocess
@@ -17,17 +17,26 @@ def observations(binary, cutoff):
     for event in map(json.loads, output.splitlines()):
         assert event["event"] != "error", event
         if event["event"] == "eval_seq":
+            assert event["accounting_version"] == "fuel-v2"
             cost = event["logical_cost"]
             assert cost == event["solver_cost"] + event["selector_cost"]
-            assert cost == event["total_work"]["ticks"]
+            assert cost == event["total_work"]["ticks"] == event["total_cost"]
+            assert event["policy_profile"]["overshoot_cost"] == max(0, cost - cutoff)
             results.append((cost, event["stop_reason"]))
     return results
 
 
-if __name__ == "__main__":
-    for limit in (5, 6, 7, 11, 12, 13, 30):
+def check(binary):
+    # Each f(_) costs two ticks. Every domain visit costs one.
+    # Five f(1) calls plus five numeric operator dispatches cost 15.
+    for limit in (5, 6, 7, 11, 12, 13, 14, 15, 16, 30):
         expected = [(cost, "total_cutoff" if cost > limit else "compute_fuel")
-                    for cost in (12, 12, 0, 6 if limit == 5 else 7)]
-        actual = observations(sys.argv[1], limit)
+                    for cost in (6, 6, 15, 6 if limit == 5 else 7)]
+        actual = observations(binary, limit)
         assert actual == expected, (limit, expected, actual)
-        print(limit, actual)
+        if __name__ == "__main__":
+            print(limit, actual)
+
+
+if __name__ == "__main__":
+    check(sys.argv[1])

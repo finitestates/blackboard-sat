@@ -206,7 +206,7 @@ pub struct RfsStats {
     pub peak_queue_len: usize,
     /// Aggregated pass counters across all descendant (`depth > 0`) reductions.
     pub tree_reduce: ReduceStats,
-    /// Total deterministic work counter (`fuel-v1`).
+    /// Total deterministic work counter.
     pub work: Work,
 }
 

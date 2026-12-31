@@ -1,4 +1,4 @@
-//! Regression tests for `let x = y`, `active`, and `try X else Y` with fuel-v1 accounting.
+//! Regression tests for `let x = y`, `active`, and `try X else Y` with fuel-v2 accounting.
 use blackboard_sat::{
     lit::Formula,
     pilot::{run_pilot_io, PilotConfig},

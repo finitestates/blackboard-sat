@@ -1,6 +1,6 @@
 # `blackboard_sat`
 
-Zero-dependency Rust SAT solver, stateless multi-core engine, standalone algebraic logical compiler, and programmable **Pilot** tactic workbench—combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)**, a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict $O(T \cdot (n + m + L))$ linear space (`TrackingAlloc`), deterministic fuel budgeting (`fuel-v1`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
+Zero-dependency Rust SAT solver, stateless multi-core engine, standalone algebraic logical compiler, and programmable **Pilot** tactic workbench—combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)**, a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict $O(T \cdot (n + m + L))$ linear space (`TrackingAlloc`), deterministic fuel budgeting (`fuel-v2`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
 ## Quick Start & CLI Usage
 
@@ -98,11 +98,11 @@ Solve_{L, S}(F):
 - **Tier 0 (`T0`) guarantees:** `run_tier0_to_fixpoint` + `unit_and_equiv_reduce` is an idempotent normalizer that runs physical unit/equivalence compaction (ELS), materializes `GlobalBlackboard` binaries with 1-step binary resolution, runs level-0 2WL+BIG unit propagation, and collapses 2-SAT Tarjan SCCs. On `Continue`, `F` is **unit-free, equivalence-collapsed, tautology-free, binary-deduplicated, and 2-SAT-SCC-closed**.
 - **Parallel execution** shares immutable formulas and schedules sibling branches and disconnected components across workers. A SAT hit cancels sibling work via `AtomicBool`.
 
-## Deterministic Fuel & Real Performance Measurement (`fuel-v1`)
+## Deterministic Fuel & Real Performance Measurement (`fuel-v2`)
 
-Resource limits in Blackboard-SAT are split cleanly into two separate concerns:
+Pilot v48 uses `fuel-v2` exclusively. A stopped expression contributes its performed work once. Use [exp/v47](https://github.com/finitestates/blackboard-sat/tree/exp/v47) to finish `fuel-v1` checkpoints. Start fresh in v48 for comparable results. See [migration and replay](PILOT_MANUAL.md#interruptions-and-replay).
 
-- **Deterministic Fuel (`src/work.rs`, `fuel-v1`):** A single monotone `u64` tick counter (`Work { pub ticks: u64 }`) accumulated locally with zero hot-path atomics. Passes and Pilot steps charge coarse logical ticks at loop boundaries so `--cutoff`, `cutoff-cost N`, `try/else`, and checkpoint/replay are deterministic and reproducible. `Profile` in `src/pilot/flight.rs` attributes ticks by caller (pass, selector, or `macro:<name>`) for Observatory and JSON diagnostics.
+- **Deterministic Fuel (`src/work.rs`, `fuel-v2`):** A single monotone `u64` tick counter (`Work { pub ticks: u64 }`) accumulated locally with zero hot-path atomics. Passes and Pilot steps charge coarse logical ticks at loop boundaries so `--cutoff`, `cutoff-cost N`, `try/else`, and checkpoint/replay are deterministic and reproducible. `Profile` in `src/pilot/flight.rs` attributes ticks by caller (pass, selector, or `macro:<name>`) for Observatory and JSON diagnostics.
 - **Real Performance Measurement:** `ticks` is a deterministic safety fuse, **not** a CPU, cache, or allocator simulator. To compare real speed across solver configurations or Pilot strategies, measure **wall-clock time (`wall_ms`)**, **hardware retired instructions** (`perf stat -e instructions,cycles,cache-misses` on Linux), **peak memory (`TrackingAlloc::peak_bytes()`)**, and **search tree size (`nodes`, `splits`, `leaf_calls`)**.
 
 ## Architecture & Module Map
@@ -128,7 +128,7 @@ Resource limits in Blackboard-SAT are split cleanly into two separate concerns:
 - **Regime III — Standalone Logical Compiler (`--compile`, `--compile-fast`, `--witness`, `--reconstruct`)**
   - Compiles any DIMACS CNF to a fixpoint and emits a densely compacted `1..=k` CNF paired with a self-contained `.undo` witness file (`WitnessFile`). `--reconstruct` lifts external solver models (SAT-Competition, MiniSat, or raw) back to verified original variables.
 - **Regime IV — Fuel & Observatory (`src/work.rs`, `src/observatory.rs`, `scripts/analyze_observatory.py`)**
-  - Single-counter deterministic `Work { ticks: u64 }` (`fuel-v1`) collected locally per worker with zero hot-path atomics.
+  - Single-counter deterministic `Work { ticks: u64 }` (`fuel-v2`) collected locally per worker with zero hot-path atomics.
   - Zero-dependency JSONL Observatory (`obs-v1`) keyed by pure-Rust SHA-256 `formula_fingerprint` and deterministic structural `node_path` IDs (`"0"`, `"0.b1"`, `"0.b1.c0"`), plus `--replay` / `--strict-replay` / `--counterfactual`.
 - **Interactive Pilot (`src/pilot.rs`, `src/pilot/program.rs`, `src/pilot/search.rs`, `src/pilot/selectors.rs`, `src/pilot/steps.rs`, `src/pilot/repl.rs`, `src/pilot_ops.rs`)**
   - Run tactics interactively, send `ready`-framed NDJSON with `--json`, or run a policy in batch with `-e` / `--pilot-eval` or `--pilot-file`. Define multiline `{ ... }` macros and inspect persistent state with `tables` and `table`.
@@ -165,6 +165,10 @@ python3 scripts/work_guard.py target/release/blackboard_sat
 ```
 
 ## Changelog
+
+### v48 · Breaking change to Pilot billing
+
+Interrupted statements keep their own work. Guards account for completed operands as well as the interrupted operand. Solver operations and function calls retain their previous costs. Cutoffs still admit a result at exactly the limit. All new checkpoints use `Pilot-v48-fuel-v2`. The [verification notes](PILOT_V48.md) list the changed totals and replay tests.
 
 ### v47 · Pilot recursion and streaming reductions
 

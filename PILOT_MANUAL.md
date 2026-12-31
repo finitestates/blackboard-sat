@@ -1,6 +1,6 @@
-# Pilot language specification · v47
+# Pilot language specification · v48
 
-Pilot programs inspect a CNF, transform it and decide how to search its residual formula. This reference describes the `fuel-v1` interpreter. See [Pilot changelog](PILOT_CHANGELOG.md) for release notes, migration guidance and the original experiments.
+Pilot programs inspect a CNF, transform it and decide how to search its residual formula. This reference describes the `fuel-v2` interpreter. See [Pilot changelog](PILOT_CHANGELOG.md) for release notes, migration guidance and the original experiments.
 
 [Start](#start) · [Syntax](#syntax) · [Values and storage](#values-and-storage) · [Control flow](#control-flow) · [Selectors](#selectors) · [Formula operations](#formula-operations) · [Normalization](#normalization) · [Search](#search) · [Return hooks](#return-hooks) · [Resource limits](#resource-limits) · [Experiments](#experiments) · [Interactive commands](#interactive-commands)
 
@@ -757,7 +757,7 @@ For ranked selection with K greater than one, the interpreter keeps a heap whose
 
 ### Fuel and resuming a Solo run
 
-`set-fuel` prints the current per-node control and compute allowances. `set-fuel CONTROL COMPUTE` accepts integers from 1 through 100000000. `set-fuel default` restores 4096 and 262144. Inspect `remaining_control_fuel` and `remaining_compute_fuel` before optional work. These instruction limits are independent of `fuel-v1` ticks.
+`set-fuel` prints the current per-node control and compute allowances. `set-fuel CONTROL COMPUTE` accepts integers from 1 through 100000000. `set-fuel default` restores 4096 and 262144. Inspect `remaining_control_fuel` and `remaining_compute_fuel` before optional work. These instruction limits are independent of `fuel-v2` ticks.
 
 ```text
 set-fuel 5 3
@@ -768,7 +768,7 @@ resume low 100000
 audit-work
 ```
 
-Fuel exhaustion reports `STOPPED` with `control_fuel` or `compute_fuel`. Solo can save this point just like a cost cutoff. Resume uses the larger of the saved and current allowances for each pool. It re-executes the interrupted node from its input. Loop counters, scratch and candidate state inside an interrupted instruction are not serialized. Raise the exhausted limit before resuming. With default hook and storage settings, checkpoints keep the `Pilot-v45-typed-misses-v2` layout. Nondefault settings use `Pilot-v47-resource-limits-v1`. Both formats restore the saved definitions, hook allowance and live slot limit. Older readers cannot load the extension.
+Fuel exhaustion reports `STOPPED` with `control_fuel` or `compute_fuel`. Solo can save this point just like a cost cutoff. Resume uses the larger of the saved and current allowances for each pool. It re-executes the interrupted node from its input. Loop counters, scratch and candidate state inside an interrupted instruction are not serialized. Raise the exhausted limit before resuming. Every v48 checkpoint stores the hook and live storage allowances explicitly, including their defaults. A resume restores both settings and the saved definitions.
 
 | Command | Scope |
 | --- | --- |
@@ -794,7 +794,7 @@ Use `cutoff-cost` alone to inspect the setting and `cutoff-cost off` to clear it
 
 | Field | Meaning |
 | --- | --- |
-| `accounting_version` | `fuel-v1` |
+| `accounting_version` | `fuel-v2` |
 | `total_work` | Deterministic fuel object `{"ticks": N}` across solver and policy |
 | `solver_cost` | The solver contribution (`ticks`). Includes restrictions and downstream solves |
 | `selector_cost` | Discovery, policy computation, and hook work (`ticks`) |
@@ -802,18 +802,36 @@ Use `cutoff-cost` alone to inspect the setting and `cutoff-cost off` to clear it
 | `cutoff_info` | Effective budget, expenditure, overshoot, depth and last operation |
 | `policy_profile.costs` | Operation and `macro:<name>` caller attribution. Sum each view separately |
 
-Because `fuel-v1` is a single additive `u64` counter, there is no byte-carry rounding or `stream-carry` adjustment: `solver_cost + selector_cost == total_cost == total_work.ticks` holds identically at every step and depth.
+Because `fuel-v2` is a single additive `u64` counter, there is no byte-carry rounding or `stream-carry` adjustment: `solver_cost + selector_cost == total_cost == total_work.ticks` holds identically at every step and depth.
 
 Use `remaining_total_cost` to steer a policy. The old solver and selector remaining-cost names read the same effective cap. Spend on selectors, probes, failed attempts and verification competes with spend on solving. `solver_cost` and `selector_cost` still explain the allocation.
 
 ### Interruptions and replay
 
-* Scalar operations are atomic. Native reductions, leaf calls and several discovery and rewrite kernels also finish their current operation before the next budget check. Overshoot is measured. A cap controls admission of a result and does not enforce a wall-time limit.
-* `sum` and active array reductions check compute fuel per element. Node-level `decay` processes up to 64 entries between budget checks, with one compute unit per entry. Hooks have their own bounded operation allowance.
-* Disk checkpoints use the Pilot-v45-typed-misses-v2 version. Older checkpoints are rejected before loading their state because transformation failure semantics changed. Start a fresh evaluation for those files.
+Pilot v48 uses `fuel-v2` for every run. The operation that evaluates an expression owns its ticks on completion, interruption and failure. The stop handler reports the reason without adding work. The `integer` profile row owns an integer declaration’s expression. An assignment’s `set` row includes the index and value. The `arithmetic` row includes guard operands and each numeric operator dispatched. A comparison costs one tick only after both operands complete. An interrupted operation no longer creates a second `array-reduction` row.
 
-Solo keeps completed search progress where a frontier is available. It replays an interrupted node from its input. An interrupted opening or final return without a frontier can rerun from the root. Scratch, an array cursor and partially executed updates do not form a continuation. A resumed cost describes the logical run. Timing also includes replay overhead.
-* Use `checkpoint a`, `save-checkpoint a FILE`, `load-checkpoint a FILE` and `resume a EXTRA_COST`. Raise fuel first for a fuel stop. The file header is `Pilot-v45-typed-misses-v2`. Files from older binaries require their original reader.
+Scalar operations are atomic. Native reductions, leaf calls and several discovery and rewrite kernels finish their current operation before the next budget check. `sum` and active reductions check compute fuel per element. Node-level `decay` processes up to 64 entries between checks. Hooks share their own bounded allowance. A combined cost above the limit takes precedence over a compute stop. The cost limit admits equality.
+
+Run this example with `blackboard_sat --pilot-solo --json tests/v46/u.cnf`.
+
+```text
+fn f(x) = x+1
+set-fuel 200 5
+eval-seq set search.x = +/[1..10](f(_)) ; solve-leaf
+checkpoint low
+save-checkpoint low low.cp
+set-fuel default
+resume low 100000
+audit-work
+```
+
+One compute unit enters the assignment. Two visits and two function calls consume the other four. Each visit, call and addition costs one tick, so the interrupted prefix costs six ticks. The register write never happens in that attempt. The resumed run costs 85 logical ticks, with six replay ticks and 91 physical ticks. A fresh process can use `load-checkpoint low low.cp` followed by `resume low 100000`.
+
+Solo retains completed search progress where a frontier is available. An interrupted opening or final return without a frontier can rerun from the root. Scratch, cursors and incomplete writes are discarded. Each resumed run reports `logical_cost + replay_cost == physical_total_cost`.
+
+### Moving from v47 to v48
+
+All saves use `Pilot-v48-fuel-v2`. To finish an old checkpoint, use the [v47 branch](https://github.com/finitestates/blackboard-sat/tree/exp/v47) with its original inputs. To migrate a policy, rerun the original CNF and script in v48, then create a new checkpoint. Editing an old header cannot recover the missing work. Keep historical results labeled `fuel-v1`. Recompute baselines under `fuel-v2` before comparing costs.
 
 Interpret the work object using `accounting_version`. A tick is a deterministic unit of work, with no conversion to time or bytes.
 

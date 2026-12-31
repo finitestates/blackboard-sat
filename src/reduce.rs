@@ -540,7 +540,7 @@ pub struct ReduceStats {
     pub t4_horn_runs: usize,
     pub final_has_xor: bool,
     pub final_has_amo: bool,
-    /// Deterministic fuel counter (`fuel-v1`).
+    /// Deterministic fuel counter.
     pub work: Work,
 }
 
