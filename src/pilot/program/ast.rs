@@ -98,6 +98,9 @@ pub(super) enum Stmt {
 }
 
 fn is_valid_let_name(name: &str) -> bool {
+    if name == "_" {
+        return true;
+    }
     name.starts_with(|c: char| c.is_ascii_alphabetic())
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         && !matches!(
@@ -277,6 +280,81 @@ fn parse_seq_depth(
     Ok(out)
 }
 
+/// Record the first operator at each precedence while checking delimiter pairs.
+/// A selector's colon and a cube separator are ordinary operand characters.
+#[derive(Default)]
+struct Operators {
+    question: Option<usize>,
+    colon: Option<usize>,
+    fallback: Option<usize>,
+    pipe: Option<usize>,
+}
+
+fn operators(s: &str) -> Result<Operators, String> {
+    let mut ops = Operators::default();
+    let mut stack = Vec::new();
+    let mut pending = 0;
+    for (i, ch) in s.char_indices() {
+        let before = &s[..i];
+        let after = &s[i + ch.len_utf8()..];
+        match ch {
+            '(' => stack.push(')'),
+            '[' => stack.push(']'),
+            '{' => stack.push('}'),
+            ')' | ']' | '}' => {
+                if stack.pop() != Some(ch) {
+                    return Err(format!("Unmatched '{ch}'"));
+                }
+            }
+            _ if !stack.is_empty() => {}
+            '|' if !before.ends_with('|') => {
+                if after.starts_with('|') && !after.starts_with("||") {
+                    ops.fallback.get_or_insert(i);
+                } else if after.starts_with('>') {
+                    ops.pipe.get_or_insert(i);
+                }
+            }
+            '?' | ':'
+                if (before.is_empty()
+                    || before.ends_with(char::is_whitespace)
+                    || before.ends_with([')', '}']))
+                    && (after.is_empty()
+                        || after.starts_with(char::is_whitespace)
+                        || after.starts_with(['(', '{'])) =>
+            {
+                if ch == '?' {
+                    ops.question.get_or_insert(i);
+                    pending += 1;
+                } else if pending > 0 {
+                    pending -= 1;
+                    if pending == 0 {
+                        ops.colon.get_or_insert(i);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(close) = stack.pop() {
+        return Err(format!("Unclosed delimiter, expected '{close}'"));
+    }
+    if pending != 0 {
+        return Err("Expected ':' to match '?' in ternary conditional".into());
+    }
+    Ok(ops)
+}
+
+fn condition(src: &str, locals: &BTreeSet<String>) -> Result<IfCond, String> {
+    if src.contains('{') {
+        Ok(IfCond::Interpolated(src.to_owned()))
+    } else {
+        Ok(IfCond::Compiled(parse_cond_expr_with_locals(
+            &src.split_whitespace().collect::<Vec<_>>(),
+            locals,
+        )?))
+    }
+}
+
 pub(super) fn parse_step(
     step: &str,
     depth: usize,
@@ -301,6 +379,50 @@ pub(super) fn parse_step(
         )?));
     }
     let head = step.split_whitespace().next().unwrap();
+    if !matches!(
+        head.to_ascii_lowercase().as_str(),
+        "if" | "while" | "for" | "repeat" | "loop" | "try" | "int" | "set" | "let"
+    ) {
+        let ops = operators(step)?;
+        let arm = |s: &str| parse_seq_depth(s, depth + 1, &mut locals.clone());
+        if let (Some(q), Some(c)) = (ops.question, ops.colon) {
+            let (cond, yes, no) = (
+                step[..q].trim(),
+                step[q + 1..c].trim(),
+                step[c + 1..].trim(),
+            );
+            if cond.is_empty() || yes.is_empty() || no.is_empty() {
+                return Err("Expected non-empty condition and arms around '?' and ':'".into());
+            }
+            return Ok(Stmt::If {
+                cond: condition(cond, locals)?,
+                yes: arm(yes)?,
+                no: Some(arm(no)?),
+            });
+        }
+        if let Some(i) = ops.fallback {
+            let (lhs, rhs) = (step[..i].trim(), step[i + 2..].trim());
+            if lhs.is_empty() || rhs.is_empty() {
+                return Err("Expected non-empty arms around '||'".into());
+            }
+            return Ok(Stmt::Try {
+                primary: arm(lhs)?,
+                fallback: arm(rhs)?,
+            });
+        }
+        if let Some(i) = ops.pipe {
+            let (lhs, rhs) = (step[..i].trim(), step[i + 2..].trim());
+            if lhs.is_empty() || rhs.is_empty() {
+                return Err("Expected non-empty arms around '|>'".into());
+            }
+            let mut body = vec![Stmt::Let {
+                name: "_".into(),
+                expr: lhs.into(),
+            }];
+            body.extend(arm(rhs)?);
+            return Ok(Stmt::Block(body));
+        }
+    }
     // Defer parsing of steps that require runtime `{expr}` interpolation before dispatch.
     if step.contains('{')
         && !matches!(
@@ -308,6 +430,13 @@ pub(super) fn parse_step(
             "for" | "if" | "try" | "while" | "repeat" | "probe" | "loop"
         )
     {
+        // Check scoring syntax even in untaken split arms. Values remain node-local.
+        if head == "split" {
+            for field in step.split('{').skip(1) {
+                let (expr, _) = field.split_once('}').ok_or("Missing '}' in target")?;
+                control::validate_expr(expr, locals, &mut |_| true)?;
+            }
+        }
         return Ok(Stmt::Interpolated(step.to_owned()));
     }
     if let Some((head_name, rest)) = step.split_once('(') {
@@ -460,14 +589,14 @@ pub(super) fn parse_step(
         }
         "factor" => {
             let usage = "Expected factor [compact] recurse NAME [after HOOK]";
-            let (compact, args) = args
-                .strip_prefix("compact ")
-                .map_or((false, args), |rest| (true, rest.trim()));
             let (args, after) = split_after(args)?;
             let parts: Vec<_> = args.split_whitespace().collect();
-            if parts.len() != 2 || parts[0] != "recurse" {
-                return Err(usage.into());
-            }
+            let compact = parts.first() == Some(&"compact");
+            let target = match &parts[usize::from(compact)..] {
+                [] => "rec",
+                ["recurse" | "->", name] => name,
+                _ => return Err(usage.into()),
+            };
             Ok(Stmt::Split(SplitSpec {
                 op,
                 usage,
@@ -479,7 +608,7 @@ pub(super) fn parse_step(
                 raw_args_pre: String::new(),
                 pos: 0,
                 order_token: None,
-                target: parts[1].to_owned(),
+                target: target.to_owned(),
                 after,
             }))
         }
@@ -495,16 +624,16 @@ pub(super) fn parse_step(
             };
             let (args, after) = split_after(args)?;
             let parts: Vec<_> = args.split_whitespace().collect();
-            let recurse_positions: Vec<usize> = parts
+            let pos = parts
                 .iter()
-                .enumerate()
-                .filter_map(|(i, &w)| (w == "recurse").then_some(i))
-                .collect();
-            if recurse_positions.len() != 1 {
-                return Err(usage.into());
-            }
-            let pos = recurse_positions[0];
-            if pos == 0 || pos + 2 != parts.len() {
+                .position(|w| matches!(*w, "recurse" | "->"))
+                .unwrap_or(parts.len());
+            let target = match &parts[pos..] {
+                [] => "rec",
+                [_, name] if !matches!(*name, "recurse" | "->") => name,
+                _ => return Err(usage.into()),
+            };
+            if pos == 0 {
                 return Err(usage.into());
             }
             let raw_args_pre = if op == "choicesplit" {
@@ -518,8 +647,8 @@ pub(super) fn parse_step(
                 first_arg: parts[0].to_owned(),
                 raw_args_pre,
                 pos,
-                order_token: parts.get(1).map(|s| (*s).to_owned()),
-                target: parts[pos + 1].to_owned(),
+                order_token: parts[..pos].get(1).map(|s| (*s).to_owned()),
+                target: target.to_owned(),
                 after,
             }))
         }
@@ -629,14 +758,7 @@ pub(super) fn parse_step(
             if cond_src.is_empty() {
                 return Err("Expected condition before 'then'".into());
             }
-            let cond = if cond_src.contains('{') {
-                IfCond::Interpolated(cond_src.to_owned())
-            } else {
-                IfCond::Compiled(parse_cond_expr_with_locals(
-                    &cond_src.split_whitespace().collect::<Vec<_>>(),
-                    locals,
-                )?)
-            };
+            let cond = condition(cond_src, locals)?;
             let rest = args[then_end..].trim();
             let (yes_src, no_src) = match find_top_level_word(rest, "else")? {
                 Some((es, ee)) => (rest[..es].trim(), Some(rest[ee..].trim())),

@@ -7,6 +7,11 @@ use crate::reduce::UndoStack;
 use crate::rfs::measured_leaf;
 use diagnostics::OpenStats;
 
+// Live DFS and checkpoint replay must dispatch the same anonymous policy.
+fn policy_source<'a>(name: &'a str, root_source: &'a str) -> &'a str {
+    if name == "__root__" { root_source } else { name }
+}
+
 #[derive(Clone)]
 struct Trail {
     prior: History,
@@ -1033,7 +1038,7 @@ impl Search {
                         explored_siblings: vec![],
                     };
                     let prior = trail.prior.clone();
-                    let mut p = Program::run_with_prior(&cf, cfg, macros, name, limit, prior)
+                    let mut p = Program::run_with_prior(&cf, cfg, macros, policy_source(name, root_source), limit, prior)
                         .map_err(|e| format!("Policy {name} at depth {d}: {e}"))?;
                     if p.exploratory {
                         return Err(format!(

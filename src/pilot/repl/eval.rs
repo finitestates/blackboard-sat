@@ -5,7 +5,7 @@ impl ReplSession {
     #[allow(unused_variables, unused_mut)]
     pub(super) fn dispatch_eval<W: Write>(
         &mut self,
-        mut out: &mut W,
+        mut out: &mut PilotOutput<W>,
         cmd: &str,
         rest: &str,
         cmd_start: Instant,

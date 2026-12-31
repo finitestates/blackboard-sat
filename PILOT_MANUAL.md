@@ -1,4 +1,4 @@
-# Pilot language specification · exp/v45
+# Pilot language specification · exp/v46-a
 
 Pilot programs inspect a CNF, transform it and decide how to search its residual formula. This reference describes the `fuel-v1` interpreter. See [Pilot changelog](PILOT_CHANGELOG.md) for release notes, migration guidance and the original experiments.
 
@@ -68,8 +68,8 @@ primitive  = "candidate-init" SOURCE | "candidate-flip" integer
 update     = "int" NAME "=" integer | "let" NAME "=" TARGET
            | "set" LOCATION "=" integer | "clear" "scratch"
            | "decay" TABLE RATIO ;
-partition  = SPLITTER OPERANDS "recurse" call [ "after" NAME [ "(" expression { "," expression } ")" ] ]
-           | "factor" [ "compact" ] "recurse" call [ "after" NAME [ "(" expression { "," expression } ")" ] ] ;
+partition  = SPLITTER OPERANDS [ ("recurse" | "->") call ] [ "after" NAME [ "(" expression { "," expression } ")" ] ]
+           | "factor" [ "compact" ] [ ("recurse" | "->") call ] [ "after" NAME [ "(" expression { "," expression } ")" ] ] ;
 exit       = "solve" | "solve-leaf" | "solve-2sat" | "solve-horn"
            | "restart" | "eval-var" LITERAL | "try-model" SOURCE ;
 condition  = conjunction { "or" conjunction } ;
@@ -81,9 +81,37 @@ predicate  = ("not" | "!") predicate | "(" condition ")"
 
 Use a name as a complete step, as in `seq clean ; clean`. Names are case-sensitive, start with an ASCII letter and continue with ASCII letters, digits, underscores or hyphens. Avoid command names. Bodies resolve at invocation, so redefining a helper changes callers. The session retains definitions across undo and bookmark jumps. To reuse them in a new process, save the commands in a text file and pipe it to `--pilot` or `--pilot-solo`. Multi-line commands are supported in both the REPL and piped files whenever `{ ... }` braces remain open across lines or a line ends with `\`; blank lines and full-line `#` comments are skipped even inside multi-line blocks (while mid-line `#` remains part of selector rank tokens like `@top-var#2`).
 
-Integer, loop and `let` names begin with an ASCII letter and continue with letters, digits or underscores. Reserve hyphens for macro names. Avoid keywords as binding names. `active` also accepts a numeric variable ID. `active-at-most` takes a nonnegative integer bound.
+Except for the special `let _` topic, integer, loop and `let` names begin with an ASCII letter and continue with letters, digits or underscores. Reserve hyphens for macro names. Avoid keywords as binding names. `active` also accepts a numeric variable ID. `active-at-most` takes a nonnegative integer bound.
 
-A semicolon outside braces ends the current step, including a one-step conditional arm. Use `if C then { A ; B } else D` to guard both A and B. An `else if` or `else try` chain associates to the right. Enclose a nested `if` or `try` in the first arm in braces to disambiguate its `else`. Use spaces around control keywords and comparison operators. Numeric caps on `while` are no longer accepted.
+A semicolon outside braces ends the current step, including a one-step conditional arm. Use `if C then { A ; B } else D` to guard both A and B. An `else if` or `else try` chain associates to the right. Enclose a nested `if` or `try` in the first arm in braces to disambiguate its `else`. Use spaces around control keywords. Numeric caps on `while` are no longer accepted.
+
+### One-Liner Shorthands
+
+Run a sequence directly from the shell. Quote it so the shell leaves the operators alone.
+
+```bash
+blackboard_sat problem.cnf -e 't0 ; n<=14 ? leaf : solve-2sat || choicesplit @tightest-eo || split {argmax(v,pos(v)*neg(v))}'
+```
+
+`-e` (also `--pilot-eval`) runs one `eval-seq --model`. Use `--pilot-file PATH` for a script of REPL commands, including macro definitions and multiple evaluations. Both default to Solo. Pass `--pilot` to enable native solving. In text and JSON modes any command error gives exit code 2. Otherwise the last `eval-seq` gives 10 for SAT, 20 for UNSAT and 0 for any other outcome or no evaluation.
+
+Within a semicolon-delimited step, the operators below run from lowest to highest precedence.
+
+| Form | Meaning |
+|---|---|
+| `C ? A : B` | Evaluate only the chosen arm, as in `if C then A else B`. Put spaces around the question mark and colon. Comparisons allow `n<=14`. |
+| `A \|\| B` | Try A and run B only on a recoverable target miss. Chains group to the right. As with `try`, work and completed changes are retained. |
+| `TARGET \|> STEP` | Bind the target once as `_` for STEP. The previous topic returns when the step exits, even on a miss. Use braces for multiple steps. |
+| `split L -> NAME` | Same as `split L recurse NAME`. All splitters and `factor` accept either spelling. |
+
+Omitting the recursive target means `-> rec`. This calls the innermost macro again with its arguments, or reruns the original anonymous sequence on each child. An explicitly defined macro named `rec` takes precedence. Likewise `t0` and `leaf` stand for `pass t0` and `solve-leaf` unless shadowed by macros.
+
+```text
+macro go(K) = t0 ; n<=K ? leaf : @tightest-eo |> choicesplit _ -> rec || split {max_active(v,pos(v)*neg(v))} -> rec
+eval-seq --model go(14)
+```
+
+Here `||` stays inside the false arm. If the exactly-one selector misses, the fallback scores each active variable. `argmax(v,expr)`, `max_active(v,expr)` and `argmax_active(v,expr)` all return the **variable ID** with the highest score. Use `argmin`, `min_active` or `argmin_active` for the lowest. Ties select the lowest ID, and an empty active set returns zero. The scoring variable is local to the expression. All six names also accept a single table name. `pos(v)`, `neg(v)` and `bdeg(v)` abbreviate `var_pos_deg(v)`, `var_neg_deg(v)` and `var_bin_deg(v)`.
 
 ### Parameters and interpolation
 
@@ -139,7 +167,7 @@ A brace expression such as `{k+1}` can also compute an operand at execution time
 eval-seq for v = active do set table.score[v] = var_pos_deg(v) ; decay table.score 1/2 ; set search.best = argmax_active(score) ; set search.mass = sum(score,1,num_vars) ; pass t0
 ```
 
-`for v = active do STEP` snapshots distinct active IDs in ascending order, including units. `argmax_active(name)` and `argmin_active(name)` scan those active local IDs, look up each variable in search-global `table.name[]` using `original_var(v)` (so they work seamlessly inside `factor compact`, treating freshly introduced auxiliary variables with `original_var(v) == 0` as score `0`), select the lowest local ID on ties, and return that local ID (or zero on an empty set). `sum(name,lo,hi)` includes both endpoints and inactive slots. These reductions take a bare table name. Active reductions require formula access; table sums work in hooks as well. `decay table.name A/B` updates all allocated entries, including index zero, using checked signed multiplication followed by division toward zero. Overflow and division by zero are errors. Decay is also available in an `after` hook. Scans, arithmetic and writes consume fuel ticks.
+`for v = active do STEP` snapshots distinct active IDs in ascending order, including units. `argmax_active(name)` and `argmin_active(name)` scan those active local IDs, look up each variable in search-global `table.name[]` using `original_var(v)` (so they work seamlessly inside `factor compact`, treating freshly introduced auxiliary variables with `original_var(v) == 0` as score `0`), select the lowest local ID on ties, and return that local ID (or zero on an empty set). `sum(name,lo,hi)` includes both endpoints and inactive slots. The table forms take a bare table name. Active reductions require formula access; table sums work in hooks as well. `decay table.name A/B` updates all allocated entries, including index zero, using checked signed multiplication followed by division toward zero. Overflow and division by zero are errors. Decay is also available in an `after` hook. Scans, arithmetic and writes consume fuel ticks.
 
 ## Control flow
 

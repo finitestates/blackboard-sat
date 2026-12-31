@@ -202,7 +202,7 @@ pub(super) fn values(spec: &str) -> Result<Vec<String>, String> {
     }
 }
 pub fn sweep<W: Write>(
-    out: &mut W,
+    out: &mut PilotOutput<W>,
     frame: &PilotFrame,
     cfg: &PilotConfig,
     macros: &Macros,

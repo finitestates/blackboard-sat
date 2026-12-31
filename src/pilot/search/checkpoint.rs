@@ -629,7 +629,10 @@ impl Search {
                 &child,
                 &original,
                 macros,
-                p.recurse.as_deref().ok_or("Missing recursive policy")?,
+                policy_source(
+                    p.recurse.as_deref().ok_or("Missing recursive policy")?,
+                    &root.source,
+                ),
                 prior.solver_limit,
                 prior.clone(),
             )?;

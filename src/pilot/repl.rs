@@ -65,7 +65,7 @@ impl ReplSession {
     #[allow(unused_variables, unused_mut)]
     fn dispatch_core<W: Write>(
         &mut self,
-        mut out: &mut W,
+        mut out: &mut PilotOutput<W>,
         cmd: &str,
         rest: &str,
         line: &str,
@@ -1721,6 +1721,9 @@ impl ReplSession {
                         };
                         let (verdict, nodes, splits, cost) =
                             (score.verdict(), score.nodes, score.splits, score.cost());
+                        if event == "eval_seq" {
+                            out.last_eval = Some(verdict);
+                        }
                         let details = score.details();
                         let wall = wall_ns as f64 / 1_000_000.;
                         let command_wall_ms = command_wall_ns as f64 / 1_000_000.;
@@ -2036,8 +2039,18 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
     initial: Formula,
     cfg: PilotConfig,
     reader: R,
-    mut out: W,
+    out: W,
 ) {
+    run_pilot_io_with_status(initial, cfg, reader, out);
+}
+
+pub fn run_pilot_io_with_status<R: BufRead, W: Write>(
+    initial: Formula,
+    cfg: PilotConfig,
+    reader: R,
+    writer: W,
+) -> i32 {
+    let mut out = PilotOutput { writer, failed: false, last_eval: None };
     let mut session = ReplSession::new(initial, cfg);
     if !session.cfg.json_mode {
         let _ = writeln!(
@@ -2192,5 +2205,13 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 session.stack.len() - 1
             );
         }
+    }
+    if out.failed || out.flush().is_err() {
+        return 2;
+    }
+    match out.last_eval {
+        Some("SAT") => 10,
+        Some("UNSAT") => 20,
+        _ => 0,
     }
 }

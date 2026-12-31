@@ -1231,8 +1231,17 @@ impl Program {
         stmts: &[ast::Stmt],
         depth: usize,
     ) -> Result<(), StepError> {
+        // Only the topic binding has block scope. Preserve v45 named bindings.
+        let topic = self.bindings.get("_").cloned();
         self.integers.push();
         let result = self.execute_stmts(ctx, stmts, depth);
+        // A cached active check describes the inner value, not the restored topic.
+        self.validated.remove("_");
+        if let Some(topic) = topic {
+            self.bindings.insert("_".into(), topic);
+        } else {
+            self.bindings.remove("_");
+        }
         self.integers.pop();
         result
     }
@@ -1583,6 +1592,22 @@ impl Program {
         result
     }
 
+    fn recursive_target(&self, macros: &Macros, target: &str) -> Result<String, String> {
+        if target == "rec" && !macros.contains_key(target) {
+            // The first stack entry describes the anonymous invocation.
+            return Ok(self.call_stack[1..]
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "__root__".into()));
+        }
+        if target.contains('(') {
+            params::bind(macros, target)?;
+        } else if !macros.contains_key(target) {
+            return Err(format!("Unknown recursive policy '{target}'"));
+        }
+        Ok(target.to_owned())
+    }
+
     fn execute_stmt(
         &mut self,
         ctx: &Context,
@@ -1685,6 +1710,23 @@ impl Program {
                         self.owner.clone_from(&self.selector_cache.owner);
                     }
                     return result;
+                }
+            }
+        }
+        // Macro lookup wins. Reuse the long form without charging a second instruction.
+        if let ast::Stmt::CallOrPrimitive { op, args, .. } = stmt {
+            if args.is_empty() {
+                let alias = match op.as_str() {
+                    "t0" => Some(ast::Stmt::CallOrPrimitive {
+                        raw: "pass t0".into(),
+                        op: "pass".into(),
+                        args: "t0".into(),
+                    }),
+                    "leaf" => Some(ast::Stmt::Solve { leaf: true }),
+                    _ => None,
+                };
+                if let Some(alias) = alias {
+                    return self.execute_stmt(ctx, &alias, spent, depth);
                 }
             }
         }
@@ -2051,12 +2093,7 @@ impl Program {
                     None
                 };
                 if op == "factor" {
-                    let name = spec.target.as_str();
-                    if name.contains('(') {
-                        params::bind(ctx.macros, name)?;
-                    } else if !ctx.macros.contains_key(name) {
-                        return Err(format!("Unknown recursive policy '{name}'").into());
-                    }
+                    let name = self.recursive_target(ctx.macros, &spec.target)?;
                     if self.formula.unsat_on_load || self.formula.input_lits() == 0 {
                         self.terminal = Some(if self.formula.unsat_on_load {
                             "UNSAT"
@@ -2125,7 +2162,7 @@ impl Program {
                         return Err("choicesplit requires an exactly-one selector or bound exactly-one group".into());
                     }
                     match spec.order_token.as_deref() {
-                        Some("recurse" | "order=natural") => "natural",
+                        None | Some("order=natural") => "natural",
                         Some("order=reverse") => "reverse",
                         Some("order=degree") => "degree",
                         Some("order=least-constraining") => "least-constraining",
@@ -2143,12 +2180,7 @@ impl Program {
                 if self.stopped {
                     return Ok(());
                 }
-                let name = spec.target.as_str();
-                if name.contains('(') {
-                    params::bind(ctx.macros, name)?;
-                } else if !ctx.macros.contains_key(name) {
-                    return Err(format!("Unknown recursive policy '{name}'").into());
-                }
+                let name = self.recursive_target(ctx.macros, &spec.target)?;
                 if self.formula.unsat_on_load || self.formula.input_lits() == 0 {
                     self.terminal = Some(if self.formula.unsat_on_load {
                         "UNSAT"
@@ -2350,6 +2382,9 @@ impl Program {
                                 .join(" ");
                         }
                         SplitKind::Choice(choices)
+                    }
+                    "split" if arg == "0" => {
+                        return Err(StepError::Target("inactive", "No active split candidate".into()));
                     }
                     "split" => {
                         let lits =
@@ -3198,17 +3233,25 @@ fn tokenize_cond(words: &[&str]) -> Vec<String> {
                 cur = &cur[2..];
                 continue;
             }
-            if cur.starts_with('!') && cur != "!=" && cur.len() > 1 {
+            if cur.starts_with('!') && !cur.starts_with("!=") && cur.len() > 1 {
                 out.push("!".into());
                 cur = &cur[1..];
                 continue;
             }
-            if let Some(idx) = cur.find(|c| matches!(c, '(' | ')' | '[' | ']')) {
+            if let Some(idx) = cur.find(['(', ')', '[', ']', '<', '>', '=', '!']) {
                 if idx > 0 {
                     out.push(cur[..idx].into());
                 }
-                out.push(cur[idx..idx + 1].into());
-                cur = &cur[idx + 1..];
+                let rest = &cur[idx..];
+                let width = if matches!(rest.as_bytes().get(..2),
+                    Some(b"<=" | b">=" | b"==" | b"!=" | b"<<" | b">>")
+                ) {
+                    2
+                } else {
+                    1
+                };
+                out.push(rest[..width].into());
+                cur = &rest[width..];
             } else {
                 out.push(cur.into());
                 break;
@@ -3291,6 +3334,13 @@ fn is_dsl_fn_name(name: &str) -> bool {
             | "candidate_make"
             | "candidate_break"
             | "candidate_unsat_clause"
+            | "argmax"
+            | "argmin"
+            | "max_active"
+            | "min_active"
+            | "pos"
+            | "neg"
+            | "bdeg"
             | "argmax_active"
             | "argmin_active"
             | "sum"

@@ -86,6 +86,14 @@ impl Expr<'_, '_> {
         Ok(word.to_owned())
     }
 
+    fn read_binding_arg(&mut self) -> Result<String, String> {
+        if let Some(rest) = self.tail.trim_start().strip_prefix('_') {
+            self.tail = rest;
+            return Ok("_".into());
+        }
+        self.read_ident_arg()
+    }
+
     fn var_active_val(&mut self, v: i64) -> Result<i64, String> {
         if self.hook_mode {
             return Err("var_active is not available inside hooks".into());
@@ -204,6 +212,33 @@ impl Expr<'_, '_> {
         Ok(ops[idx as usize])
     }
 
+    // Keep the enclosing work counter and nesting depth across nested reductions.
+    fn score_expr(
+        &mut self,
+        src: &str,
+        vars: &BTreeMap<String, i64>,
+        depth: u8,
+    ) -> Result<i64, String> {
+        let mut inner = Expr {
+            tail: src,
+            vars,
+            memory: self.memory,
+            env: self.env,
+            metric: self.metric,
+            work: self.work,
+            validate_only: self.validate_only,
+            hook_mode: self.hook_mode,
+            hook_locals: self.hook_locals,
+        };
+        let score = inner.parse(0, depth);
+        self.work = inner.work;
+        let score = score?;
+        if !inner.tail.is_empty() {
+            return Err("Unexpected active score suffix".into());
+        }
+        Ok(score)
+    }
+
     fn parse(&mut self, min: u8, depth: u8) -> Result<i64, String> {
         if depth > 32 {
             return Err("Integer nesting exceeds 32".into());
@@ -236,6 +271,19 @@ impl Expr<'_, '_> {
                 .count();
             let (word, rest) = self.tail.split_at(len);
             self.tail = rest;
+            // Bare words remain available for locals, including inside hooks.
+            let word = if rest.starts_with('(') {
+                match word {
+                    "pos" => "var_pos_deg",
+                    "neg" => "var_neg_deg",
+                    "bdeg" => "var_bin_deg",
+                    "argmax" | "max_active" => "argmax_active",
+                    "argmin" | "min_active" => "argmin_active",
+                    _ => word,
+                }
+            } else {
+                word
+            };
             if self.hook_mode
                 && matches!(
                     word,
@@ -422,6 +470,35 @@ impl Expr<'_, '_> {
                 }
                 self.consume('(')?;
                 let name = self.read_ident_arg()?;
+                let mut inline = if word != "sum" && self.tail.trim_start().starts_with(',') {
+                    self.consume(',')?;
+                    let mut closes = Vec::new();
+                    let mut end = None;
+                    for (i, ch) in self.tail.char_indices() {
+                        match ch {
+                            '(' => closes.push(')'),
+                            '[' => closes.push(']'),
+                            ')' if closes.is_empty() => {
+                                end = Some(i);
+                                break;
+                            }
+                            ')' | ']' if closes.pop() != Some(ch) => {
+                                return Err(format!("Unmatched '{ch}' in active score"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let (src, rest) = self.tail.split_at(end.ok_or("Unclosed active score")?);
+                    self.tail = rest;
+                    if src.trim().is_empty() {
+                        return Err("Expected active score expression".into());
+                    }
+                    let mut vars = self.vars.clone();
+                    vars.insert(name.clone(), 0);
+                    Some((src, vars))
+                } else {
+                    None
+                };
                 let (lo, hi) = if word == "sum" {
                     self.consume(',')?;
                     let lo = self.parse(0, depth + 1)?;
@@ -433,6 +510,9 @@ impl Expr<'_, '_> {
                 };
                 self.consume(')')?;
                 if self.validate_only {
+                    if let Some((src, vars)) = &inline {
+                        self.score_expr(src, vars, depth + 1)?;
+                    }
                     0
                 } else if word == "sum" {
                     if lo < 0 || hi >= memory::MAX_ARRAY_LEN as i64 {
@@ -475,26 +555,31 @@ impl Expr<'_, '_> {
                             return Err("Interrupted array reduction".into());
                         }
                         gate.fuel -= 1;
-                        let lookup = if has_compact {
-                            let mut orig = v;
-                            for f in self.memory.frames.iter().rev() {
-                                if f.ids.is_empty() {
-                                    continue;
+                        let x = if let Some((src, vars)) = &mut inline {
+                            *vars.get_mut(&name).unwrap() = v;
+                            self.score_expr(src, vars, depth + 1)?
+                        } else {
+                            let lookup = if has_compact {
+                                let mut orig = v;
+                                for f in self.memory.frames.iter().rev() {
+                                    if f.ids.is_empty() {
+                                        continue;
+                                    }
+                                    self.work.tick(1);
+                                    orig = f.ids.get(orig as usize - 1).copied().unwrap_or(0);
+                                    if orig == 0 {
+                                        break;
+                                    }
                                 }
-                                self.work.tick(1);
-                                orig = f.ids.get(orig as usize - 1).copied().unwrap_or(0);
-                                if orig == 0 {
-                                    break;
-                                }
+                                orig
+                            } else {
+                                v
+                            };
+                            if lookup > 0 {
+                                self.memory.table_get(&name, lookup, &mut self.work)?
+                            } else {
+                                0
                             }
-                            orig
-                        } else {
-                            v
-                        };
-                        let x = if lookup > 0 {
-                            self.memory.table_get(&name, lookup, &mut self.work)?
-                        } else {
-                            0
                         };
                         self.work.tick(1);
                         if best == 0
@@ -778,19 +863,19 @@ impl Expr<'_, '_> {
                 }
             } else if word == "binding_len" && self.tail.starts_with('(') {
                 self.consume('(')?;
-                let name = self.read_ident_arg()?;
+                let name = self.read_binding_arg()?;
                 self.consume(')')?;
                 self.binding_len_val(&name)?
             } else if word == "binding_lit" && self.tail.starts_with('(') {
                 self.consume('(')?;
-                let name = self.read_ident_arg()?;
+                let name = self.read_binding_arg()?;
                 self.consume(',')?;
                 let idx = self.parse(0, depth + 1)?;
                 self.consume(')')?;
                 self.binding_lit_val(&name, idx)?
             } else if matches!(word, "var" | "lit") && self.tail.starts_with('(') {
                 self.consume('(')?;
-                let name = self.read_ident_arg()?;
+                let name = self.read_binding_arg()?;
                 self.consume(')')?;
                 self.binding_scalar(&name, word == "lit")?
             } else if matches!(word, "lit_var" | "lit_sign" | "abs" | "isqrt" | "hash")

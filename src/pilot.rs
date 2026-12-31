@@ -566,7 +566,25 @@ fn json_branches(per: &[(String, String, u64, u64, u64)]) -> String {
     s
 }
 
-fn emit_error<W: Write>(out: &mut W, json_mode: bool, cmd: &str, msg: &str) {
+// Capture command outcomes before rendering them in either output format.
+struct PilotOutput<W> {
+    writer: W,
+    failed: bool,
+    last_eval: Option<&'static str>,
+}
+
+impl<W: Write> Write for PilotOutput<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.writer.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+fn emit_error<W: Write>(out: &mut PilotOutput<W>, json_mode: bool, cmd: &str, msg: &str) {
+    out.failed = true;
     if json_mode {
         let _ = writeln!(
             out,
@@ -974,4 +992,4 @@ pub fn run_pilot(initial: Formula, cfg: PilotConfig) {
     run_pilot_io(initial, cfg, stdin.lock(), stdout.lock());
 }
 
-pub use repl::run_pilot_io;
+pub use repl::{run_pilot_io, run_pilot_io_with_status};
