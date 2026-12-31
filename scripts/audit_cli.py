@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Blackboard-SAT v36.1 CLI and trace accounting regression checks. Run from the repository root.
+"""Blackboard-SAT CLI and trace accounting regression checks. Run from the repository root.
 Build first with cargo build --release --offline --bin blackboard_sat. No third-party Python modules.
 Each FAIL identifies an invariant violated by the binary. Scheduling can vary.
 """

@@ -1,4 +1,4 @@
-//! Integration tests for Pilot v44 Tier-1 QoL upgrades:
+//! Multiline input, table inspection and control flow.
 //! 1. Multi-line REPL/script input (balanced `{ ... }` blocks, trailing `\` continuations, `#` comment lines).
 //! 2. Dense table inspection commands (`tables`, `table NAME [LO..HI] [--nonzero] [--top N]`).
 //! 3. Actionable error diagnostics (loop variable names, macro context at root and depth >= 1, and post-commit `try` refusal reasons).

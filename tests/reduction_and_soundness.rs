@@ -2819,7 +2819,7 @@ fn test_stateless_parallel_rfs_soundness_and_space_conservation() {
 }
 
 // ============================================================================
-// v32 Structural Remediation Regression Tests
+// Structural Remediation Regression Tests
 // ============================================================================
 
 #[test]
@@ -3658,7 +3658,7 @@ fn test_v34_fss_gate_soundness_and_observatory_replay() {
         Some(DEFAULT_FL_FSS_REACH)
     );
 
-    // Solve with FSS gate ON (v34 default) + Observatory trace
+    // Solve with FSS gate ON + Observatory trace
     let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let obs = Arc::new(Observatory::from_writer(
         Box::new(SharedBuf(Arc::clone(&buf))),
@@ -3685,7 +3685,7 @@ fn test_v34_fss_gate_soundness_and_observatory_replay() {
     };
     let (out_gated, stats_gated, _) = solve_rfs_parallel_obs(&f, cfg_gated, 1, Some(&obs));
 
-    // Solve with FSS gate OFF (v33 baseline)
+    // Solve with FSS gate OFF
     let cfg_ungated = RfsConfig {
         leaf_limit: 14,
         trace_depth: None,

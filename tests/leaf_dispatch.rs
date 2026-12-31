@@ -1,4 +1,4 @@
-//! Leaf counter identities and native root dispatch.
+//! Leaf counters and dispatch from the native solver root.
 use blackboard_sat::{
     lit::Formula,
     rfs::{measured_leaf, solve_rfs, solve_rfs_parallel, LeafStats, RfsConfig},

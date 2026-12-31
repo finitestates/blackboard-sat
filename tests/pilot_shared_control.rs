@@ -1,4 +1,4 @@
-//! Shared Pilot computation and return-capture regressions.
+//! Shared Pilot control flow, computation and return capture.
 use blackboard_sat::{
     lit::Formula,
     pilot::{run_pilot_io, PilotConfig},

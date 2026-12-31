@@ -1,4 +1,4 @@
-//! Regression fixtures for the work-v5 audit.
+//! Fuel accounting across nested macros, discovery, waves and compact cones.
 use blackboard_sat::{
     lit::Formula,
     pilot::{run_pilot_io, PilotConfig},

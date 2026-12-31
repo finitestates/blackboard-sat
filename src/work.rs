@@ -12,7 +12,6 @@ pub struct Work {
 }
 
 impl Work {
-    #[allow(dead_code)]
     pub const ZERO: Self = Self { ticks: 0 };
 
     #[inline]

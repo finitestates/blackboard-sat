@@ -52,6 +52,10 @@ python3 scripts/analyze_observatory.py --compare trace_sp.jsonl trace_ms.jsonl
 ./target/release/blackboard_sat --pilot --replay problem.cnf trace.jsonl --at-node 0.b0 --leaf-limit 14
 ./target/release/blackboard_sat --pilot-solo --replay problem.cnf trace.jsonl --at-node 0.b0 --leaf-limit 14
 
+# Run a Pilot one-liner or .pilot script directly from the CLI (exit codes: 10=SAT, 20=UNSAT, 0=open/cutoff, 2=error)
+./target/release/blackboard_sat problem.cnf -e 't0 ; n<=14 ? leaf : solve-2sat || choicesplit @tightest-eo || split >/([bdeg(_), pos(_)*neg(_), pos(_)+neg(_)])'
+./target/release/blackboard_sat problem.cnf --pilot-file scripts/recursive.pilot --leaf-limit 14
+
 # Run Pilot policy collection sweeps across CNFs or replayed nodes
 python3 scripts/eval_collection.py --policy 'def-or1 @top-er ; pass t0' benchmarks/ > report.json
 python3 scripts/eval_collection.py --policy 'pass t0' --replay problem.cnf trace.jsonl --depth 1
@@ -127,7 +131,11 @@ Resource limits in Blackboard-SAT are split cleanly into two separate concerns:
   - Single-counter deterministic `Work { ticks: u64 }` (`fuel-v1`) collected locally per worker with zero hot-path atomics.
   - Zero-dependency JSONL Observatory (`obs-v1`) keyed by pure-Rust SHA-256 `formula_fingerprint` and deterministic structural `node_path` IDs (`"0"`, `"0.b1"`, `"0.b1.c0"`), plus `--replay` / `--strict-replay` / `--counterfactual`.
 - **Interactive Pilot (`src/pilot.rs`, `src/pilot/program.rs`, `src/pilot/search.rs`, `src/pilot/selectors.rs`, `src/pilot/steps.rs`, `src/pilot/repl.rs`, `src/pilot_ops.rs`)**
-  - Human and AI-driven mid-search tactic workbench with compiled top-level statement AST, AND-component factoring (`factor recurse`), multi-literal cube partitions (`cubesplit @split:<rule>` & RUP-verified explicit covers), read-only `probe { ... }` sandboxes, candidate-model verification (`try-model`), search-wide `restart` & `portfolio --keep-tables`, cached occurrence lists & degree introspection, direct polynomial exits (`solve-2sat`, `solve-horn`), ER/BVA/ITE/bridge/resolution/HBR/RUP/symmetry operators, macros (`macro`, `repeat`, `if`, `while`, `for`, `let`, `try`, `set`/`get`, `scratch[]`/`table.NAME[]`, `after` hooks, `@top-*`, bitwise ops & `hash`), and `ready`-framed NDJSON (`--json`).
+  - Run tactics interactively, send `ready`-framed NDJSON with `--json`, or run a policy in batch with `-e` / `--pilot-eval` or `--pilot-file`. Define multiline `{ ... }` macros and inspect persistent state with `tables` and `table`.
+  - The same interpreter runs nodes, read-only probes and hooks (`ExecMode` variants `Node`, `Probe` and `Hook`). It caches hook ASTs and compiles expressions to `ExprAst`. See [expressions](src/pilot/program/control/expr.rs), [reductions](src/pilot/program/control/reductions.rs) and [definitions](src/pilot/program/definitions.rs).
+  - Compose one-liners with `||`, `? :`, `|>`, `_`, `->`, implicit self-recursion, `t0` and `leaf`. Use pure value-returning `fn` definitions and brace-free `split <expr>`. Iverson comparisons yield `0` or `1`, and integer ternaries evaluate only the selected branch.
+  - Reduce over virtual domains `[active]`, `[clauses]`, `[occ(l)]`, `[clause(c)]` and `[lo..hi]`. Filter with `=>`, rank by lazy lexicographic tuples such as `>/([e1, e2, ...])`, or bound ranked selection with `#K`. Value folds use `>>/` and `<</`. Boolean folds use `&/` (`all`) and `|/` (`any`).
+  - Factor independent components (`factor recurse`), partition cubes (`cubesplit @split:<rule>` or RUP-verified covers), verify candidates (`try-model`), and control search with `restart` and `portfolio --keep-tables`. Tactics include cached occurrence and degree queries, `solve-2sat`, `solve-horn`, ER, BVA, ITE, bridge, resolution, HBR, RUP and symmetry operations.
   - **Solo mode** (`--pilot-solo` or `solo on`) disables native scoring and fallback search so Pilot strategies execute explicitly with `eval-var`, `eval-seq`, and `solve-leaf`. See `PILOT_MANUAL.md` for full syntax and examples.
 
 ## Formal Verification (`spec/BlackboardSpec.v`)
@@ -157,6 +165,19 @@ python3 scripts/work_guard.py target/release/blackboard_sat
 ```
 
 ## Changelog
+
+### v46 · Unified Pilot Interpreter, Compiled `ExprAst` & APL One-Liner Layer
+
+- Merged hook execution into `Program` with `ExecMode { Node, Probe, Hook }`, reducing `hook.rs` from 483 to 57 lines. Pilot shares `CondExpr` evaluation with `normal.rs`, compiles expressions to `ExprAst` and caches hook ASTs.
+- Added batch execution via `-e` / `--pilot-eval` and `--pilot-file`. One-liners support `||`, `? :`, `|>`, `_`, `->`, implicit self-recursion, `t0` and `leaf`. Expressions support pure `fn` definitions, brace-free `split <expr>`, Iverson `0`/`1` comparisons and short-circuit integer ternaries.
+- Extended reductions with virtual domains (`[clauses]`, `[occ(l)]`, `[clause(c)]`, `[lo..hi]`), `=>` guards, lazy lexicographic tuples, value folds (`>>/`, `<</`), boolean folds (`&/` or `all`, `|/` or `any`) and bounded ranked selection (`#K`).
+- Removed retired `baselines/work-v10/`, `mem_cost`, `cutoff-total`, `cutoff-selector` and `remaining_*_cost` entries. Trimmed `PILOT_CHANGELOG.md`.
+- Removed file-wide `#![allow(dead_code)]` attributes and unused private code, renamed integration suites by subsystem and updated `SOLVER_VERSION` and the documentation to v46.
+
+### v44–v45 · Multi-Line Macros, Table Inspection & Unified Control Flow
+
+- Added multiline `{ ... }` macros, trailing `\` continuations, `#` comment lines, `tables` and `table` inspection, and richer error stacks for macros and hooks.
+- Unified `int`, `break`, `continue`, `return`, `loop`, `while` and `for` across nodes, probes and hooks with `FlowRunner`.
 
 ### v43 · Kernel + Tactic Layer Reframing & `fuel-v1` Simplification
 

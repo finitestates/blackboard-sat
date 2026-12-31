@@ -1,4 +1,4 @@
-//! Pilot v37-h Solo regression tests.
+//! Solo cutoffs and checkpoint recovery.
 use blackboard_sat::{
     lit::Formula,
     pilot::{run_pilot_io, PilotConfig},

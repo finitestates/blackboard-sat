@@ -131,7 +131,7 @@ eval-seq guarded
     assert_eq!(evals.len(), 2, "{log}");
     let bva_direct = count(evals[0], "selector_cost");
     let bva_guarded = count(evals[1], "selector_cost");
-    // work-v5: cache hit pays streaming cost (word_ops=1 + payload bytes_copied), not 0 and not a full rescan.
+    // A cache hit still charges fuel for streaming the cached result.
     assert!(
         bva_guarded > bva_direct && bva_guarded < bva_direct * 2,
         "has @top-bva + bva @top-bva expected small cache-hit cost (direct={bva_direct}, guarded={bva_guarded})"

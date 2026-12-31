@@ -38,7 +38,7 @@ pub use leaf_stats::{measured_leaf, LeafStats};
 /// disjoint cube partition (`SplitPlan`) covering all models of `Formula`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SplitRule {
-    /// v31 default: Pure-`&Formula` 1-RSB Survey Propagation (6-iter pure-product, zero inner `exp/ln`)
+    /// Default: Pure-`&Formula` 1-RSB Survey Propagation (6-iter pure-product, zero inner `exp/ln`)
     /// + SP dynamic clause tightness & contradiction pressure inside read-only UP + 8-word bitset BIG
     /// dilemma + `8x8` shallow 2-ply beam (`m_2 * 4 < active_vars`) scored by exact 4-leaf Newton
     /// Kullmann-tau (`kullmann_eff_red4`) + native 4-way / asymmetric 3-branch disjoint cube-jumping.
@@ -640,7 +640,6 @@ fn partition_leaf_vars_greedy(
 ///   `inner` 7 vars in `u128`), iterating only over surviving set bits (`trailing_zeros`).
 ///
 /// Returns `Some(model)` (length `formula.num_vars + 1`) if SAT, or `None` if UNSAT.
-#[allow(dead_code)] // Public library entry point. The CLI also collects counters.
 pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
     measured_leaf(formula).0
 }
@@ -4022,7 +4021,6 @@ fn collect_plan_cubes_for_obs(plan: &SplitPlan) -> Vec<Vec<i32>> {
 }
 
 /// Explicit Reduce-Factor-Split + Bit-Parallel Leaf Engine (strictly zero lookahead, zero backjumping).
-#[allow(dead_code)]
 pub fn solve_rfs(formula: &Formula, cfg: RfsConfig) -> (SolveOutcome, RfsStats, ReduceStats) {
     solve_rfs_obs(formula, cfg, None)
 }
@@ -5038,7 +5036,6 @@ impl ParOrPool {
 }
 
 /// Stateless Multi-Core Reduce-Factor-Split solver (`--threads N`).
-#[allow(dead_code)]
 pub fn solve_rfs_parallel(
     formula: &Formula,
     cfg: RfsConfig,
@@ -6987,7 +6984,6 @@ pub fn replay_to_node(
 }
 
 /// Preview the disjoint cubes that `rule` proposes on `formula` (read-only, for `--pilot`).
-#[allow(dead_code)]
 pub fn preview_split_cubes(formula: &Formula, rule: SplitRule) -> Vec<Vec<Lit>> {
     split_cubes(formula, rule).collect()
 }
@@ -7511,7 +7507,6 @@ pub fn define_xor2(formula: &Formula, v1: usize, v2: usize) -> Option<(Formula, 
     ))
 }
 
-#[allow(unused_imports)]
 pub use crate::pilot_ops::{define_bva, define_ite, define_or_onesided};
 
 /// Manual single-variable Davis-Putnam / BVE resolution elimination of variable `v`
@@ -7793,7 +7788,6 @@ fn pick_sat_rod_lits(formula: &Formula, occ: &mut Vec<u32>) -> Vec<Lit> {
 /// chases low-density SAT basins with gentle (`max satisfied 3-clauses`) decisions + `T0`
 /// in flat water, firing `pass fl` once `0.85 * n_active - m_2 <= R` to trigger surviving-wave
 /// 2-SAT / Renamable-Horn SAT captures. Supports cooperative cancellation via `ext_stop`.
-#[allow(dead_code)]
 pub fn sat_rod_sniper_stoppable(
     formula: &Formula,
     mode: SatRodMode,

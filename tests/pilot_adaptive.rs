@@ -1,4 +1,4 @@
-//! Solo policy, timing and persistence regressions for v37-d.
+//! Solo policy, timing and persistence regressions.
 use blackboard_sat::{
     lit::Formula,
     pilot::{run_pilot_io, PilotConfig},

@@ -107,7 +107,7 @@ expand-seq if n > 0 and has @top-cut-var then split @top-cut-var recurse fin els
     let exps = events(&log, "expand_seq");
     let cut_cost = count(exps[0], "selector_cost");
     assert!(cut_cost > 0);
-    // work-v5: `n < 0` / `n > 0` pay uniform scan+compare cost, while short-circuited RHS (`@top-cut-var`) is skipped!
+    // `n < 0` / `n > 0` pay uniform scan+compare cost, while short-circuited RHS (`@top-cut-var`) is skipped!
     let and_sc = count(exps[1], "selector_cost");
     let or_sc = count(exps[2], "selector_cost");
     assert!(

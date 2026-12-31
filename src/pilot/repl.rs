@@ -62,7 +62,6 @@ impl ReplSession {
         }
     }
 
-    #[allow(unused_variables, unused_mut)]
     fn dispatch_core<W: Write>(
         &mut self,
         mut out: &mut PilotOutput<W>,
@@ -2185,23 +2184,17 @@ pub fn run_pilot_io_with_status<R: BufRead, W: Write>(
                 &cmd,
                 rest,
                 cmd_start,
-                &hash,
                 &state_key,
-                active_baseline_cost,
             ) || session.dispatch_move(
                 &mut out,
                 &cmd,
                 rest,
-                cmd_start,
-                &hash,
                 &state_key,
-                active_baseline_cost,
             ) || session.dispatch_eval(
                 &mut out,
                 &cmd,
                 rest,
                 cmd_start,
-                &hash,
                 &state_key,
                 active_baseline_cost,
             );

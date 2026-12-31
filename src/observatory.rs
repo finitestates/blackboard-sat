@@ -20,7 +20,7 @@ use crate::lit::{lit_from_dimacs, lit_to_dimacs, Formula, Lit};
 use crate::work::{Work, ACCOUNTING_VERSION};
 
 pub const SCHEMA_VERSION: &str = "obs-v1";
-pub const SOLVER_VERSION: &str = "v43";
+pub const SOLVER_VERSION: &str = "v46";
 
 /// Granularity of JSONL observatory output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,7 +243,8 @@ pub fn formula_fingerprint(f: &Formula) -> String {
     hex
 }
 
-pub(crate) fn json_escape(s: &str) -> String {
+#[doc(hidden)]
+pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -343,7 +344,6 @@ impl Observatory {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(dead_code)] // Library compatibility for default root behavior.
     pub fn emit_run_header(
         &self,
         formula_hash: &str,

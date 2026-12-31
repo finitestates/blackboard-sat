@@ -254,7 +254,6 @@ fn add_stats(dst: &mut SolverStats, src: &SolverStats) {
 /// 1. Regime I: Restart-to-Top Fixpoint Reduction Ladder (Tiers 0–4: ELS, GF(2), AMO/EO, Cross-Algebra, PLE/BVE/BCE, HBR/SSR).
 /// 2. Regime I (AND-split): Exact O(n + L) Connected-Component Factoring (`F = F_1 /\ ... /\ F_k`, smallest first).
 /// 3. Regime II (Expander Fall-Through): Exact `deps: u128` 1-UIP CBJ + Schaefer-island search (1 or N threads).
-#[allow(dead_code)]
 pub fn solve_parallel(
     formula: &Formula,
     threads: usize,

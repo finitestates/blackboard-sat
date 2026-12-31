@@ -1,5 +1,4 @@
-//! Regression tests for v38 Pilot syntax tightening, bound-EO choicesplit soundness,
-//! eager hook/get validation, and work-v8 accounting reconciliations.
+//! Pilot syntax, choicesplit soundness, symmetry discovery and accounting.
 use blackboard_sat::{
     lit::Formula,
     pilot::{run_pilot_io, PilotConfig},

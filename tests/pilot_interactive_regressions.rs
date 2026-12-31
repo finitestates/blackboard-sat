@@ -1,4 +1,4 @@
-//! Regression cases found during the interactive v37 review.
+//! Interactive Pilot rewrite errors, verdicts, cutoffs and profile changes.
 use blackboard_sat::{
     lit::{lit_from_dimacs as lit, Formula},
     pilot::{run_pilot_io, PilotConfig},

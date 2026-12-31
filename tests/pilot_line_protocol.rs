@@ -1,4 +1,4 @@
-//! End-to-end Pilot programs, using the public line protocol.
+//! End-to-end Pilot programs over the public line protocol.
 use blackboard_sat::{
     lit::Formula,
     pilot::{run_pilot_io, PilotConfig},

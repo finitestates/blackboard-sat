@@ -1,4 +1,4 @@
-//! v37-c Solo flight regression tests against the public Pilot protocol.
+//! Solo flight regression tests against the public Pilot protocol.
 use blackboard_sat::{
     lit::Formula,
     pilot::{run_pilot_io, PilotConfig},

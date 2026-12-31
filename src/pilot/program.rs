@@ -1241,7 +1241,7 @@ impl Program {
         stmts: &[ast::Stmt],
         depth: usize,
     ) -> Result<(), StepError> {
-        // Only the topic binding has block scope. Preserve v45 named bindings.
+        // Only the topic binding has block scope; preserve named let bindings.
         let topic = self.bindings.get("_").cloned();
         self.integers.push();
         let result = self.execute_stmts(ctx, stmts, depth);

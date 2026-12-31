@@ -1,47 +1,26 @@
-mod alloc;
-mod amk;
-mod autarky;
-mod blackboard;
-mod branch;
-mod fl_probe;
-mod gates;
-mod lit;
-mod observatory;
-mod oneway_bin;
-mod parallel;
-mod pilot;
-mod pilot_ops;
-mod prop;
-mod reduce;
-mod rfs;
-mod scheduler;
-mod subsumption;
-mod trail;
-mod vivify;
-mod work;
-
 use std::env;
 use std::fs;
 use std::process;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::alloc::TrackingAlloc;
-use crate::blackboard::GlobalBlackboard;
-use crate::lit::Formula;
-use crate::observatory::{
+use blackboard_sat::alloc::{self, TrackingAlloc};
+use blackboard_sat::blackboard::GlobalBlackboard;
+use blackboard_sat::lit::Formula;
+use blackboard_sat::observatory::{
     formula_fingerprint, json_escape, FormulaSnap, ObsLevel, Observatory, ParsedTrace,
 };
-use crate::parallel::solve_parallel_detailed;
-use crate::reduce::{
+use blackboard_sat::parallel::solve_parallel_detailed;
+use blackboard_sat::pilot;
+use blackboard_sat::reduce::{
     format_dimacs_model, parse_solver_model, reduce_with_config, FlFssMetric, LadderSpec,
     ReduceConfig, ReduceOutcome, WitnessFile, DEFAULT_FL_FSS_REACH,
 };
-use crate::rfs::{
+use blackboard_sat::rfs::{
     replay_to_node, solve_rfs_parallel_obs_at_depth, solve_rfs_parallel_obs_with_rod, RfsConfig,
-    SatRodMode, SplitRule,
+    SatRodMode, SplitRule, SubtreeFlags,
 };
-use crate::scheduler::SolveOutcome;
+use blackboard_sat::scheduler::SolveOutcome;
 
 #[global_allocator]
 static GLOBAL_ALLOC: TrackingAlloc = TrackingAlloc;
@@ -625,7 +604,7 @@ fn main() {
                 eval_all_branches,
                 start_label: "root".to_string(),
                 start_depth: 0,
-                start_flags: crate::rfs::SubtreeFlags::default(),
+                start_flags: SubtreeFlags::default(),
                 profile_mode: pilot_profile_mode,
                 cutoff_cost: pilot_cutoff_cost,
                 split_rule,

@@ -1,4 +1,4 @@
-//! Pilot v37-g Solo regression tests.
+//! Solo macro expansion and execution.
 use blackboard_sat::{
     lit::Formula,
     pilot::{run_pilot_io, PilotConfig},

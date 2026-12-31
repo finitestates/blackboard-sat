@@ -1,3 +1,4 @@
+//! Virtual reduction domains, filters, folds and ranked selection.
 use blackboard_sat::{
     lit::Formula,
     pilot::{run_pilot_io, PilotConfig},

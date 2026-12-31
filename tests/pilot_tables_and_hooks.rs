@@ -1,4 +1,4 @@
-//! Integration and regression tests for v39 / work-v9:
+//! Dense tables, hook capabilities and policy execution.
 //! - O(1) metered dense arrays (`scratch[]`, `table.NAME[]`, `clear scratch`, `table_len`, `scratch_len`)
 //! - Factor-graph, binding, math, and decision-trail introspection
 //! - Pure-Pilot Belief Propagation decimation (`BP-Decide`)

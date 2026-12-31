@@ -1,4 +1,4 @@
-//! Pilot one-liners, recursive dispatch, active reductions and batch outcomes.
+//! Compiled Pilot expressions and pure function definitions.
 use blackboard_sat::{
     lit::Formula,
     pilot::{run_pilot_io, PilotConfig},

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 /// Literal encoding: `2 * var` for positive `+var`, `2 * var + 1` for negative `-var`.
 /// Variables are 1-indexed (`1..=num_vars`); `0` is reserved as invalid/sentinel.
 pub type Lit = u32;

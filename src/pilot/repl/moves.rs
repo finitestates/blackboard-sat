@@ -2,39 +2,23 @@
 use super::*;
 
 impl ReplSession {
-    #[allow(unused_variables, unused_mut)]
     pub(super) fn dispatch_move<W: Write>(
         &mut self,
         mut out: &mut PilotOutput<W>,
         cmd: &str,
         rest: &str,
-        cmd_start: Instant,
-        hash: &str,
         state_key: &str,
-        active_baseline_cost: Option<u64>,
     ) -> bool {
         let ReplSession {
             cfg,
             stack,
-            cutoff,
-            baselines,
             last_sweep,
-            last_fallbacks,
-            last_registers,
-            last_tables,
-            last_audit,
-            pending,
-            checkpoints,
-            witness,
-            macros,
-            bookmarks,
+            ..
         } = self;
         let state_key = state_key.to_owned();
-        let hash = hash.to_owned();
         let cmd = cmd.to_owned();
         let mut handled = true;
         'cmd: {
-            let frame = stack.last().unwrap();
             match cmd.as_str() {
                 "apply" => {
                     let toks: Vec<&str> = rest.split_whitespace().collect();

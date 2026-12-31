@@ -1,4 +1,4 @@
-//! Full policy search through the same JSON protocol used by the collection runner.
+//! Policy search through the collection runner’s JSON protocol.
 use blackboard_sat::{
     lit::Formula,
     pilot::{run_pilot_io, PilotConfig},

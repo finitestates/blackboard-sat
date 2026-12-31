@@ -1,4 +1,4 @@
-//! Integration and regression tests for v40 / work-v12-a:
+//! Factoring, cube partitions, probes and restarts.
 //! 1. AND-component factoring (`factor recurse`, `components`, witness merge, UNSAT short-circuit, checkpoint parity)
 //! 2. Multi-literal cube partitions (`cubesplit @split:<rule>`, verified explicit & RUP covers, checkpoint parity)
 //! 3. Composable read-only `probe { ... }` blocks (zero-UP `assume`, lookahead, verified-model SAT shortcut, exploratory safety)

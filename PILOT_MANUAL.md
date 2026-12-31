@@ -1,4 +1,4 @@
-# Pilot language specification · exp/46-c
+# Pilot language specification · v46
 
 Pilot programs inspect a CNF, transform it and decide how to search its residual formula. This reference describes the `fuel-v1` interpreter. See [Pilot changelog](PILOT_CHANGELOG.md) for release notes, migration guidance and the original experiments.
 

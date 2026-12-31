@@ -1,4 +1,4 @@
-//! Reproduce the Schur coloring session, keeping the original clause order.
+//! Schur coloring session with the original clause order.
 use blackboard_sat::{
     lit::Formula,
     pilot::{run_pilot_io, PilotConfig},

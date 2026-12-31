@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use crate::lit::{lit_neg, Formula, Lit};
 use crate::prop::PropResult;
 use crate::trail::Trail;

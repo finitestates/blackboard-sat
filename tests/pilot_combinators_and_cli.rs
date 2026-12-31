@@ -1,4 +1,4 @@
-//! Pilot one-liners, recursive dispatch, active reductions and batch outcomes.
+//! One-liner combinators, recursive dispatch and batch CLI outcomes.
 use blackboard_sat::{
     lit::Formula,
     pilot::{run_pilot_io, PilotConfig},
