@@ -11,7 +11,8 @@ mod normal;
 pub(super) mod poly;
 pub(super) use normal::compare;
 
-pub(super) type Macros = BTreeMap<String, String>;
+mod definitions;
+pub(super) use definitions::{FnDefs, Macros};
 
 #[derive(Clone, Debug)]
 pub(super) enum SplitKind {
@@ -339,8 +340,10 @@ pub(super) fn define(macros: &mut Macros, text: &str) -> Result<String, String> 
     {
         return Err("Expected a non-reserved macro name and a nonempty body".into());
     }
-    macros.retain(|k, _| k.split('(').next() != Some(name));
-    macros.insert(signature.into(), body.into());
+    macros
+        .definitions
+        .retain(|k, _| k.split('(').next() != Some(name));
+    macros.definitions.insert(signature.into(), body.into());
     Ok(format!("{signature} = {body}"))
 }
 
@@ -493,26 +496,19 @@ struct Context<'a> {
     frame: &'a PilotFrame,
     config: &'a PilotConfig,
     macros: &'a Macros,
-    compiled: std::cell::RefCell<BTreeMap<String, Arc<Vec<ast::Stmt>>>>,
+
     limit: Option<u64>,
 }
 
 impl Context<'_> {
     fn macro_ast(&self, name: &str) -> Result<Option<Arc<Vec<ast::Stmt>>>, String> {
-        // Context owns an immutable macro dictionary for this execution.
-        if let Some(hit) = self.compiled.borrow().get(name) {
-            return Ok(Some(hit.clone()));
-        }
         let Some(body) = self.macros.get(name) else {
             return Ok(None);
         };
-        let parsed = Arc::new(
-            ast::parse_seq_with_locals(body, &BTreeSet::new())
-                .map_err(|e| format!("in macro '{name}': {e}"))?,
-        );
-        self.compiled
-            .borrow_mut()
-            .insert(name.to_owned(), parsed.clone());
+        let parsed = self
+            .macros
+            .compile(name, body, &BTreeSet::new())
+            .map_err(|e| format!("in macro '{name}': {e}"))?;
         Ok(Some(parsed))
     }
 }
@@ -526,11 +522,11 @@ struct NodeFlow<'a, 'b> {
 
 impl flow::FlowRunner for NodeFlow<'_, '_> {
     type Error = StepError;
-    fn declare(&mut self, name: &str, expr: &str) -> Result<(), StepError> {
+    fn declare(&mut self, name: &str, expr: &control::ExprAst) -> Result<(), StepError> {
         self.program.exec_int(self.ctx, name, expr)
     }
-    fn assign(&mut self, args: &str) -> Result<(), StepError> {
-        self.program.assign_statement(self.ctx, args)
+    fn assign(&mut self, args: &str, rhs: &control::ExprAst) -> Result<(), StepError> {
+        self.program.assign_statement(self.ctx, args, rhs)
     }
     fn clear(&mut self) -> Result<(), StepError> {
         self.program.scratch.clear();
@@ -562,8 +558,14 @@ impl flow::FlowRunner for NodeFlow<'_, '_> {
         };
         Ok(self.program.eval_cond(self.ctx, &self.spent, c)?)
     }
-    fn count(&mut self, expr: &str) -> Result<i64, StepError> {
-        Ok(self.program.integer(self.ctx, expr)?)
+    fn count(&mut self, expr: &ast::Count) -> Result<i64, StepError> {
+        Ok(match expr {
+            ast::Count::Compiled(e) => self.program.eval_expr_ast(self.ctx, e)?,
+            ast::Count::Interpolated(s) => {
+                let value = self.program.interpolate(self.ctx, s)?;
+                self.program.integer(self.ctx, &value)?
+            }
+        })
     }
     fn exit_negative_count(&mut self) -> Result<(), StepError> {
         Err("Repeat count must be nonnegative".into())
@@ -571,12 +573,11 @@ impl flow::FlowRunner for NodeFlow<'_, '_> {
     fn range(
         &mut self,
         name: &str,
-        lo: &str,
-        hi: &str,
+        bounds: &ast::ForBounds,
         body: &[ast::Stmt],
     ) -> Result<(), StepError> {
         self.program
-            .exec_for(self.ctx, name, lo, hi, body, self.depth)
+            .exec_for(self.ctx, name, bounds, body, self.depth)
     }
     fn repeat(
         &mut self,
@@ -728,7 +729,7 @@ impl Program {
             frame,
             config,
             macros,
-            compiled: std::cell::RefCell::new(BTreeMap::new()),
+
             limit,
             prior,
         };
@@ -800,108 +801,117 @@ impl Program {
             &mut |(_, w)| w.tick(1), |e| e)
     }
 
-    fn numeric_metric(&mut self, ctx: &Context, m: &str, w: &mut Work, extended: bool) -> Result<f64, String> {
-                if matches!(m, "is_node" | "is_probe" | "is_hook") {
-                    return Ok(match m {
-                        "is_node" => i32::from(!self.in_probe() && !self.in_hook()),
-                        "is_probe" => i32::from(self.in_probe()),
-                        _ => i32::from(self.in_hook()),
-                    } as f64);
-                }
-                if let Some(&v) = self.integers.get(m) {
-                    if v.unsigned_abs() > 1u64 << 53 {
-                        return Err("Integer outside exact guard range".into());
-                    }
-                    return Ok(v as f64);
-                }
-                if self.in_hook() {
-                    let v = self.integer(ctx, m)?;
-                    if v.unsigned_abs() > 1u64 << 53 { return Err("Integer outside exact guard range".into()); }
-                    return Ok(v as f64);
-                }
-                if matches!(m, "n" | "a_tot" | "a2") {
-                    let n = self.extra.active(&self.formula, w).len();
-                    if m == "n" {
-                        return Ok(n as f64);
-                    }
-                    w.tick(1);
-                    let count = if m == "a2" {
-                        self.metric(ctx, "m2", w, true)
-                    } else {
-                        (self.formula.num_clauses() + self.formula.unit_lits.len()) as f64
-                    };
-                    return Ok(count / n.max(1) as f64);
-                }
-                if is_dsl_metric_expr(m) {
-                    let formula = &self.formula;
-                    let metrics = &self.metrics;
-                    let scc_history = &self.scc_history;
-                    let probes = &self.probes;
-                    let rows = &self.selector_cache.profile.rows;
-                    let work = self.work;
-                    let selector_cost = self.selector_cost;
-                    let graph_node = self.graph_node;
-                    let graph_cost = self.graph_cost;
-                    let mut metric_fn = |word: &str, mw: &mut Work| -> Result<i64, String> {
-                        eval_exact_int_metric(
-                            ctx,
-                            formula,
-                            metrics,
-                            scc_history,
-                            probes,
-                            rows,
-                            work,
-                            selector_cost,
-                            graph_node,
-                            graph_cost,
-                            word,
-                            mw,
-                        )
-                    };
-                    let mut env = control::EvalEnv {
-                        formula: (!self.in_hook()).then_some(formula),
-                        ranges: Some(&self.ranges),
-                        occ: Some(&mut self.occ_cache),
-                        bindings: Some(&self.bindings),
-                        scratch: Some(&mut self.scratch),
-                        extra: Some(&mut self.extra),
-                        fuel: (self.fuel, self.compute_fuel),
-                        is_probe: self.mode == ExecMode::Probe,
-                        is_hook: self.mode == ExecMode::Hook,
-                        bulk: Some(&mut self.bulk),
-                    };
-                    let v = control::value_in(
-                        m,
-                        self.integers.values(),
-                        &self.memory,
-                        &mut env,
-                        w,
-                        &mut metric_fn,
-                    )?;
-                    if v.unsigned_abs() > 1u64 << 53 {
-                        return Err("Integer outside exact guard range".into());
-                    }
-                    return Ok(v as f64);
-                }
-                if let Some(v) = self.memory.numeric(m, w)? {
-                    return Ok(v);
-                }
-                normal::require(m, &self.metrics)?;
-                if m == "nodes_since_scc" {
-                    w.tick(1);
-                    return Ok(ctx.prior.nodes.saturating_sub(self.graph_node) as f64);
-                }
-                if m == "cost_since_scc" {
-                    let mut work = ctx.prior.work;
-                    work += self.work;
-                    w.tick(1);
-                    return Ok(work
-                        .cost()
-                        .saturating_add(ctx.prior.selectors)
-                        .saturating_add(self.selector_cost)
-                        .saturating_sub(self.graph_cost) as f64);
-                }
-                Ok(self.metric(ctx, m, w, extended))
+    fn numeric_metric(
+        &mut self,
+        ctx: &Context,
+        m: &str,
+        w: &mut Work,
+        extended: bool,
+    ) -> Result<f64, String> {
+        if matches!(m, "is_node" | "is_probe" | "is_hook") {
+            return Ok(match m {
+                "is_node" => i32::from(!self.in_probe() && !self.in_hook()),
+                "is_probe" => i32::from(self.in_probe()),
+                _ => i32::from(self.in_hook()),
+            } as f64);
+        }
+        if let Some(&v) = self.integers.get(m) {
+            if v.unsigned_abs() > 1u64 << 53 {
+                return Err("Integer outside exact guard range".into());
+            }
+            return Ok(v as f64);
+        }
+        if self.in_hook() {
+            let v = self.integer(ctx, m)?;
+            if v.unsigned_abs() > 1u64 << 53 {
+                return Err("Integer outside exact guard range".into());
+            }
+            return Ok(v as f64);
+        }
+        if matches!(m, "n" | "a_tot" | "a2") {
+            let n = self.extra.active(&self.formula, w).len();
+            if m == "n" {
+                return Ok(n as f64);
+            }
+            w.tick(1);
+            let count = if m == "a2" {
+                self.metric(ctx, "m2", w, true)
+            } else {
+                (self.formula.num_clauses() + self.formula.unit_lits.len()) as f64
+            };
+            return Ok(count / n.max(1) as f64);
+        }
+        if is_dsl_metric_expr(m) {
+            let formula = &self.formula;
+            let metrics = &self.metrics;
+            let scc_history = &self.scc_history;
+            let probes = &self.probes;
+            let rows = &self.selector_cache.profile.rows;
+            let work = self.work;
+            let selector_cost = self.selector_cost;
+            let graph_node = self.graph_node;
+            let graph_cost = self.graph_cost;
+            let mut metric_fn = |word: &str, mw: &mut Work| -> Result<i64, String> {
+                eval_exact_int_metric(
+                    ctx,
+                    formula,
+                    metrics,
+                    scc_history,
+                    probes,
+                    rows,
+                    work,
+                    selector_cost,
+                    graph_node,
+                    graph_cost,
+                    word,
+                    mw,
+                )
+            };
+            let mut env = control::EvalEnv {
+                fns: Some(&ctx.macros.fns),
+                formula: (!self.in_hook()).then_some(formula),
+                ranges: Some(&self.ranges),
+                occ: Some(&mut self.occ_cache),
+                bindings: Some(&self.bindings),
+                scratch: Some(&mut self.scratch),
+                extra: Some(&mut self.extra),
+                fuel: (self.fuel, self.compute_fuel),
+                is_probe: self.mode == ExecMode::Probe,
+                is_hook: self.mode == ExecMode::Hook,
+                bulk: Some(&mut self.bulk),
+            };
+            let v = control::eval_expr(
+                ctx.macros.expression(m)?.as_ref(),
+                self.integers.values(),
+                &self.memory,
+                &mut env,
+                w,
+                &mut metric_fn,
+            )?;
+            if v.unsigned_abs() > 1u64 << 53 {
+                return Err("Integer outside exact guard range".into());
+            }
+            return Ok(v as f64);
+        }
+        if let Some(v) = self.memory.numeric(m, w)? {
+            return Ok(v);
+        }
+        normal::require(m, &self.metrics)?;
+        if m == "nodes_since_scc" {
+            w.tick(1);
+            return Ok(ctx.prior.nodes.saturating_sub(self.graph_node) as f64);
+        }
+        if m == "cost_since_scc" {
+            let mut work = ctx.prior.work;
+            work += self.work;
+            w.tick(1);
+            return Ok(work
+                .cost()
+                .saturating_add(ctx.prior.selectors)
+                .saturating_add(self.selector_cost)
+                .saturating_sub(self.graph_cost) as f64);
+        }
+        Ok(self.metric(ctx, m, w, extended))
     }
 
     fn eval_cond(&mut self, ctx: &Context, spent: &Work, expr: &CondExpr) -> Result<bool, String> {
@@ -1221,7 +1231,7 @@ impl Program {
             return Err("Macro recursion or nesting exceeds 24 levels".into());
         }
         let caller_locals = self.integers.keys_set();
-        let stmts = ast::parse_seq_with_locals(text, &caller_locals)?;
+        let stmts = ctx.macros.compile("", text, &caller_locals)?;
         self.execute_stmts(ctx, &stmts, depth)
     }
 
@@ -1246,8 +1256,13 @@ impl Program {
         result
     }
 
-    fn assign_statement(&mut self, ctx: &Context, args: &str) -> Result<(), StepError> {
-        let (lhs, rhs) = args
+    fn assign_statement(
+        &mut self,
+        ctx: &Context,
+        args: &str,
+        rhs: &control::ExprAst,
+    ) -> Result<(), StepError> {
+        let (lhs, _) = args
             .split_once('=')
             .ok_or("Expected set TARGET = integer")?;
         let lhs = lhs.trim();
@@ -1266,11 +1281,22 @@ impl Program {
         }
         if self.in_hook() {
             let mut env = control::EvalEnv {
-                scratch: Some(&mut self.scratch), is_hook: true, bulk: Some(&mut self.bulk),
+                fns: Some(&ctx.macros.fns),
+                scratch: Some(&mut self.scratch),
+                is_hook: true,
+                bulk: Some(&mut self.bulk),
                 ..Default::default()
             };
-            let update = self.memory.assign(args, self.integers.values(), &mut self.work,
-                true, &mut env, &mut control::unknown)?;
+            let update = self.memory.assign(
+                ctx.macros,
+                lhs,
+                rhs,
+                self.integers.values(),
+                &mut self.work,
+                true,
+                &mut env,
+                &mut control::unknown,
+            )?;
             self.hook_writes.push(update);
             return Ok(());
         }
@@ -1302,6 +1328,7 @@ impl Program {
                 )
             };
             let mut env = control::EvalEnv {
+                fns: Some(&ctx.macros.fns),
                 formula: (!self.in_hook()).then_some(formula),
                 ranges: Some(&self.ranges),
                 occ: Some(&mut self.occ_cache),
@@ -1314,7 +1341,9 @@ impl Program {
                 bulk: Some(&mut self.bulk),
             };
             self.memory.assign(
-                args,
+                ctx.macros,
+                lhs,
+                rhs,
                 self.integers.values(),
                 &mut w,
                 false,
@@ -1565,12 +1594,14 @@ impl Program {
         Ok(())
     }
 
-    fn hook_decay(&mut self, args: &str) -> Result<(), StepError> {
-        let (name, ratio) = args.split_once(char::is_whitespace).ok_or("Expected decay table.NAME A/B")?;
+    fn hook_decay(&mut self, ctx: &Context, args: &str) -> Result<(), StepError> {
+        let (name, ratio) = args
+            .split_once(char::is_whitespace)
+            .ok_or("Expected decay table.NAME A/B")?;
         let name = name.strip_prefix("table.").ok_or("Expected table name")?;
         let (a, b) = ratio.trim().split_once('/').ok_or("Expected A/B")?;
-        let a = self.integer_hook(a)?;
-        let b = self.integer_hook(b)?;
+        let a = self.integer(ctx, a)?;
+        let b = self.integer(ctx, b)?;
         let len = self.memory.table_len(name, &mut self.work)?;
         self.fuel = self.fuel.checked_sub(len as usize).ok_or("Hook exceeded 65536 operations")?;
         self.bulk.fuel = self.fuel;
@@ -1580,12 +1611,22 @@ impl Program {
         Ok(())
     }
 
-    fn integer_hook(&mut self, expr: &str) -> Result<i64, String> {
+    fn integer_hook(&mut self, ctx: &Context, expr: &control::ExprAst) -> Result<i64, String> {
         let mut env = control::EvalEnv {
-            scratch: Some(&mut self.scratch), is_hook: true, bulk: Some(&mut self.bulk),
+            fns: Some(&ctx.macros.fns),
+            scratch: Some(&mut self.scratch),
+            is_hook: true,
+            bulk: Some(&mut self.bulk),
             ..Default::default()
         };
-        let result = control::value_in(expr, self.integers.values(), &self.memory, &mut env, &mut self.work, &mut control::unknown);
+        let result = control::eval_expr(
+            expr,
+            self.integers.values(),
+            &self.memory,
+            &mut env,
+            &mut self.work,
+            &mut control::unknown,
+        );
         self.fuel = self.fuel.min(self.bulk.fuel);
         self.compute_fuel = self.fuel;
         if self.bulk.interrupted.is_some() { return Err("Hook exceeded 65536 operations".into()); }
@@ -1632,10 +1673,10 @@ impl Program {
             };
             if let Some(op) = op { return Err(format!("{op} is unavailable in Hook").into()); }
             if let ast::Stmt::Extra(_, args) = stmt {
-                self.hook_decay(args)?;
+                self.hook_decay(ctx, args)?;
                 return Ok(());
             }
-            if let ast::Stmt::Set { args } = stmt {
+            if let ast::Stmt::Set { args, .. } = stmt {
                 let lhs = args.split('=').next().unwrap_or("").trim();
                 if self.loop_vars.contains(lhs) {
                     return Err(format!("Cannot overwrite read-only integer '{lhs}'").into());
@@ -1744,7 +1785,7 @@ impl Program {
                 .entry(call.clone())
                 .or_default() += 1;
             let prior = std::mem::replace(&mut self.selector_cache.owner, call.clone());
-            let stmts = ast::parse_seq_with_locals(&body, &BTreeSet::new())?;
+            let stmts = ctx.macros.compile(call, &body, &BTreeSet::new())?;
             let result = self.execute_macro(ctx, call, &stmts, depth + 1);
             self.selector_cache.owner = prior;
             if result.is_err() {
@@ -2075,7 +2116,8 @@ impl Program {
                     let (name, args, body) = params::hook_call(hook, ctx.macros)?;
                     let formals = params::hook_formals(ctx.macros, name)?;
                     let locals = formals.iter().map(|s| (*s).to_owned()).collect();
-                    ast::parse_seq_with_locals(body, &locals)
+                    ctx.macros
+                        .compile(name, body, &locals)
                         .map_err(|e| format!("in hook '{name}': {e}"))?;
                     let mut values = Vec::new();
                     for expr in args {
@@ -2176,7 +2218,21 @@ impl Program {
                 } else {
                     spec.raw_args_pre.clone()
                 };
-                let raw_args = self.resolve_bindings(ctx, &spent, op, &pre_spec)?;
+                let raw_args = if let Some(expr) = &spec.expr_operand {
+                    let lit = self.eval_expr_ast(ctx, expr)?;
+                    if self.stopped {
+                        return Ok(());
+                    }
+                    if lit == 0 {
+                        return Err(StepError::Target(
+                            "inactive",
+                            "Split expression evaluated to 0".into(),
+                        ));
+                    }
+                    lit.to_string()
+                } else {
+                    self.resolve_bindings(ctx, &spent, op, &pre_spec)?
+                };
                 if self.stopped {
                     return Ok(());
                 }
@@ -3321,52 +3377,9 @@ fn is_known_metric(metric: &str) -> bool {
 }
 
 fn is_dsl_fn_name(name: &str) -> bool {
-    matches!(
-        name,
-        "table_len"
-            | "path_cube_len"
-            | "path_cube_lit"
-            | "last_child_cube_lit"
-            | "path_kind"
-            | "original_var"
-            | "local_var"
-            | "candidate_value"
-            | "candidate_make"
-            | "candidate_break"
-            | "candidate_unsat_clause"
-            | "argmax"
-            | "argmin"
-            | "max_active"
-            | "min_active"
-            | "pos"
-            | "neg"
-            | "bdeg"
-            | "argmax_active"
-            | "argmin_active"
-            | "sum"
-            | "path_lit"
-            | "clause_len"
-            | "clause_lit"
-            | "unit_lit"
-            | "var_active"
-            | "var_pos_deg"
-            | "var_neg_deg"
-            | "var_bin_deg"
-            | "lit_occ_count"
-            | "lit_occ_clause"
-            | "binding_len"
-            | "binding_lit"
-            | "var"
-            | "lit"
-            | "lit_var"
-            | "lit_sign"
-            | "abs"
-            | "isqrt"
-            | "hash"
-            | "min"
-            | "max"
-            | "clamp"
-    )
+    control::identifier(name)
+        && !matches!(name, "misses" | "fallback_rate")
+        && !name.starts_with("recent_scc_")
 }
 
 fn is_dsl_metric_expr(m: &str) -> bool {

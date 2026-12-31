@@ -1,4 +1,4 @@
-# Pilot language specification · exp/v46-a
+# Pilot language specification · exp/46-b
 
 Pilot programs inspect a CNF, transform it and decide how to search its residual formula. This reference describes the `fuel-v1` interpreter. See [Pilot changelog](PILOT_CHANGELOG.md) for release notes, migration guidance and the original experiments.
 
@@ -42,6 +42,8 @@ For a machine-readable transcript add `--json`. To start at a recorded node use 
 |---|---|
 | `macro NAME = STEPS` | Define or replace a session macro. Separate steps with semicolons; wrap multi-line blocks in `{ ... }` or end lines with `\`. |
 | `macros` | List names and bodies in name order. |
+| `fn NAME(p1, p2) = EXPR` | Define or replace a pure integer function. |
+| `fns` | List function definitions in name order. JSON returns a `definitions` array. |
 | `expand-seq STEPS` | Run the reached transforms on a scratch formula, showing concrete instructions without launching downstream search. |
 | `seq STEPS` | Commit one undoable frame for the whole program. A command error discards pending changes. |
 | `eval-seq STEPS` | Score the opening and downstream search without changing the current frame. |
@@ -90,7 +92,7 @@ A semicolon outside braces ends the current step, including a one-step condition
 Run a sequence directly from the shell. Quote it so the shell leaves the operators alone.
 
 ```bash
-blackboard_sat problem.cnf -e 't0 ; n<=14 ? leaf : solve-2sat || choicesplit @tightest-eo || split {argmax(v,pos(v)*neg(v))}'
+blackboard_sat problem.cnf -e 't0 ; n<=14 ? leaf : solve-2sat || choicesplit @tightest-eo || split >/(bdeg(_)>0 ? pos(_)*neg(_) : -1)'
 ```
 
 `-e` (also `--pilot-eval`) runs one `eval-seq --model`. Use `--pilot-file PATH` for a script of REPL commands, including macro definitions and multiple evaluations. Both default to Solo. Pass `--pilot` to enable native solving. In text and JSON modes any command error gives exit code 2. Otherwise the last `eval-seq` gives 10 for SAT, 20 for UNSAT and 0 for any other outcome or no evaluation.
@@ -112,6 +114,22 @@ eval-seq --model go(14)
 ```
 
 Here `||` stays inside the false arm. If the exactly-one selector misses, the fallback scores each active variable. `argmax(v,expr)`, `max_active(v,expr)` and `argmax_active(v,expr)` all return the **variable ID** with the highest score. Use `argmin`, `min_active` or `argmin_active` for the lowest. Ties select the lowest ID, and an empty active set returns zero. The scoring variable is local to the expression. All six names also accept a single table name. `pos(v)`, `neg(v)` and `bdeg(v)` abbreviate `var_pos_deg(v)`, `var_neg_deg(v)` and `var_bin_deg(v)`.
+
+### Choosing a split with an expression
+
+Use `split EXPR` to compute a signed literal directly. For example, `split argmax(v, pos(v) * neg(v))` selects the highest product, and `split -argmax(v, pos(v))` reverses the initial polarity. A zero expression result is a recoverable inactive target, so `split (0) || leaf` runs the leaf solver. Existing literal, selector, binding and interpolation forms still work, including `split -p`, `split -_` and `split {k}`. A bare name refers to a target binding. Use `split (k)` to read a local integer.
+
+### Pure integer functions
+
+```text
+fn jw(v) = pos(v)*neg(v) + 4*bdeg(v)
+eval-seq --model t0 ; n<=14 ? leaf : split >/(jw(_))
+verify-model
+```
+
+Use these commands in a session or a `--pilot-file` script. A function accepts zero to eight distinct parameter names, including the empty list in `fn limit() = 14`. Pilot parses the body at definition time. Arguments evaluate in the caller, and the function gets fresh integer locals for its parameters. Pass local values explicitly. The body can read available metrics and registers, call other functions and return a signed integer. It cannot run statements or change caller locals. Built-in names are reserved. Calls consume one tick and one unit of compute fuel when metered, with at most 24 nested calls. Hook restrictions also apply inside functions called by a hook.
+
+Checkpoints save the function definitions in effect at cutoff. Resuming uses the saved definitions even after a session redefinition. Existing v46-a checkpoints load with no functions.
 
 ### Parameters and interpolation
 
@@ -146,7 +164,9 @@ Use nonnegative indices with `set search[i] = value` and `get(search,i)`, or the
 
 ### Integer expressions
 
-Use signed 64-bit integers. From loose to tight, binary precedence is `|`, `^`, `&`, shifts `<< >>`, `+ -`, then `* / %`. Operators at a level associate left. Parentheses override precedence. Arithmetic overflow, zero divisors and shift counts outside 0–63 are errors. Integer division truncates toward zero.
+Use signed 64-bit integers. From loose to tight, precedence is the conditional `c ? a : b`, comparisons `== != < <= > >=`, bitwise `|`, `^`, `&`, shifts `<< >>`, `+ -`, `* / %`, then unary `-` and `!`. Binary operators at a level associate left. The conditional associates right.
+
+Comparisons produce 1 for true and 0 for false (Iverson convention). Logical `!x` returns 1 exactly when `x` is zero. A conditional evaluates only the selected arm and charges one branch tick. For example, `int safe = k != 0 ? 100 / k : 0` skips the division when `k` is zero. Parentheses override precedence. Arithmetic overflow, zero divisors and shift counts outside 0–63 are errors. Integer division truncates toward zero.
 
 | Function | Result |
 | --- | --- |
@@ -162,6 +182,17 @@ In an ordinary `set`, use scalar policy metrics directly. Examples include `set 
 A brace expression such as `{k+1}` can also compute an operand at execution time.
 
 ### Active iteration and reductions
+
+Each operator visits active IDs in ascending order. The single-expression form binds `_` to the current ID. Use a named variable to refer to an outer ID in a nested reduction, as in `>/(i, </(j, j - i))`. Outside an implicit reduction, `_` alone has no integer value. Pipeline bindings still work with `var(_)` and `lit(_)`.
+
+| Implicit | Explicit | Named equivalent | Result |
+| --- | --- | --- | --- |
+| `>/(pos(_))` | `>/(v, pos(v))` | `argmax(v, pos(v))` | ID with the largest score |
+| `</(neg(_))` | `</(v, neg(v))` | `argmin(v, neg(v))` | ID with the smallest score |
+| `+/(pos(_))` | `+/(v, pos(v))` | `sum(v, pos(v))` or `sum_active(v, pos(v))` | Checked signed sum |
+| `#/(bdeg(_)>0)` | `#/(v, bdeg(v)>0)` | `count(v, bdeg(v)>0)` or `cnt(v, bdeg(v)>0)` | Number of nonzero results |
+
+All four return zero for an empty active set. Ties choose the lowest ID. Pilot compiles the body once and charges one tick and one unit of compute fuel per ID in addition to the body cost. A score of `-1` in the example one-liner ranks below every nonnegative score. If every variable scores `-1`, the lowest ID still wins.
 
 ```text
 eval-seq for v = active do set table.score[v] = var_pos_deg(v) ; decay table.score 1/2 ; set search.best = argmax_active(score) ; set search.mass = sum(score,1,num_vars) ; pass t0
@@ -666,7 +697,7 @@ Use `cutoff-cost` alone to inspect the setting and `cutoff-cost off` to clear it
 | --- | --- |
 | `accounting_version` | `fuel-v1` |
 | `total_work` | Deterministic fuel object `{"ticks": N}` across solver and policy |
-| `solver_cost`, `mem_cost` | The solver contribution (`ticks`). Includes restrictions and downstream solves |
+| `solver_cost` | The solver contribution (`ticks`). Includes restrictions and downstream solves |
 | `selector_cost` | Discovery, policy computation, and hook work (`ticks`) |
 | `total_cost` | Combined fuel (`solver_cost + selector_cost == total_work.ticks`) |
 | `cutoff_info` | Effective budget, expenditure, overshoot, depth and last operation |
@@ -752,7 +783,7 @@ portfolio place(1):100000000 place(2):200000000 place(3):100000000
 
 `portfolio CALL:COST [CALL:COST ...]` tries named policies in order. Each positive integer is a combined solver and selector budget for that attempt. The session's solver, selector and combined limits also apply across the entire command. Each attempt starts with the same formula, fresh history and fresh selector cache. Pilot charges actual work, including any excess from the final atomic operation. A stopped or incomplete attempt allows the next attempt while budget remains.
 
-The first definitive SAT or UNSAT ends the portfolio. Use `verify-model` after SAT. Otherwise the command reports the last attempt's status, or CUTOFF when a session limit blocks another attempt. JSON includes cumulative `mem_cost`, `selector_cost`, `total_cost`, `native_calls` and ordered `attempts` with effective budgets, costs, verdicts and profiles. Policy errors abort the command. Use problem-preserving steps. Each attempted policy obeys the current Solo setting. Use `--keep=INDEX:NAME` for one named Solo cutoff or `eval-seq` for individual resumable search.
+The first definitive SAT or UNSAT ends the portfolio. Use `verify-model` after SAT. Otherwise the command reports the last attempt's status, or CUTOFF when a session limit blocks another attempt. JSON includes cumulative `solver_cost`, `selector_cost`, `total_cost`, `native_calls` and ordered `attempts` with effective budgets, costs, verdicts and profiles. Policy errors abort the command. Use problem-preserving steps. Each attempted policy obeys the current Solo setting. Use `--keep=INDEX:NAME` for one named Solo cutoff or `eval-seq` for individual resumable search.
 
 `portfolio --keep-tables ...` threads `table.*` and `search.*` across cutoff attempts (without `--keep-tables` resets between attempts by default).
 

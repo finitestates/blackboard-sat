@@ -104,7 +104,7 @@ impl ReplSession {
                         &mut out,
                         true,
                         "help",
-                        "commands: set-fuel, inspect-learning, registers, tables, table, diff-policy, trace-policy, compare-policy, compare-normalize, sample-total, sym-break, sym-chain, normalize, int, for (in seq), fallbacks, audit-work, portfolio, sweep-param, set-max-depth, cutoff-cost, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat N do STEP, while C do STEP, loop STEP, break, continue, return, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME [after HOOK(EXPR,...)] inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: set-fuel, inspect-learning, registers, tables, table, diff-policy, trace-policy, compare-policy, compare-normalize, sample-total, sym-break, sym-chain, normalize, int, for (in seq), fallbacks, audit-work, portfolio, sweep-param, set-max-depth, cutoff-cost, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, fn, fns, macro, macros, repeat N do STEP, while C do STEP, loop STEP, break, continue, return, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME [after HOOK(EXPR,...)] inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                     } else {
                         write_help(&mut out);
@@ -1317,6 +1317,22 @@ impl ReplSession {
                         cfg.flight.total.map_or("off".into(), |v| v.to_string())
                     };
                     emit_info(&mut out, cfg.json_mode, &cmd.replace('-', "_"), &value);
+                }
+                "fn" => match macros.define_fn(rest) {
+                    Ok(msg) => emit_info(&mut out, cfg.json_mode, "fn", &msg),
+                    Err(e) => emit_error(&mut out, cfg.json_mode, "fn", &e),
+                },
+                "fns" => {
+                    let defs: Vec<_> = macros.fns.values().map(|f| f.source.clone()).collect();
+                    if cfg.json_mode {
+                        let _ = writeln!(
+                            out,
+                            r#"{{"event":"fns","definitions":{}}}"#,
+                            json_str_slice(&defs)
+                        );
+                    } else {
+                        let _ = writeln!(out, "{}", defs.join("\n"));
+                    }
                 }
                 "macro" => match program::define(macros, rest) {
                     Ok(msg) => emit_info(&mut out, cfg.json_mode, "macro", &msg),

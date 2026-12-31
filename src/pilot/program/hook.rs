@@ -30,7 +30,6 @@ pub(in crate::pilot) fn run_hook(
         frame: &frame,
         config: &config,
         macros,
-        compiled: Default::default(),
         limit: None,
         prior: prior.clone(),
     };
@@ -41,11 +40,13 @@ pub(in crate::pilot) fn run_hook(
     prog.bulk.fuel = 65_536;
     prog.call_stack = vec![name.to_owned()];
     for (formal, value) in formals.iter().zip(args) {
-        let value = value.parse::<i64>().map_err(|_| "Invalid stored hook capture")?;
+        let value = value
+            .parse::<i64>()
+            .map_err(|_| "Invalid stored hook capture")?;
         prog.integers.declare(formal, value)?;
         prog.hook_captures.insert((*formal).to_owned());
     }
-    let stmts = ast::parse_seq_with_locals(body, &prog.integers.keys_set())?;
+    let stmts = macros.compile(name, body, &prog.integers.keys_set())?;
     prog.memory = std::mem::take(mem);
     prog.work = *work;
     let result = prog.execute_stmts(&ctx, &stmts, 0);

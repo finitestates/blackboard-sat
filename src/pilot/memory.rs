@@ -429,22 +429,27 @@ impl Memory {
 
     pub fn assign(
         &mut self,
-        args: &str,
+        macros: &program::Macros,
+        lhs: &str,
+        rhs: &program::control::ExprAst,
         vars: &BTreeMap<String, i64>,
         w: &mut Work,
         hook: bool,
         env: &mut program::control::EvalEnv<'_>,
         metric: &mut dyn FnMut(&str, &mut Work) -> Result<i64, String>,
     ) -> Result<String, String> {
-        let (lhs, rhs) = args
-            .split_once('=')
-            .ok_or("Expected set scope.NAME = integer")?;
-        let lhs = lhs.trim();
         let target = parse_assign_target(lhs)?;
         match target {
             AssignTarget::Scratch(idx_expr) => {
-                let index = program::control::value_in(idx_expr, vars, self, env, w, metric)?;
-                let v = program::control::value_in(rhs, vars, self, env, w, metric)?;
+                let index = program::control::eval_expr(
+                    macros.expression(idx_expr)?.as_ref(),
+                    vars,
+                    self,
+                    env,
+                    w,
+                    metric,
+                )?;
+                let v = program::control::eval_expr(rhs, vars, self, env, w, metric)?;
                 let buf = env
                     .scratch
                     .as_deref_mut()
@@ -460,8 +465,15 @@ impl Memory {
                 scratch_set(buf, index, v, w)
             }
             AssignTarget::Table(tname, idx_expr) => {
-                let index = program::control::value_in(idx_expr, vars, self, env, w, metric)?;
-                let v = program::control::value_in(rhs, vars, self, env, w, metric)?;
+                let index = program::control::eval_expr(
+                    macros.expression(idx_expr)?.as_ref(),
+                    vars,
+                    self,
+                    env,
+                    w,
+                    metric,
+                )?;
+                let v = program::control::eval_expr(rhs, vars, self, env, w, metric)?;
                 let len = self.tables.get(tname).map_or(0, |v| v.len());
                 Self::charge_growth(env, index, len, w)?;
                 self.table_set(tname, index, v, w, hook)
@@ -470,9 +482,16 @@ impl Memory {
                 if hook && scope != "search" {
                     return Err("Hooks may only update search registers".into());
                 }
-                let index = program::control::value_in(idx_expr, vars, self, env, w, metric)?;
+                let index = program::control::eval_expr(
+                    macros.expression(idx_expr)?.as_ref(),
+                    vars,
+                    self,
+                    env,
+                    w,
+                    metric,
+                )?;
                 let slot = indexed(scope, index, w)?;
-                let v = program::control::value_in(rhs, vars, self, env, w, metric)?;
+                let v = program::control::eval_expr(rhs, vars, self, env, w, metric)?;
                 self.assign_bank(&slot, v, w, hook)
             }
             AssignTarget::Named(full) => {
@@ -480,7 +499,7 @@ impl Memory {
                 if hook && scope != "search" {
                     return Err("Hooks may only update search registers".into());
                 }
-                let v = program::control::value_in(rhs, vars, self, env, w, metric)?;
+                let v = program::control::eval_expr(rhs, vars, self, env, w, metric)?;
                 self.assign_bank(full, v, w, hook)
             }
         }

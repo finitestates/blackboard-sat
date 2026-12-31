@@ -13,6 +13,7 @@ pub(super) enum IfCond {
 
 #[derive(Clone, Debug)]
 pub(super) struct SplitSpec {
+    pub expr_operand: Option<control::ExprAst>,
     pub op: String,
     pub usage: &'static str,
     pub first_arg: String,
@@ -30,22 +31,32 @@ pub(super) enum ModelSource {
 }
 
 #[derive(Clone, Debug)]
+pub(super) enum ForBounds {
+    Active,
+    Range(control::ExprAst, control::ExprAst),
+}
+#[derive(Clone, Debug)]
+pub(super) enum Count {
+    Compiled(control::ExprAst),
+    Interpolated(String),
+}
+#[derive(Clone, Debug)]
 pub(super) enum Stmt {
     Extra(String, String),
     Interpolated(String),
     ParamCall(String),
     Set {
         args: String,
+        rhs: control::ExprAst,
     },
     ClearScratch,
     Int {
         name: String,
-        expr: String,
+        expr: control::ExprAst,
     },
     For {
         name: String,
-        lo: String,
-        hi: String,
+        bounds: ForBounds,
         body: Vec<Stmt>,
     },
     SymChain {
@@ -64,7 +75,7 @@ pub(super) enum Stmt {
     Restart,
     Split(SplitSpec),
     Repeat {
-        count: String,
+        count: Count,
         body: Vec<Stmt>,
     },
     Loop(Vec<Stmt>),
@@ -97,7 +108,7 @@ pub(super) enum Stmt {
     },
 }
 
-fn is_valid_let_name(name: &str) -> bool {
+pub(super) fn is_valid_let_name(name: &str) -> bool {
     if name == "_" {
         return true;
     }
@@ -134,6 +145,43 @@ fn is_valid_let_name(name: &str) -> bool {
         )
 }
 
+fn compile_expr(source: &str, locals: &BTreeSet<String>) -> Result<control::ExprAst, String> {
+    let expr = control::parse_expr(source)?;
+    control::validate_ast(&expr, locals, &mut |_| true)?;
+    Ok(expr)
+}
+
+fn split_top_level_words(s: &str) -> Result<Vec<&str>, String> {
+    let mut words = Vec::new();
+    let mut stack = Vec::new();
+    let mut start = 0;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => stack.push(')'),
+            '[' => stack.push(']'),
+            '{' => stack.push('}'),
+            ')' | ']' | '}' => {
+                if stack.pop() != Some(ch) {
+                    return Err(format!("Unmatched '{ch}'"));
+                }
+            }
+            _ if stack.is_empty() && ch.is_ascii_whitespace() => {
+                if start < i {
+                    words.push(&s[start..i])
+                }
+                start = i + 1
+            }
+            _ => {}
+        }
+    }
+    if let Some(close) = stack.pop() {
+        return Err(format!("Expected '{close}'"));
+    }
+    if start < s.len() {
+        words.push(&s[start..])
+    }
+    Ok(words)
+}
 fn split_seq_top_level(text: &str) -> Result<Vec<&str>, String> {
     let mut out = Vec::new();
     let mut brace = 0usize;
@@ -385,7 +433,10 @@ pub(super) fn parse_step(
     ) {
         let ops = operators(step)?;
         let arm = |s: &str| parse_seq_depth(s, depth + 1, &mut locals.clone());
-        if let (Some(q), Some(c)) = (ops.question, ops.colon) {
+        if let (Some(q), Some(c)) = (
+            ops.question.filter(|_| !head.eq_ignore_ascii_case("split")),
+            ops.colon,
+        ) {
             let (cond, yes, no) = (
                 step[..q].trim(),
                 step[q + 1..c].trim(),
@@ -461,8 +512,9 @@ pub(super) fn parse_step(
             let (_, rhs) = args
                 .split_once('=')
                 .ok_or("Expected set TARGET = integer")?;
-            control::validate_expr(rhs.trim(), locals, &mut |_| true)?;
+            let rhs = compile_expr(rhs, locals)?;
             Ok(Stmt::Set {
+                rhs,
                 args: args.to_owned(),
             })
         }
@@ -484,11 +536,11 @@ pub(super) fn parse_step(
             if !control::identifier(name) || !is_valid_let_name(name) {
                 return Err("Invalid integer name".into());
             }
-            control::validate_expr(expr.trim(), locals, &mut |_| true)?;
+            let expr = compile_expr(expr, locals)?;
             locals.insert(name.to_owned());
             Ok(Stmt::Int {
                 name: name.to_owned(),
-                expr: expr.to_owned(),
+                expr,
             })
         }
         "for" => {
@@ -514,8 +566,11 @@ pub(super) fn parse_step(
             let body = parse_seq_depth(body_src, depth + 1, &mut body_locals)?;
             Ok(Stmt::For {
                 name: name.to_owned(),
-                lo: lo.to_owned(),
-                hi: hi.to_owned(),
+                bounds: if lo.is_empty() {
+                    ForBounds::Active
+                } else {
+                    ForBounds::Range(compile_expr(lo, locals)?, compile_expr(hi, locals)?)
+                },
                 body,
             })
         }
@@ -598,6 +653,7 @@ pub(super) fn parse_step(
                 _ => return Err(usage.into()),
             };
             Ok(Stmt::Split(SplitSpec {
+                expr_operand: None,
                 op,
                 usage,
                 first_arg: if compact {
@@ -623,7 +679,7 @@ pub(super) fn parse_step(
                 _ => "Expected clausesplit L1 [L2 ...] recurse NAME",
             };
             let (args, after) = split_after(args)?;
-            let parts: Vec<_> = args.split_whitespace().collect();
+            let parts = split_top_level_words(args)?;
             let pos = parts
                 .iter()
                 .position(|w| matches!(*w, "recurse" | "->"))
@@ -641,7 +697,19 @@ pub(super) fn parse_step(
             } else {
                 parts[..pos].join(" ")
             };
+            let operand = raw_args_pre.trim();
+            let unsigned = operand.strip_prefix('-').unwrap_or(operand);
+            let expr_operand = if op == "split"
+                && operand.parse::<i32>().is_err()
+                && !unsigned.starts_with('@')
+                && !is_valid_let_name(unsigned)
+            {
+                Some(compile_expr(operand, locals)?)
+            } else {
+                None
+            };
             Ok(Stmt::Split(SplitSpec {
+                expr_operand,
                 op,
                 usage,
                 first_arg: parts[0].to_owned(),
@@ -662,7 +730,11 @@ pub(super) fn parse_step(
             let mut body_locals = locals.clone();
             let body = parse_seq_depth(args[end..].trim(), depth + 1, &mut body_locals)?;
             Ok(Stmt::Repeat {
-                count: count.to_owned(),
+                count: if count.contains('{') {
+                    Count::Interpolated(count.into())
+                } else {
+                    Count::Compiled(compile_expr(count, locals)?)
+                },
                 body,
             })
         }

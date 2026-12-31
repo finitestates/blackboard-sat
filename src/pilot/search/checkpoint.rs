@@ -665,7 +665,13 @@ impl Checkpoint {
         self.replay.put(s);
         self.selector_ns.put(s);
         self.solver_budget.put(s);
-        self.macros.put(s);
+        // The existing dictionary encoding accepts strings outside the macro
+        // signature grammar. Old checkpoints simply have no function entries.
+        let mut definitions = self.macros.definitions.clone();
+        for (name, def) in &self.macros.fns {
+            definitions.insert(format!("fn {name}"), def.source.clone());
+        }
+        definitions.put(s);
         self.body.put(s);
         let c = &self.config;
         c.flight.put(s);
@@ -732,7 +738,15 @@ impl Checkpoint {
         let replay = u64::get(l)?;
         let selector_ns = u128::get(l)?;
         let solver_budget = Option::get(l)?;
-        let macros: Macros = Disk::get(l)?;
+        let definitions: BTreeMap<String, String> = Disk::get(l)?;
+        let mut macros = Macros::new();
+        for (key, source) in definitions {
+            if key.starts_with("fn ") {
+                macros.define_fn(&source)?;
+            } else {
+                macros.definitions.insert(key, source);
+            }
+        }
         let body = String::get(l)?;
         let config = PilotConfig {
             solo: true,

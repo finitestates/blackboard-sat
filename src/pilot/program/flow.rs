@@ -3,20 +3,19 @@ use super::*;
 
 pub(super) trait FlowRunner {
     type Error;
-    fn declare(&mut self, name: &str, expr: &str) -> Result<(), Self::Error>;
-    fn assign(&mut self, args: &str) -> Result<(), Self::Error>;
+    fn declare(&mut self, name: &str, expr: &control::ExprAst) -> Result<(), Self::Error>;
+    fn assign(&mut self, args: &str, rhs: &control::ExprAst) -> Result<(), Self::Error>;
     fn clear(&mut self) -> Result<(), Self::Error>;
     fn attempt(&mut self, primary: &[ast::Stmt], fallback: &[ast::Stmt])
         -> Result<(), Self::Error>;
     fn scope(&mut self, body: &[ast::Stmt]) -> Result<(), Self::Error>;
     fn test(&mut self, cond: &ast::IfCond) -> Result<bool, Self::Error>;
-    fn count(&mut self, expr: &str) -> Result<i64, Self::Error>;
+    fn count(&mut self, expr: &ast::Count) -> Result<i64, Self::Error>;
     fn exit_negative_count(&mut self) -> Result<(), Self::Error>;
     fn range(
         &mut self,
         name: &str,
-        lo: &str,
-        hi: &str,
+        bounds: &ast::ForBounds,
         body: &[ast::Stmt],
     ) -> Result<(), Self::Error>;
     fn repeat(
@@ -31,7 +30,7 @@ pub(super) trait FlowRunner {
 pub(super) fn dispatch<R: FlowRunner>(runner: &mut R, stmt: &ast::Stmt) -> Result<bool, R::Error> {
     match stmt {
         ast::Stmt::Int { name, expr } => runner.declare(name, expr)?,
-        ast::Stmt::Set { args } => runner.assign(args)?,
+        ast::Stmt::Set { args, rhs } => runner.assign(args, rhs)?,
         ast::Stmt::ClearScratch => runner.clear()?,
         ast::Stmt::Try { primary, fallback } => runner.attempt(primary, fallback)?,
         ast::Stmt::Block(body) => runner.scope(body)?,
@@ -42,7 +41,7 @@ pub(super) fn dispatch<R: FlowRunner>(runner: &mut R, stmt: &ast::Stmt) -> Resul
                 runner.scope(no)?;
             }
         }
-        ast::Stmt::For { name, lo, hi, body } => runner.range(name, lo, hi, body)?,
+        ast::Stmt::For { name, bounds, body } => runner.range(name, bounds, body)?,
         ast::Stmt::Repeat { count, body } => {
             let count = runner.count(count)?;
             if count < 0 {
