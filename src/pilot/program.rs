@@ -1612,8 +1612,11 @@ impl Program {
             }
             if let ast::Stmt::Set { args } = stmt {
                 let lhs = args.split('=').next().unwrap_or("").trim();
+                if self.loop_vars.contains(lhs) {
+                    return Err(format!("Cannot overwrite read-only integer '{lhs}'").into());
+                }
                 if lhs.starts_with("path.") || lhs.starts_with("path[") {
-                    return Err("set path is unavailable in Hook".into());
+                    return Err("set path is unavailable in Hook (hooks may only update search registers)".into());
                 }
                 if self.hook_captures.contains(lhs) && self.integers.is_root_declaration(lhs) {
                     return Err(format!("Cannot overwrite read-only integer '{lhs}'").into());
@@ -1627,7 +1630,7 @@ impl Program {
                     return Err(format!("{op} is unavailable in Hook").into());
                 }
                 if op == "set" && raw.strip_prefix("set ").is_some_and(|s| s.trim_start().starts_with("path.") || s.trim_start().starts_with("path[")) {
-                    return Err("set path is unavailable in Hook".into());
+                    return Err("set path is unavailable in Hook (hooks may only update search registers)".into());
                 }
             }
             if self.in_probe() {
