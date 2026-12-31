@@ -84,7 +84,7 @@ class CollectionTests(unittest.TestCase):
         self.assertIn(proc.returncode, (0, 10), proc.stderr)
         trace = analyze_observatory.load_trace(path)
         self.assertEqual(trace["header"]["accounting_version"], "fuel-v1")
-        self.assertEqual(trace["header"]["solver_version"], "v46")
+        self.assertEqual(trace["header"]["solver_version"], "v47")
         self.assertTrue(trace["header"]["config"]["root_leaf"])
         leaves = [e for e in trace["events"] if e["type"] == "leaf_solve"]
         gate_work = [e for e in trace["events"] if e["type"] == "work" and e["op"] == "active_vars"]

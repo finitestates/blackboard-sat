@@ -2,6 +2,14 @@
 
 Use the [language specification](PILOT_MANUAL.md) for current syntax, limits and behavior. This archive preserves the release notes and examples from the manual at [1dd2b2d](https://github.com/finitestates/blackboard-sat/blob/1dd2b2d8b88daa598288882549ea248f9ea81fe5/PILOT_MANUAL.md). Commands, checkpoint formats and measurement rules in older entries describe their own versions.
 
+## v47 · Stack-safe Pilot evaluation
+
+- Compiled integer expressions, conditions, statement blocks and normalization recipes use indexed nodes. Explicit continuations handle function calls, macro helpers, scoped loops and lazy reduction keys.
+- Recursive hook helpers share the configured return allowance. Hook register and table changes commit on success. Formula access remains unavailable on return.
+- Inclusive ranges stream to completion, short circuit or interruption. Wide parameters, captures and ranked tuples use dynamic storage. Static normalization cycles fail at compilation.
+- Default saves keep the v46 layout. Nondefault hook or storage settings select a versioned extension. Search decision depth and `fuel-v1` remain separate controls.
+- See [compatibility and resource measurements](PILOT_V47.md) before merging.
+
 ## Release guide
 
 | Release | Changes |

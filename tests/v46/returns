@@ -1,0 +1,6 @@
+macro child = solve-leaf
+macro record(x) = { set search.order = 10*get(search.order) + (last_child_lit > 0) + 1 ; set table.log[get(search.returns)] = last_child_lit+x ; set search.returns = get(search.returns)+1 }
+eval-seq split 1 recurse child after record(3)
+registers
+table log
+audit-work

@@ -103,7 +103,7 @@ impl ReplSession {
                         &mut out,
                         true,
                         "help",
-                        "commands: set-fuel, inspect-learning, registers, tables, table, diff-policy, trace-policy, compare-policy, compare-normalize, sample-total, sym-break, sym-chain, normalize, int, for (in seq), fallbacks, audit-work, portfolio, sweep-param, set-max-depth, cutoff-cost, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, fn, fns, macro, macros, repeat N do STEP, while C do STEP, loop STEP, break, continue, return, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME [after HOOK(EXPR,...)] inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: set-hook-fuel [N|default], set-live-slots [N|default], set-fuel, inspect-learning, registers, tables, table, diff-policy, trace-policy, compare-policy, compare-normalize, sample-total, sym-break, sym-chain, normalize, int, for (in seq), fallbacks, audit-work, portfolio, sweep-param, set-max-depth, cutoff-cost, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, fn, fns, macro, macros, repeat N do STEP, while C do STEP, loop STEP, break, continue, return, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME [after HOOK(EXPR,...)] inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                     } else {
                         write_help(&mut out);
@@ -1263,6 +1263,23 @@ impl ReplSession {
                         emit_error(&mut out, cfg.json_mode, &cmd, &e);
                     }
                 }
+                "set-hook-fuel" | "set-live-slots" => {
+                    let (value, default, max, event) = if cmd == "set-hook-fuel" {
+                        (&mut cfg.hook_fuel, 65_536, usize::MAX, "set_hook_fuel")
+                    } else {
+                        (&mut cfg.live_slots, 262_144, 262_144, "set_live_slots")
+                    };
+                    if rest == "default" {
+                        *value = default;
+                    } else if !rest.is_empty() {
+                        let Some(n) = rest.parse::<usize>().ok().filter(|n| (1..=max).contains(n)) else {
+                            emit_error(&mut out, cfg.json_mode, &cmd, &format!("Expected positive limit up to {max}"));
+                            break 'cmd;
+                        };
+                        *value = n;
+                    }
+                    emit_info(&mut out, cfg.json_mode, event, &value.to_string());
+                }
                 "set-fuel" => {
                     if rest == "default" {
                         cfg.flight.control = FlightLimits::default().control;
@@ -2004,15 +2021,20 @@ impl ReplSession {
 /// blocks and trailing-`\` line continuations with single spaces while skipping
 /// blank lines and full-line `#` comments.
 fn read_logical_command<R: BufRead>(
-    lines: &mut std::io::Lines<R>,
+    lines: &mut R,
 ) -> Result<Option<String>, String> {
     let mut buf = String::new();
     let mut brace_depth = 0usize;
     let mut continued = false;
-    while let Some(line_res) = lines.next() {
-        let Ok(raw) = line_res else {
-            break;
-        };
+    let mut exceeded=false;
+    loop {
+        let mut raw=String::new();
+        let len=std::io::Read::take(&mut *lines,1_048_578).read_line(&mut raw).map_err(|e|e.to_string())?;
+        if len==0{break}
+        if len>1_048_576 && !raw.ends_with('\n'){
+            lines.skip_until(b'\n').map_err(|e|e.to_string())?;
+            return Err(format!("Input requested at least {len} bytes, available 1048576"))
+        }
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -2028,6 +2050,13 @@ fn read_logical_command<R: BufRead>(
                 _ => {}
             }
         }
+        let added=piece.len()+usize::from(!buf.is_empty());
+        exceeded|=buf.len()+added>1_048_576;
+        if exceeded{
+            if !has_backslash && brace_depth==0{return Err("Input requested over 1048576 bytes, available 1048576".into())}
+            continue
+        }
+        buf.try_reserve(added).map_err(|_|"Command allocation failed")?;
         if !piece.is_empty() {
             if !buf.is_empty() {
                 buf.push(' ');
@@ -2078,7 +2107,7 @@ pub fn run_pilot_io_with_status<R: BufRead, W: Write>(
         let _ = writeln!(out, "{{\"event\":\"ready\",\"step\":0}}");
     }
 
-    let mut lines = reader.lines();
+    let mut lines = reader;
     loop {
         let _ = out.flush();
         let raw_cmd = match read_logical_command(&mut lines) {
@@ -2086,6 +2115,7 @@ pub fn run_pilot_io_with_status<R: BufRead, W: Write>(
             Ok(None) => break,
             Err(e) => {
                 emit_error(&mut out, session.cfg.json_mode, "input", &e);
+                if e.starts_with("Input requested"){continue}
                 if session.cfg.json_mode {
                     let _ = writeln!(
                         out,

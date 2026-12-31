@@ -1,0 +1,6 @@
+fn f(x) = x+1
+set-fuel 200 5
+eval-seq int x = +/[1..10](f(_))
+eval-seq set search.x = +/[1..10](f(_))
+eval-seq if f(1) + f(1) + f(1) + f(1) + f(1) + f(1) == 0 then noop
+eval-seq if +/[1..10](f(_)) == 0 then noop

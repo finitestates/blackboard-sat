@@ -128,8 +128,8 @@ struct History {
 
 #[derive(Clone, Copy)]
 pub struct FlightLimits {
-    control: usize,
-    compute: usize,
+    pub control: usize,
+    pub compute: usize,
     sample: Option<u64>,
     max_depth: usize,
     total: Option<u64>,
@@ -147,10 +147,7 @@ impl Default for FlightLimits {
 }
 impl FlightLimits {
     fn budget(self, limit: Option<u64>) -> Option<u64> {
-        limit
-            .into_iter()
-            .chain(self.total)
-            .min()
+        limit.into_iter().chain(self.total).min()
     }
     fn stop(self, limit: Option<u64>, solver: u64, selectors: u64) -> Option<&'static str> {
         let cap = self.budget(limit)?;
@@ -172,6 +169,10 @@ impl FlightLimits {
 
 #[derive(Clone)]
 pub struct PilotConfig {
+    /// Shared allowance for one completed child return.
+    pub hook_fuel: usize,
+    /// Maximum simultaneously live interpreter slots.
+    pub live_slots: usize,
     pub flight: FlightLimits,
     pub leaf_limit: usize,
     /// Opt in to the pre-reduction bit solver at depth zero.
@@ -194,6 +195,8 @@ impl Default for PilotConfig {
     fn default() -> Self {
         Self {
             flight: Default::default(),
+            hook_fuel: 65_536,
+            live_slots: 262_144,
             root_leaf: false,
             leaf_limit: 14,
             fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
@@ -993,3 +996,25 @@ pub fn run_pilot(initial: Formula, cfg: PilotConfig) {
 }
 
 pub use repl::{run_pilot_io, run_pilot_io_with_status};
+
+thread_local! {
+    static SLOT_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset per-thread diagnostic counters without affecting policy admission.
+pub fn reset_slot_peak() {
+    SLOT_PEAK.set(0);
+}
+pub fn slot_peak() -> usize {
+    SLOT_PEAK.get()
+}
+
+fn reserve_slots(request: usize, limit: usize) -> Result<(), String> {
+    if request > limit {
+        return Err(format!(
+            "Interpreter storage requested {request} slots, available {limit}"
+        ));
+    }
+    SLOT_PEAK.set(SLOT_PEAK.get().max(request));
+    Ok(())
+}

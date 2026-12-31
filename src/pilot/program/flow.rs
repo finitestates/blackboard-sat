@@ -6,9 +6,8 @@ pub(super) trait FlowRunner {
     fn declare(&mut self, name: &str, expr: &control::ExprAst) -> Result<(), Self::Error>;
     fn assign(&mut self, args: &str, rhs: &control::ExprAst) -> Result<(), Self::Error>;
     fn clear(&mut self) -> Result<(), Self::Error>;
-    fn attempt(&mut self, primary: &[ast::Stmt], fallback: &[ast::Stmt])
-        -> Result<(), Self::Error>;
-    fn scope(&mut self, body: &[ast::Stmt]) -> Result<(), Self::Error>;
+    fn attempt(&mut self, primary: usize, fallback: usize) -> Result<(), Self::Error>;
+    fn scope(&mut self, body: usize) -> Result<(), Self::Error>;
     fn test(&mut self, cond: &ast::IfCond) -> Result<bool, Self::Error>;
     fn count(&mut self, expr: &ast::Count) -> Result<i64, Self::Error>;
     fn exit_negative_count(&mut self) -> Result<(), Self::Error>;
@@ -16,11 +15,11 @@ pub(super) trait FlowRunner {
         &mut self,
         name: &str,
         bounds: &ast::ForBounds,
-        body: &[ast::Stmt],
+        body: usize,
     ) -> Result<(), Self::Error>;
     fn repeat(
         &mut self,
-        body: &[ast::Stmt],
+        body: usize,
         cond: Option<&CondExpr>,
         count: Option<i64>,
     ) -> Result<(), Self::Error>;
@@ -32,26 +31,26 @@ pub(super) fn dispatch<R: FlowRunner>(runner: &mut R, stmt: &ast::Stmt) -> Resul
         ast::Stmt::Int { name, expr } => runner.declare(name, expr)?,
         ast::Stmt::Set { args, rhs } => runner.assign(args, rhs)?,
         ast::Stmt::ClearScratch => runner.clear()?,
-        ast::Stmt::Try { primary, fallback } => runner.attempt(primary, fallback)?,
-        ast::Stmt::Block(body) => runner.scope(body)?,
+        ast::Stmt::Try { primary, fallback } => runner.attempt(*primary, *fallback)?,
+        ast::Stmt::Block(body) => runner.scope(*body)?,
         ast::Stmt::If { cond, yes, no } => {
             if runner.test(cond)? {
-                runner.scope(yes)?;
+                runner.scope(*yes)?;
             } else if let Some(no) = no {
-                runner.scope(no)?;
+                runner.scope(*no)?;
             }
         }
-        ast::Stmt::For { name, bounds, body } => runner.range(name, bounds, body)?,
+        ast::Stmt::For { name, bounds, body } => runner.range(name, bounds, *body)?,
         ast::Stmt::Repeat { count, body } => {
             let count = runner.count(count)?;
             if count < 0 {
                 runner.exit_negative_count()?;
             } else {
-                runner.repeat(body, None, Some(count))?;
+                runner.repeat(*body, None, Some(count))?;
             }
         }
-        ast::Stmt::While { cond, body } => runner.repeat(body, Some(cond), None)?,
-        ast::Stmt::Loop(body) => runner.repeat(body, None, None)?,
+        ast::Stmt::While { cond, body } => runner.repeat(*body, Some(cond), None)?,
+        ast::Stmt::Loop(body) => runner.repeat(*body, None, None)?,
         ast::Stmt::Break => runner.exit(ControlExit::Break)?,
         ast::Stmt::Continue => runner.exit(ControlExit::Continue)?,
         ast::Stmt::Return => runner.exit(ControlExit::Return)?,

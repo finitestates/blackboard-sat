@@ -6,6 +6,7 @@ use std::io::Read;
 use std::str::Lines;
 
 type Result<T> = std::result::Result<T, String>;
+const V47: &str = "Pilot-v47-resource-limits-v1";
 const VERSION: &str = "Pilot-v45-typed-misses-v2";
 const MAX: u64 = 64 * 1024 * 1024;
 
@@ -22,6 +23,20 @@ macro_rules! scalar {
     )*}
 }
 scalar!(i64, bool, u8, u32, u64, u128, usize, f64, String);
+// Share the frozen hook call between siblings without changing its wire representation.
+impl Disk for Arc<str> {
+    fn put(&self, s: &mut String) {
+        s.push_str(self);
+        s.push('\n')
+    }
+    fn get(lines: &mut Lines<'_>) -> Result<Self> {
+        let value = lines.next().ok_or("Truncated hook capture")?;
+        if value.len() > 8_388_608 {
+            return Err("Invalid hook capture length".into());
+        }
+        Ok(Arc::from(value))
+    }
+}
 impl<T: Disk> Disk for Option<T> {
     fn put(&self, s: &mut String) {
         self.is_some().put(s);
@@ -42,7 +57,13 @@ impl<T: Disk> Disk for Vec<T> {
     }
     fn get(l: &mut Lines<'_>) -> Result<Self> {
         let mut v = vec![];
-        for _ in 0..usize::get(l)? {
+        let count = usize::get(l)?;
+        if count > MAX as usize {
+            return Err("Invalid checkpoint count".into());
+        }
+        for _ in 0..count {
+            v.try_reserve(1)
+                .map_err(|_| "Checkpoint allocation failed")?;
             v.push(T::get(l)?);
         }
         Ok(v)
@@ -58,8 +79,14 @@ impl<K: Ord + Disk, V: Disk> Disk for BTreeMap<K, V> {
     }
     fn get(l: &mut Lines<'_>) -> Result<Self> {
         let mut v = Self::new();
-        for _ in 0..usize::get(l)? {
-            v.insert(K::get(l)?, V::get(l)?);
+        let count = usize::get(l)?;
+        if count > MAX as usize / 2 {
+            return Err("Invalid checkpoint map count".into());
+        }
+        for _ in 0..count {
+            if v.insert(K::get(l)?, V::get(l)?).is_some() {
+                return Err("Duplicate checkpoint key".into());
+            }
         }
         Ok(v)
     }
@@ -295,7 +322,9 @@ impl Disk for memory::Memory {
             if len > memory::MAX_ARRAY_LEN {
                 return Err("Invalid table length".into());
             }
-            let mut v = Vec::with_capacity(len);
+            let mut v = Vec::new();
+            v.try_reserve_exact(len)
+                .map_err(|_| "Checkpoint table allocation failed")?;
             for _ in 0..len {
                 v.push(i64::get(l)?);
             }
@@ -383,7 +412,10 @@ impl Disk for FlightLimits {
         let selector: Option<u64> = Disk::get(l)?;
         let total: Option<u64> = Disk::get(l)?;
         Ok(Self {
-            control, compute, sample, max_depth,
+            control,
+            compute,
+            sample,
+            max_depth,
             total: selector.into_iter().chain(total).min(),
         })
     }
@@ -652,7 +684,14 @@ impl Checkpoint {
     pub(in crate::pilot) fn save(&self, path: &str) -> Result<()> {
         let mut text = String::new();
         let s = &mut text;
-        VERSION.to_string().put(s);
+        let cfg = &self.config;
+        if cfg.hook_fuel == 65_536 && cfg.live_slots == 262_144 {
+            VERSION.to_string().put(s);
+        } else {
+            V47.to_string().put(s);
+            cfg.hook_fuel.put(s);
+            cfg.live_slots.put(s);
+        }
         "and-feedback-2".to_string().put(s);
         self.initial.put(s);
         self.hash.put(s);
@@ -712,8 +751,13 @@ impl Checkpoint {
             .map_err(|_| "Invalid checkpoint")?
             .lines();
         let l = &mut lines;
-        if l.next() != Some(VERSION) {
-            return Err("Unsupported checkpoint version".into());
+        let (hook_fuel, live_slots) = match l.next() {
+            Some(VERSION) => (65_536, 262_144),
+            Some(V47) => (usize::get(l)?, usize::get(l)?),
+            _ => return Err("Unsupported checkpoint version".into()),
+        };
+        if hook_fuel == 0 || !(1..=262_144).contains(&live_slots) {
+            return Err("Invalid checkpoint resource settings".into());
         }
         if l.next() != Some("and-feedback-2") {
             return Err("Unsupported v40 checkpoint layout".into());
@@ -749,6 +793,8 @@ impl Checkpoint {
         }
         let body = String::get(l)?;
         let config = PilotConfig {
+            hook_fuel,
+            live_slots,
             solo: true,
             json_mode,
             flight: FlightLimits::get(l)?,
@@ -811,5 +857,39 @@ impl Checkpoint {
             root,
             frontier,
         })
+    }
+}
+
+#[cfg(test)]
+mod resource_settings {
+    use super::*;
+
+    #[test]
+    fn invalid_extension_is_rejected_before_state_decode() {
+        for settings in ["0\n64", "1\n0", "1\n262145", "18446744073709551616\n64"] {
+            let path =
+                std::env::temp_dir().join(format!("pilot-invalid-{}.cp", std::process::id()));
+            let mut data = format!("{V47}\n{settings}\nand-feedback-2\n").into_bytes();
+            data.extend_from_slice(&crate::observatory::checkpoint_digest(&data));
+            std::fs::write(&path, data).unwrap();
+            let mut output = Vec::new();
+            run_pilot_io(
+                Formula::parse_dimacs("p cnf 1 1\n1 0\n").unwrap(),
+                PilotConfig {
+                    solo: true,
+                    json_mode: true,
+                    ..Default::default()
+                },
+                std::io::Cursor::new(format!("load-checkpoint c {}\n", path.display())),
+                &mut output,
+            );
+            std::fs::remove_file(path).unwrap();
+            let log = String::from_utf8(output).unwrap();
+            assert!(
+                log.contains("Invalid checkpoint resource settings")
+                    || log.contains("Invalid checkpoint field"),
+                "{log}"
+            );
+        }
     }
 }

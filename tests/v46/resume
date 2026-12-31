@@ -1,0 +1,5 @@
+load-checkpoint c v46.cp
+resume c 100000
+registers
+table log
+audit-work

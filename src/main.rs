@@ -25,10 +25,10 @@ use blackboard_sat::scheduler::SolveOutcome;
 #[global_allocator]
 static GLOBAL_ALLOC: TrackingAlloc = TrackingAlloc;
 
-fn start_pilot(input: Option<String>, formula: Formula, config: pilot::PilotConfig) {
+fn start_pilot(input: Option<Box<dyn std::io::BufRead>>, formula: Formula, config: pilot::PilotConfig) {
     if let Some(input) = input {
         let status = pilot::run_pilot_io_with_status(
-            formula, config, std::io::Cursor::new(input), std::io::stdout().lock(),
+            formula, config, input, std::io::stdout().lock(),
         );
         process::exit(status);
     }
@@ -52,7 +52,7 @@ fn main() {
     let mut replay_paths: Option<(String, String)> = None;
     let mut at_node: String = String::from("0");
     let mut counterfactual = false;
-    let mut pilot_input = None;
+    let mut pilot_input:Option<Box<dyn std::io::BufRead>> = None;
     let mut pilot_mode = false;
     let mut pilot_solo = false;
     let mut json_mode = false;
@@ -142,20 +142,17 @@ fn main() {
                     process::exit(2);
                 };
                 pilot_input = Some(if flag == "--pilot-file" {
-                    let mut script = fs::read_to_string(value).unwrap_or_else(|err| {
+                    let file = fs::File::open(value).unwrap_or_else(|err| {
                         eprintln!("Cannot read Pilot file {value}: {err}");
                         process::exit(2);
                     });
-                    if script.lines().last().map(str::trim) != Some("quit") {
-                        script.push_str("\nquit\n");
-                    }
-                    script
+                    Box::new(std::io::BufReader::new(file))
                 } else {
                     if value.trim().is_empty() || value.contains(['\r', '\n']) {
                         eprintln!("Expected one nonempty Pilot sequence for {flag}");
                         process::exit(2);
                     }
-                    format!("eval-seq --model {value}\nquit\n")
+                    Box::new(std::io::Cursor::new(format!("eval-seq --model {value}\nquit\n")))
                 });
             }
             "--pilot" => pilot_mode = true,
@@ -421,6 +418,8 @@ fn main() {
                 replayed.formula,
                 pilot::PilotConfig {
                     flight: Default::default(),
+                    hook_fuel: 65_536,
+                    live_slots: 262_144,
                     leaf_limit,
                     root_leaf,
                     fl_fss_reach,
@@ -596,6 +595,8 @@ fn main() {
             formula,
             pilot::PilotConfig {
                 flight: Default::default(),
+                hook_fuel: 65_536,
+                live_slots: 262_144,
                 leaf_limit,
                 root_leaf,
                 fl_fss_reach,

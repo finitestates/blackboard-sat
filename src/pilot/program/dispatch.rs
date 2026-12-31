@@ -1,0 +1,360 @@
+//! Statement continuations. Cleanup entries run even on exceptional exits.
+use super::*;
+
+pub(super) enum Items {
+    Active(Arc<Vec<i64>>, usize),
+    Range(std::ops::RangeInclusive<i64>),
+}
+impl Items {
+    fn next(&mut self) -> Option<i64> {
+        match self {
+            Self::Active(ids, i) => {
+                let v = ids.get(*i).copied();
+                *i += 1;
+                v
+            }
+            Self::Range(r) => r.next(),
+        }
+    }
+}
+pub(super) struct Caller {
+    integers: memory::IntScopes,
+    loops: BTreeSet<String>,
+    ranges: BTreeSet<String>,
+    captures: BTreeSet<String>,
+    depth: usize,
+    owner: String,
+    prior: usize,
+}
+
+pub(super) enum Pending {
+    Seq(ast::Code, usize, usize),
+    Scope(Option<Binding>, usize),
+    Local,
+    Catch(ast::Code, usize),
+    Back(ast::Code, usize, Option<CondExpr>, Option<i64>),
+    For(ast::Code, usize, String, Items),
+    LeaveLoop(Option<String>),
+    Leave(Caller),
+    Check,
+}
+use Pending::*;
+
+impl Program {
+    pub(super) fn schedule_scope(
+        &mut self,
+        stack: &mut Vec<Pending>,
+        code: ast::Code,
+        id: usize,
+    ) -> Result<(), StepError> {
+        let topic = self.bindings.get("_");
+        let extra = topic.map_or(0, |t| (t.bytes() as usize).div_ceil(256));
+        reserve_slots(self.bulk.held + extra + 2, self.bulk.slots)?;
+        self.suspended += extra;
+        stack.push(Scope(topic.cloned(), extra));
+        self.integers.push();
+        stack.push(Seq(code, id, 0));
+        Ok(())
+    }
+    pub(super) fn enter_macro(
+        &mut self,
+        stack: &mut Vec<Pending>,
+        name: &str,
+        code: ast::Code,
+        code_slots: usize,
+    ) -> Result<(), StepError> {
+        let profile = if self.selector_cache.profile.invocations.contains_key(name) {
+            0
+        } else {
+            1 + name.len().div_ceil(128)
+        };
+        let payload = name.len().div_ceil(64) + code_slots;
+        reserve_slots(self.bulk.held + profile + payload + 2, self.bulk.slots)?;
+        self.profile_slots += profile;
+        *self
+            .selector_cache
+            .profile
+            .invocations
+            .entry(name.into())
+            .or_default() += 1;
+        // A direct final call has no observable action between the two returns.
+        let tail = matches!(stack.as_slice(), [.., Leave(_), Check]);
+        if tail {
+            stack.pop();
+            self.call_stack.pop();
+            self.selector_cache.owner = name.into();
+            self.integers = Default::default();
+            self.loop_vars.clear();
+            self.ranges.clear();
+            self.loop_depth = 0;
+        } else {
+            let prior = self.suspended;
+            self.suspended += self.integers.slots + payload;
+            stack.push(Leave(Caller {
+                prior,
+                integers: std::mem::take(&mut self.integers),
+                loops: std::mem::take(&mut self.loop_vars),
+                ranges: std::mem::take(&mut self.ranges),
+                captures: std::mem::take(&mut self.hook_captures),
+                depth: std::mem::take(&mut self.loop_depth),
+                owner: std::mem::replace(&mut self.selector_cache.owner, name.into()),
+            }));
+            self.macro_depth += 1;
+        }
+        self.call_stack.push(name.into());
+        stack.push(Seq(code, 0, 0));
+        Ok(())
+    }
+    fn transfer(&self) -> bool {
+        self.stopped
+            || self.terminal.is_some()
+            || self.branch.is_some()
+            || self.finish.is_some()
+            || self.restart
+            || self.flow.is_some()
+    }
+    fn settle(&mut self, ctx: &Context) -> Result<(), StepError> {
+        if self.in_hook() {
+            self.fuel = self.fuel.min(self.bulk.fuel)
+        }
+        self.compute_fuel = self.compute_fuel.min(self.bulk.fuel);
+        if let Some(partial) = self.bulk.interrupted.take() {
+            if self.in_hook() {
+                return Err(self.hook_exhausted().into());
+            }
+            // Retain the v46 interruption boundary and its profile category.
+            self.bill_work(ctx, "array-reduction", partial);
+            if !self.stopped {
+                self.stopped = true;
+                self.stop_reason = Some("compute_fuel")
+            }
+        }
+        let mut after = ctx.prior.work;
+        after += self.work;
+        if self.check_budget(ctx, &after) {
+            self.terminal = None
+        }
+        Ok(())
+    }
+    pub(super) fn execute_stmts(
+        &mut self,
+        ctx: &Context,
+        code: ast::Code,
+        id: usize,
+        depth: usize,
+    ) -> Result<(), StepError> {
+        let outer = self.suspended;
+        let limit = ctx.config.live_slots.min(262_144);
+        let mut stack = vec![Seq(code, id, 0)];
+        let mut error = None;
+        while let Some(task) = stack.pop() {
+            if error.is_none() && !self.transfer() {
+                let held = self.suspended
+                    + stack.len()
+                    + self.integers.slots
+                    + self.scratch.len().div_ceil(32)
+                    + self
+                        .memory
+                        .tables
+                        .values()
+                        .map(|t| t.len().div_ceil(32))
+                        .sum::<usize>()
+                    + self.memory.path.len()
+                    + self.memory.search.len()
+                    + self.hook_writes.len()
+                    + self.profile_slots;
+                self.bulk.held = held;
+                if let Err(msg) = reserve_slots(held + 6, limit) {
+                    error = Some(StepError::Fatal(msg))
+                } else if stack.try_reserve(6).is_err() {
+                    error = Some(StepError::Fatal("Statement allocation failed".into()))
+                }
+            }
+            let result = (|| -> Result<(), StepError> {
+                match task {
+                    Leave(saved) => {
+                        let name = self.call_stack.pop().unwrap();
+                        self.macro_depth -= 1;
+                        self.suspended = saved.prior;
+                        self.integers = saved.integers;
+                        self.hook_captures = saved.captures;
+                        self.loop_vars = saved.loops;
+                        self.ranges = saved.ranges;
+                        self.loop_depth = saved.depth;
+                        self.selector_cache.owner = saved.owner;
+                        if error.is_some() {
+                            self.last_error_owner.get_or_insert(name);
+                            self.owner.clone_from(&self.selector_cache.owner)
+                        }
+                        if self.flow == Some(ControlExit::Return) {
+                            self.flow = None
+                        }
+                    }
+                    Scope(old, extra) => {
+                        self.suspended -= extra;
+                        self.validated.remove("_");
+                        if let Some(topic) = old {
+                            self.bindings.insert("_".into(), topic);
+                        } else {
+                            self.bindings.remove("_");
+                        }
+                        self.integers.pop()
+                    }
+                    Local => self.integers.pop(),
+                    LeaveLoop(name) => {
+                        self.loop_depth -= 1;
+                        if let Some(name) = name {
+                            self.extra.cursor = None;
+                            self.ranges.remove(&name);
+                            self.loop_vars.remove(&name);
+                        }
+                    }
+                    Catch(code, id) => {
+                        if self.stopped && matches!(error, Some(StepError::Target(..))) {
+                            error = None
+                        }
+                        if !self.stopped {
+                            let result = error.take().map_or(Ok(()), Err);
+                            self.finish_attempt(ctx, result, code, id, &mut stack)?;
+                        }
+                    }
+                    _ if error.is_some() => {}
+                    Check => self.settle(ctx)?,
+                    Seq(code, id, pc) => {
+                        if self.transfer() {
+                            return Ok(());
+                        }
+                        let stmt = &code[id][pc];
+                        let Some(spent) = (if self.is_compute_stmt(stmt) {
+                            self.begin_compute_instruction(ctx)?
+                        } else {
+                            self.begin_instruction(ctx)?
+                        }) else {
+                            return Ok(());
+                        };
+                        if pc + 1 < code[id].len() {
+                            stack.push(Seq(code.clone(), id, pc + 1))
+                        }
+                        stack.push(Check);
+                        self.bulk = control::Bulk {
+                            slots: limit,
+                            held: self.bulk.held + 1 + usize::from(pc + 1 < code[id].len()),
+                            fuel: if self.in_hook() {
+                                self.fuel
+                            } else {
+                                self.compute_fuel
+                            },
+                            remaining: ctx.config.flight.budget(ctx.limit).map(|v| {
+                                v.saturating_sub(spent.cost())
+                                    .saturating_sub(ctx.prior.selectors + self.selector_cost)
+                            }),
+                            interrupted: None,
+                        };
+                        if self.in_hook() {
+                            trace::hook_start(self.work)
+                        }
+                        let result = self.execute_stmt(ctx, stmt, spent, depth, &code, &mut stack);
+                        let interrupted = self.bulk.interrupted.is_some();
+                        self.settle(ctx)?;
+                        if !interrupted {
+                            result?
+                        }
+                    }
+                    Back(code, id, cond, mut count) => {
+                        if self.end_loop() || count == Some(0) {
+                            return Ok(());
+                        }
+                        let Some(spent) = self.begin_compute_instruction(ctx)? else {
+                            return Ok(());
+                        };
+                        if let Some(c) = &cond {
+                            self.bulk.fuel = self.compute_fuel;
+                            self.bulk.remaining = ctx.config.flight.budget(ctx.limit).map(|v| {
+                                v.saturating_sub(spent.cost())
+                                    .saturating_sub(ctx.prior.selectors + self.selector_cost)
+                            });
+                            let test = self.eval_cond(ctx, &spent, c);
+                            self.settle(ctx)?;
+                            if self.stopped || !test? {
+                                return Ok(());
+                            }
+                        }
+                        if let Some(n) = &mut count {
+                            *n -= 1
+                        }
+                        self.hook_iteration()?;
+                        stack.push(Back(code.clone(), id, cond, count));
+                        self.schedule_scope(&mut stack, code, id)?
+                    }
+                    For(code, id, name, mut iter) => {
+                        if self.end_loop() {
+                            return Ok(());
+                        }
+                        if let Some(i) = iter.next() {
+                            self.hook_iteration()?;
+                            self.control_bill(ctx, "for", 1);
+                            if self.stopped {
+                                return Ok(());
+                            }
+                            self.integers.push();
+                            stack.push(For(code.clone(), id, name.clone(), iter));
+                            stack.push(Local);
+                            self.integers.declare(&name, i)?;
+                            stack.push(Seq(code, id, 0));
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                error = Some(match e {
+                    StepError::Fatal(msg)
+                        if !["in Node [", "in Probe [", "in Hook ["]
+                            .iter()
+                            .any(|s| msg.starts_with(s)) =>
+                    {
+                        let context = if self.in_hook() {
+                            "Hook"
+                        } else if self.in_probe() {
+                            "Probe"
+                        } else {
+                            "Node"
+                        };
+                        let start = self.call_stack.len().saturating_sub(12);
+                        let path = self.call_stack[start..]
+                            .iter()
+                            .map(|x| x.chars().take(128).collect::<String>())
+                            .collect::<Vec<_>>()
+                            .join(" -> ");
+                        StepError::Fatal(format!("in {context} [{path}]: {msg}"))
+                    }
+                    e => e,
+                })
+            }
+        }
+        self.suspended = outer;
+        error.map_or(Ok(()), Err)
+    }
+    fn hook_iteration(&mut self) -> Result<(), StepError> {
+        if self.in_hook() {
+            self.fuel = self
+                .fuel
+                .checked_sub(1)
+                .ok_or_else(|| self.hook_exhausted())?;
+            self.compute_fuel = self.fuel;
+            self.work.tick(1)
+        }
+        Ok(())
+    }
+    fn end_loop(&mut self) -> bool {
+        match self.flow {
+            Some(ControlExit::Break) => {
+                self.flow = None;
+                return true;
+            }
+            Some(ControlExit::Continue) => self.flow = None,
+            _ => {}
+        }
+        self.transfer()
+    }
+}

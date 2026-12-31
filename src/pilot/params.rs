@@ -82,8 +82,7 @@ pub(super) fn hook_formals<'a>(macros: &'a Macros, name: &str) -> Result<Vec<&'a
 }
 
 pub fn validate(fields: &[&str]) -> Result<(), String> {
-    if fields.len() > 16
-        || fields.iter().collect::<BTreeSet<_>>().len() != fields.len()
+    if fields.iter().collect::<BTreeSet<_>>().len() != fields.len()
         || fields.iter().any(|s| {
             matches!(
                 *s,
@@ -109,7 +108,7 @@ pub fn validate(fields: &[&str]) -> Result<(), String> {
                 || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
     {
-        return Err("Use up to 16 distinct parameter names".into());
+        return Err("Use distinct parameter names".into());
     }
     Ok(())
 }
@@ -158,15 +157,22 @@ pub fn bind(macros: &Macros, call: &str) -> Result<String, String> {
     let mut out = String::new();
     for token in body.split_inclusive(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
         let word = token.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-        if let Some(i) = params.iter().position(|x| *x == word) {
-            out.push_str(args[i]);
-            out.push_str(&token[word.len()..]);
-        } else {
-            out.push_str(token);
+        let replacement = params
+            .iter()
+            .position(|x| *x == word)
+            .map_or(word, |i| args[i]);
+        let suffix = &token[word.len()..];
+        let need = replacement.len() + suffix.len();
+        if need > 1_048_576 - out.len() {
+            return Err(format!(
+                "Macro expansion too large: requested {} bytes, available 1048576",
+                out.len() + need
+            ));
         }
-        if out.len() > 1_048_576 {
-            return Err("Macro expansion too large".into());
-        }
+        out.try_reserve(need)
+            .map_err(|_| "Macro allocation failed")?;
+        out.push_str(replacement);
+        out.push_str(suffix);
     }
     Ok(out)
 }

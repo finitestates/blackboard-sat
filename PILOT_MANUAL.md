@@ -1,4 +1,4 @@
-# Pilot language specification · v46
+# Pilot language specification · v47
 
 Pilot programs inspect a CNF, transform it and decide how to search its residual formula. This reference describes the `fuel-v1` interpreter. See [Pilot changelog](PILOT_CHANGELOG.md) for release notes, migration guidance and the original experiments.
 
@@ -48,6 +48,37 @@ For a machine-readable transcript add `--json`. To start at a recorded node use 
 | `seq STEPS` | Commit one undoable frame for the whole program. A command error discards pending changes. |
 | `eval-seq STEPS` | Score the opening and downstream search without changing the current frame. |
 | `repeat N do STEP` | Shorthand for committing `seq repeat N do STEP`. |
+
+### Recursive functions and streams
+
+Run the [complete example](scripts/pilot-recursion.pilot) with a small contradictory formula. The script performs the same computation in a node, in a probe and on both child returns.
+
+```bash
+target/release/blackboard_sat --pilot-solo --json tests/v46/u.cnf < scripts/pilot-recursion.pilot
+```
+
+```text
+fn down(x) = x == 0 ? 0 : 1 + down(x-1)
+fn tally_steps(x,a) = x == 0 ? a : tally_steps(x-1,a+1)
+fn squares(n) = +/[1..n](_*_)
+set-hook-fuel 500000
+eval-seq set search.a = down(10000) ; set search.b = tally_steps(100000,0) ; set search.c = squares(100000)
+registers
+```
+
+The three registers should contain 10000, 100000 and 333338333350000. Each call to `down` leaves a pending addition. The selected recursive arm in `tally_steps` can reuse the current return location. Each call still costs a tick. The sum in `squares` advances a cursor without building an array.
+
+| Operation | Node | Probe | Return hook |
+| --- | --- | --- | --- |
+| Arithmetic, functions, recursion, ranges and local control | Yes | Yes | Yes |
+| Local integers and scratch | Node scope | Scoped locals, scratch results available to the caller | Fresh per return |
+| Search registers and tables | Read and write | Read only | Read and write |
+| Path | Node rules | Read only | Restored parent, read only |
+| Formula queries and domains | Current residual | Probe residual | Unavailable |
+| Formula changes | Node permissions | Sandbox only | Forbidden |
+| Scheduling and verdicts | Node permissions | Probe restrictions | Forbidden |
+
+A called function inherits the active context. An untaken arm never queries the formula. Probe code can publish computed values through scratch. The probe restores the residual formula when it exits. Hooks see the completed child's feedback and the parent's path.
 
 ## Syntax
 
@@ -127,13 +158,13 @@ eval-seq --model t0 ; n<=14 ? leaf : split >/(jw(_))
 verify-model
 ```
 
-Use these commands in a session or a `--pilot-file` script. A function accepts zero to eight distinct parameter names, including the empty list in `fn limit() = 14`. Pilot parses the body at definition time. Arguments evaluate in the caller, and the function gets fresh integer locals for its parameters. Pass local values explicitly. The body can read available metrics and registers, call other functions and return a signed integer. It cannot run statements or change caller locals. Built-in names are reserved. Calls consume one tick and one unit of compute fuel when metered, with at most 24 nested calls. Hook restrictions also apply inside functions called by a hook.
+Use these commands in a session or a `--pilot-file` script. A function accepts distinct parameter names, including the empty list in `fn limit() = 14`. Pilot parses the body at definition time. Arguments evaluate in the caller, and the function gets fresh integer locals for its parameters. Pass local values explicitly. The body can read available metrics and registers, call other functions and return a signed integer. It cannot run statements or change caller locals. Built-in names are reserved. Calls consume one tick and one unit of compute fuel when metered, including tail calls. Hook restrictions also apply inside functions called by a hook.
 
 Checkpoints save the function definitions in effect at cutoff. Resuming uses the saved definitions even after a session redefinition. Existing v46-a checkpoints load with no functions.
 
 ### Parameters and interpolation
 
-A call binds up to 16 distinct, case-sensitive names to finite numbers, identifiers or selector tokens (including signed selectors). Omit spaces inside a call. Parameters substitute whole identifiers, including rank arguments such as `@top-var#K`. Use parameter names distinct from commands, policy names and metric names. Arguments can pass through helpers and recursive calls. Integer-only instructions still require integers. Definitions replace earlier macros of the same name. Bare macros still work.
+A call binds distinct, case-sensitive names to finite numbers, identifiers or selector tokens (including signed selectors). Omit spaces inside a call. Parameters substitute whole identifiers, including rank arguments such as `@top-var#K`. Use parameter names distinct from commands, policy names and metric names. Arguments can pass through helpers and recursive calls. Integer-only instructions still require integers. Definitions replace earlier macros of the same name. Bare macros still work.
 
 ```text
 macro choose(SEL) = split SEL recurse fly
@@ -191,7 +222,7 @@ A reduction visits one element at a time and returns one signed integer. Put the
 | `[clauses]` | Zero-based clause IDs, excluding the separate unit list | `+/[clauses](clause_len(_))` |
 | `[occ(l)]` | Clause IDs in the occurrence list for signed literal `l` | `#/[occ(-1)](clause_len(_)==2)` |
 | `[clause(c)]` | Signed DIMACS literals in clause `c`, in stored order | `#/[clause(0)](lit_sign(_)>0)` |
-| `[lo..hi]` | Inclusive ascending integers, at most 65,536 elements | `+/[1..10](_*_)` returns 385 |
+| `[lo..hi]` | Inclusive ascending integers, streamed under compute fuel | `+/[1..10](_*_)` returns 385 |
 
 Pilot evaluates domain arguments once, before binding the current element. A descending range is empty. Ranges work in nodes, probes and return hooks. The four formula domains are unavailable in hooks. Occurrence literals must be nonzero and within the formula's variable space. Clause IDs must be in `0..clause_count-1`.
 
@@ -220,9 +251,9 @@ If no variable occurs in a binary clause, the filtered selector returns zero and
 
 ### Tie-breaking and ranked selection
 
-Use one to eight keys in brackets with `>/` or `</`. Pilot compares the keys left to right. The first difference decides, and a complete tie preserves visit order. For example, `>/([bdeg(_), pos(_)*neg(_), -_])` prefers a high binary degree, then a high polarity product, then a low ID. With the default rank of 1, Pilot evaluates later keys only to resolve ties. The tuple belongs to the selector and cannot be stored as a value.
+Use one or more keys in brackets with `>/` or `</`. Pilot compares the keys left to right. The first difference decides, and a complete tie preserves visit order. For example, `>/([bdeg(_), pos(_)*neg(_), -_])` prefers a high binary degree, then a high polarity product, then a low ID. With the default rank of 1, Pilot evaluates later keys only to resolve ties. The tuple belongs to the selector and cannot be stored as a value.
 
-Append `#K` directly to the operator, before the domain. Ranks run from 1 to 16. For example, `>/#2[active](v, bdeg(v)>0 => [pos(v)*neg(v), -v])` returns the second eligible variable in score order, or zero if fewer than two qualify. Equal scores occupy separate ranks. For ranks above 1 Pilot evaluates every eligible key and keeps only the best K candidates. Named forms also accept modifiers, as in `argmin#2[1..5](_)`. The original one-name table selectors and three-argument table sum keep their meanings.
+Append `#K` directly to the operator, before the domain. K must be a positive integer. Rank storage grows only as candidates qualify. For example, `>/#2[active](v, bdeg(v)>0 => [pos(v)*neg(v), -v])` returns the second eligible variable in score order, or zero if fewer than two qualify. Equal scores occupy separate ranks. For ranks above 1 Pilot evaluates every eligible key and keeps only the best K candidates. Named forms also accept modifiers, as in `argmin#2[1..5](_)`. The original one-name table selectors and three-argument table sum keep their meanings.
 
 ### A weighted occurrence heuristic
 
@@ -250,7 +281,7 @@ Numeric policy comparisons use finite double precision, so division retains frac
 
 | Construct | Bound | Continuation |
 | --- | --- | --- |
-| `for i = lo..hi do STEP` | Up to 65,536 inclusive iterations | Evaluate bounds once. A descending range is empty. |
+| `for i = lo..hi do STEP` | Inclusive, streamed under the node or hook allowance | Evaluate bounds once. A descending range is empty. |
 | `for v = active do STEP` | Snapshot of active IDs | Visit each ID once in ascending order. |
 | `repeat E do STEP` | Integer count | Evaluate once. Zero skips the body and negative values fail. |
 | `while C do STEP` | Fuel and work limits | Test before each iteration. |
@@ -577,7 +608,7 @@ Before the first tracked graph both clocks measure from search start. Skips occu
 | `solve-2sat`, `solve-horn` | Decide the corresponding class or raise a recoverable target failure. |
 | `restart` | Discard the current frontier and start the root policy again. |
 
-A taken search instruction transfers control to the node driver immediately, even inside a helper or loop. Remaining statements and guards are skipped. Untaken instructions have no effect. Ordinary macro calls share the formula and have a 24-level nesting limit. A recursive branch starts a fresh program in a child. The child may run a different named macro. Its fuel allowances are fresh, while the work budget belongs to the entire evaluation. If a program ends without a decision, split or explicit solver instruction, native mode solves the residual and Solo leaves it open.
+A taken search instruction transfers control to the node driver immediately, even inside a helper or loop. Remaining statements and guards are skipped. Untaken instructions have no effect. Ordinary macro calls share the formula. Helper calls use fresh integer locals and the enclosing execution allowance. A recursive branch starts a fresh program in a child. The child may run a different named macro. Its fuel allowances are fresh, while the work budget belongs to the entire evaluation. If a program ends without a decision, split or explicit solver instruction, native mode solves the residual and Solo leaves it open.
 
 The `depth` condition metric counts decisions from the original root, including the starting depth of a replayed frame. The following hybrid policy lets Pilot control the first six levels and delegates deeper nodes.
 
@@ -638,9 +669,9 @@ eval-seq start
 
 Append `after NAME` to a recursive `split`, `eqsplit`, `xorsplit`, `clausesplit` `choicesplit`, `cubesplit` or `factor`. The named hook runs once on return from each decided child, including immediate conflicts. Inner returns run first. On an early SAT exit the successful path unwinds. Unvisited siblings, partial children and unresolved subtrees do not generate completion updates.
 
-The hook uses Pilot statements and can call ordinary helpers. Recursive helper cycles are rejected with a call chain. Search scheduling is unavailable. Hooks have a shared 65,536-operation allowance per return. Read path state but do not write it. Formula inspection is unavailable.
+The hook uses Pilot statements and can call ordinary helpers. Helpers may recurse. A failed hook discards its writes to registers and tables. Search scheduling is unavailable. The default shared allowance is 65,536 operations per return. Read path state but do not write it. Formula inspection is unavailable.
 
-Use `after NAME(E1,E2,...)` to capture integer expressions once, from left to right, when scheduling. A hook accepts up to 16 read-only entry integers. All siblings receive the same captured values and each return has fresh locals and scratch. Search memory is read live on return.
+Use `after NAME(E1,E2,...)` to capture integer expressions once, from left to right, when scheduling. A hook accepts read-only entry integers. All siblings receive the same captured values and each return has fresh locals and scratch. Search memory is read live on return.
 
 ```text
 macro report(saved) = {
@@ -698,7 +729,29 @@ The delta covers solver and policy ticks from entry through the completed subtre
 
 ## Resource limits
 
-Pilot meters two different resources. A per-node allowance bounds control and computation. A cumulative tick budget bounds the cost of the evaluation. Raising one does not replenish the other. Use elapsed time and memory measurements for machine performance.
+Pilot separately limits logical work, execution and live storage. Compilation has its own source and expansion checks. See [v47 measurements and limits](PILOT_V47.md) for the slot formula and its coverage.
+
+| Command | Effect |
+| --- | --- |
+| `set-hook-fuel N` | Set a positive operation allowance shared by statements, calls, array growth and stream visits on one child return. Each sibling receives a fresh allowance. |
+| `set-hook-fuel` or `set-hook-fuel default` | Show the current allowance or restore 65536. |
+| `set-live-slots N` | Tighten the live interpreter limit to 1 through 262144 slots. Raising fuel leaves this limit unchanged. |
+| `set-live-slots` or `set-live-slots default` | Show the limit or restore 262144. |
+
+Use the same commands in a batch script. Rust callers can set `PilotConfig.hook_fuel`, `PilotConfig.live_slots`, `flight.control` and `flight.compute`. The slot limit applies to the interpreter's tracked state. It is not a process memory limit.
+
+```text
+fn down(x) = x == 0 ? 0 : 1 + down(x-1)
+set-live-slots 64
+eval-seq int x = down(1000)
+set-live-slots default
+eval-seq set search.ok = down(10)
+registers
+```
+
+The first evaluation reports the requested and available slots. The second writes 10. Storage errors, arithmetic errors and hook exhaustion bypass `try` fallback. A hook that exceeds the default prints `Hook exceeded 65536 operations`. The enclosing evaluation fails. Use a larger allowance for a verified terminating helper.
+
+For ranked selection with K greater than one, the interpreter keeps a heap whose root is the worst retained candidate. If K exceeds 16 or the tuple has more than eight keys, an eligible candidate adds `keys × (1 + floor(log2(retained + 1)))` ticks, where `retained` is the heap size before insertion. Rank one uses lazy prefix comparison. Equal candidates keep their input order.
 
 ### Fuel and resuming a Solo run
 
@@ -713,7 +766,7 @@ resume low 100000
 audit-work
 ```
 
-Fuel exhaustion reports `STOPPED` with `control_fuel` or `compute_fuel`. Solo can save this point just like a cost cutoff. Resume uses the larger of the saved and current allowances for each pool. It re-executes the interrupted node from its input. Loop counters, scratch and candidate state inside an interrupted instruction are not serialized. Raise the exhausted limit before resuming. Checkpoint files require `Pilot-v45-typed-misses-v2`.
+Fuel exhaustion reports `STOPPED` with `control_fuel` or `compute_fuel`. Solo can save this point just like a cost cutoff. Resume uses the larger of the saved and current allowances for each pool. It re-executes the interrupted node from its input. Loop counters, scratch and candidate state inside an interrupted instruction are not serialized. Raise the exhausted limit before resuming. With default hook and storage settings, checkpoints keep the `Pilot-v45-typed-misses-v2` layout. Nondefault settings use `Pilot-v47-resource-limits-v1`. Both formats restore the saved definitions, hook allowance and live slot limit. Older readers cannot load the extension.
 
 | Command | Scope |
 | --- | --- |

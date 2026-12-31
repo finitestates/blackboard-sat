@@ -57,7 +57,7 @@ pub(super) enum Stmt {
     For {
         name: String,
         bounds: ForBounds,
-        body: Vec<Stmt>,
+        body: usize,
     },
     SymChain {
         args: String,
@@ -67,7 +67,7 @@ pub(super) enum Stmt {
     },
     Solve2Sat,
     SolveHorn,
-    Probe(Vec<Stmt>),
+    Probe(usize),
     TryModel {
         source: ModelSource,
         range: String,
@@ -76,16 +76,16 @@ pub(super) enum Stmt {
     Split(SplitSpec),
     Repeat {
         count: Count,
-        body: Vec<Stmt>,
+        body: usize,
     },
-    Loop(Vec<Stmt>),
+    Loop(usize),
     Let {
         name: String,
         expr: String,
     },
     Try {
-        primary: Vec<Stmt>,
-        fallback: Vec<Stmt>,
+        primary: usize,
+        fallback: usize,
     },
     Noop,
     Break,
@@ -93,14 +93,14 @@ pub(super) enum Stmt {
     Return,
     While {
         cond: CondExpr,
-        body: Vec<Stmt>,
+        body: usize,
     },
     If {
         cond: IfCond,
-        yes: Vec<Stmt>,
-        no: Option<Vec<Stmt>>,
+        yes: usize,
+        no: Option<usize>,
     },
-    Block(Vec<Stmt>),
+    Block(usize),
     CallOrPrimitive {
         raw: String,
         op: String,
@@ -302,30 +302,81 @@ fn has_top_level_word(s: &str, kws: &[&str]) -> Result<bool, String> {
     Ok(false)
 }
 
-pub(super) fn parse_seq_with_locals(
-    text: &str,
-    initial_locals: &BTreeSet<String>,
-) -> Result<Vec<Stmt>, String> {
-    let mut locals = initial_locals.clone();
-    parse_seq_depth(text, 0, &mut locals)
+pub(super) type Code = Arc<Vec<Vec<Stmt>>>;
+
+struct Pending<'a> {
+    input: &'a str,
+    locals: Arc<BTreeSet<String>>,
+    prefix: Option<Stmt>,
 }
 
-fn parse_seq_depth(
-    text: &str,
-    depth: usize,
-    locals: &mut BTreeSet<String>,
-) -> Result<Vec<Stmt>, String> {
-    if depth > 24 {
-        return Err("Macro recursion or nesting exceeds 24 levels".into());
+pub(super) fn parse_seq_with_locals<'a>(
+    text: &'a str,
+    initial: &BTreeSet<String>,
+) -> Result<Vec<Vec<Stmt>>, String> {
+    if text.len() > 1_048_576 {
+        return Err(format!(
+            "Statement source requested {} bytes, available 1048576",
+            text.len()
+        ));
     }
-    let mut out = Vec::new();
-    for step in split_seq_top_level(text)? {
-        out.push(parse_step(step, depth, locals)?);
+    let mut pending = vec![Pending {
+        input: text,
+        locals: Arc::new(initial.clone()),
+        prefix: None,
+    }];
+    let mut blocks = Vec::new();
+    let mut scanned = 0usize;
+    while blocks.len() < pending.len() {
+        let i = blocks.len();
+        let Pending {
+            input,
+            mut locals,
+            prefix,
+        } = std::mem::replace(
+            &mut pending[i],
+            Pending {
+                input: "",
+                locals: Arc::default(),
+                prefix: None,
+            },
+        );
+        scanned = scanned.saturating_add(input.len());
+        if scanned > 268_435_456 {
+            return Err(format!(
+                "Statement compilation requested {scanned} scan bytes, available 268435456"
+            ));
+        }
+        let mut out = Vec::new();
+        out.extend(prefix);
+        for step in split_seq_top_level(input)? {
+            out.try_reserve(1)
+                .map_err(|_| "Statement allocation failed")?;
+            out.push(parse_step(step, &mut pending, &mut locals)?)
+        }
+        if out.is_empty() {
+            return Err("Expected at least one sequence step".into());
+        }
+        blocks.push(out);
     }
-    if out.is_empty() {
-        return Err("Expected at least one sequence step".into());
-    }
-    Ok(out)
+    Ok(blocks)
+}
+
+fn parse_seq_depth<'a>(
+    input: &'a str,
+    pending: &mut Vec<Pending<'a>>,
+    locals: &mut Arc<BTreeSet<String>>,
+) -> Result<usize, String> {
+    let id = pending.len();
+    pending
+        .try_reserve(1)
+        .map_err(|_| "Block allocation failed")?;
+    pending.push(Pending {
+        input,
+        locals: std::mem::take(locals),
+        prefix: None,
+    });
+    Ok(id)
 }
 
 /// Record the first operator at each precedence while checking delimiter pairs.
@@ -403,14 +454,11 @@ fn condition(src: &str, locals: &BTreeSet<String>) -> Result<IfCond, String> {
     }
 }
 
-pub(super) fn parse_step(
-    step: &str,
-    depth: usize,
-    locals: &mut BTreeSet<String>,
+fn parse_step<'a>(
+    step: &'a str,
+    pending: &mut Vec<Pending<'a>>,
+    locals: &mut Arc<BTreeSet<String>>,
 ) -> Result<Stmt, String> {
-    if depth > 24 {
-        return Err("Macro recursion or nesting exceeds 24 levels".into());
-    }
     let step = step.trim();
     if step.is_empty() {
         return Err("Expected at least one sequence step".into());
@@ -422,7 +470,7 @@ pub(super) fn parse_step(
         let mut block_locals = locals.clone();
         return Ok(Stmt::Block(parse_seq_depth(
             inner,
-            depth + 1,
+            pending,
             &mut block_locals,
         )?));
     }
@@ -432,7 +480,7 @@ pub(super) fn parse_step(
         "if" | "while" | "for" | "repeat" | "loop" | "try" | "int" | "set" | "let"
     ) {
         let ops = operators(step)?;
-        let arm = |s: &str| parse_seq_depth(s, depth + 1, &mut locals.clone());
+        let mut arm = |s: &'a str| parse_seq_depth(s, pending, &mut locals.clone());
         if let (Some(q), Some(c)) = (
             ops.question.filter(|_| !head.eq_ignore_ascii_case("split")),
             ops.colon,
@@ -466,11 +514,12 @@ pub(super) fn parse_step(
             if lhs.is_empty() || rhs.is_empty() {
                 return Err("Expected non-empty arms around '|>'".into());
             }
-            let mut body = vec![Stmt::Let {
+            let prefix = Stmt::Let {
                 name: "_".into(),
                 expr: lhs.into(),
-            }];
-            body.extend(arm(rhs)?);
+            };
+            let body = arm(rhs)?;
+            pending[body].prefix = Some(prefix);
             return Ok(Stmt::Block(body));
         }
     }
@@ -537,7 +586,7 @@ pub(super) fn parse_step(
                 return Err("Invalid integer name".into());
             }
             let expr = compile_expr(expr, locals)?;
-            locals.insert(name.to_owned());
+            Arc::make_mut(locals).insert(name.to_owned());
             Ok(Stmt::Int {
                 name: name.to_owned(),
                 expr,
@@ -562,8 +611,8 @@ pub(super) fn parse_step(
                     .ok_or("Expected LOW..HIGH")?
             };
             let mut body_locals = locals.clone();
-            body_locals.insert(name.to_owned());
-            let body = parse_seq_depth(body_src, depth + 1, &mut body_locals)?;
+            Arc::make_mut(&mut body_locals).insert(name.to_owned());
+            let body = parse_seq_depth(body_src, pending, &mut body_locals)?;
             Ok(Stmt::For {
                 name: name.to_owned(),
                 bounds: if lo.is_empty() {
@@ -603,7 +652,7 @@ pub(super) fn parse_step(
                 return Err("Expected at least one step inside probe { ... }".into());
             }
             let mut probe_locals = locals.clone();
-            let body = parse_seq_depth(body_src, depth + 1, &mut probe_locals)?;
+            let body = parse_seq_depth(body_src, pending, &mut probe_locals)?;
             Ok(Stmt::Probe(body))
         }
         "try-model" => {
@@ -728,7 +777,7 @@ pub(super) fn parse_step(
                 return Err("Expected repeat EXPRESSION do STEP".into());
             }
             let mut body_locals = locals.clone();
-            let body = parse_seq_depth(args[end..].trim(), depth + 1, &mut body_locals)?;
+            let body = parse_seq_depth(args[end..].trim(), pending, &mut body_locals)?;
             Ok(Stmt::Repeat {
                 count: if count.contains('{') {
                     Count::Interpolated(count.into())
@@ -742,7 +791,7 @@ pub(super) fn parse_step(
             let mut body_locals = locals.clone();
             Ok(Stmt::Loop(parse_seq_depth(
                 args,
-                depth + 1,
+                pending,
                 &mut body_locals,
             )?))
         }
@@ -784,8 +833,8 @@ pub(super) fn parse_step(
             }
             let mut p_locals = locals.clone();
             let mut f_locals = locals.clone();
-            let primary = parse_seq_depth(primary_src, depth + 1, &mut p_locals)?;
-            let fallback = parse_seq_depth(fallback_src, depth + 1, &mut f_locals)?;
+            let primary = parse_seq_depth(primary_src, pending, &mut p_locals)?;
+            let fallback = parse_seq_depth(fallback_src, pending, &mut f_locals)?;
             Ok(Stmt::Try { primary, fallback })
         }
         "noop" => {
@@ -820,7 +869,7 @@ pub(super) fn parse_step(
             let cond =
                 parse_cond_expr_with_locals(&head.split_whitespace().collect::<Vec<_>>(), locals)?;
             let mut body_locals = locals.clone();
-            let body = parse_seq_depth(args[do_end..].trim(), depth + 1, &mut body_locals)?;
+            let body = parse_seq_depth(args[do_end..].trim(), pending, &mut body_locals)?;
             Ok(Stmt::While { cond, body })
         }
         "if" => {
@@ -862,11 +911,11 @@ pub(super) fn parse_step(
                 }
             }
             let mut yes_locals = locals.clone();
-            let yes = parse_seq_depth(yes_src, depth + 1, &mut yes_locals)?;
+            let yes = parse_seq_depth(yes_src, pending, &mut yes_locals)?;
             let no = match no_src {
                 Some(a) => {
                     let mut no_locals = locals.clone();
-                    Some(parse_seq_depth(a, depth + 1, &mut no_locals)?)
+                    Some(parse_seq_depth(a, pending, &mut no_locals)?)
                 }
                 None => None,
             };

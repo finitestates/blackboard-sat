@@ -17,6 +17,7 @@ pub(super) struct Decision {
 }
 #[derive(Clone, Debug)]
 pub(in crate::pilot) struct IntScopes {
+    pub(super) slots: usize,
     values: BTreeMap<String, i64>,
     frames: Vec<BTreeMap<String, Option<i64>>>,
 }
@@ -30,6 +31,7 @@ impl Default for IntScopes {
 impl IntScopes {
     pub(in crate::pilot) fn new() -> Self {
         Self {
+            slots: 0,
             values: BTreeMap::new(),
             frames: vec![BTreeMap::new()],
         }
@@ -65,6 +67,7 @@ impl IntScopes {
     }
 
     pub(in crate::pilot) fn clear(&mut self) {
+        self.slots = 0;
         self.values.clear();
         self.frames.clear();
         self.frames.push(BTreeMap::new());
@@ -78,6 +81,7 @@ impl IntScopes {
         if self.frames.len() > 1 {
             if let Some(frame) = self.frames.pop() {
                 for (name, prev) in frame {
+                    self.slots -= 1 + name.len().div_ceil(128);
                     match prev {
                         Some(old) => {
                             self.values.insert(name, old);
@@ -98,6 +102,7 @@ impl IntScopes {
                 "Integer '{name}' is already declared in this scope; use 'set {name} = ...' to update it"
             ));
         }
+        self.slots += 1 + name.len().div_ceil(128);
         let prev = self.values.insert(name.to_owned(), val);
         frame.insert(name.to_owned(), prev);
         Ok(())
@@ -206,6 +211,9 @@ pub(super) fn scratch_set(
     if idx >= scratch.len() {
         let grow = (idx + 1 - scratch.len()) as u64;
         w.tick(grow);
+        scratch
+            .try_reserve(grow as usize)
+            .map_err(|_| "Scratch allocation failed")?;
         scratch.resize(idx + 1, 0);
     }
     w.tick(1);
@@ -340,6 +348,8 @@ impl Memory {
         if idx >= vec.len() {
             let grow = (idx + 1 - vec.len()) as u64;
             w.tick(grow);
+            vec.try_reserve(grow as usize)
+                .map_err(|_| "Table allocation failed")?;
             vec.resize(idx + 1, 0);
         }
         w.tick(1);
@@ -422,6 +432,10 @@ impl Memory {
                 bulk.interrupted = Some(*w);
                 return Err("Array growth exceeded compute fuel".into());
             }
+            let extra = (index as usize + 1)
+                .div_ceil(32)
+                .saturating_sub(len.div_ceil(32));
+            reserve_slots(bulk.held + extra, bulk.slots)?;
             bulk.fuel -= growth;
         }
         Ok(())
@@ -522,9 +536,7 @@ impl Memory {
         // A named register is a native scalar, independent of its spelling
         // and the interpreter’s snapshot representation.
         w.tick(1);
-        let mut next = (**bank).clone();
-        next.insert(name.to_owned(), v);
-        *bank = Arc::new(next);
+        Arc::make_mut(bank).insert(name.to_owned(), v);
         trace::write(lhs, old.unwrap_or(0), v, hook, *w);
         Ok(format!("{lhs} {} -> {v}", old.unwrap_or(0)))
     }

@@ -63,7 +63,7 @@ struct Edge {
     component: Option<Arc<Formula>>,
     path: memory::Bank,
     trail_lits: memory::TrailLits,
-    after: Option<String>,
+    after: Option<Arc<str>>,
     parent: Arc<Formula>,
     trail: Arc<Trail>,
     step: BranchStep,
@@ -84,7 +84,7 @@ struct Visit {
     satisfied: bool,
     removed: u64,
     imbalance: u64,
-    after: Option<String>,
+    after: Option<Arc<str>>,
 }
 #[derive(Default, Clone)]
 struct Depth {
@@ -351,7 +351,7 @@ impl Search {
         formula: Formula,
         choice: SplitKind,
         policy: Option<String>,
-        after: Option<String>,
+        after: Option<Arc<str>>,
         d: usize,
         trail: Arc<Trail>,
     ) {
@@ -1177,7 +1177,7 @@ impl Search {
                         let start = Instant::now();
                         let mut w = Work::new(1);
                         let writes =
-                            super::program::run_hook(&mut self.memory, macros, &name, &mut w)?;
+                            super::program::run_hook(&mut self.memory, macros, &name, &mut w, cfg);
                         let hook_name = name.split('(').next().unwrap_or(&name);
                         let profile = &mut self
                             .depths
@@ -1185,6 +1185,7 @@ impl Search {
                             .ok_or("Invalid hook depth")?
                             .profile;
                         profile.bill("after", hook_name, w, &mut self.selector_cost, false);
+                        let writes = writes?;
                         *profile.invocations.entry(hook_name.to_owned()).or_default() += 1;
                         self.last = "after".into();
                         self.last_cost = profile.last_cost;

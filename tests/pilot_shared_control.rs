@@ -268,7 +268,7 @@ fn hook_capture_permissions_and_cycles() {
 
     for (definition, expected) in [
         ("macro h(x) = set x = 0", "read-only integer"),
-        ("macro h(x) = h(1)", "Recursive hook helper"),
+        ("macro h(x) = h(1)", "Hook exceeded 65536 operations"),
     ] {
         let log = run(&format!("{definition}\nmacro child = solve-leaf\neval-seq split 1 recurse child after h(2)\nquit\n"));
         assert!(log.contains(expected), "{log}");

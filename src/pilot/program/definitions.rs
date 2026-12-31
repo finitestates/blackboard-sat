@@ -11,12 +11,12 @@ pub(in crate::pilot) struct Function {
 }
 pub(in crate::pilot) type FnDefs = BTreeMap<String, Function>;
 
-type CacheKey = (String, BTreeSet<String>);
+type CacheKey = String;
 #[derive(Default, Debug)]
 pub(in crate::pilot) struct Macros {
     pub definitions: BTreeMap<String, String>,
     pub fns: FnDefs,
-    compiled: RefCell<BTreeMap<CacheKey, Arc<Vec<ast::Stmt>>>>,
+    compiled: RefCell<BTreeMap<CacheKey, ast::Code>>,
     expressions: RefCell<BTreeMap<String, Arc<control::ExprAst>>>,
 }
 impl Clone for Macros {
@@ -52,14 +52,20 @@ impl Macros {
         name: &str,
         body: &str,
         locals: &BTreeSet<String>,
-    ) -> Result<Arc<Vec<ast::Stmt>>, String> {
-        let key = (format!("{name}\0{body}"), locals.clone());
+    ) -> Result<ast::Code, String> {
+        if !locals.is_empty() {
+            // A visible-name set may be much larger than the interpolated instruction.
+            return Ok(Arc::new(ast::parse_seq_with_locals(body, locals)?));
+        }
+        let key = format!("{name}\0{body}");
         if let Some(hit) = self.compiled.borrow().get(&key) {
             return Ok(hit.clone());
         }
         let code = Arc::new(ast::parse_seq_with_locals(body, locals)?);
         let mut cache = self.compiled.borrow_mut();
-        if cache.len() >= 1024 {
+        if cache.len() >= 1024
+            || cache.keys().map(String::len).sum::<usize>() + key.len() > 1_048_576
+        {
             cache.clear()
         }
         cache.insert(key, code.clone());
@@ -74,13 +80,21 @@ impl Macros {
         }
         let expr = Arc::new(control::parse_expr(source)?);
         let mut cache = self.expressions.borrow_mut();
-        if cache.len() >= 1024 {
+        if cache.len() >= 1024
+            || cache.keys().map(String::len).sum::<usize>() + source.len() > 1_048_576
+        {
             cache.clear()
         }
         cache.insert(source.into(), expr.clone());
         Ok(expr)
     }
     pub fn define_fn(&mut self, source: &str) -> Result<String, String> {
+        if source.len() > 1_048_576 {
+            return Err(format!(
+                "Function requested {} source bytes, available 1048576",
+                source.len()
+            ));
+        }
         let (sig, body) = source
             .split_once('=')
             .ok_or("Expected fn NAME(params) = expression")?;
@@ -133,8 +147,8 @@ impl Macros {
         let mut formals = Vec::new();
         if !params.trim().is_empty() {
             for p in params.split(',').map(str::trim) {
-                if !control::identifier(p) || !names.insert(p.to_owned()) || names.len() > 8 {
-                    return Err("Expected at most 8 distinct parameter identifiers".into());
+                if !control::identifier(p) || !names.insert(p.to_owned()) {
+                    return Err("Expected distinct parameter identifiers".into());
                 }
                 formals.push(p.to_owned());
             }

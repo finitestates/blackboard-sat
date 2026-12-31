@@ -166,6 +166,17 @@ python3 scripts/work_guard.py target/release/blackboard_sat
 
 ## Changelog
 
+### v47 · Pilot recursion and streaming reductions
+
+[Run the same recursive computation in a node, probe and return hook](scripts/pilot-recursion.pilot) with the included four-clause fixture.
+
+```sh
+cargo build --release --bin blackboard_sat
+target/release/blackboard_sat --pilot-solo --json tests/v46/u.cnf < scripts/pilot-recursion.pilot
+```
+
+See the [manual](PILOT_MANUAL.md#resource-limits) for `set-hook-fuel`, `set-live-slots` and resets. The [resource report](PILOT_V47.md) records compatibility tests and limitations.
+
 ### v46 · Unified Pilot Interpreter, Compiled `ExprAst` & APL One-Liner Layer
 
 - Merged hook execution into `Program` with `ExecMode { Node, Probe, Hook }`, reducing `hook.rs` from 483 to 57 lines. Pilot shares `CondExpr` evaluation with `normal.rs`, compiles expressions to `ExprAst` and caches hook ASTs.

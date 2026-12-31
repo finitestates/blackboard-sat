@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::pilot) enum ReduceKind {
+pub(super) enum ReduceKind {
     ArgMax,
     ArgMin,
     Sum,
@@ -12,29 +12,28 @@ pub(in crate::pilot) enum ReduceKind {
     Any,
 }
 #[derive(Clone, Debug)]
-pub(in crate::pilot) enum Domain {
+pub(super) enum Domain {
     Active,
     Clauses,
-    Occ(Box<ExprAst>),
-    Clause(Box<ExprAst>),
-    Range(Box<ExprAst>, Box<ExprAst>),
+    Occ(Id),
+    Clause(Id),
+    Range(Id, Id),
 }
 #[derive(Clone, Debug)]
-pub(in crate::pilot) enum ReduceBody {
-    Single(Box<ExprAst>),
-    Tuple(Vec<ExprAst>),
+pub(super) enum ReduceBody {
+    Single(Id),
+    Tuple(Vec<Id>),
 }
 #[derive(Clone, Debug)]
-pub(in crate::pilot) struct Reduction {
+pub(super) struct Reduction {
     pub kind: ReduceKind,
     pub rank: usize,
     pub domain: Domain,
     pub var: String,
-    pub filter: Option<Box<ExprAst>>,
+    pub filter: Option<Id>,
     pub body: ReduceBody,
 }
-pub(super) const MAX_KEYS: usize = 8;
-pub(super) const MAX_RANK: usize = 16;
+pub(super) type Id = usize;
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::pilot) enum BinOp {
@@ -56,31 +55,32 @@ pub(in crate::pilot) enum BinOp {
     Ge,
 }
 #[derive(Clone, Debug)]
-pub(in crate::pilot) enum ExprAst {
+pub(in crate::pilot) struct ExprAst(pub(super) Arc<[Node]>);
+
+#[derive(Debug)]
+pub(super) enum Node {
     Int(i64),
     Ident(String),
-    Neg(Box<Self>),
-    Not(Box<Self>),
-    // Keep the left spine flat so long left-associative expressions
-    // consume constant evaluation and drop stack space.
-    Binary(Box<Self>, Vec<(BinOp, Self)>),
-    Ternary(Box<Self>, Box<Self>, Box<Self>),
+    Neg(Id),
+    Not(Id),
+    Binary(Id, BinOp, Id),
+    Ternary(Id, Id, Id),
     Call {
         name: String,
-        args: Vec<Self>,
+        args: Vec<Id>,
     },
     Get {
         scope: String,
-        index: Option<Box<Self>>,
+        index: Option<Id>,
     },
     TableReduce {
         kind: ReduceKind,
         table: String,
-        range: Option<(Box<Self>, Box<Self>)>,
+        range: Option<(Id, Id)>,
     },
     Reduce(Box<Reduction>),
 }
-use ExprAst::*;
+use Node::*;
 use ReduceKind::*;
 
 fn arity(name: &str) -> Option<usize> {
@@ -187,292 +187,369 @@ impl<'a> Parser<'a> {
             Err(format!("Expected identifier argument, got '{word}'"))
         }
     }
-    fn domain(&mut self, d: u8) -> Result<Domain, String> {
-        let start = self.tail;
-        let word = self.token();
-        if matches!(word, "active" | "clauses") && self.eat("]") {
-            return Ok(if word == "active" {
-                Domain::Active
-            } else {
-                Domain::Clauses
-            });
-        }
-        if matches!(word, "occ" | "clause") && self.eat("(") {
-            let arg = Box::new(self.parse(0, d)?);
-            self.need(")")?;
-            self.need("]")?;
-            return Ok(if word == "occ" {
-                Domain::Occ(arg)
-            } else {
-                Domain::Clause(arg)
-            });
-        }
-        // The expression parser stops at the first unconsumed top-level '..'.
-        self.tail = start;
-        let lo = self.parse(0, d)?;
-        if !self.eat("..") {
-            return Err("Unknown reduction domain".into());
-        }
-        let hi = self.parse(0, d)?;
-        self.need("]")?;
-        Ok(Domain::Range(Box::new(lo), Box::new(hi)))
-    }
-    fn reduce(&mut self, name: &str, kind: ReduceKind, d: u8) -> Result<ExprAst, String> {
-        let select = matches!(kind, ArgMax | ArgMin);
-        let ranked = self.tail.starts_with('#');
-        let rank = if ranked {
-            if !select {
-                return Err("Ranked selection '#K' is only valid for >/ and </".into());
-            }
-            let rest = &self.tail[1..];
-            let len = rest.bytes().take_while(u8::is_ascii_digit).count();
-            self.tail = &rest[len..];
-            rest[..len]
-                .parse::<usize>()
-                .ok()
-                .filter(|n| (1..=MAX_RANK).contains(n))
-                .ok_or("Reduction rank must be in 1..=16")?
-        } else {
-            1
-        };
-        let explicit_domain = self.eat("[");
-        let domain = if explicit_domain {
-            self.domain(d)?
-        } else {
-            Domain::Active
-        };
-        self.need("(")?;
-        let start = self.tail;
-        let word = self.token();
-        let table_form = !explicit_domain && !ranked && !name.ends_with('/') && identifier(word);
-        if table_form && select && self.eat(")") {
-            return Ok(TableReduce {
-                kind,
-                table: word.into(),
-                range: None,
-            });
-        }
-        let var = if identifier(word) && self.eat(",") {
-            word.to_string()
-        } else {
-            self.tail = start;
-            self.topics += 1;
-            "_".into()
-        };
-        let mut filter = None;
-        let mut single = None;
-        if !self.tail.trim_start().starts_with('[') {
-            let first = Box::new(self.parse(0, d)?);
-            if self.eat("=>") {
-                filter = Some(first)
-            } else if table_form && name == "sum" && var != "_" && self.eat(",") {
-                let hi = Box::new(self.parse(0, d)?);
-                self.need(")")?;
-                return Ok(TableReduce {
-                    kind,
-                    table: var,
-                    range: Some((first, hi)),
-                });
-            } else {
-                single = Some(first)
-            }
-        }
-        let body = if let Some(e) = single {
-            ReduceBody::Single(e)
-        } else if self.eat("[") {
-            if !select {
-                return Err("Lexicographic tuples are only valid for >/ and </".into());
-            }
-            let mut keys = Vec::new();
-            loop {
-                if keys.len() == MAX_KEYS || self.tail.trim_start().starts_with(']') {
-                    return Err("Expected 1..=8 tuple keys".into());
-                }
-                keys.push(self.parse(0, d)?);
-                if self.eat("]") {
-                    break;
-                }
-                self.need(",")?;
-            }
-            ReduceBody::Tuple(keys)
-        } else {
-            ReduceBody::Single(Box::new(self.parse(0, d)?))
-        };
-        if var == "_" {
-            self.topics -= 1
-        }
-        self.need(")")?;
-        Ok(Reduce(Box::new(Reduction {
-            kind,
-            rank,
-            domain,
-            var,
-            filter,
-            body,
-        })))
-    }
-    fn primary(&mut self, d: u8) -> Result<ExprAst, String> {
-        if self.eat("(") {
-            let e = self.parse(0, d)?;
-            self.need(")")?;
-            return Ok(e);
-        }
-        if self.eat("-") {
-            return Ok(Neg(Box::new(self.parse(8, d)?)));
-        }
-        if self.eat("!") {
-            return Ok(Not(Box::new(self.parse(8, d)?)));
-        }
-        for op in [">>/", "<</", ">/", "</", "+/", "#/", "&/", "|/"] {
-            if self.eat(op) {
-                return self.reduce(op, reduction(op).unwrap(), d);
-            }
-        }
-        let word = self.token();
-        if let Ok(x) = word.parse() {
-            return Ok(Int(x));
-        }
-        if word == "_" && self.topics > 0 {
-            return Ok(Ident(word.into()));
-        }
-        if !identifier(word) {
-            return Err("Expected signed integer expression".into());
-        }
-        if word == "table" && self.eat(".") {
-            let t = self.ident(false)?;
-            memory::table_name(&t)?;
-            self.need("[")?;
-            let index = Some(Box::new(self.parse(0, d)?));
-            self.need("]")?;
-            return Ok(Get {
-                scope: format!("table.{t}"),
-                index,
-            });
-        }
-        if matches!(word, "scratch" | "path" | "search") && self.eat("[") {
-            let index = Some(Box::new(self.parse(0, d)?));
-            self.need("]")?;
-            return Ok(Get {
-                scope: word.into(),
-                index,
-            });
-        }
-        let name = canonical(word);
-        if let Some(kind) = reduction(name) {
-            if self.tail.starts_with('#') || self.tail.trim_start().starts_with(['[', '(']) {
-                return self.reduce(name, kind, d);
-            }
-        }
-        if !self.eat("(") {
-            return Ok(Ident(word.into()));
-        }
-        if name == "get" {
-            let i = self.tail.find([',', ')']).ok_or("Expected register")?;
-            let scope = self.tail[..i].trim().to_owned();
-            self.tail = &self.tail[i..];
-            let index = if self.eat(",") {
-                Some(Box::new(self.parse(0, d)?))
-            } else {
-                None
-            };
-            self.need(")")?;
-            return Ok(Get { scope, index });
-        }
-        if name.starts_with("recent_scc_") {
-            let k = self
-                .token()
-                .parse::<usize>()
-                .ok()
-                .filter(|k| (1..=32).contains(k))
-                .ok_or("Expected SCC window of 1..32 attempts")?;
-            self.need(")")?;
-            return Ok(Ident(format!("{name}({k})")));
-        }
-        let mut args = Vec::new();
-        if !self.eat(")") {
-            loop {
-                args.push(
-                    if args.is_empty()
-                        && matches!(
-                            name,
-                            "table_len" | "binding_len" | "binding_lit" | "var" | "lit"
-                        )
-                    {
-                        Ident(self.ident(name != "table_len")?)
-                    } else {
-                        self.parse(0, d)?
-                    },
-                );
-                if self.eat(")") {
-                    break;
-                }
-                self.need(",")?;
-            }
-        }
-        if arity(name).is_some_and(|n| args.len() != n) {
-            return Err(format!("Wrong number of arguments to {name}"));
-        }
-        Ok(Call {
-            name: name.into(),
-            args,
-        })
-    }
-    fn parse(&mut self, min: u8, d: u8) -> Result<ExprAst, String> {
+    fn operator(&mut self, min: u8) -> Option<(u8, BinOp)> {
         use BinOp::*;
-        if d > 32 {
-            return Err("Integer nesting exceeds 32".into());
+        self.tail = self.tail.trim_start();
+        if ["||", "|>", "&&"].iter().any(|s| self.tail.starts_with(s)) {
+            return None;
         }
-        let mut x = self.primary(d + 1)?;
-        let mut chain = Vec::new();
-        loop {
-            self.tail = self.tail.trim_start();
-            if ["||", "|>", "&&"].iter().any(|s| self.tail.starts_with(s)) {
-                break;
-            }
-            let Some((s, p, op)) = [
-                ("<<", 5, Shl),
-                (">>", 5, Shr),
-                ("==", 1, Eq),
-                ("!=", 1, Ne),
-                ("<=", 1, Le),
-                (">=", 1, Ge),
-                ("<", 1, Lt),
-                (">", 1, Gt),
-                ("|", 2, Or),
-                ("^", 3, Xor),
-                ("&", 4, And),
-                ("+", 6, Add),
-                ("-", 6, Sub),
-                ("*", 7, Mul),
-                ("/", 7, Div),
-                ("%", 7, Rem),
-            ]
-            .into_iter()
-            .find(|(s, _, _)| self.tail.starts_with(s)) else {
-                break;
-            };
-            if p < min {
-                break;
-            }
-            self.tail = &self.tail[s.len()..];
-            chain.push((op, self.parse(p + 1, d + 1)?));
+        let (s, p, op) = [
+            ("<<", 5, Shl),
+            (">>", 5, Shr),
+            ("==", 1, Eq),
+            ("!=", 1, Ne),
+            ("<=", 1, Le),
+            (">=", 1, Ge),
+            ("<", 1, Lt),
+            (">", 1, Gt),
+            ("|", 2, Or),
+            ("^", 3, Xor),
+            ("&", 4, And),
+            ("+", 6, Add),
+            ("-", 6, Sub),
+            ("*", 7, Mul),
+            ("/", 7, Div),
+            ("%", 7, Rem),
+        ]
+        .into_iter()
+        .find(|(s, _, _)| self.tail.starts_with(s))?;
+        if p < min {
+            return None;
         }
-        if !chain.is_empty() {
-            x = Binary(Box::new(x), chain)
-        }
-        if min == 0 && self.eat("?") {
-            let a = self.parse(0, d + 1)?;
-            self.need(":")?;
-            x = Ternary(Box::new(x), Box::new(a), Box::new(self.parse(0, d + 1)?))
-        }
-        Ok(x)
+        self.tail = &self.tail[s.len()..];
+        Some((p, op))
     }
 }
+
+// Every completed subtree ends at the last node. Parents retain indices,
+// so cloning, formatting and dropping a program never follow child links.
+enum Task<'a> {
+    Parse(u8),
+    More(u8),
+    Unary(bool),
+    Combine(Id, BinOp),
+    Then(Id),
+    Else(Id, Id),
+    Need(&'static str),
+    Index(String, &'static str),
+    Args(&'a str, Vec<Id>),
+    DomainArg(Box<Reduction>, bool),
+    Low(Box<Reduction>),
+    High(Box<Reduction>, Id),
+    Body(Box<Reduction>, bool),
+    First(Box<Reduction>, bool),
+    TableHigh(String, Id),
+    SingleKey(Box<Reduction>),
+    TupleKey(Box<Reduction>, Vec<Id>),
+}
 pub(in crate::pilot) fn parse_expr(s: &str) -> Result<ExprAst, String> {
+    use Task::*;
+    if s.len() > 1_048_576 {
+        return Err(format!(
+            "Expression source requested {} bytes, available 1048576",
+            s.len()
+        ));
+    }
     let mut p = Parser { tail: s, topics: 0 };
-    let ast = p.parse(0, 0)?;
+    let mut code = Vec::new();
+    let mut todo = vec![Parse(0)];
+    while let Some(task) = todo.pop() {
+        let used = code.len() + todo.len();
+        if used + 5 > 524_288 {
+            return Err(format!(
+                "Expression compilation requested {} slots, available 524288",
+                used + 5
+            ));
+        }
+        todo.try_reserve(4)
+            .map_err(|_| "Parser allocation failed")?;
+        code.try_reserve(1).map_err(|_| "Code allocation failed")?;
+        let last = code.len().saturating_sub(1);
+        match task {
+            Need(s) => p.need(s)?,
+            Unary(neg) => code.push(if neg { Neg(last) } else { Not(last) }),
+            Combine(left, op) => code.push(Binary(left, op, last)),
+            Then(c) => {
+                p.need(":")?;
+                todo.extend([Else(c, last), Parse(0)])
+            }
+            Else(c, a) => code.push(Ternary(c, a, last)),
+            More(min) => {
+                if let Some((prec, op)) = p.operator(min) {
+                    todo.extend([More(min), Combine(last, op), Parse(prec + 1)])
+                } else if min == 0 && p.eat("?") {
+                    todo.extend([Then(last), Parse(0)])
+                }
+            }
+            Index(scope, end) => {
+                p.need(end)?;
+                code.push(Get {
+                    scope,
+                    index: Some(last),
+                })
+            }
+            Args(name, mut args) => {
+                args.try_reserve(1)
+                    .map_err(|_| "Argument allocation failed")?;
+                args.push(last);
+                if p.eat(")") {
+                    if arity(name).is_some_and(|n| args.len() != n) {
+                        return Err(format!("Wrong number of arguments to {name}"));
+                    }
+                    code.push(Call {
+                        name: name.into(),
+                        args,
+                    })
+                } else {
+                    p.need(",")?;
+                    todo.extend([Args(name, args), Parse(0)])
+                }
+            }
+            DomainArg(mut r, occ) => {
+                p.need(")")?;
+                p.need("]")?;
+                r.domain = if occ {
+                    Domain::Occ(last)
+                } else {
+                    Domain::Clause(last)
+                };
+                todo.push(Body(r, false))
+            }
+            Low(r) => {
+                if !p.eat("..") {
+                    return Err("Unknown reduction domain".into());
+                }
+                todo.extend([High(r, last), Parse(0)])
+            }
+            High(mut r, lo) => {
+                p.need("]")?;
+                r.domain = Domain::Range(lo, last);
+                todo.push(Body(r, false))
+            }
+            Body(mut r, table) => {
+                p.need("(")?;
+                let start = p.tail;
+                let word = p.token();
+                if table && identifier(word) && matches!(r.kind, ArgMax | ArgMin) && p.eat(")") {
+                    code.push(TableReduce {
+                        kind: r.kind,
+                        table: word.into(),
+                        range: None,
+                    });
+                    continue;
+                }
+                if identifier(word) && p.eat(",") {
+                    r.var = word.into()
+                } else {
+                    p.tail = start;
+                    p.topics += 1;
+                }
+                if p.eat("[") {
+                    if !matches!(r.kind, ArgMax | ArgMin) {
+                        return Err("Lexicographic tuples are only valid for >/ and </".into());
+                    }
+                    if p.eat("]") {
+                        return Err("Expected at least one tuple key".into());
+                    }
+                    todo.extend([TupleKey(r, vec![]), Parse(0)])
+                } else {
+                    todo.extend([First(r, table), Parse(0)])
+                }
+            }
+            First(mut r, table) => {
+                if p.eat("=>") {
+                    r.filter = Some(last);
+                    if p.eat("[") {
+                        if !matches!(r.kind, ArgMax | ArgMin) {
+                            return Err("Lexicographic tuples are only valid for >/ and </".into());
+                        }
+                        todo.extend([TupleKey(r, vec![]), Parse(0)])
+                    } else {
+                        todo.extend([SingleKey(r), Parse(0)])
+                    }
+                } else if table && r.kind == Sum && r.var != "_" && p.eat(",") {
+                    todo.extend([TableHigh(r.var, last), Parse(0)])
+                } else {
+                    todo.push(SingleKey(r))
+                }
+            }
+            TableHigh(table, lo) => {
+                p.need(")")?;
+                code.push(TableReduce {
+                    kind: Sum,
+                    table,
+                    range: Some((lo, last)),
+                })
+            }
+            SingleKey(mut r) => {
+                r.body = ReduceBody::Single(last);
+                p.need(")")?;
+                if r.var == "_" {
+                    p.topics -= 1
+                }
+                code.push(Reduce(r))
+            }
+            TupleKey(mut r, mut keys) => {
+                keys.try_reserve(1).map_err(|_| "Key allocation failed")?;
+                keys.push(last);
+                if p.eat("]") {
+                    p.need(")")?;
+                    r.body = ReduceBody::Tuple(keys);
+                    if r.var == "_" {
+                        p.topics -= 1
+                    }
+                    code.push(Reduce(r))
+                } else {
+                    p.need(",")?;
+                    todo.extend([TupleKey(r, keys), Parse(0)])
+                }
+            }
+            Parse(min) => {
+                todo.push(More(min));
+                if p.eat("(") {
+                    todo.extend([Need(")"), Parse(0)]);
+                    continue;
+                }
+                if p.eat("-") {
+                    // Its magnitude cannot be represented as a positive i64.
+                    if p.eat("9223372036854775808") {
+                        code.push(Int(i64::MIN));
+                        continue;
+                    }
+                    todo.extend([Unary(true), Parse(8)]);
+                    continue;
+                }
+                if p.eat("!") {
+                    todo.extend([Unary(false), Parse(8)]);
+                    continue;
+                }
+                let op = [">>/", "<</", ">/", "</", "+/", "#/", "&/", "|/"]
+                    .into_iter()
+                    .find(|s| p.eat(s));
+                let word = op.unwrap_or_else(|| p.token());
+                if let Ok(x) = word.parse() {
+                    code.push(Int(x));
+                    continue;
+                }
+                if word == "_" && p.topics > 0 {
+                    code.push(Ident(word.into()));
+                    continue;
+                }
+                if op.is_none() && !identifier(word) {
+                    return Err("Expected signed integer expression".into());
+                }
+                if word == "table" && p.eat(".") {
+                    let t = p.ident(false)?;
+                    memory::table_name(&t)?;
+                    p.need("[")?;
+                    todo.extend([Index(format!("table.{t}"), "]"), Parse(0)]);
+                    continue;
+                }
+                if matches!(word, "scratch" | "path" | "search") && p.eat("[") {
+                    todo.extend([Index(word.into(), "]"), Parse(0)]);
+                    continue;
+                }
+                let name = canonical(word);
+                if let Some(kind) = reduction(name).filter(|_| {
+                    op.is_some()
+                        || p.tail.starts_with('#')
+                        || p.tail.trim_start().starts_with(['[', '('])
+                }) {
+                    let ranked = p.tail.starts_with('#');
+                    let rank = if ranked {
+                        if !matches!(kind, ArgMax | ArgMin) {
+                            return Err("Ranked selection '#K' is only valid for >/ and </".into());
+                        }
+                        let rest = &p.tail[1..];
+                        let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+                        p.tail = &rest[n..];
+                        rest[..n]
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|n| *n > 0)
+                            .ok_or("Reduction rank must be positive")?
+                    } else {
+                        1
+                    };
+                    let mut r = Box::new(Reduction {
+                        kind,
+                        rank,
+                        domain: Domain::Active,
+                        var: "_".into(),
+                        filter: None,
+                        body: ReduceBody::Tuple(vec![]),
+                    });
+                    if p.eat("[") {
+                        let start = p.tail;
+                        let domain = p.token();
+                        if matches!(domain, "active" | "clauses") && p.eat("]") {
+                            if domain == "clauses" {
+                                r.domain = Domain::Clauses
+                            }
+                            todo.push(Body(r, false))
+                        } else if matches!(domain, "occ" | "clause") && p.eat("(") {
+                            todo.extend([DomainArg(r, domain == "occ"), Parse(0)])
+                        } else {
+                            p.tail = start;
+                            todo.extend([Low(r), Parse(0)])
+                        }
+                    } else {
+                        todo.push(Body(
+                            r,
+                            !ranked
+                                && (name == "sum"
+                                    || (!name.ends_with('/') && matches!(kind, ArgMax | ArgMin))),
+                        ))
+                    }
+                    continue;
+                }
+                if !p.eat("(") {
+                    code.push(Ident(word.into()));
+                    continue;
+                }
+                if name == "get" {
+                    let i = p.tail.find([',', ')']).ok_or("Expected register")?;
+                    let scope = p.tail[..i].trim().to_owned();
+                    p.tail = &p.tail[i..];
+                    if p.eat(",") {
+                        todo.extend([Index(scope, ")"), Parse(0)])
+                    } else {
+                        p.need(")")?;
+                        code.push(Get { scope, index: None })
+                    }
+                } else if name.starts_with("recent_scc_") {
+                    let k = p
+                        .token()
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|k| (1..=32).contains(k))
+                        .ok_or("Expected SCC window of 1..32 attempts")?;
+                    p.need(")")?;
+                    code.push(Ident(format!("{name}({k})")))
+                } else if p.eat(")") {
+                    if arity(name).is_some() {
+                        return Err(format!("Wrong number of arguments to {name}"));
+                    }
+                    code.push(Call {
+                        name: name.into(),
+                        args: vec![],
+                    })
+                } else {
+                    todo.push(Args(name, vec![]));
+                    if matches!(
+                        name,
+                        "table_len" | "binding_len" | "binding_lit" | "var" | "lit"
+                    ) {
+                        code.push(Ident(p.ident(name != "table_len")?))
+                    } else {
+                        todo.push(Parse(0))
+                    }
+                }
+            }
+        }
+    }
     if !p.tail.is_empty() {
         return Err("Unexpected register expression suffix".into());
     }
-    Ok(ast)
+    Ok(ExprAst(code.into()))
 }

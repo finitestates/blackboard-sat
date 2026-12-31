@@ -231,7 +231,6 @@ fn functions_and_errors() {
         ("fn pos(v) = v", "reserved"),
         ("fn f(a,a) = a", "distinct"),
         ("fn f(x) = x+", "integer"),
-        ("fn f(x) = f(x)\neval-seq int y = f(1)", "depth exceeds 24"),
         ("fn f(x) = x\neval-seq int y = f()", "expects 1"),
         ("fn f(x) = x+caller", "Unknown integer"),
     ] {
