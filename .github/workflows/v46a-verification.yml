@@ -8,13 +8,10 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    env:
-      CARGO_PROFILE_RELEASE_LTO: 'false'
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install Coq
-        run: sudo apt-get update && sudo apt-get install -y coq
+        run: sudo apt-get update && sudo apt-get install -y coq ocaml
       - name: Run verification
         shell: bash
         run: |
@@ -31,10 +28,15 @@ jobs:
             if [ "$status" -ne 0 ]; then failed=1; fi
           }
           run_gate cargo check --all-targets
-          run_gate cargo test --release --no-fail-fast
           run_gate cargo test --release
           run_gate cargo build --release
           run_gate python3 scripts/work_guard.py target/release/blackboard_sat
           run_gate python3 scripts/test_eval_collection.py --binary target/release/blackboard_sat
           run_gate python3 scripts/audit_cli.py --trials 100
+          run_gate cargo test --no-fail-fast
+          run_gate python3 scripts/test_eval_collection.py --binary target/debug/blackboard_sat
+          mkdir -p /tmp/verification-spec
+          cp -R spec /tmp/verification-spec/spec
+          run_gate bash -c 'cd /tmp/verification-spec && coqc spec/BlackboardSpec.v && cd spec && ocamlopt -o /tmp/bb_oracle blackboard_oracle.mli blackboard_oracle.ml oracle_driver.ml'
+          run_gate python3 spec/diff_fuzz.py
           exit "$failed"
