@@ -26,6 +26,8 @@ pub(super) struct Caller {
     owner: String,
     prior: usize,
     active_payload: usize,
+    // A tail call in a final block inherits the outermost topic cleanup.
+    tail_topic: Option<Option<Box<Binding>>>,
 }
 
 pub(super) enum Pending {
@@ -41,10 +43,40 @@ pub(super) enum Pending {
 }
 use Pending::*;
 
+pub(super) struct PendingStack {
+    entries: Vec<Pending>,
+    tokens: StackTokens,
+}
+
+impl PendingStack {
+    pub(super) fn free(&self) -> usize {
+        self.tokens.stack_tokens_free
+    }
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn push(&mut self, task: Pending) -> Result<(), String> {
+        // The dispatcher admits capacity for the entire transition first.
+        self.tokens.take(1)?;
+        debug_assert!(self.len() < self.entries.capacity());
+        self.entries.push(task);
+        self.tokens.check(self.len());
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<Pending> {
+        let task = self.entries.pop()?;
+        self.tokens.give(1);
+        self.tokens.check(self.len());
+        Some(task)
+    }
+}
+
 impl Program {
     pub(super) fn schedule_scope(
         &mut self,
-        stack: &mut Vec<Pending>,
+        stack: &mut PendingStack,
         code: ast::Code,
         id: usize,
     ) -> Result<(), StepError> {
@@ -52,14 +84,14 @@ impl Program {
         let extra = topic.map_or(0, |t| t.slots("_"));
         reserve_slots(self.bulk.held + extra + 2, self.bulk.slots)?;
         self.suspended += extra;
-        stack.push(Scope(topic.cloned(), extra));
+        stack.push(Scope(topic.cloned(), extra))?;
         self.integers.push();
-        stack.push(Seq(code, id, 0));
+        stack.push(Seq(code, id, 0))?;
         Ok(())
     }
     pub(super) fn enter_macro(
         &mut self,
-        stack: &mut Vec<Pending>,
+        stack: &mut PendingStack,
         name: &str,
         code: ast::Code,
         code_slots: usize,
@@ -78,11 +110,27 @@ impl Program {
             .invocations
             .entry(name.into())
             .or_default() += 1;
-        // A direct final call has no observable action between the two returns.
-        let tail = matches!(stack.as_slice(), [.., Leave(_), Check]);
-        if tail {
+        // Only cleanup may follow a tail call. Never cross a catch, loop,
+        // probe boundary or pending statement. The outermost topic wins.
+        let mut end = stack.len();
+        while matches!(&stack.entries[..end], [.., Scope(..), Check]) {
+            end -= 2;
+        }
+        if matches!(&stack.entries[..end], [.., Leave(_), Check]) {
+            let mut topic = None;
+            while stack.len() > end {
+                stack.pop();
+                if let Some(Scope(old, extra)) = stack.pop() {
+                    self.suspended -= extra;
+                    topic = Some((old, extra));
+                }
+            }
             stack.pop();
-            if let Some(Leave(saved)) = stack.last_mut() {
+            if let Some(Leave(saved)) = stack.entries.last_mut() {
+                if let (None, Some((old, extra))) = (&saved.tail_topic, topic) {
+                    saved.tail_topic = Some(old.map(Box::new));
+                    self.suspended += extra;
+                }
                 self.suspended = self.suspended - saved.active_payload + payload;
                 saved.active_payload = payload;
             }
@@ -98,17 +146,18 @@ impl Program {
             stack.push(Leave(Caller {
                 prior,
                 active_payload: payload,
+                tail_topic: None,
                 integers: std::mem::take(&mut self.integers),
                 loops: std::mem::take(&mut self.loop_vars),
                 ranges: std::mem::take(&mut self.ranges),
                 captures: std::mem::take(&mut self.hook_captures),
                 depth: std::mem::take(&mut self.loop_depth),
                 owner: std::mem::replace(&mut self.selector_cache.owner, name.into()),
-            }));
+            }))?;
             self.macro_depth += 1;
         }
         self.call_stack.push(name.into());
-        stack.push(Seq(code, 0, 0));
+        stack.push(Seq(code, 0, 0))?;
         Ok(())
     }
     fn transfer(&self) -> bool {
@@ -155,16 +204,20 @@ impl Program {
             outer + self.memory.slots() + self.memory_undo.len() + self.integers.slots + 1,
             limit,
         )?;
-        let mut stack = Vec::new();
+        let mut stack = PendingStack {
+            entries: Vec::new(),
+            tokens: StackTokens::new(limit - outer),
+        };
         stack
+            .entries
             .try_reserve_exact(1)
             .map_err(|_| "Statement allocation failed")?;
-        stack.push(Seq(code, id, 0));
+        stack.push(Seq(code, id, 0))?;
         let mut error = None;
         while let Some(task) = stack.pop() {
             if error.is_none() && !self.transfer() {
                 let held = self.suspended
-                    + stack.capacity()
+                    + stack.entries.capacity()
                     + self.integers.slots
                     + memory::array_slots(self.scratch.len())
                     + self.memory.slots()
@@ -176,8 +229,8 @@ impl Program {
                     + self.hook_writes.len()
                     + self.profile_slots;
                 let needed = stack.len() + 6;
-                let grow = if needed > stack.capacity() {
-                    needed.next_power_of_two() - stack.capacity()
+                let grow = if needed > stack.entries.capacity() {
+                    needed.next_power_of_two() - stack.entries.capacity()
                 } else {
                     0
                 };
@@ -187,7 +240,8 @@ impl Program {
                     error = Some(StepError::Fatal(msg))
                 } else if grow > 0
                     && stack
-                        .try_reserve_exact(stack.capacity() + grow - stack.len())
+                        .entries
+                        .try_reserve_exact(stack.entries.capacity() + grow - stack.len())
                         .is_err()
                 {
                     error = Some(StepError::Fatal("Statement allocation failed".into()))
@@ -199,6 +253,10 @@ impl Program {
                         let name = self.call_stack.pop().unwrap();
                         self.macro_depth -= 1;
                         self.suspended = saved.prior;
+                        if let Some(topic) = saved.tail_topic {
+                            self.validated.remove("_");
+                            self.restore_topic(topic.map(|value| *value));
+                        }
                         self.integers = saved.integers;
                         self.hook_captures = saved.captures;
                         self.loop_vars = saved.loops;
@@ -253,9 +311,9 @@ impl Program {
                             return Ok(());
                         };
                         if pc + 1 < code[id].len() {
-                            stack.push(Seq(code.clone(), id, pc + 1))
+                            stack.push(Seq(code.clone(), id, pc + 1))?
                         }
-                        stack.push(Check);
+                        stack.push(Check)?;
                         self.bulk = control::Bulk {
                             slots: limit,
                             held: self.bulk.held,
@@ -303,7 +361,7 @@ impl Program {
                             *n -= 1
                         }
                         self.hook_iteration()?;
-                        stack.push(Back(code.clone(), id, cond, count));
+                        stack.push(Back(code.clone(), id, cond, count))?;
                         self.schedule_scope(&mut stack, code, id)?
                     }
                     For(code, id, name, mut iter) => {
@@ -318,10 +376,10 @@ impl Program {
                             }
                             reserve_slots(self.bulk.held + 1 + name.len().div_ceil(128), limit)?;
                             self.integers.push();
-                            stack.push(For(code.clone(), id, name.clone(), iter));
-                            stack.push(Local);
+                            stack.push(For(code.clone(), id, name.clone(), iter))?;
+                            stack.push(Local)?;
                             self.integers.declare(&name, i)?;
-                            stack.push(Seq(code, id, 0));
+                            stack.push(Seq(code, id, 0))?;
                         }
                     }
                 }
@@ -354,6 +412,7 @@ impl Program {
                 })
             }
         }
+        stack.tokens.check(0);
         self.suspended = outer;
         error.map_or(Ok(()), Err)
     }

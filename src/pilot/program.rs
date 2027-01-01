@@ -6,7 +6,8 @@ pub(super) mod control;
 mod dispatch;
 mod extra;
 mod flow;
-use dispatch::{Items, Pending};
+use dispatch::{Items, Pending, PendingStack};
+
 mod hook;
 pub(super) use hook::run_hook;
 mod normal;
@@ -15,6 +16,55 @@ pub(super) use normal::compare;
 
 mod definitions;
 pub(super) use definitions::{FnDefs, Macros};
+
+// Each evaluator borrows only the residual budget after suspended stacks
+// and other live data. Capacity accounting still charges unused allocations.
+struct StackTokens {
+    initial_budget: usize,
+    stack_tokens_free: usize,
+}
+
+impl StackTokens {
+    fn new(initial_budget: usize) -> Self {
+        Self {
+            initial_budget,
+            stack_tokens_free: initial_budget,
+        }
+    }
+
+    fn take(&mut self, count: usize) -> Result<(), String> {
+        let Some(free) = self.stack_tokens_free.checked_sub(count) else {
+            return Err(format!(
+                "Interpreter storage requested {} slots, available {}",
+                self.initial_budget - self.stack_tokens_free + count,
+                self.initial_budget
+            ));
+        };
+        self.stack_tokens_free = free;
+        Ok(())
+    }
+
+    fn give(&mut self, count: usize) {
+        self.stack_tokens_free += count;
+        debug_assert!(self.stack_tokens_free <= self.initial_budget);
+    }
+
+    fn check(&self, occupied: usize) {
+        debug_assert_eq!(occupied + self.stack_tokens_free, self.initial_budget);
+    }
+}
+
+#[test]
+fn stack_admission_is_atomic() {
+    let mut tokens = StackTokens::new(3);
+    tokens.take(2).unwrap();
+    assert!(tokens.take(2).is_err());
+    assert_eq!(tokens.stack_tokens_free, 1);
+    tokens.take(1).unwrap();
+    tokens.check(3);
+    tokens.give(3);
+    tokens.check(0);
+}
 
 #[derive(Clone, Debug)]
 pub(super) enum SplitKind {
@@ -544,7 +594,7 @@ struct NodeFlow<'a, 'b> {
     ctx: &'a Context<'b>,
     spent: Work,
     code: &'a ast::Code,
-    stack: &'a mut Vec<Pending>,
+    stack: &'a mut PendingStack,
 }
 
 impl flow::FlowRunner for NodeFlow<'_, '_> {
@@ -562,7 +612,8 @@ impl flow::FlowRunner for NodeFlow<'_, '_> {
     }
     fn attempt(&mut self, primary: usize, fallback: usize) -> Result<(), StepError> {
         if !self.program.in_hook() {
-            self.stack.push(Pending::Catch(self.code.clone(), fallback))
+            self.stack
+                .push(Pending::Catch(self.code.clone(), fallback))?
         }
         self.scope(primary)
     }
@@ -636,9 +687,9 @@ impl flow::FlowRunner for NodeFlow<'_, '_> {
         p.extra.cursor = None;
         p.loop_vars.insert(name.into());
         p.loop_depth += 1;
-        self.stack.push(Pending::LeaveLoop(Some(name.into())));
+        self.stack.push(Pending::LeaveLoop(Some(name.into())))?;
         self.stack
-            .push(Pending::For(self.code.clone(), body, name.into(), iter));
+            .push(Pending::For(self.code.clone(), body, name.into(), iter))?;
         Ok(())
     }
     fn repeat(
@@ -648,9 +699,9 @@ impl flow::FlowRunner for NodeFlow<'_, '_> {
         count: Option<i64>,
     ) -> Result<(), StepError> {
         self.program.loop_depth += 1;
-        self.stack.push(Pending::LeaveLoop(None));
+        self.stack.push(Pending::LeaveLoop(None))?;
         self.stack
-            .push(Pending::Back(self.code.clone(), body, cond.cloned(), count));
+            .push(Pending::Back(self.code.clone(), body, cond.cloned(), count))?;
         Ok(())
     }
     fn exit(&mut self, flow: ControlExit) -> Result<(), StepError> {
@@ -1590,7 +1641,7 @@ impl Program {
         result: Result<(), StepError>,
         code: ast::Code,
         fallback: usize,
-        stack: &mut Vec<Pending>,
+        stack: &mut PendingStack,
     ) -> Result<(), StepError> {
         let owner = self.selector_cache.owner.clone();
         let scope = owner.split('(').next().unwrap().to_owned();
@@ -1732,7 +1783,7 @@ impl Program {
         spent: Work,
         depth: usize,
         code: &ast::Code,
-        stack: &mut Vec<Pending>,
+        stack: &mut PendingStack,
     ) -> Result<(), StepError> {
         if self.in_hook() {
             let op = match stmt {
@@ -2025,9 +2076,11 @@ impl Program {
                     std::mem::replace(&mut self.probe_macro_depth, self.macro_depth);
                 self.memory_undo.begin(ExecMode::Probe);
                 self.mode = ExecMode::Probe;
+                let free_before_probe = stack.free();
                 self.suspended += stack.len();
                 let res = self.execute_scoped(ctx, code.clone(), *body, depth);
                 self.suspended -= stack.len();
+                debug_assert_eq!(stack.free(), free_before_probe);
                 self.memory_undo.rollback(&mut self.memory);
                 self.mode = ExecMode::Node;
                 self.probe_loop_depth = saved_probe_depth;
