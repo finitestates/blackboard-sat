@@ -1,8 +1,8 @@
 //! Reversible bounded variable elimination (spec/reversible/ReversibleBVE.v).
 //! The original board trails swaps. Derived clauses are ranges into one
 //! append-only literal arena. Hiding a range does not release its storage.
-use super::Board;
-use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, Formula, Lit};
+use super::UBoard;
+use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, Lit};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,51 +14,12 @@ pub enum BveRejection {
     LiteralBudget,
 }
 
-#[cfg_attr(test, derive(Clone))]
-#[derive(Debug, PartialEq, Eq)]
-struct Frame {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Frame {
     var: usize,
     originals: Range<usize>,
     hidden: Range<usize>,
-    added: usize,
-    lit_start: usize,
-}
-
-/// A reversible preprocessing session with caller-specified storage limits.
-/// Eliminate variables before building the search board. Lift the model
-/// before rolling back the corresponding elimination frames.
-///
-/// ```
-/// use blackboard_sat::{lit::Formula, reversible::BveBoard};
-/// let input = Formula::parse_dimacs("p cnf 3 3\n1 2 0\n-1 2 0\n-2 3 0").unwrap();
-/// let mut bve = BveBoard::new(&input, 2, 3, 2).unwrap();
-/// bve.bve_step_fwd(1).unwrap();
-/// bve.bve_step_fwd(2).unwrap();
-/// let mut model = vec![0; input.num_vars + 1];
-/// let mut residual = bve.residual_board().unwrap();
-/// assert!(residual.solve_into(&mut model).unwrap());
-/// bve.lift_model(&mut model).unwrap();
-/// assert!(input.verify_model(&model));
-/// assert!(bve.bve_steps_bwd(2));
-/// ```
-#[cfg_attr(test, derive(Clone))]
-#[derive(Debug, PartialEq, Eq)]
-pub struct BveBoard {
-    orig: Board,
-    derived: Vec<Range<usize>>,
-    der_hidden: Vec<(usize, Range<usize>)>,
-    lits: Vec<Lit>,
-    bve_trail: Vec<Frame>,
-    free_cl: usize,
-    free_lits: usize,
-    free_frames: usize,
-}
-
-fn arena<T>(capacity: usize) -> Result<Vec<T>, String> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(capacity)
-        .map_err(|_| "Cannot allocate BVE arena")?;
-    Ok(v)
+    trail_start: usize,
 }
 
 fn mentions(c: &[Lit], x: usize) -> bool {
@@ -101,100 +62,80 @@ fn lift_bve<'a>(x: usize, parents: impl Iterator<Item = &'a [Lit]>, model: &mut 
     }));
 }
 
-impl BveBoard {
+impl UBoard {
     #[cfg(test)]
     pub(super) fn remaining(&self) -> (usize, usize, usize) {
         (self.free_cl, self.free_lits, self.free_frames)
     }
 
-    /// Capacities count derived clauses, derived literal occurrences and
-    /// elimination frames independently. Variables use DIMACS numbering.
-    pub fn new(
-        formula: &Formula,
-        clauses: usize,
-        literals: usize,
-        frames: usize,
-    ) -> Result<Self, String> {
-        let mut lits = arena(literals)?;
-        lits.resize(literals, 0);
-        Ok(Self {
-            orig: Board::new(formula)?,
-            derived: arena(clauses)?,
-            der_hidden: arena(clauses)?,
-            lits,
-            bve_trail: arena(frames)?,
-            free_cl: clauses,
-            free_lits: literals,
-            free_frames: frames,
-        })
-    }
-
-    pub fn active_cnf(&self) -> impl Iterator<Item = &[Lit]> + Clone {
-        self.derived.iter().map(|r| &self.lits[r.clone()]).chain(
-            self.orig.clauses[..self.orig.active_clauses]
-                .iter()
-                .map(|c| &c.lits[..c.active]),
-        )
-    }
-
-    /// Build a separate WO-4 search board. Its DFS can be reused without
-    /// allocations or any access to the elimination trails.
-    pub fn residual_board(&self) -> Result<Board, String> {
-        Board::from_validated(self.orig.assign.len(), self.active_cnf())
-    }
-
     /// Lift a satisfying assignment of the current residual, newest frame first.
     pub fn lift_model(&self, model: &mut [u8]) -> Result<(), String> {
-        if model.len() != self.orig.assign.len() + 1 {
+        if model.len() != self.assign.len() + 1 {
             return Err("Incorrect BVE model buffer length".into());
         }
         for f in self.bve_trail.iter().rev() {
-            let orig = self.orig.clauses[f.originals.clone()]
+            let orig = self.sparse.ids[f.originals.clone()]
                 .iter()
-                .map(|c| &c.lits[..c.active]);
+                .map(|&id| self.clauses[id].read(&self.lits));
             let der = self.der_hidden[f.hidden.clone()]
                 .iter()
-                .map(|(_, r)| &self.lits[r.clone()]);
+                .map(|(_, c)| c.read(&self.lits));
             lift_bve(f.var, orig.chain(der), model);
         }
         Ok(())
     }
 
-    // Original chalk, derived headers, derived literals, elimination frames.
-    #[cfg(any(test, debug_assertions))]
-    fn mass(&self) -> [usize; 4] {
-        let b = &self.orig;
-        let chalk = b.active_clauses
-            + b.clauses.iter().map(|c| c.active).sum::<usize>()
-            + b.top
-            + b.free_marks;
-        let lits = self
-            .derived
-            .iter()
-            .chain(self.der_hidden.iter().map(|(_, r)| r))
-            .map(|r| r.len())
-            .sum::<usize>();
-        [
-            chalk,
-            self.derived.len() + self.der_hidden.len() + self.free_cl,
-            lits + self.free_lits,
-            self.bve_trail.len() + self.free_frames,
-        ]
+    // CSR buckets are ordered by permanent ID. Count a parent once
+    // even for a raw input with repeated literals or both pivot signs.
+    fn parents(&self, x: usize) -> impl Iterator<Item = &[Lit]> + Clone {
+        let pos = lit_pos(x);
+        let originals = [pos, lit_neg(pos)].into_iter().flat_map(move |l| {
+            let ids = &self.occ.entries[self.occ.range(l)];
+            ids.iter().enumerate().filter_map(move |(i, &id)| {
+                if !self.sparse.contains(id) || (i > 0 && ids[i - 1] == id) {
+                    return None;
+                }
+                let c = self.clauses[id].read(&self.lits);
+                (l == pos || !c.contains(&pos)).then_some(c)
+            })
+        });
+        originals.chain(
+            self.der
+                .iter()
+                .map(|c| c.read(&self.lits))
+                .filter(move |c| mentions(c, x)),
+        )
     }
 
-    /// A rejection leaves both boards and all four budgets unchanged.
+    /// A reversible preprocessing session with caller-specified storage limits.
+    /// Search directly on the reduced board. Lift the model
+    /// before rolling back the corresponding elimination frames.
+    ///
+    /// ```
+    /// use blackboard_sat::{lit::Formula, reversible::UBoard};
+    /// let input = Formula::parse_dimacs("p cnf 3 3\n1 2 0\n-1 2 0\n-2 3 0").unwrap();
+    /// let mut bve = UBoard::with_capacity(&input, 2, 3, 2).unwrap();
+    /// bve.bve_step_fwd(1).unwrap();
+    /// bve.bve_step_fwd(2).unwrap();
+    /// let mut model = vec![0; input.num_vars + 1];
+    /// assert!(bve.solve_into(&mut model).unwrap());
+    /// bve.lift_model(&mut model).unwrap();
+    /// assert!(input.verify_model(&model));
+    /// assert!(bve.bve_steps_bwd(2));
+    /// ```
+    /// A rejection leaves the board and all four budgets unchanged.
     pub fn bve_step_fwd(&mut self, x: usize) -> Result<(), BveRejection> {
         use BveRejection::*;
-        if x == 0 || x > self.orig.assign.len() {
+        if x == 0 || x > self.assign.len() {
             return Err(InvalidVariable);
         }
         if self.free_frames == 0 {
             return Err(NoFrame);
         }
-        let hidden = self.active_cnf().filter(|c| mentions(c, x)).count();
+        let hidden = self.parents(x).count();
         let mut added = 0;
         let mut cost = 0;
-        for (a, b) in pairs(self.active_cnf(), x) {
+        for (a, b) in pairs(self.parents(x), x) {
             if added == hidden {
                 return Err(ClauseGrowth);
             }
@@ -210,36 +151,41 @@ impl BveBoard {
             cost += size;
         }
 
-        #[cfg(debug_assertions)]
-        let before = self.mass();
-        let orig_end = self.orig.active_clauses;
-        let mut cid = 0;
-        while cid < self.orig.active_clauses {
-            if mentions(&self.orig.clauses[cid].lits, x) {
-                self.orig.hide_clause(cid);
-            } else {
-                cid += 1;
+        let trail_start = self.trail.len();
+        let orig_end = self.sparse.active;
+        let pos = lit_pos(x);
+        for l in [pos, lit_neg(pos)] {
+            for i in self.occ.range(l) {
+                let id = self.occ.entries[i];
+                if self.sparse.contains(id) {
+                    self.hide_orig(id);
+                }
             }
         }
-        let originals = self.orig.active_clauses..orig_end;
+        let originals = self.sparse.active..orig_end;
         let start = self.der_hidden.len();
         let mut i = 0;
-        while i < self.derived.len() {
-            if mentions(&self.lits[self.derived[i].clone()], x) {
-                self.der_hidden.push((i, self.derived.swap_remove(i)));
+        while i < self.der.len() {
+            if mentions(self.der[i].read(&self.lits), x) {
+                self.hide_der(i);
             } else {
                 i += 1;
             }
         }
         let hidden = start..self.der_hidden.len();
-        let lit_start = self.lits.len() - self.free_lits;
-        let (old, new) = self.lits.split_at_mut(lit_start);
-        let orig = self.orig.clauses[originals.clone()]
+
+        // All costs have been admitted. Read only the hidden parents and
+        // write into disjoint free space. The idle unit stack holds lengths
+        // until we can publish the new headers without borrowing parents.
+        debug_assert!(self.pending.is_empty());
+        let split = self.lits.len() - self.free_lits;
+        let (old, new) = self.lits.split_at_mut(split);
+        let orig = self.sparse.ids[originals.clone()]
             .iter()
-            .map(|c| &c.lits[..c.active]);
+            .map(|&id| self.clauses[id].read(old));
         let der = self.der_hidden[hidden.clone()]
             .iter()
-            .map(|(_, r)| &old[r.clone()]);
+            .map(|(_, c)| c.read(old));
         let mut written = 0;
         for (a, b) in pairs(orig.chain(der), x) {
             let first = written;
@@ -249,47 +195,32 @@ impl BveBoard {
                     written += 1;
                 }
             }
-            self.derived.push(lit_start + first..lit_start + written);
+            self.pending.push((written - first) as u32);
         }
         debug_assert_eq!(written, cost);
+        debug_assert_eq!(self.pending.len(), added);
+        for i in 0..added {
+            self.add_der(self.pending[i]);
+        }
+        self.pending.clear();
         self.bve_trail.push(Frame {
             var: x,
             originals,
             hidden,
-            added,
-            lit_start,
+            trail_start,
         });
-        self.free_cl -= added;
-        self.free_lits -= cost;
         self.free_frames -= 1;
-        #[cfg(debug_assertions)]
-        debug_assert_eq!(self.mass(), before);
         Ok(())
     }
 
     pub fn bve_step_bwd(&mut self) -> bool {
-        #[cfg(debug_assertions)]
-        let before = self.mass();
         let Some(f) = self.bve_trail.pop() else {
             return false;
         };
-        self.derived.truncate(self.derived.len() - f.added);
-        let end = self.lits.len() - self.free_lits;
-        self.lits[f.lit_start..end].fill(0);
-        self.free_cl += f.added;
-        self.free_lits += end - f.lit_start;
+        while self.trail.len() > f.trail_start {
+            self.step_bwd();
+        }
         self.free_frames += 1;
-        for _ in f.hidden {
-            let (idx, range) = self.der_hidden.pop().unwrap();
-            let last = self.derived.len();
-            self.derived.push(range);
-            self.derived.swap(idx, last);
-        }
-        for _ in f.originals {
-            self.orig.step_bwd();
-        }
-        #[cfg(debug_assertions)]
-        debug_assert_eq!(self.mass(), before);
         true
     }
 

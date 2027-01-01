@@ -3,8 +3,11 @@
 mod board;
 mod bve;
 mod search;
-pub use board::Board;
-pub use bve::{BveBoard, BveRejection};
+mod view;
+pub use board::{UBoard, UBoard as Board};
+pub use bve::BveRejection;
+pub use search::SearchStats;
+pub use view::BoardView;
 
 #[cfg(test)]
 mod correspondence;

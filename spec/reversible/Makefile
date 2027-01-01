@@ -4,6 +4,7 @@ COQFLAGS ?= -Q . ""
 SRCS := \
 	ListLengths.v \
 	TwoSidedBlackboard.v \
+	UnifiedReversibleBoard.v \
 	ReversibleMemory.v \
 	UnifiedPilotState.v \
 	PilotCESK.v \
@@ -20,6 +21,9 @@ ListLengths.vo: ListLengths.v
 	$(COQC) $(COQFLAGS) $<
 
 TwoSidedBlackboard.vo: TwoSidedBlackboard.v ListLengths.vo
+	$(COQC) $(COQFLAGS) $<
+
+UnifiedReversibleBoard.vo: UnifiedReversibleBoard.v TwoSidedBlackboard.vo
 	$(COQC) $(COQFLAGS) $<
 
 ReversibleMemory.vo: ReversibleMemory.v ListLengths.vo

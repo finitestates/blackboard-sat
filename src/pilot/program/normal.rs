@@ -566,6 +566,26 @@ mod tests {
         Program::run(&frame, &cfg, &macros, step, None)
     }
     #[test]
+    fn operands_read_derived_clauses_directly() {
+        let input = Formula::parse_dimacs("p cnf 4 3\n1 2 0\n-1 3 0\n-2 4 0").unwrap();
+        let mut b = crate::reversible::UBoard::with_capacity(&input, 1, 2, 1).unwrap();
+        b.bve_step_fwd(1).unwrap();
+        let residual = Formula::parse_dimacs("p cnf 4 2\n2 3 0\n-2 4 0").unwrap();
+        let metrics = BTreeMap::new();
+        let history = adaptive::Window::default();
+        for key in ["n", "m", "m2", "big_dual", "big_acyclic"] {
+            let mut work = Work::default();
+            let mut reference = Work::default();
+            assert_eq!(
+                operand(key, &b, &metrics, &history, &mut work),
+                operand(key, &residual, &metrics, &history, &mut reference),
+                "{key}"
+            );
+            assert_eq!(work, reference);
+        }
+    }
+
+    #[test]
     fn bounded_active_is_exact_and_charges_the_prefix() {
         let f = Formula::parse_dimacs("p cnf 50 5\n1 0\n-2 0\n1 3 0\n-3 4 0\n4 5 0\n").unwrap();
         for k in 0..=51 {
@@ -830,7 +850,7 @@ pub(super) fn read(x: &str, m: &BTreeMap<String, f64>, h: &adaptive::Window, w: 
 
 pub(super) fn operand(
     x: &str,
-    f: &Formula,
+    f: &impl crate::reversible::BoardView,
     m: &BTreeMap<String, f64>,
     h: &adaptive::Window,
     w: &mut Work,
@@ -841,9 +861,9 @@ pub(super) fn operand(
     if known(x) {
         return read(x, m, h, w);
     }
-    let count = f.num_clauses();
+    let count = f.indexed_count();
     if x == "m" {
-        return (count + f.unit_lits.len()) as f64;
+        return (count + f.separate_units().len()) as f64;
     }
     if x == "n" {
         return extra::Extra::default().active(f, w).len() as f64;
@@ -852,13 +872,13 @@ pub(super) fn operand(
     let mut bins = 0;
     let mut dual = 0;
     let mut flags = if graph {
-        w.tick((f.num_vars + 1) as u64);
-        vec![0u8; f.num_vars + 1]
+        w.tick((f.num_vars() + 1) as u64);
+        vec![0u8; f.num_vars() + 1]
     } else {
         vec![]
     };
     for i in 0..count {
-        let c = f.clause(i);
+        let c = f.indexed_clause(i);
         if c.len() != 2 {
             continue;
         }
@@ -980,7 +1000,12 @@ fn validate(expr: &CondExpr) -> Result<(), String> {
     }
 }
 impl Runner<'_> {
-    fn number(&self, f: &Formula, n: &Number, w: &mut Work) -> Result<f64, String> {
+    fn number(
+        &self,
+        f: &impl crate::reversible::BoardView,
+        n: &Number,
+        w: &mut Work,
+    ) -> Result<f64, String> {
         let mut state = w;
         eval_number_with(
             n,

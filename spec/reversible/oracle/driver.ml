@@ -2,7 +2,7 @@
    solving, formula evaluation and lifting come from the extracted modules. *)
 module S = ReversibleSearch
 module E = ReversibleBVE
-module B = TwoSidedBlackboard
+module U = UnifiedReversibleBoard
 module L = Stdlib.List
 
 let int = int_of_string
@@ -31,14 +31,30 @@ let solve n f =
   | S.ResUnsat -> "UNSAT"
   | _ -> failwith "Coq DFS aborted or returned an invalid model"
 
-let show_search (s : S.coq_SearchState) =
-  let b = s.ss_board in
-  Printf.printf "%d %d %d " b.b_active b.b_free (L.length s.ss_utrail);
+let show_search (b : U.coq_UBoard) =
+  let open U in
+  let print = Printf.printf in
+  let clause (c : U.B.coq_ClauseSlice) =
+    print "/%d" c.cs_active;
+    L.iter (fun l -> print ",%d" (signed l)) c.cs_lits in
+  let ids xs = print_char '|'; L.iter (print ",%d") xs in
+  print "%d %d %d %d " b.ub_sparse.sp_active b.ub_free_marks b.ub_free_cl b.ub_free_lits;
   L.iter (function None -> print_char '-' | Some true -> print_char '1'
-                  | Some false -> print_char '0') s.ss_assign;
-  L.iter (fun (c : B.coq_ClauseSlice) ->
-    Printf.printf "/%d" c.cs_active;
-    L.iter (fun l -> Printf.printf ",%d" (signed l)) c.cs_lits) b.b_clauses;
+                  | Some false -> print_char '0') b.ub_assign;
+  ids b.ub_sparse.sp_id_of_pos;
+  ids b.ub_sparse.sp_pos_of_id;
+  L.iter clause b.ub_orig;
+  print_char '|'; L.iter clause b.ub_der;
+  print_char '|'; L.iter (fun (i,c) -> print "h%d" i; clause c) b.ub_der_hid;
+  print_char '|';
+  L.iter (function
+    | UU_OrigShorten (i,j) -> print "s%d,%d" i j
+    | UU_OrigHide (i,j) -> print "h%d,%d" i j
+    | UU_DerShorten (i,j) -> print "d%d,%d" i j
+    | UU_DerHide -> print_char 'H'
+    | UU_DerAdd -> print_char '+'
+    | UU_Assign v -> print "a%d" v
+    | UU_Mark -> print_char 'm') b.ub_utrail;
   print_newline ()
 
 let show_bve n state lifts =
@@ -57,24 +73,28 @@ let show_bve n state lifts =
   print_newline ()
 
 let run n c l k f =
-  let search = ref (S.init_search f n) in
+  let search = ref (U.init_uboard f n (n+1) 2 4) in
   let bve = ref (E.init_bve f (n+1) c l k) in
   let lifts = ref [] in
-  let step op = search := Option.get (S.search_step_fwd !search op) in
+  let step op = search := Option.get (U.ustep_fwd !search op) in
   print_endline (solve n f);
   let rec loop () =
     match String.split_on_char ' ' (read_line ()) with
     | ["end"] ->
-        if !search <> S.init_search f n || !bve <> E.init_bve f (n+1) c l k
+        if !search <> U.init_uboard f n (n+1) 2 4 || !bve <> E.init_bve f (n+1) c l k
         then failwith "incomplete rollback";
         print_endline "restored"
     | cmd ->
         (match cmd with
-        | ["mark"] -> step S.SO_Mark
-        | ["assign"; v] -> let x, b = lit (int v) in step (S.SO_Assign (x,b))
-        | ["hide"; i] -> step (S.SO_Hide (int i))
-        | ["shorten"; i; j] -> step (S.SO_Shorten (int i,int j))
-        | ["back"] -> search := Option.get (S.search_step_bwd !search)
+        | ["mark"] -> step U.UO_Mark
+        | ["assign"; v] -> let x, b = lit (int v) in step (U.UO_Assign (x,b))
+        | ["hide"; i] -> step (U.UO_OrigHide (int i))
+        | ["shorten"; i; j] -> step (U.UO_OrigShorten (int i,int j))
+        | "add" :: xs -> step (U.UO_DerAdd (L.map (fun x -> lit (int x)) xs))
+        | ["dh"; i] -> step (U.UO_DerHide (int i))
+        | ["ds"; i; j] -> step (U.UO_DerShorten (int i,int j))
+        | ["unwind"] -> search := Option.get (U.unwind_uboard_to_mark !search)
+        | ["back"] -> search := Option.get (U.ustep_bwd !search)
         | ["show"] -> show_search !search
         | ["elim"; v] ->
             let x = int v - 1 in

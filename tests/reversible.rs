@@ -3,7 +3,7 @@ use blackboard_sat::{
     alloc,
     lit::Formula,
     parallel::solve_parallel,
-    reversible::{Board, BveBoard},
+    reversible::{Board, UBoard},
     scheduler::SolveOutcome,
 };
 use std::fmt::Write;
@@ -60,19 +60,14 @@ fn random_three_sat_matches_production_without_search_allocations() {
         assert_eq!(sat, reference, "case {case}: {text}");
         // The two board constructions allocate. Neither elimination,
         // search, model lifting nor rollback may allocate after setup.
-        let mut bve = BveBoard::new(&formula, m, 3 * m, n).unwrap();
-        let original = BveBoard::new(&formula, m, 3 * m, n).unwrap();
+        let mut bve = UBoard::with_capacity(&formula, m, 3 * m, n).unwrap();
+        let original = UBoard::with_capacity(&formula, m, 3 * m, n).unwrap();
         let start = alloc::alloc_count();
         let depth = (1..=n).filter(|&v| bve.bve_step_fwd(v).is_ok()).count();
         assert_eq!(alloc::alloc_count(), start, "BVE allocated on case {case}");
-        let mut residual = bve.residual_board().unwrap();
         model.fill(0);
         let start = alloc::alloc_count();
-        assert_eq!(
-            residual.solve_into(&mut model),
-            Ok(reference),
-            "case {case}"
-        );
+        assert_eq!(bve.solve_into(&mut model), Ok(reference), "case {case}");
         if reference {
             bve.lift_model(&mut model).unwrap();
             assert!(formula.verify_model(&model), "invalid lift on case {case}");

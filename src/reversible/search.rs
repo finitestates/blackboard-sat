@@ -1,86 +1,164 @@
-use super::board::{Board, UndoOp};
+use super::{
+    board::{ClauseSlice, UndoOp},
+    BoardView, UBoard,
+};
 use crate::lit::{lit_is_neg, lit_neg, lit_var, Lit};
 
-impl Board {
+#[derive(Debug, Default)]
+pub struct SearchStats {
+    pub decisions: u64,
+    pub propagations: u64,
+    pub backtracks: u64,
+    pub clause_visits: u64,
+    pub lit_inspections: u64,
+}
+
+impl UBoard {
     pub(super) fn mark(&mut self, retry: Option<Lit>) {
-        debug_assert!(self.free_marks > 0);
-        self.record(UndoOp::Mark(retry));
+        assert!(self.free_marks > 0);
         self.free_marks -= 1;
+        self.record(UndoOp::Mark(retry));
     }
 
-    pub(super) fn assume(&mut self, lit: Lit) {
+    pub(super) fn unwind_to_mark(&mut self) -> Option<Lit> {
+        self.pending.clear();
+        loop {
+            if let UndoOp::Mark(retry) = self.step_bwd() {
+                return retry;
+            }
+        }
+    }
+
+    // A clause becomes unit at most once before the next rollback.
+    fn enqueue(&mut self, c: ClauseSlice, stats: &mut SearchStats) -> bool {
+        if c.active == 1 {
+            stats.lit_inspections += 1;
+            self.pending.push(self.lits[c.start]);
+        }
+        c.active != 0
+    }
+
+    pub(super) fn assume(&mut self, lit: Lit, stats: &mut SearchStats) -> bool {
         let v = lit_var(lit) - 1;
         debug_assert!(self.assign[v].is_none());
-        self.record(UndoOp::Assign(v));
         self.assign[v] = Some(!lit_is_neg(lit));
-        let mut cid = 0;
-        // Inspect the swapped-in element before advancing either cursor.
-        'clauses: while cid < self.active_clauses {
+        self.record(UndoOp::Assign(v as u32));
+        let mut consistent = true;
+        for j in self.occ.range(lit) {
+            let id = self.occ.entries[j];
+            stats.clause_visits += 1;
+            if self.sparse.contains(id) {
+                self.hide_orig(id);
+            }
+        }
+        let neg = lit_neg(lit);
+        for j in self.occ.range(neg) {
+            let id = self.occ.entries[j];
+            stats.clause_visits += 1;
+            if self.sparse.contains(id) {
+                let i = self.clauses[id]
+                    .read(&self.lits)
+                    .iter()
+                    .position(|&l| l == neg)
+                    .unwrap();
+                stats.lit_inspections += i as u64 + 1;
+                self.shorten_orig(id, i);
+                consistent &= self.enqueue(self.clauses[id], stats);
+            }
+        }
+        // Resolvents can contain repeated literals. Revisit the swapped
+        // position after shortening, and the same header index after hiding.
+        let mut id = 0;
+        'derived: while id < self.der.len() {
+            stats.clause_visits += 1;
             let mut i = 0;
-            while i < self.clauses[cid].active {
-                let current = self.clauses[cid].lits[i];
-                if current == lit {
-                    self.hide_clause(cid);
-                    continue 'clauses;
+            while i < self.der[id].active as usize {
+                stats.lit_inspections += 1;
+                let l = self.lits[self.der[id].start + i];
+                if l == lit {
+                    self.hide_der(id);
+                    continue 'derived;
                 }
-                if current == lit_neg(lit) {
-                    self.shorten(cid, i);
+                if l == neg {
+                    self.shorten_der(id, i);
+                    consistent &= self.enqueue(self.der[id], stats);
                 } else {
                     i += 1;
                 }
             }
-            cid += 1;
+            id += 1;
         }
+        consistent
     }
 
-    fn backtrack(&mut self) -> bool {
-        while self.top > 0 {
-            if let UndoOp::Mark(Some(other)) = self.step_bwd() {
-                self.mark(None);
-                self.assume(other);
-                return true;
-            }
-        }
-        false
-    }
-
-    /// The model uses the same layout as Formula::verify_model. On UNSAT
-    /// it is left unchanged. The board is reusable after either verdict.
+    /// On either verdict restore the caller's elimination prefix. A SAT
+    /// answer still needs lift_model if variables have been eliminated.
     pub fn solve_into(&mut self, model: &mut [u8]) -> Result<bool, String> {
+        self.solve_with_stats(model, &mut SearchStats::default())
+    }
+
+    pub fn solve_with_stats(
+        &mut self,
+        model: &mut [u8],
+        stats: &mut SearchStats,
+    ) -> Result<bool, String> {
         if model.len() != self.assign.len() + 1 {
             return Err("Incorrect reversible model buffer length".into());
         }
+        *stats = SearchStats::default();
+        let base = self.trail.len();
         self.mark(None);
-        loop {
-            debug_assert!(self.assign.iter().filter(|a| a.is_none()).count() <= self.free_marks);
-            if self.active_clauses == 0 {
-                model[0] = 0;
-                for (out, answer) in model[1..].iter_mut().zip(&self.assign) {
-                    *out = u8::from(answer.unwrap_or(false));
+        let mut consistent = true;
+        for i in 0..self.active_clause_count() {
+            stats.clause_visits += 1;
+            match self.indexed_clause(i) {
+                [] => {
+                    consistent = false;
+                    break;
                 }
-                while self.top > 0 {
+                &[l] => {
+                    stats.lit_inspections += 1;
+                    self.pending.push(l);
+                }
+                _ => {}
+            }
+        }
+        loop {
+            if !consistent {
+                while self.trail.len() > base {
+                    if let Some(other) = self.unwind_to_mark() {
+                        stats.backtracks += 1;
+                        self.mark(None);
+                        consistent = self.assume(other, stats);
+                        break;
+                    }
+                }
+                if self.trail.len() == base {
+                    return Ok(false);
+                }
+            } else if let Some(l) = self.pending.pop() {
+                if let Some(value) = self.assign[lit_var(l) - 1] {
+                    consistent = value != lit_is_neg(l);
+                } else {
+                    stats.propagations += 1;
+                    consistent = self.assume(l, stats);
+                }
+            } else if self.active_clause_count() == 0 {
+                model[0] = 0;
+                for (out, value) in model[1..].iter_mut().zip(&self.assign) {
+                    *out = u8::from(value.unwrap_or(false));
+                }
+                while self.trail.len() > base {
                     self.step_bwd();
                 }
                 return Ok(true);
-            }
-            // Propagate every unit before splitting. A live literal always
-            // refers to an unassigned variable, including after a retry.
-            let shortest = self.clauses[..self.active_clauses]
-                .iter()
-                .min_by_key(|c| c.active)
-                .unwrap();
-            match shortest.active {
-                0 => {
-                    if !self.backtrack() {
-                        return Ok(false);
-                    }
-                }
-                1 => self.assume(shortest.lits[0]),
-                _ => {
-                    let lit = shortest.lits[0];
-                    self.mark(Some(lit_neg(lit)));
-                    self.assume(lit);
-                }
+            } else {
+                stats.decisions += 1;
+                stats.clause_visits += self.active_clause_count() as u64;
+                stats.lit_inspections += 1;
+                let l = self.active_cnf().min_by_key(|c| c.len()).unwrap()[0];
+                self.mark(Some(lit_neg(l)));
+                consistent = self.assume(l, stats);
             }
         }
     }

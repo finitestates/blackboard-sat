@@ -154,7 +154,7 @@ Pilot v48 uses `fuel-v2` exclusively. A stopped expression contributes its perfo
 
 ## Benchmarks & Experiments
 
-The [v49 comparison](benchmarks/reversible-v49.md) measures production RFS, reversible DFS and reversible BVE followed by DFS. To replay the separate [Coq correspondence tests](spec/reversible/README.md#compare-rust-with-extracted-coq), run `make -C spec/reversible correspondence`.
+The [v50 comparison](benchmarks/reversible-v50.md) measures production RFS, reversible DFS and reversible BVE followed by DFS. To replay the separate [Coq correspondence tests](spec/reversible/README.md#compare-rust-with-extracted-coq), run `make -C spec/reversible correspondence`.
 
 Detailed historical benchmark tables (v30–v36) and ongoing experimental results live in [EXPERIMENTS_LOG.md](EXPERIMENTS_LOG.md). Highlights from the native solver baselines:
 
@@ -164,9 +164,9 @@ Detailed historical benchmark tables (v30–v36) and ongoing experimental result
 
 ## Experimental reversible elimination
 
-The Rust API [BveBoard](src/reversible/bve.rs) accepts separate limits for derived clauses, literal occurrences and undo frames. An elimination that exceeds a limit or increases the active clause count leaves the board unchanged. Hidden derived clauses retain their storage until rollback.
+The Rust API [UBoard::with_capacity](src/reversible/board.rs) accepts separate limits for derived clauses, literal occurrences and undo frames. An elimination that exceeds a limit or increases the active clause count leaves the board unchanged. Hidden derived clauses retain their storage until rollback.
 
-Call `bve_step_fwd` with one-based variable IDs, build a separate DFS board with `residual_board`, then call `lift_model` on a SAT result before undoing the steps. Building the residual board allocates a copy of the active formula. The `--reversible` CLI continues to run DFS alone.
+Call `bve_step_fwd` with one-based variable IDs, run `solve_into` on the same board, then call `lift_model` on a SAT result before undoing the steps. DFS restores the elimination prefix on either verdict. The [BoardView](src/reversible/view.rs) trait gives Pilot metrics read-only access to the active original and derived slices. The `--reversible` CLI continues to run DFS alone.
 
 Run `cargo test --lib reversible::bve` for budget, model and rollback properties and `cargo test --test reversible` for differential and allocation checks.
 

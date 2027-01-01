@@ -1,6 +1,6 @@
 //! Run with make -C spec/reversible correspondence. The extracted OCaml
 //! process is stateless between cases and never linked into the solver.
-use super::{board::UndoOp, Board, BveBoard};
+use super::{board::UndoOp, Board, BoardView, UBoard};
 use crate::lit::{lit_from_dimacs, lit_is_neg, lit_to_dimacs, lit_var, Formula};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -24,61 +24,140 @@ impl Oracle {
     }
 
     fn check_search(&mut self, b: &Board, case: usize) {
+        use UndoOp::*;
         writeln!(self.input, "show").unwrap();
-        let mut expected = format!("{} {} {} ", b.active_clauses, b.free_marks, b.top);
-        for assignment in &b.assign {
-            expected.push(match assignment {
+        let mut out = format!(
+            "{} {} {} {} ",
+            b.sparse.active, b.free_marks, b.free_cl, b.free_lits
+        );
+        for v in &b.assign {
+            out.push(match v {
                 None => '-',
                 Some(true) => '1',
                 Some(false) => '0',
             });
         }
-        for c in &b.clauses {
-            write!(expected, "/{}", c.active).unwrap();
-            for &l in &c.lits {
-                write!(expected, ",{}", lit_to_dimacs(l)).unwrap();
+        for ids in [&b.sparse.ids, &b.sparse.positions] {
+            out.push('|');
+            for i in ids {
+                write!(out, ",{i}").unwrap();
             }
         }
-        assert_eq!(
-            self.reply(),
-            expected.trim_end(),
-            "search case {case}, depth {}",
-            b.top
-        );
+        let clause = |s: &mut String, c: &super::board::ClauseSlice| {
+            write!(s, "/{}", c.active).unwrap();
+            for &l in &b.lits[c.start..c.start + c.len as usize] {
+                write!(s, ",{}", lit_to_dimacs(l)).unwrap();
+            }
+        };
+        for c in &b.clauses {
+            clause(&mut out, c);
+        }
+        out.push('|');
+        for c in &b.der {
+            clause(&mut out, c);
+        }
+        out.push('|');
+        for (i, c) in b.der_hidden.iter().rev() {
+            write!(out, "h{i}").unwrap();
+            clause(&mut out, c);
+        }
+        out.push('|');
+        for op in b.trail.iter().rev() {
+            match op {
+                OrigShorten(i, j) => write!(out, "s{i},{j}"),
+                OrigHide(i, j) => write!(out, "h{i},{j}"),
+                DerShorten(i, j) => write!(out, "d{i},{j}"),
+                DerHide => write!(out, "H"),
+                DerAdd => write!(out, "+"),
+                Assign(v) => write!(out, "a{v}"),
+                Mark(_) => write!(out, "m"),
+            }
+            .unwrap();
+        }
+        assert_eq!(self.reply(), out, "case {case}, depth {}", b.trail.len());
     }
 
-    // Replay a fixed assignment order through Rust’s real swap operations.
-    // Every inverse transition exposes one more intermediate forward state.
     fn replay(&mut self, b: &mut Board, case: usize) -> usize {
+        use UndoOp::*;
+        let storage = (b.trail.as_ptr(), b.trail.capacity());
         self.check_search(b, case);
-        for v in 1..=b.assign.len() {
-            let start = b.top;
-            b.mark(None);
+        b.mark(None);
+        writeln!(self.input, "mark").unwrap();
+        self.check_search(b, case);
+        let n = b.assign.len();
+        if n != 0 {
+            for x in [1, -1] {
+                let y = n as i32;
+                let start = b.lits.len() - b.free_lits;
+                b.lits[start..start + 2].copy_from_slice(&[lit_from_dimacs(x), lit_from_dimacs(y)]);
+                b.add_der(2);
+                writeln!(self.input, "add {x} {y}").unwrap();
+                self.check_search(b, case);
+            }
+        }
+        // Let indexed propagation choose the operations, then replay them
+        // individually on a second Rust board to check every intermediate state.
+        let mut shadow = b.clone();
+        for v in 1..=n {
+            let start = b.trail.len();
+            let mut hidden = b.der_hidden.len();
             let signed = if (case >> (v - 1)) & 1 == 0 {
                 v as i32
             } else {
                 -(v as i32)
             };
-            b.assume(lit_from_dimacs(signed));
-            for op in &b.trail[start..b.top] {
+            b.mark(None);
+            b.assume(lit_from_dimacs(signed), &mut super::SearchStats::default());
+            for &op in &b.trail[start..] {
                 match op {
-                    UndoOp::Mark(_) => writeln!(self.input, "mark"),
-                    UndoOp::Assign(_) => writeln!(self.input, "assign {signed}"),
-                    UndoOp::Shorten(i, j) => writeln!(self.input, "shorten {i} {j}"),
-                    UndoOp::Hide(i) => writeln!(self.input, "hide {i}"),
-                    UndoOp::Vacant(..) => unreachable!(),
+                    Mark(_) => {
+                        shadow.mark(None);
+                        writeln!(self.input, "mark")
+                    }
+                    Assign(i) => {
+                        shadow.assign[i as usize] = b.assign[i as usize];
+                        shadow.record(op);
+                        writeln!(self.input, "assign {signed}")
+                    }
+                    OrigShorten(i, j) => {
+                        shadow.shorten_orig(i as usize, j as usize);
+                        writeln!(self.input, "shorten {i} {j}")
+                    }
+                    OrigHide(i, _) => {
+                        shadow.hide_orig(i as usize);
+                        writeln!(self.input, "hide {i}")
+                    }
+                    DerShorten(i, j) => {
+                        shadow.shorten_der(i as usize, j as usize);
+                        writeln!(self.input, "ds {i} {j}")
+                    }
+                    DerHide => {
+                        let i = b.der_hidden[hidden].0;
+                        hidden += 1;
+                        shadow.hide_der(i);
+                        writeln!(self.input, "dh {i}")
+                    }
+                    DerAdd => unreachable!(),
                 }
                 .unwrap();
+                self.check_search(&shadow, case);
             }
             self.check_search(b, case);
         }
-        let steps = b.top;
-        while b.top != 0 {
-            b.step_bwd();
-            writeln!(self.input, "back").unwrap();
+        let steps = b.trail.len();
+        b.pending.clear();
+        while !b.trail.is_empty() {
+            if case % 2 == 0 && b.trail.len() > 3 {
+                b.unwind_to_mark();
+                writeln!(self.input, "unwind").unwrap();
+            } else {
+                b.step_bwd();
+                writeln!(self.input, "back").unwrap();
+            }
             self.check_search(b, case);
         }
-        2 * steps
+        assert_eq!(storage, (b.trail.as_ptr(), b.trail.capacity()));
+        steps * 2
     }
 
     fn check_dfs(
@@ -88,11 +167,11 @@ impl Oracle {
         (c, l, k): (usize, usize, usize),
     ) -> (bool, usize) {
         let n = f.num_vars;
-        let mut b = Board::new(f).unwrap();
+        let mut b = Board::with_capacity(f, 2, 4, 0).unwrap();
         let original = b.clone();
         write!(self.input, "{n} {c} {l} {k}").unwrap();
-        for clause in &b.clauses {
-            for &lit in &clause.lits {
+        for clause in b.active_cnf() {
+            for &lit in clause {
                 write!(self.input, " {}", lit_to_dimacs(lit)).unwrap();
             }
             write!(self.input, " 0").unwrap();
@@ -116,7 +195,7 @@ impl Oracle {
 
     fn check_bve(&mut self, f: &Formula, case: usize, (c, l, k): (usize, usize, usize)) -> usize {
         let n = f.num_vars;
-        let mut bve = BveBoard::new(f, c, l, k).unwrap();
+        let mut bve = UBoard::with_capacity(f, c, l, k).unwrap();
         let initial = bve.clone();
         let mut depth = 0;
         for i in 0..n {
@@ -150,7 +229,7 @@ fn model(n: usize, bits: usize) -> Vec<u8> {
 
 // Compare clause multisets (including duplicates) and the complete graph
 // of the lifting function on satisfying assignments of the residual.
-fn bve_state(b: &BveBoard, f: &Formula) -> String {
+fn bve_state(b: &UBoard, f: &Formula) -> String {
     let (c, l, k) = b.remaining();
     let mut out = format!("{c} {l} {k}");
     let mut clauses: Vec<_> = b

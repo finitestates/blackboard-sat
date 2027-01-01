@@ -53,12 +53,12 @@ impl Extra {
             _ => self.largest.0,
         }) as i64
     }
-    pub fn active(&mut self, f: &Formula, w: &mut Work) -> Arc<Vec<i64>> {
+    pub fn active(&mut self, f: &impl crate::reversible::BoardView, w: &mut Work) -> Arc<Vec<i64>> {
         w.tick(1);
         if let Some(v) = &self.active {
             return v.clone();
         }
-        let mut seen = vec![false; f.num_vars + 1];
+        let mut seen = vec![false; f.num_vars() + 1];
         crate::lit::MeteredFormula::new(f, w).mark_active(&mut seen);
         w.tick(seen.len() as u64);
         self.bitmap = Arc::new(seen);

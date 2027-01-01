@@ -42,6 +42,12 @@ def summarize(paths):
                 if len(ticks) != 1:
                     raise ValueError(f"Non-deterministic RFS work for {key}")
                 result["rfs_ticks"] = ticks.pop()
+            elif "decisions" in group[0]:
+                for name in ("decisions", "propagations", "backtracks", "clause_visits", "lit_inspections"):
+                    values = {int(r[name]) for r in group}
+                    if len(values) != 1:
+                        raise ValueError(f"Inconsistent {name} for {key} / {engine}")
+                    result[f"{engine.lower()}_{name}"] = values.pop()
         yield result
 
 

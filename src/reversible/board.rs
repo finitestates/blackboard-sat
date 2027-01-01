@@ -1,130 +1,339 @@
+use super::{bve::Frame, BoardView};
 use crate::lit::{lit_var, Formula, Lit};
+use std::ops::Range;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ClauseSlice {
+    pub start: usize,
+    pub len: u32,
+    pub active: u32,
+}
+
+impl ClauseSlice {
+    pub fn read(self, slab: &[Lit]) -> &[Lit] {
+        &slab[self.start..self.start + self.active as usize]
+    }
+
+    fn swap_boundary(&self, slab: &mut [Lit], i: u32) {
+        slab.swap(self.start + i as usize, self.start + self.active as usize);
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ClauseSlice {
-    pub lits: Vec<Lit>,
+pub(super) struct SparseSet {
+    pub ids: Vec<usize>,
+    pub positions: Vec<usize>,
     pub active: usize,
 }
 
+impl SparseSet {
+    fn swap(&mut self, p: usize, q: usize) {
+        self.ids.swap(p, q);
+        self.positions[self.ids[p]] = p;
+        self.positions[self.ids[q]] = q;
+    }
+    pub fn contains(&self, id: usize) -> bool {
+        self.positions[id] < self.active
+    }
+}
+
+// DIMACS variable one occupies slots 0 and 1. Each occurrence stores a
+// permanent ID, independent of both sparse order and literal swaps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OccIndex {
+    offsets: Vec<usize>,
+    pub entries: Vec<usize>,
+}
+
+impl OccIndex {
+    fn new(n: usize, clauses: &[ClauseSlice], slab: &[Lit]) -> Self {
+        let mut offsets = vec![0; 2 * n + 1];
+        for &l in slab {
+            offsets[l as usize - 1] += 1;
+        }
+        for i in 1..offsets.len() {
+            offsets[i] += offsets[i - 1];
+        }
+        let mut entries = vec![0; slab.len()];
+        for (id, c) in clauses.iter().enumerate() {
+            for &l in c.read(slab) {
+                let cursor = &mut offsets[l as usize - 2];
+                entries[*cursor] = id;
+                *cursor += 1;
+            }
+        }
+        // The write cursors now point one past each bucket.
+        offsets.copy_within(..2 * n, 1);
+        offsets[0] = 0;
+        Self { offsets, entries }
+    }
+    pub fn range(&self, l: Lit) -> Range<usize> {
+        let i = l as usize - 2;
+        self.offsets[i]..self.offsets[i + 1]
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(usize)]
 pub(super) enum UndoOp {
-    // Reset both payload words too, so an unwound entry retains no data.
-    Vacant(usize, usize),
-    Shorten(usize, usize),
-    Hide(usize),
-    Assign(usize),
-    // The literal to try on failure, or None for a final branch or root.
+    OrigShorten(u32, u32),
+    OrigHide(u32, u32),
+    DerShorten(u32, u32),
+    DerHide,
+    DerAdd,
+    Assign(u32),
     Mark(Option<Lit>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Board {
+#[derive(Debug, PartialEq, Eq)]
+pub struct UBoard {
     pub(super) clauses: Vec<ClauseSlice>,
-    pub(super) active_clauses: usize,
+    pub(super) sparse: SparseSet,
+    pub(super) occ: OccIndex,
+    pub(super) lits: Vec<Lit>,
+    pub(super) der: Vec<ClauseSlice>,
+    pub(super) der_hidden: Vec<(usize, ClauseSlice)>,
+    pub(super) free_cl: usize,
+    pub(super) free_lits: usize,
+    pub(super) bve_trail: Vec<Frame>,
+    pub(super) free_frames: usize,
     pub(super) assign: Vec<Option<bool>>,
     pub(super) free_marks: usize,
     pub(super) trail: Vec<UndoOp>,
-    pub(super) top: usize,
+    pub(super) pending: Vec<Lit>,
+    bound: usize,
+    #[cfg(any(test, debug_assertions))]
+    initial_mass: [usize; 5],
 }
 
-impl Board {
-    pub fn new(formula: &Formula) -> Result<Self, String> {
-        let n = formula.num_vars;
-        // Repository literals are one-based. Assignment slots are zero-based.
+// Vec::clone only preserves length. A snapshot must also have room
+// for all future steps, including a completely empty undo trail.
+impl Clone for UBoard {
+    fn clone(&self) -> Self {
+        fn reserved<T: Clone>(src: &Vec<T>) -> Vec<T> {
+            let mut dst = Vec::with_capacity(src.capacity());
+            dst.extend_from_slice(src);
+            dst
+        }
+        Self {
+            clauses: self.clauses.clone(),
+            sparse: self.sparse.clone(),
+            occ: self.occ.clone(),
+            lits: self.lits.clone(),
+            der: reserved(&self.der),
+            der_hidden: reserved(&self.der_hidden),
+            free_cl: self.free_cl,
+            free_lits: self.free_lits,
+            bve_trail: reserved(&self.bve_trail),
+            free_frames: self.free_frames,
+            assign: self.assign.clone(),
+            free_marks: self.free_marks,
+            trail: reserved(&self.trail),
+            pending: reserved(&self.pending),
+            bound: self.bound,
+            #[cfg(any(test, debug_assertions))]
+            initial_mass: self.initial_mass,
+        }
+    }
+}
+
+fn arena<T>(size: usize) -> Result<Vec<T>, String> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(size)
+        .map_err(|_| "Cannot allocate reversible arena")?;
+    Ok(v)
+}
+
+impl UBoard {
+    pub fn new(f: &Formula) -> Result<Self, String> {
+        Self::with_capacity(f, 0, 0, 0)
+    }
+
+    /// Reserve derived headers, derived literal slots and elimination frames.
+    pub fn with_capacity(f: &Formula, c: usize, l: usize, frames: usize) -> Result<Self, String> {
+        let n = f.num_vars;
+        let m = f.active_clause_count();
+        let total = f.active_lit_count();
         if n > i32::MAX as usize
-            || formula
-                .lit_slab
-                .iter()
-                .chain(&formula.unit_lits)
-                .any(|&l| !(1..=n).contains(&lit_var(l)))
+            || f.active_cnf()
+                .flatten()
+                .any(|&v| !(1..=n).contains(&lit_var(v)))
         {
             return Err("Invalid variable in reversible board".into());
         }
-        let empty = formula.unsat_on_load.then_some(&[][..]);
-        let units = formula.unit_lits.iter().map(std::slice::from_ref);
-        let rest = (0..formula.num_clauses()).map(|cid| formula.clause(cid));
-        Self::from_validated(n, empty.into_iter().chain(units).chain(rest))
-    }
-
-    // Both the DIMACS input and BVE residual use the same fixed search layout.
-    pub(super) fn from_validated<'a>(
-        n: usize,
-        input: impl Iterator<Item = &'a [Lit]>,
-    ) -> Result<Self, String> {
-        let clauses: Vec<_> = input
-            .map(|lits| ClauseSlice {
-                lits: lits.to_vec(),
-                active: lits.len(),
-            })
-            .collect();
-        let m = clauses.len();
-        let literals: usize = clauses.iter().map(|c| c.active).sum();
-        // Each clause and literal crosses its boundary at most once per
-        // live path. At most n assignments and n + 1 marks coexist.
-        let bound = m + literals + 2 * n + 1;
-        let mut trail = Vec::new();
-        trail
-            .try_reserve_exact(bound)
-            .map_err(|_| "Cannot allocate reversible trail")?;
-        trail.resize(bound, UndoOp::Vacant(0, 0));
+        // All trail IDs and within-clause positions must fit their fields.
+        if [m, total, c, l].into_iter().any(|x| x > u32::MAX as usize) {
+            return Err("Reversible board exceeds 32-bit index range".into());
+        }
+        let bound = [m, total, c, c, l, n, n + 1]
+            .into_iter()
+            .try_fold(0usize, usize::checked_add)
+            .ok_or("Trail size overflow")?;
+        let mut clauses = arena(m)?;
+        let mut lits = arena(total + l)?;
+        for cl in f.active_cnf() {
+            let len = cl.len() as u32;
+            clauses.push(ClauseSlice {
+                start: lits.len(),
+                len,
+                active: len,
+            });
+            lits.extend_from_slice(cl);
+        }
+        let occ = OccIndex::new(n, &clauses, &lits);
+        lits.resize(total + l, 0);
         Ok(Self {
             clauses,
-            active_clauses: m,
+            occ,
+            lits,
+            sparse: SparseSet {
+                ids: (0..m).collect(),
+                positions: (0..m).collect(),
+                active: m,
+            },
+            der: arena(c)?,
+            der_hidden: arena(c)?,
+            free_cl: c,
+            free_lits: l,
+            bve_trail: arena(frames)?,
+            free_frames: frames,
             assign: vec![None; n],
             free_marks: n + 1,
-            trail,
-            top: 0,
+            trail: arena(bound)?,
+            bound,
+            pending: arena(m + c)?,
+            #[cfg(any(test, debug_assertions))]
+            initial_mass: [total, c, l, l, 2 * n + 1],
         })
     }
 
+    #[cfg(any(test, debug_assertions))]
+    pub(super) fn mass(&self) -> [usize; 5] {
+        use UndoOp::*;
+        let mut orig = self
+            .clauses
+            .iter()
+            .map(|c| c.active as usize)
+            .sum::<usize>();
+        let mut active = self.free_lits;
+        let mut backing = self.free_lits;
+        for c in self
+            .der
+            .iter()
+            .chain(self.der_hidden.iter().map(|(_, c)| c))
+        {
+            active += c.active as usize;
+            backing += c.len as usize;
+        }
+        let mut slots = self.assign.iter().filter(|v| v.is_none()).count() + self.free_marks;
+        for op in &self.trail {
+            match op {
+                OrigShorten(..) => orig += 1,
+                DerShorten(..) => active += 1,
+                Assign(_) | Mark(_) => slots += 1,
+                _ => {}
+            }
+        }
+        [
+            orig,
+            self.der.len() + self.der_hidden.len() + self.free_cl,
+            active,
+            backing,
+            slots,
+        ]
+    }
+
+    fn check(&self) {
+        #[cfg(any(test, debug_assertions))]
+        assert_eq!(self.mass(), self.initial_mass);
+        assert_eq!(self.trail.capacity(), self.bound);
+    }
+
     pub(super) fn record(&mut self, op: UndoOp) {
-        debug_assert_eq!(self.trail[self.top], UndoOp::Vacant(0, 0));
-        self.trail[self.top] = op;
-        self.top += 1;
+        assert!(self.trail.len() < self.bound);
+        self.trail.push(op);
+        self.check();
     }
 
-    pub(super) fn shorten(&mut self, cid: usize, index: usize) {
-        self.record(UndoOp::Shorten(cid, index));
-        let c = &mut self.clauses[cid];
+    pub(super) fn shorten_orig(&mut self, id: usize, i: usize) {
+        let c = &mut self.clauses[id];
         c.active -= 1;
-        c.lits.swap(index, c.active);
+        c.swap_boundary(&mut self.lits, i as u32);
+        self.record(UndoOp::OrigShorten(id as u32, i as u32));
     }
-
-    pub(super) fn hide_clause(&mut self, cid: usize) {
-        self.record(UndoOp::Hide(cid));
-        self.active_clauses -= 1;
-        self.clauses.swap(cid, self.active_clauses);
+    pub(super) fn hide_orig(&mut self, id: usize) {
+        let p = self.sparse.positions[id];
+        self.sparse.active -= 1;
+        self.sparse.swap(p, self.sparse.active);
+        self.record(UndoOp::OrigHide(id as u32, p as u32));
+    }
+    pub(super) fn shorten_der(&mut self, id: usize, i: usize) {
+        let c = &mut self.der[id];
+        c.active -= 1;
+        c.swap_boundary(&mut self.lits, i as u32);
+        self.record(UndoOp::DerShorten(id as u32, i as u32));
+    }
+    pub(super) fn hide_der(&mut self, id: usize) {
+        self.der_hidden.push((id, self.der.remove(id)));
+        self.record(UndoOp::DerHide);
+    }
+    // Publish the next preflighted slice of the unused slab suffix.
+    pub(super) fn add_der(&mut self, len: u32) {
+        assert!(self.free_cl > 0 && self.free_lits >= len as usize);
+        self.der.insert(
+            0,
+            ClauseSlice {
+                start: self.lits.len() - self.free_lits,
+                len,
+                active: len,
+            },
+        );
+        self.free_cl -= 1;
+        self.free_lits -= len as usize;
+        self.record(UndoOp::DerAdd);
     }
 
     pub(super) fn step_bwd(&mut self) -> UndoOp {
-        self.top -= 1;
-        let op = std::mem::replace(&mut self.trail[self.top], UndoOp::Vacant(0, 0));
+        use UndoOp::*;
+        let op = self.trail.pop().unwrap();
         match op {
-            UndoOp::Shorten(cid, index) => {
-                let c = &mut self.clauses[cid];
-                c.lits.swap(index, c.active);
+            OrigShorten(id, i) | DerShorten(id, i) => {
+                let c = if matches!(op, OrigShorten(..)) {
+                    &mut self.clauses[id as usize]
+                } else {
+                    &mut self.der[id as usize]
+                };
+                c.swap_boundary(&mut self.lits, i);
                 c.active += 1;
             }
-            UndoOp::Hide(cid) => {
-                self.clauses.swap(cid, self.active_clauses);
-                self.active_clauses += 1;
+            OrigHide(id, p) => {
+                debug_assert_eq!(self.sparse.ids[self.sparse.active], id as usize);
+                self.sparse.swap(p as usize, self.sparse.active);
+                self.sparse.active += 1;
             }
-            UndoOp::Assign(v) => self.assign[v] = None,
-            UndoOp::Mark(_) => self.free_marks += 1,
-            UndoOp::Vacant(..) => unreachable!("missing undo entry"),
+            DerHide => {
+                let (i, c) = self.der_hidden.pop().unwrap();
+                self.der.insert(i, c);
+            }
+            DerAdd => {
+                let c = self.der.remove(0);
+                self.lits[c.start..c.start + c.len as usize].fill(0);
+                self.free_lits += c.len as usize;
+                self.free_cl += 1;
+            }
+            Assign(v) => self.assign[v as usize] = None,
+            Mark(_) => self.free_marks += 1,
         }
+        self.check();
         op
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     // Compare addresses and capacities separately from the complete value
     // snapshot. Equality alone would also accept a newly allocated copy.
-    fn buffers(board: &Board) -> Vec<(usize, usize)> {
+    fn buffers(board: &UBoard) -> Vec<(usize, usize)> {
         fn buffer<T>(v: &Vec<T>) -> (usize, usize) {
             (v.as_ptr() as usize, v.capacity())
         }
@@ -133,7 +342,14 @@ mod tests {
             buffer(&board.assign),
             buffer(&board.trail),
         ];
-        out.extend(board.clauses.iter().map(|c| buffer(&c.lits)));
+        out.extend([
+            buffer(&board.lits),
+            buffer(&board.sparse.ids),
+            buffer(&board.sparse.positions),
+            buffer(&board.occ.offsets),
+            buffer(&board.occ.entries),
+            buffer(&board.pending),
+        ]);
         out
     }
 
@@ -147,13 +363,13 @@ mod tests {
             ("p cnf 2 4\n1 2 0\n-1 2 0\n1 -2 0\n-1 -2 0", false),
         ] {
             let f = Formula::parse_dimacs(text).unwrap();
-            let mut b = Board::new(&f).unwrap();
+            let mut b = UBoard::new(&f).unwrap();
             let initial = b.clone();
             let storage = buffers(&b);
             assert!(b.solve_into(&mut []).is_err());
-            if b.active_clauses > 1 {
-                b.shorten(0, 0);
-                b.hide_clause(0);
+            if b.sparse.active > 1 {
+                b.shorten_orig(0, 0);
+                b.hide_orig(0);
                 b.step_bwd();
                 b.step_bwd();
                 assert_eq!(b, initial);
@@ -176,9 +392,9 @@ mod tests {
     fn malformed_variables_are_rejected_before_search() {
         let mut f = Formula::parse_dimacs("p cnf 2 1\n1 2 0").unwrap();
         f.num_vars = 1;
-        assert!(Board::new(&f).is_err());
+        assert!(UBoard::new(&f).is_err());
         f.num_vars = 2;
         f.unit_lits.push(0);
-        assert!(Board::new(&f).is_err());
+        assert!(UBoard::new(&f).is_err());
     }
 }

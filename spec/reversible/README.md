@@ -1,7 +1,7 @@
 # Two-Sided Blackboard Coq Proof Suite
 
-These six Coq modules model a reversible SAT machine and Pilot runtime.
-Their 34 theorems and corollaries concern the abstract machine. They do
+These seven Coq modules model a reversible SAT machine and Pilot runtime.
+Their theorems and corollaries concern the abstract machine. They do
 not establish that the Rust solver implements it.
 
 ## Verification
@@ -36,17 +36,20 @@ deterministic. A failure reports the case and the mismatching operation.
 - **Solving.** Both DFS verdicts must agree with exhaustive truth tables.
   Each SAT witness must satisfy the original formula. The solvers can
   branch in different orders. Each must restore its own initial state.
-- **Search transitions.** A separate trace assigns variables in ascending
-  order. Rust emits its marks, assignments, hides and shortenings. The test
-  checks assignments, retained literal order, all active boundaries, free
-  marks and trail depth after each assignment group and every inverse step.
+- **Unified transitions.** Rust adds two derived slices on nonempty variable
+  domains, then assigns variables in ascending order. The test replays the
+  indexed propagation trace step by step against extracted `ustep_fwd`.
+  It compares both sparse permutations, active boundaries, complete literal
+  order, hidden headers and positions, budgets, assignments and every undo
+  entry. Rollback covers individual inverses and entire marked scopes.
+  Rust also checks the trail address and capacity across each trace.
 - **BVE.** Both implementations must agree on admission. After each accepted
   step and inverse, the test compares free budgets, the residual clause
   multiset and the lifted value of every residual model. Sorting preserves
   duplicates while allowing Rust's swap removal and Coq's list removal
   to produce different orders.
 
-The v49 run used Coq 8.20.1 and 8.16.1 with OCaml 5.3.0. Both passed the
+The historical v49 run used Coq 8.20.1 and 8.16.1 with OCaml 5.3.0. Both passed the
 same 8,970 cases, including all clause subsets on zero to two variables,
 all subsets of the eight full-width clauses on three variables and 8,192
 generated mixed-width formulas with three to seven variables. Each run
@@ -58,10 +61,18 @@ destination. The proof builds themselves were warning-free.
 
 These are finite checks of reversible search and BVE. They do not establish
 a Rust refinement proof or cover the Pilot interpreter. See the
-[production comparison](../../benchmarks/reversible-v49.md) for separate
+[production comparison](../../benchmarks/reversible-v50.md) for separate
 performance measurements.
 
+The v50 run compared 8,970 formulas with Coq 8.20.1 and OCaml 5.3.0.
+It covered 481,508 forward and inverse board operations, counting each
+entry popped during a mark unwind. The independent DFS and BVE comparisons
+retained the same verdict and elimination counts as v49. Both Coq versions
+checked the expanded proof suite without warnings.
+
 ## Proof modules
+
+- `UnifiedReversibleBoard.v` — Sparse original IDs, occurrence index invariance, derived storage, five conservation laws, trail bound and exact rollback.
 
 - `TwoSidedBlackboard.v` — Fixed-buffer two-sided clause/literal board, chalk conservation, mark-scoped unwind, and `BlackboardSpec.v` `SoundRewrite` bridge.
 - `ReversibleMemory.v` — Generation-stamped first-touch undo memory (`<= N` undo entries), nested rollback, and atomic top-level hook commit.

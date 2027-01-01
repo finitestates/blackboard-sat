@@ -1,7 +1,8 @@
 use super::*;
+use crate::{lit::Formula, reversible::BoardView};
 use std::fmt::Write;
 
-fn assert_rejected(b: &mut BveBoard, x: usize, reason: BveRejection) {
+fn assert_rejected(b: &mut UBoard, x: usize, reason: BveRejection) {
     let before = b.clone();
     assert_eq!(b.bve_step_fwd(x), Err(reason));
     assert_eq!(*b, before);
@@ -16,9 +17,9 @@ fn admission_is_atomic_at_all_four_limits() {
         (1, 4, 1, ClauseBudget),
         (2, 3, 1, LiteralBudget),
     ] {
-        assert_rejected(&mut BveBoard::new(&f, c, l, k).unwrap(), 1, reason);
+        assert_rejected(&mut UBoard::with_capacity(&f, c, l, k).unwrap(), 1, reason);
     }
-    let mut b = BveBoard::new(&f, 2, 4, 1).unwrap();
+    let mut b = UBoard::with_capacity(&f, 2, 4, 1).unwrap();
     assert_rejected(&mut b, 0, InvalidVariable);
     assert_rejected(&mut b, 5, InvalidVariable);
     b.bve_step_fwd(1).unwrap();
@@ -26,7 +27,7 @@ fn admission_is_atomic_at_all_four_limits() {
     assert_rejected(&mut b, 2, NoFrame);
     let growing = Formula::parse_dimacs("p cnf 6 5\n1 2 0\n1 3 0\n-1 4 0\n-1 5 0\n-1 6 0").unwrap();
     assert_rejected(
-        &mut BveBoard::new(&growing, 6, 12, 1).unwrap(),
+        &mut UBoard::with_capacity(&growing, 6, 12, 1).unwrap(),
         1,
         ClauseGrowth,
     );
@@ -40,10 +41,10 @@ fn tautologies_are_free_and_mixed_polarity_parents_hide_once() {
     // The parser normally drops this clause, so inject it in the raw slab.
     f.lit_slab.extend([lit_pos(1), lit_neg(lit_pos(1))]);
     f.clause_offs.push(f.lit_slab.len() as u32);
-    let mut b = BveBoard::new(&f, 0, 0, 1).unwrap();
+    let mut b = UBoard::with_capacity(&f, 0, 0, 1).unwrap();
     let initial = b.clone();
     b.bve_step_fwd(1).unwrap();
-    assert_eq!(b.orig.top, 7);
+    assert_eq!(b.trail.len(), 7);
     assert_eq!(b.active_cnf().count(), 0);
     for y in [0, 1] {
         let mut model = [0, y, y];
@@ -59,17 +60,17 @@ fn hidden_derivations_hold_their_budget_and_witnesses() {
     // Eliminating 1 produces (2, 2). Eliminating 2 then needs another
     // header, even though the first derived clause will become hidden.
     let f = Formula::parse_dimacs("p cnf 3 3\n1 2 0\n-1 2 0\n-2 3 0").unwrap();
-    let mut small = BveBoard::new(&f, 1, 3, 2).unwrap();
+    let mut small = UBoard::with_capacity(&f, 1, 3, 2).unwrap();
     small.bve_step_fwd(1).unwrap();
     assert_rejected(&mut small, 2, BveRejection::ClauseBudget);
-    let mut b = BveBoard::new(&f, 2, 3, 2).unwrap();
+    let mut b = UBoard::with_capacity(&f, 2, 3, 2).unwrap();
     let initial = b.clone();
     b.bve_step_fwd(1).unwrap();
     b.bve_step_fwd(2).unwrap();
     assert_eq!(b.der_hidden.len(), 1);
     assert_eq!(b.active_cnf().collect::<Vec<_>>(), vec![&[lit_pos(3)][..]]);
     let mut model = [0; 4];
-    assert!(b.residual_board().unwrap().solve_into(&mut model).unwrap());
+    assert!(b.solve_into(&mut model).unwrap());
     b.lift_model(&mut model).unwrap();
     assert_eq!(model, [0, 0, 1, 1]);
     assert!(f.verify_model(&model));
@@ -84,11 +85,11 @@ fn hidden_derivations_hold_their_budget_and_witnesses() {
 #[test]
 fn conflicting_units_produce_an_empty_resolvent() {
     let f = Formula::parse_dimacs("p cnf 1 2\n1 0\n-1 0").unwrap();
-    let mut b = BveBoard::new(&f, 1, 0, 1).unwrap();
+    let mut b = UBoard::with_capacity(&f, 1, 0, 1).unwrap();
     let before = b.clone();
     b.bve_step_fwd(1).unwrap();
     assert_eq!(b.active_cnf().next(), Some(&[][..]));
-    assert!(!b.residual_board().unwrap().solve_into(&mut [0; 2]).unwrap());
+    assert!(!b.solve_into(&mut [0; 2]).unwrap());
     assert!(b.bve_step_bwd());
     assert_eq!(b, before);
 }
@@ -103,9 +104,11 @@ fn assignment(n: usize, bits: usize) -> Vec<u8> {
 
 // Enumerate every model of each small residual, including arbitrary values
 // for eliminated variables. The search engine supplies only one such model.
-fn check_models(f: &Formula, b: &BveBoard, expected: bool) {
+fn check_models(f: &Formula, b: &mut UBoard, expected: bool) {
     let mut answer = vec![0; f.num_vars + 1];
-    let sat = b.residual_board().unwrap().solve_into(&mut answer).unwrap();
+    let before = b.clone();
+    let sat = b.solve_into(&mut answer).unwrap();
+    assert_eq!(*b, before);
     assert_eq!(sat, expected);
     if sat {
         b.lift_model(&mut answer).unwrap();
@@ -156,7 +159,7 @@ fn generated_prefixes_preserve_models_and_all_four_totals() {
         for i in 1..n {
             order.swap(i, next() % (i + 1));
         }
-        let mut b = BveBoard::new(&f, m, 4 * m, n).unwrap();
+        let mut b = UBoard::with_capacity(&f, m, 4 * m, n).unwrap();
         let initial = b.clone();
         let mass = initial.mass();
         let mut states = vec![initial.clone()];
@@ -168,7 +171,7 @@ fn generated_prefixes_preserve_models_and_all_four_totals() {
             steps += 1;
             assert!(b.active_cnf().count() <= states.last().unwrap().active_cnf().count());
             assert_eq!(b.mass(), mass);
-            check_models(&f, &b, sat);
+            check_models(&f, &mut b, sat);
             states.push(b.clone());
         }
         let depth = states.len() - 1;
