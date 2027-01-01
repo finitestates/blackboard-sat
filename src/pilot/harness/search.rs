@@ -29,7 +29,7 @@ fn generate(s: &Spec, i: usize, rng: &mut u64) -> String {
         2 => bve,
         3 => fl,
         4 if !s.regular => format!(
-            "probe budget={} {{ {bve} }} ; if probe.dslots <= {k} then {{ {bve} }} else noop",
+            "probe budget={} {{ {bve} }} ; if probe.dslots >= -{k} then {{ {bve} }} else noop",
             2 + (x >> 24) % 16
         ),
         4 => format!("if remaining_compute_fuel >= {k} then {{ {bve} }} else noop"),
