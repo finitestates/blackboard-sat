@@ -12,6 +12,7 @@ struct Vertex {
 }
 
 pub(super) struct PilotScratch {
+    pub sym: symmetry::SymScratch,
     vertices: Vec<Vertex>,
     stack: Vec<usize>,
     path: Vec<usize>,
@@ -33,15 +34,16 @@ impl PilotScratch {
     pub fn new(n: usize, m: usize) -> Self {
         let size = 2 * (n + 1);
         Self {
-            vertices: vec![Vertex::default(); size],
-            stack: Vec::with_capacity(size),
-            path: Vec::with_capacity(size),
+            sym: Default::default(),
+            vertices: Vec::new(),
+            stack: Vec::new(),
+            path: Vec::new(),
             edges: Vec::with_capacity(2 * m),
-            binaries: Vec::with_capacity(m),
-            ids: Vec::with_capacity(m),
+            binaries: Vec::new(),
+            ids: Vec::new(),
             scores: vec![(0, 0); size],
             cands: Vec::with_capacity(size),
-            pairs: Vec::with_capacity(3 * m.min(4096)),
+            pairs: Vec::new(),
             seen: vec![false; n + 1],
             queue: Vec::with_capacity(n),
             row: Vec::with_capacity(n),
@@ -90,6 +92,7 @@ impl PilotScratch {
 
     pub fn top_pair(&mut self, b: &impl BoardView, limit: usize) -> Option<(Lit, Lit)> {
         self.pairs.clear();
+        self.pairs.reserve(3 * limit);
         for c in b.active_cnf().take(limit) {
             if matches!(c.len(), 2 | 3) {
                 for (i, &a) in c.iter().enumerate() {
@@ -167,7 +170,10 @@ impl PilotScratch {
         }
         self.edges.sort_unstable();
         let end = 2 * (b.num_vars() + 1);
-        self.vertices[..end].fill(Vertex::default());
+        self.vertices.clear();
+        self.vertices.resize(end, Vertex::default());
+        self.stack.reserve(end);
+        self.path.reserve(end);
         let (mut index, mut comp) = (0, 0);
         for root in 2..end {
             if self.vertices[root].index != 0 {
@@ -222,6 +228,8 @@ impl Session<'_> {
         s.binaries.clear();
         s.edges.clear();
         s.ids.clear();
+        s.binaries.reserve(self.board.indexed_count());
+        s.ids.reserve(self.board.indexed_count());
         for (i, c) in self.board.active_cnf().enumerate() {
             if let &[a, b] = c {
                 let (x, y) = pair(a, b);

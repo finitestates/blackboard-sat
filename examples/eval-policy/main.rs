@@ -41,6 +41,7 @@ fn instances(path: &Path) -> std::io::Result<Vec<PathBuf>> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let (mut policy, mut suite, mut cap, mut ext, mut json) = (None, None, None, None, false);
+    let mut der = None;
     while let Some(key) = args.next() {
         if key == "--json" {
             json = true;
@@ -51,6 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--policy" => policy = Some(val),
             "--suite" => suite = Some(val),
             "--fuel-cap" => cap = Some(val.parse::<u64>()?),
+            "--der-cap" => der = Some(val.parse::<usize>()?),
             "--ext-cap" => ext = Some(val.parse::<u32>()?),
             _ => return Err(format!("Unknown option {key}").into()),
         }
@@ -74,7 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let run = || {
             let before = alloc::alloc_count();
             let start = Instant::now();
-            let result = policy.evaluate(&f, cap, ext);
+            let result = policy.evaluate_with_limits(&f, cap, ext, der, 262_144);
             (
                 start.elapsed().as_micros(),
                 alloc::alloc_count() - before,

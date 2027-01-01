@@ -109,6 +109,9 @@ pub(super) enum Stmt {
 }
 
 pub(super) fn is_valid_let_name(name: &str) -> bool {
+    if matches!(name, "remaining_live_slots" | "used_live_slots") {
+        return false;
+    }
     if name == "_" {
         return true;
     }
@@ -326,6 +329,25 @@ pub(super) fn parse_sequence(
             "Statement source requested {} bytes, available 1048576",
             text.len()
         ));
+    }
+    if !reversible
+        && text
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
+            .any(|s| {
+                matches!(
+                    s,
+                    "free_der_slots"
+                        | "free_der_lits"
+                        | "free_ext"
+                        | "used_der_slots"
+                        | "probe.peak_slots"
+                        | "probe.dslots"
+                        | "last_probe_peak_slots"
+                        | "last_probe_dslots"
+                )
+            })
+    {
+        return Err("Reversible-only space register".into());
     }
     // Charge each materialized scope snapshot before cloning its keys.
     let mut copies = 0usize;
@@ -591,9 +613,12 @@ fn parse_step<'a>(
     let op = raw_op.to_ascii_lowercase();
     match op.as_str() {
         "set" => {
-            let (_, rhs) = args
+            let (target, rhs) = args
                 .split_once('=')
                 .ok_or("Expected set TARGET = integer")?;
+            if matches!(target.trim(), "remaining_live_slots" | "used_live_slots") {
+                return Err("Read-only status register".into());
+            }
             let rhs = compile_expr(rhs, locals)?;
             Ok(Stmt::Set {
                 rhs,
@@ -974,5 +999,40 @@ fn parse_step<'a>(
             op,
             args: args.to_owned(),
         }),
+    }
+}
+
+impl Stmt {
+    pub(super) fn operation(&self) -> &str {
+        use Stmt::*;
+        match self {
+            Extra(op, _) | CallOrPrimitive { op, .. } => op,
+            Split(spec) => &spec.op,
+            Solve { leaf: true } => "solve-leaf",
+            Solve { leaf: false } => "solve",
+            Solve2Sat => "solve-2sat",
+            SolveHorn => "solve-horn",
+            Probe(..) => "probe",
+            If { .. } => "if",
+            Try { .. } => "try",
+            Noop => "noop",
+            Let { .. } => "let",
+            Int { .. } => "int",
+            Set { .. } => "set",
+            Repeat { .. } => "repeat",
+            While { .. } => "while",
+            Loop(_) => "loop",
+            For { .. } => "for",
+            Block(_) => "block",
+            Restart => "restart",
+            ClearScratch => "clear",
+            TryModel { .. } => "try-model",
+            SymChain { .. } => "sym-chain",
+            Break => "break",
+            Continue => "continue",
+            Return => "return",
+            ParamCall(s) => s.split('(').next().unwrap_or(""),
+            Interpolated(s) => s.split_whitespace().next().unwrap_or(""),
+        }
     }
 }

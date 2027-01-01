@@ -177,6 +177,18 @@ impl UBoard {
         Self::with_limits(f, c, l, frames, f.num_vars.saturating_add(e + 1), e)
     }
 
+    pub(crate) fn free_der_slots(&self) -> usize {
+        self.free_cl
+    }
+    pub(crate) fn free_der_lits(&self) -> usize {
+        self.free_lits
+    }
+    pub(crate) fn free_ext(&self) -> usize {
+        (self.max_vars - self.var_top) as usize
+    }
+    pub(crate) fn used_der_slots(&self) -> usize {
+        self.derived_count()
+    }
     pub(crate) fn default_ext(f: &Formula) -> usize {
         64.max(f.num_vars / 2)
     }

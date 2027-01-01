@@ -376,6 +376,8 @@ impl Expr<'_, '_> {
                     | "largest_component_n"
                     | "largest_component_lits"
                     | "remaining_control_fuel"
+                    | "remaining_live_slots"
+                    | "used_live_slots"
                     | "remaining_compute_fuel"
                     | "n"
             )
@@ -407,16 +409,28 @@ impl Expr<'_, '_> {
                     "is_hook" => i64::from(self.env.is_hook || self.hook_mode),
                     _ => i64::from(!self.env.is_probe && !self.env.is_hook && !self.hook_mode),
                 }
-            } else if matches!(word, "remaining_control_fuel" | "remaining_compute_fuel") {
+            } else if matches!(
+                word,
+                "remaining_control_fuel"
+                    | "remaining_live_slots"
+                    | "used_live_slots"
+                    | "remaining_compute_fuel"
+            ) {
                 if self.hook_mode {
                     return Err("Fuel is node-only".into());
                 }
                 self.work.tick(1);
-                (if word == "remaining_control_fuel" {
-                    self.env.fuel.0
-                } else {
-                    self.env.fuel.1
-                }) as i64
+                match word {
+                    "remaining_control_fuel" => self.env.fuel.0 as i64,
+                    "remaining_compute_fuel" => self.env.fuel.1 as i64,
+                    _ => self.env.bulk.as_ref().map_or(0, |b| {
+                        if word == "used_live_slots" {
+                            b.held
+                        } else {
+                            b.slots.min(262_144).saturating_sub(b.held)
+                        }
+                    }) as i64,
+                }
             } else if matches!(
                 word,
                 "candidate_unsat"

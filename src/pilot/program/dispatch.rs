@@ -333,6 +333,14 @@ impl Program {
                         }
                         let result = self.execute_stmt(ctx, stmt, spent, depth, &code, &mut stack);
                         let interrupted = self.bulk.interrupted;
+                        if result.is_ok() && !interrupted {
+                            harness::record(
+                                stmt.operation(),
+                                self.bulk.held,
+                                self.formula.num_vars,
+                                slot_peak(),
+                            )?;
+                        }
                         self.settle(ctx)?;
                         if !interrupted {
                             result?

@@ -225,7 +225,7 @@ fn bva_macro_commits_and_probe_restores_the_complete_board() {
         Ok(Flow::Next)
     ));
     assert_eq!(s.board, before);
-    assert_eq!(s.registers, [0, 5, -1, -2, -5, 0]);
+    assert_eq!(s.registers[..6], [0, 5, -1, -2, -5, 0]);
     let root = s.enter(ExecMode::Node).unwrap();
     assert!(matches!(s.block(code, 0, &mut locals, 0), Ok(Flow::Next)));
     assert_eq!(s.memory.search["status"], 0);
@@ -322,4 +322,43 @@ fn compact_hides_cross_arena_duplicates_and_forces_units() {
     assert_eq!(s.board.active_clause_count(), 1);
     s.leave(mark, false).unwrap();
     assert_eq!(s.board, root);
+}
+
+#[test]
+fn space_observers_survive_probe_rollback() {
+    let f = Formula::parse_dimacs(CNF).unwrap();
+    let p = ReversiblePilot::compile(
+        "set search.cap = used_live_slots + remaining_live_slots ;
+ set search.used = used_live_slots ; set search.free = free_der_slots ;
+ set search.lits = free_der_lits ; probe { ext-def 1 2 ; int left = remaining_live_slots } ;
+ set search.peak = probe.peak_slots ; set search.delta = probe.dslots ;
+ set search.post = used_der_slots ; set search.ext = free_ext ; solve-leaf",
+    )
+    .unwrap();
+    let mut s = Session::limited(&p, &f, 1, 500, Some(3)).unwrap();
+    s.bulk.slots = 128;
+    let before = s.board.clone();
+    s.solve(&f).unwrap();
+    assert_eq!(s.board, before);
+    let b = &s.memory.search;
+    assert_eq!(b["cap"], 128);
+    assert_eq!(b["used"], 1);
+    assert_eq!(b["free"], 3);
+    assert_eq!(b["lits"], before.free_der_lits() as i64);
+    assert_eq!((b["peak"], b["delta"], b["post"], b["ext"]), (3, 3, 0, 1));
+    let limited = p
+        .evaluate_with_limits(&f, 500, Some(1), Some(2), 128)
+        .unwrap();
+    assert_eq!(limited.peak_slots, 0);
+    for reg in REGISTERS
+        .into_iter()
+        .chain(["probe.peak_slots", "probe.dslots"])
+    {
+        for op in ["int", "let", "set"] {
+            assert!(
+                ReversiblePilot::compile(&format!("{op} {reg} = 1")).is_err(),
+                "{op} {reg}"
+            );
+        }
+    }
 }

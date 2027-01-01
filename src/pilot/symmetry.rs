@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 
 // Explicit heap operations keep comparison and movement charges independent
 // of the standard library's sorting algorithm and the host pointer size.
-fn sort<T>(a: &mut [T], _bytes: u64, cmp: fn(&T, &T, &mut Work) -> Ordering, w: &mut Work) {
+fn sort<T>(a: &mut [T], _bytes: u64, cmp: impl Fn(&T, &T, &mut Work) -> Ordering, w: &mut Work) {
     let mut steps = a.len() as u64;
     let sift = |a: &mut [T], mut root: usize, end: usize, steps: &mut u64, w: &mut Work| {
         while 2 * root + 1 < end {
@@ -53,55 +53,117 @@ pub(super) fn apply_with_work(
 
 type VarSig = (u32, u32, u32, u32, u32, u32, u64, u64, u64, u64);
 
+#[derive(Default)]
+pub(super) struct Rows {
+    lits: Vec<Lit>,
+    spans: Vec<(usize, usize)>,
+}
+impl Rows {
+    fn reset(&mut self, m: usize, l: usize) {
+        self.lits.clear();
+        self.spans.clear();
+        self.spans.reserve(m);
+        self.lits.reserve(l);
+    }
+    fn push(&mut self, row: impl IntoIterator<Item = Lit>, w: &mut Work) {
+        let start = self.lits.len();
+        self.lits.extend(row);
+        sort(&mut self.lits[start..], 4, literal, w);
+        self.spans.push((start, self.lits.len()));
+    }
+    fn order(&mut self, w: &mut Work) {
+        let l = &self.lits;
+        sort(
+            &mut self.spans,
+            24,
+            |&(a, b), &(c, d), w| clause(&l[a..b], &l[c..d], w),
+            w,
+        );
+    }
+    fn get(&self, i: usize) -> &[Lit] {
+        let (a, b) = self.spans[i];
+        &self.lits[a..b]
+    }
+    fn same(&self, b: &Self, w: &mut Work) -> bool {
+        (0..self.spans.len()).all(|i| clause(self.get(i), b.get(i), w).is_eq())
+    }
+}
+// Generated cycles have length 2..=8. Zero padding sorts like a shorter
+// slice, since all variable IDs are positive.
+type Cycle = [usize; 8];
+fn swap_cycle(a: usize, b: usize) -> Cycle {
+    [a.min(b), a.max(b), 0, 0, 0, 0, 0, 0]
+}
+#[derive(Default)]
+pub(super) struct SymScratch {
+    original: Rows,
+    image: Rows,
+    local: Rows,
+    local_image: Rows,
+    sigs: Vec<VarSig>,
+    active: Vec<bool>,
+    vars: Vec<usize>,
+    groups: Vec<(usize, usize)>,
+    perm: Vec<usize>,
+    occ: Vec<(usize, usize)>,
+    unit_mask: Vec<u8>,
+    touched: Vec<usize>,
+    cycles: Vec<Cycle>,
+    tried: Vec<Cycle>,
+    ranges: Vec<(usize, usize)>,
+    used: Vec<bool>,
+    seeds: Vec<(usize, usize)>,
+    pairs: Vec<(Lit, Lit)>,
+}
 fn build_original_and_sigs(
     f: &impl crate::reversible::BoardView,
     w: &mut Work,
-) -> (Vec<Vec<Lit>>, Vec<bool>, Vec<VarSig>) {
+    s: &mut SymScratch,
+) {
     let n = f.num_vars();
-    let mut active = vec![false; n + 1];
-    let mut pos_cnt = vec![0u32; n + 1];
-    let mut neg_cnt = vec![0u32; n + 1];
-    let mut pos_len2 = vec![0u32; n + 1];
-    let mut neg_len2 = vec![0u32; n + 1];
-    let mut pos_len3 = vec![0u32; n + 1];
-    let mut neg_len3 = vec![0u32; n + 1];
-    let mut pos_sum = vec![0u64; n + 1];
-    let mut neg_sum = vec![0u64; n + 1];
-    let mut bin_pos = vec![0u64; n + 1];
-    let mut bin_neg = vec![0u64; n + 1];
-
-    let mut original = Vec::with_capacity(f.indexed_count() + f.separate_units().len());
+    let SymScratch {
+        original,
+        sigs,
+        active,
+        ..
+    } = s;
+    active.clear();
+    active.resize(n + 1, false);
+    sigs.clear();
+    sigs.resize(n + 1, Default::default());
+    original.reset(
+        f.indexed_count() + f.separate_units().len(),
+        f.active_lit_count() + f.separate_units().len(),
+    );
     let mut scanned = (n + 1) as u64;
     for row in (0..f.indexed_count())
         .map(|id| f.indexed_clause(id))
         .chain(f.separate_units().iter().map(std::slice::from_ref))
     {
-        let mut a = row.to_vec();
         let len = row.len();
         scanned += 1 + len as u64;
         for &l in row {
             let v = lit_var(l);
             active[v] = true;
             if lit_is_neg(l) {
-                neg_cnt[v] += 1;
-                neg_sum[v] += len as u64;
+                sigs[v].1 += 1;
+                sigs[v].7 += len as u64;
                 if len == 2 {
-                    neg_len2[v] += 1;
+                    sigs[v].3 += 1;
                 } else if len == 3 {
-                    neg_len3[v] += 1;
+                    sigs[v].5 += 1;
                 }
             } else {
-                pos_cnt[v] += 1;
-                pos_sum[v] += len as u64;
+                sigs[v].0 += 1;
+                sigs[v].6 += len as u64;
                 if len == 2 {
-                    pos_len2[v] += 1;
+                    sigs[v].2 += 1;
                 } else if len == 3 {
-                    pos_len3[v] += 1;
+                    sigs[v].4 += 1;
                 }
             }
         }
-        sort(&mut a, 4, literal, w);
-        original.push(a);
+        original.push(row.iter().copied(), w);
     }
     w.tick(scanned);
     // Second quick pass over binary clauses to fold partner degrees into each signature.
@@ -109,48 +171,32 @@ fn build_original_and_sigs(
         let row = f.indexed_clause(id);
         if let &[a, b] = row {
             let (va, vb) = (lit_var(a), lit_var(b));
-            let da = (pos_cnt[va] + neg_cnt[va]) as u64;
-            let db = (pos_cnt[vb] + neg_cnt[vb]) as u64;
+            let da = (sigs[va].0 + sigs[va].1) as u64;
+            let db = (sigs[vb].0 + sigs[vb].1) as u64;
             if lit_is_neg(a) {
-                bin_neg[va] += db;
+                sigs[va].9 += db;
             } else {
-                bin_pos[va] += db;
+                sigs[va].8 += db;
             }
             if lit_is_neg(b) {
-                bin_neg[vb] += da;
+                sigs[vb].9 += da;
             } else {
-                bin_pos[vb] += da;
+                sigs[vb].8 += da;
             }
         }
     }
     w.tick(f.indexed_count() as u64);
-    sort(&mut original, 24, |a, b, w| clause(a, b, w), w);
-    let mut sigs = vec![(0, 0, 0, 0, 0, 0, 0, 0, 0, 0); n + 1];
-    for v in 1..=n {
-        sigs[v] = (
-            pos_cnt[v],
-            neg_cnt[v],
-            pos_len2[v],
-            neg_len2[v],
-            pos_len3[v],
-            neg_len3[v],
-            pos_sum[v],
-            neg_sum[v],
-            bin_pos[v],
-            bin_neg[v],
-        );
-    }
+    original.order(w);
     w.tick(n as u64);
-    (original, active, sigs)
 }
 
-pub(super) fn has_binary_exclusion(original: &[Vec<Lit>], x: Lit, y: Lit, w: &mut Work) -> bool {
+pub(super) fn has_binary_exclusion(original: &Rows, x: Lit, y: Lit, w: &mut Work) -> bool {
     let exclusion = [lit_neg(x.min(y)), lit_neg(x.max(y))];
     w.tick(1);
-    let (mut lo, mut hi) = (0, original.len());
+    let (mut lo, mut hi) = (0, original.spans.len());
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        match clause(&original[mid], &exclusion, w) {
+        match clause(original.get(mid), &exclusion, w) {
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
             Ordering::Equal => return true,
@@ -161,53 +207,48 @@ pub(super) fn has_binary_exclusion(original: &[Vec<Lit>], x: Lit, y: Lit, w: &mu
 
 fn verify_cycles(
     f: &impl crate::reversible::BoardView,
-    original: &[Vec<Lit>],
-    cycles: &[Vec<usize>],
+    original: &Rows,
+    cycles: &[Cycle],
+    perm: &mut Vec<usize>,
+    image: &mut Rows,
     w: &mut Work,
 ) -> bool {
-    let mut perm = vec![0usize; f.num_vars() + 1];
+    perm.clear();
+    perm.resize(f.num_vars() + 1, 0);
     w.tick(perm.len() as u64);
-    for cyc in cycles {
-        if cyc.len() < 2 {
-            return false;
-        }
+    for c in cycles {
+        let cyc = &c[..c.iter().position(|&v| v == 0).unwrap_or(8)];
         for i in 0..cyc.len() {
             let u = cyc[i];
-            let v = cyc[(i + 1) % cyc.len()];
-            if u == 0 || v == 0 || u == v || u > f.num_vars() || v > f.num_vars() || perm[u] != 0 {
+            if perm[u] != 0 {
                 return false;
             }
-            perm[u] = v;
+            perm[u] = cyc[(i + 1) % cyc.len()];
         }
         w.tick(cyc.len() as u64);
     }
-    let mut image = Vec::with_capacity(original.len());
+    image.reset(original.spans.len(), original.lits.len());
     let mut scanned = 0u64;
     for row in (0..f.indexed_count())
         .map(|id| f.indexed_clause(id))
         .chain(f.separate_units().iter().map(std::slice::from_ref))
     {
         scanned += 1 + row.len() as u64;
-        let mut b = Vec::with_capacity(row.len());
-        for &l in row {
-            let v = lit_var(l);
-            b.push(if perm[v] == 0 {
-                l
-            } else {
-                lit_pos(perm[v]) | (l & 1)
-            });
-        }
-        sort(&mut b, 4, literal, w);
-        image.push(b);
+        image.push(
+            row.iter().map(|&l| {
+                let v = perm[lit_var(l)];
+                if v == 0 {
+                    l
+                } else {
+                    lit_pos(v) | (l & 1)
+                }
+            }),
+            w,
+        );
     }
     w.tick(scanned);
-    sort(&mut image, 24, |a, b, w| clause(a, b, w), w);
-    for (a, b) in original.iter().zip(&image) {
-        if !clause(a, b, w).is_eq() {
-            return false;
-        }
-    }
-    true
+    image.order(w);
+    original.same(image, w)
 }
 
 fn discover_symmetry(
@@ -216,17 +257,48 @@ fn discover_symmetry(
     prefix_len: Option<usize>,
     limit: usize,
     w: &mut Work,
-) -> Result<(Vec<(Lit, Lit)>, Vec<Vec<Lit>>), StepError> {
-    let (original, active, sigs) = build_original_and_sigs(f, w);
-    let mut buckets: BTreeMap<VarSig, Vec<usize>> = BTreeMap::new();
-    for v in 1..=f.num_vars() {
-        if active[v] {
-            buckets.entry(sigs[v]).or_default().push(v);
+    s: &mut SymScratch,
+) -> Result<(), StepError> {
+    build_original_and_sigs(f, w, s);
+    let SymScratch {
+        original,
+        image,
+        local,
+        local_image,
+        sigs,
+        active,
+        vars,
+        groups,
+        perm,
+        occ,
+        unit_mask,
+        touched,
+        cycles: cycs,
+        tried,
+        ranges,
+        used,
+        seeds: seed_pairs,
+        pairs,
+    } = s;
+    let n = f.num_vars();
+    vars.clear();
+    vars.reserve(n);
+    vars.extend((1..=n).filter(|&v| active[v]));
+    vars.sort_unstable_by_key(|&v| (sigs[v], v));
+    groups.clear();
+    let mut start = 0;
+    while start < vars.len() {
+        let mut end = start + 1;
+        while end < vars.len() && sigs[vars[start]] == sigs[vars[end]] {
+            end += 1;
         }
+        if end - start >= 2 {
+            groups.push((start, end));
+        }
+        start = end;
     }
-    w.tick(f.num_vars() as u64);
-    let mut groups: Vec<Vec<usize>> = buckets.into_values().filter(|g| g.len() >= 2).collect();
-    groups.sort_unstable_by_key(|g| g[0]);
+    groups.sort_unstable_by_key(|&(a, _)| vars[a]);
+    w.tick(n as u64);
     if groups.is_empty() {
         return Err(StepError::Target(
             "no_symmetry",
@@ -234,33 +306,33 @@ fn discover_symmetry(
         ));
     }
 
-    let mut tried: BTreeSet<Vec<Vec<usize>>> = BTreeSet::new();
-    let mut checks = 0usize;
-    let mut test_cycles = |raw_cycles: Vec<Vec<usize>>,
-                           checks: &mut usize,
-                           w: &mut Work|
-     -> Option<Vec<(Lit, Lit)>> {
-        if raw_cycles.is_empty() || *checks >= limit {
+    tried.clear();
+    tried.reserve((4 * n).min(512));
+    ranges.clear();
+    ranges.reserve(32);
+    cycs.clear();
+    cycs.reserve(n / 2);
+    used.resize(n + 1, false);
+    pairs.clear();
+    pairs.reserve(n);
+    let mut checks = 0;
+    let mut test_cycles = |norm: &mut Vec<Cycle>, checks: &mut usize, w: &mut Work| -> Option<()> {
+        if norm.is_empty() || *checks >= limit {
             return None;
         }
-        let mut norm: Vec<Vec<usize>> = raw_cycles
-            .into_iter()
-            .filter(|c| c.len() >= 2)
-            .map(|mut c| {
-                if c.len() == 2 && c[0] > c[1] {
-                    c.swap(0, 1);
-                }
-                c
-            })
-            .collect();
         norm.sort_unstable();
-        if norm.is_empty() || !tried.insert(norm.clone()) {
+        if ranges.iter().any(|&(a, b)| tried[a..b] == norm[..]) {
             return None;
         }
-        let pairs: Vec<(Lit, Lit)> = norm
-            .iter()
-            .flat_map(|c| c.windows(2).map(|p| (lit_pos(p[0]), lit_pos(p[1]))))
-            .collect();
+        let start = tried.len();
+        tried.extend_from_slice(norm);
+        ranges.push((start, tried.len()));
+        pairs.clear();
+        pairs.extend(norm.iter().flat_map(|c| {
+            c.windows(2)
+                .take_while(|p| p[1] != 0)
+                .map(|p| (lit_pos(p[0]), lit_pos(p[1])))
+        }));
         if let Some(k) = prefix_len {
             if k > pairs.len() || (compact && k > 8) {
                 return None;
@@ -270,14 +342,14 @@ fn discover_symmetry(
             let check_n = prefix_len.unwrap_or_else(|| pairs.len().min(8));
             if !pairs[..check_n]
                 .iter()
-                .all(|&(x, y)| has_binary_exclusion(&original, x, y, w))
+                .all(|&(x, y)| has_binary_exclusion(original, x, y, w))
             {
                 return None;
             }
         }
         *checks += 1;
-        if verify_cycles(f, &original, &norm, w) {
-            Some(pairs)
+        if verify_cycles(f, original, norm, perm, image, w) {
+            Some(())
         } else {
             None
         }
@@ -285,67 +357,60 @@ fn discover_symmetry(
 
     // Build compact per-variable incidence lists so direct 2-variable transpositions
     // can be checked in O(deg(u) log deg(u)) without starving Pass 2/3 block checks.
-    let n = f.num_vars();
-    let mut occ: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
-    let mut unit_mask = vec![0u8; n + 1];
+    occ.clear();
+    occ.reserve(original.lits.len());
+    unit_mask.clear();
+    unit_mask.resize(n + 1, 0);
     for id in 0..f.indexed_count() {
-        let row = f.indexed_clause(id);
-        for &l in row {
-            occ[lit_var(l)].push(id);
+        for &l in f.indexed_clause(id) {
+            occ.push((lit_var(l), id));
         }
     }
+    occ.sort_unstable();
     for &u in f.separate_units() {
         unit_mask[lit_var(u)] |= if lit_is_neg(u) { 2 } else { 1 };
     }
     w.tick((n + 1) as u64 + f.active_lit_count() as u64);
-
-    let local_transposition_ok = |u: usize, v: usize, w: &mut Work| -> bool {
-        if unit_mask[u] != unit_mask[v] || occ[u].len() != occ[v].len() {
+    let incidence = |v| &occ[occ.partition_point(|p| p.0 < v)..occ.partition_point(|p| p.0 <= v)];
+    let mut local_transposition_ok = |u: usize, v: usize, w: &mut Work| -> bool {
+        let (a, b) = (incidence(u), incidence(v));
+        if unit_mask[u] != unit_mask[v] || a.len() != b.len() {
             w.tick(1);
             return false;
         }
-        let mut orig_local: Vec<Vec<Lit>> = Vec::with_capacity(occ[u].len() + occ[v].len());
-        let mut img_local: Vec<Vec<Lit>> = Vec::with_capacity(occ[u].len() + occ[v].len());
-        let mut touched = occ[u].clone();
-        touched.extend_from_slice(&occ[v]);
+        touched.clear();
+        touched.reserve(a.len() + b.len());
+        touched.extend(a.iter().chain(b).map(|p| p.1));
         touched.sort_unstable();
         touched.dedup();
-        let mut scanned = touched.len() as u64;
-        for id in touched {
+        let len = touched
+            .iter()
+            .map(|&id| f.indexed_clause(id).len())
+            .sum::<usize>();
+        local.reset(touched.len(), len);
+        local_image.reset(touched.len(), len);
+        for &id in touched.iter() {
             let row = f.indexed_clause(id);
-            scanned += row.len() as u64;
-            let mut a = row.to_vec();
-            let mut b = Vec::with_capacity(row.len());
-            for &l in row {
-                let lv = lit_var(l);
-                b.push(if lv == u {
-                    lit_pos(v) | (l & 1)
-                } else if lv == v {
-                    lit_pos(u) | (l & 1)
-                } else {
-                    l
-                });
-            }
-            sort(&mut a, 4, literal, w);
-            sort(&mut b, 4, literal, w);
-            orig_local.push(a);
-            img_local.push(b);
+            local.push(row.iter().copied(), w);
+            local_image.push(
+                row.iter().map(|&l| match lit_var(l) {
+                    x if x == u => lit_pos(v) | (l & 1),
+                    x if x == v => lit_pos(u) | (l & 1),
+                    _ => l,
+                }),
+                w,
+            );
         }
-        w.tick(scanned);
-        sort(&mut orig_local, 24, |a, b, w| clause(a, b, w), w);
-        sort(&mut img_local, 24, |a, b, w| clause(a, b, w), w);
-        for (a, b) in orig_local.iter().zip(&img_local) {
-            if !clause(a, b, w).is_eq() {
-                return false;
-            }
-        }
-        true
+        w.tick((touched.len() + len) as u64);
+        local.order(w);
+        local_image.order(w);
+        local.same(local_image, w)
     };
-
     // Pass 1: direct 2-variable transpositions (u:v), pre-filtered locally in O(deg).
     let mut direct_probes = 0usize;
     let direct_cap = limit;
-    for g in &groups {
+    for &(lo, hi) in groups.iter() {
+        let g = &vars[lo..hi];
         for i in 0..g.len().min(6) {
             for j in (i + 1)..g.len().min(6) {
                 if checks >= limit || direct_probes >= direct_cap {
@@ -353,8 +418,10 @@ fn discover_symmetry(
                 }
                 direct_probes += 1;
                 if local_transposition_ok(g[i], g[j], w) {
-                    if let Some(found) = test_cycles(vec![vec![g[i], g[j]]], &mut checks, w) {
-                        return Ok((found, original));
+                    cycs.clear();
+                    cycs.push(swap_cycle(g[i], g[j]));
+                    if let Some(()) = test_cycles(cycs, &mut checks, w) {
+                        return Ok(());
                     }
                 }
             }
@@ -363,55 +430,60 @@ fn discover_symmetry(
 
     // Pass 2a: strided and contiguous k-cycles (3 <= k <= 8), e.g. 3-color cycles (Schur/VdW/Grötzsch)
     // and cyclic pigeon/hole shifts (PHP). Tried before 2-swaps because a k-cycle breaks a larger orbit.
-    for g in groups.iter().take(4) {
+    for &(lo, hi) in groups.iter().take(4) {
+        let g = &vars[lo..hi];
         if checks >= limit || g.len() < 3 {
             break;
         }
         let u0 = g[0];
         let d = g[1] - u0;
-        let mut base_cyc = vec![u0];
+        let mut base = [0; 8];
+        base[0] = u0;
+        let mut k = 1;
         let mut next_v = u0 + d;
-        while base_cyc.len() < 8 && next_v <= n && active[next_v] && sigs[next_v] == sigs[u0] {
-            base_cyc.push(next_v);
+        while k < 8 && next_v <= n && active[next_v] && sigs[next_v] == sigs[u0] {
+            base[k] = next_v;
+            k += 1;
             next_v = next_v.saturating_add(d);
         }
-        let k = base_cyc.len();
+        let base_cyc = &base[..k];
         if k < 3 {
             continue;
         }
         // Contiguous block k-cycle (stride 1 when d >= 2), e.g. PHP cyclic shift across H holes.
         if d >= 2 {
-            let mut cycs = Vec::new();
-            let mut used = vec![false; n + 1];
+            cycs.clear();
+            used.fill(false);
             for off in 0..d {
-                let mut c = Vec::with_capacity(k);
+                let mut c = [0; 8];
                 let mut ok = true;
-                for &base in &base_cyc {
+                for (i, &base) in base_cyc.iter().enumerate() {
                     let v = base + off;
                     if v > n || !active[v] || sigs[v] != sigs[base_cyc[0] + off] || used[v] {
                         ok = false;
                         break;
                     }
-                    c.push(v);
+                    c[i] = v;
                 }
                 if !ok {
                     break;
                 }
-                for &v in &c {
+                for &v in &c[..k] {
                     used[v] = true;
                 }
                 cycs.push(c);
             }
             w.tick((cycs.len() * k) as u64 + 1);
             if !cycs.is_empty() {
-                if let Some(found) = test_cycles(cycs, &mut checks, w) {
-                    return Ok((found, original));
+                if let Some(()) = test_cycles(cycs, &mut checks, w) {
+                    return Ok(());
                 }
             }
         }
         // Strided block k-cycle (stride s > 1), e.g. 3-color cycle 1:2:3 4:5:6 ... across all vertices/ints.
         let span = (k - 1) * d;
-        let mut strides = Vec::new();
+        let mut strides = [0; 3];
+        let mut count = 0;
         for x in (u0 + 1)..=n.saturating_sub(span) {
             if base_cyc.contains(&x) || !active[x] {
                 continue;
@@ -419,19 +491,20 @@ fn discover_symmetry(
             if (1..k).all(|j| active[x + j * d] && sigs[x + j * d] == sigs[x]) {
                 let s = x - u0;
                 if s > 1 && !strides.contains(&s) {
-                    strides.push(s);
-                    if strides.len() >= 2 {
+                    strides[count] = s;
+                    count += 1;
+                    if count >= 2 {
                         break;
                     }
                 }
             }
         }
-        for s in strides {
+        for &s in &strides[..count] {
             if checks >= limit {
                 break;
             }
-            let mut cycs = Vec::new();
-            let mut used = vec![false; n + 1];
+            cycs.clear();
+            used.fill(false);
             let mut a = u0;
             let mut steps = 0u64;
             while a + span <= n {
@@ -441,8 +514,11 @@ fn discover_symmetry(
                         active[v] && sigs[v] == sigs[a] && !used[v]
                     })
                 {
-                    let c: Vec<usize> = (0..k).map(|j| a + j * d).collect();
-                    for &v in &c {
+                    let mut c = [0; 8];
+                    for j in 0..k {
+                        c[j] = a + j * d;
+                    }
+                    for &v in &c[..k] {
                         used[v] = true;
                     }
                     cycs.push(c);
@@ -452,29 +528,31 @@ fn discover_symmetry(
             }
             w.tick(steps);
             if cycs.len() >= 2 {
-                if let Some(found) = test_cycles(cycs, &mut checks, w) {
-                    return Ok((found, original));
+                if let Some(()) = test_cycles(cycs, &mut checks, w) {
+                    return Ok(());
                 }
             }
         }
     }
 
     // Pass 2b: uniform-stride block involutions (e.g. PHP pigeon/hole swaps, graph-coloring color swaps).
-    let mut seed_pairs = Vec::new();
-    for g in &groups {
+    seed_pairs.clear();
+    seed_pairs.reserve(n);
+    for &(lo, hi) in groups.iter() {
+        let g = &vars[lo..hi];
         for j in 1..g.len().min(4) {
             seed_pairs.push((g[0], g[j]));
         }
     }
-    for &(u, v) in &seed_pairs {
+    for &(u, v) in seed_pairs.iter() {
         if checks >= limit {
             break;
         }
         let d = v - u;
         // Contiguous block swap (stride 1), e.g. pigeon p <-> p+1 across H holes.
         if d >= 2 {
-            let mut cycs = Vec::new();
-            let mut used = vec![false; n + 1];
+            cycs.clear();
+            used.fill(false);
             for k in 0..d {
                 let (a, b) = (u + k, v + k);
                 if b > n || !active[a] || !active[b] || sigs[a] != sigs[b] || used[a] || used[b] {
@@ -482,34 +560,36 @@ fn discover_symmetry(
                 }
                 used[a] = true;
                 used[b] = true;
-                cycs.push(vec![a, b]);
+                cycs.push(swap_cycle(a, b));
             }
             w.tick(cycs.len() as u64 + 1);
             if cycs.len() >= 2 {
-                if let Some(found) = test_cycles(cycs, &mut checks, w) {
-                    return Ok((found, original));
+                if let Some(()) = test_cycles(cycs, &mut checks, w) {
+                    return Ok(());
                 }
             }
         }
         // Strided block swap (stride s > 1), e.g. color 0 <-> 1 across all vertices (s=3) or hole swaps (s=H).
-        let mut strides = Vec::new();
+        let mut strides = [0; 3];
+        let mut count = 0;
         for x in (u + 1)..=n.saturating_sub(d) {
             if x != v && active[x] && active[x + d] && sigs[x] == sigs[x + d] {
                 let s = x - u;
                 if s > 1 && !strides.contains(&s) {
-                    strides.push(s);
-                    if strides.len() >= 3 {
+                    strides[count] = s;
+                    count += 1;
+                    if count >= 3 {
                         break;
                     }
                 }
             }
         }
-        for s in strides {
+        for &s in &strides[..count] {
             if checks >= limit {
                 break;
             }
-            let mut cycs = Vec::new();
-            let mut used = vec![false; n + 1];
+            cycs.clear();
+            used.fill(false);
             let mut a = u;
             let mut steps = 0u64;
             while a + d <= n {
@@ -517,22 +597,22 @@ fn discover_symmetry(
                 if active[a] && active[b] && sigs[a] == sigs[b] && !used[a] && !used[b] {
                     used[a] = true;
                     used[b] = true;
-                    cycs.push(vec![a, b]);
+                    cycs.push(swap_cycle(a, b));
                 }
                 steps += 1;
                 a += s;
             }
             w.tick(steps);
             if cycs.len() >= 2 {
-                if let Some(found) = test_cycles(cycs, &mut checks, w) {
-                    return Ok((found, original));
+                if let Some(()) = test_cycles(cycs, &mut checks, w) {
+                    return Ok(());
                 }
             }
         }
     }
 
     // Pass 3a: intra-block mirror / reflection involutions (e.g. N-Queens horizontal reflection).
-    for &(u, v) in &seed_pairs {
+    for &(u, v) in seed_pairs.iter() {
         if checks >= limit {
             break;
         }
@@ -547,12 +627,12 @@ fn discover_symmetry(
                 }
             }
             if row_ok {
-                let mut cycs = Vec::new();
-                let mut used = vec![false; n + 1];
+                cycs.clear();
+                used.fill(false);
                 let mut base = u;
                 let mut steps = 0u64;
                 while base + span - 1 <= n {
-                    let mut block_pairs = Vec::new();
+                    let offset = cycs.len();
                     let mut ok = true;
                     for k in 0..(span / 2) {
                         let (a, b) = (base + k, base + span - 1 - k);
@@ -560,23 +640,23 @@ fn discover_symmetry(
                             ok = false;
                             break;
                         }
-                        block_pairs.push(vec![a, b]);
+                        cycs.push(swap_cycle(a, b));
                     }
                     if !ok {
+                        cycs.truncate(offset);
                         break;
                     }
-                    for pair in block_pairs {
+                    for pair in &cycs[offset..] {
                         used[pair[0]] = true;
                         used[pair[1]] = true;
-                        cycs.push(pair);
                     }
                     base += span;
                     steps += span as u64;
                 }
                 w.tick(steps);
                 if cycs.len() >= 2 {
-                    if let Some(found) = test_cycles(cycs, &mut checks, w) {
-                        return Ok((found, original));
+                    if let Some(()) = test_cycles(cycs, &mut checks, w) {
+                        return Ok(());
                     }
                 }
             }
@@ -584,7 +664,8 @@ fn discover_symmetry(
     }
 
     // Pass 3b: block-reversal mirrors (e.g. palindromic reversal i <-> N+1-i in Van der Waerden).
-    if let Some(first_g) = groups.first() {
+    if let Some(&(lo, hi)) = groups.first() {
+        let first_g = &vars[lo..hi];
         let u = first_g[0];
         for &v in first_g.iter().rev().take(4) {
             if checks >= limit || v <= u {
@@ -594,8 +675,8 @@ fn discover_symmetry(
             if (1..=16).contains(&bw) && (v - u) % bw == 0 {
                 let num_blocks = (v - u) / bw + 1;
                 if num_blocks >= 2 {
-                    let mut cycs = Vec::new();
-                    let mut used = vec![false; n + 1];
+                    cycs.clear();
+                    used.fill(false);
                     for blk in 0..(num_blocks / 2) {
                         let lo = u + blk * bw;
                         let hi = v - blk * bw;
@@ -612,14 +693,14 @@ fn discover_symmetry(
                             {
                                 used[a] = true;
                                 used[b] = true;
-                                cycs.push(vec![a, b]);
+                                cycs.push(swap_cycle(a, b));
                             }
                         }
                     }
                     w.tick(((num_blocks / 2) * bw) as u64);
                     if cycs.len() >= 2 {
-                        if let Some(found) = test_cycles(cycs, &mut checks, w) {
-                            return Ok((found, original));
+                        if let Some(()) = test_cycles(cycs, &mut checks, w) {
+                            return Ok(());
                         }
                     }
                 }
@@ -638,22 +719,28 @@ pub(super) fn discover_pair(
     limit: usize,
     w: &mut Work,
 ) -> Option<(usize, usize)> {
-    discover_symmetry(f, false, None, limit, w)
-        .ok()
-        .and_then(|(pairs, _)| pairs.first().map(|&(a, b)| (lit_var(a), lit_var(b))))
+    discover_pair_in(f, limit, w, &mut SymScratch::default())
 }
-
-pub(super) struct VerifiedSymmetry {
-    pub pairs: Vec<(Lit, Lit)>,
-    pub original: Vec<Vec<Lit>>,
+pub(super) fn discover_pair_in(
+    f: &impl crate::reversible::BoardView,
+    limit: usize,
+    w: &mut Work,
+    s: &mut SymScratch,
+) -> Option<(usize, usize)> {
+    discover_symmetry(f, false, None, limit, w, s).ok()?;
+    s.pairs.first().map(|&(a, b)| (lit_var(a), lit_var(b)))
+}
+pub(super) struct VerifiedSymmetry<'a> {
+    pub pairs: &'a [(Lit, Lit)],
+    pub original: &'a Rows,
     pub compact: bool,
 }
-
-pub(super) fn verified_pairs(
+pub(super) fn verified_pairs<'a>(
     f: &impl crate::reversible::BoardView,
     args: &str,
     w: &mut Work,
-) -> Result<VerifiedSymmetry, StepError> {
+    s: &'a mut SymScratch,
+) -> Result<VerifiedSymmetry<'a>, StepError> {
     let mut cycles = args.split_whitespace().peekable();
     let mut prefix_len: Option<usize> = None;
     let mut compact = false;
@@ -731,18 +818,25 @@ pub(super) fn verified_pairs(
     if skip_blocks.is_some() && blocks.is_none() {
         return Err("sym-break skip= requires blocks=COUNTxSTRIDE".into());
     }
-    let templates: Vec<&str> = cycles.collect();
+    let auto = ["auto"];
+    let explicit: Vec<&str>;
+    let templates: &[&str] = if cycles.peek() == Some(&"auto") && cycles.clone().count() == 1 {
+        &auto
+    } else {
+        explicit = cycles.collect();
+        &explicit
+    };
     if templates.is_empty() {
         return Err("Expected sym-break A:B [C:D ...] or sym-break auto".into());
     }
-    let (mut pairs, original) = if templates.len() == 1 && templates[0] == "auto" {
+    if templates.len() == 1 && templates[0] == "auto" {
         if blocks.is_some() || skip_blocks.is_some() {
             return Err("sym-break auto cannot be combined with blocks= or skip=".into());
         }
         if compact && prefix_len.is_some_and(|k| k > 8) {
             return Err("sym-break mode=compact supports at most 8 comparisons".into());
         }
-        discover_symmetry(f, compact, prefix_len, limit_opt.unwrap_or(32), w)?
+        discover_symmetry(f, compact, prefix_len, limit_opt.unwrap_or(32), w, s)?
     } else {
         if limit_opt.is_some() {
             return Err("sym-break limit= requires sym-break auto".into());
@@ -767,7 +861,7 @@ pub(super) fn verified_pairs(
         }
         for b in (skip..cnt).chain(0..skip) {
             let off = b * stride;
-            for &cycle in &templates {
+            for &cycle in templates {
                 let mut first = None;
                 let mut prev = None;
                 for part in cycle.split(':') {
@@ -810,29 +904,31 @@ pub(super) fn verified_pairs(
                 return Err("sym-break mode=compact supports at most 8 comparisons".into());
             }
         }
-        let mut original = Vec::new();
-        let mut image = Vec::new();
+        let original = &mut s.original;
+        let image = &mut s.image;
+        for rows in [&mut *original, &mut *image] {
+            rows.reset(f.active_clause_count(), f.active_lit_count());
+        }
         let mut scanned = 0u64;
         for row in (0..f.indexed_count())
             .map(|id| f.indexed_clause(id))
             .chain(f.separate_units().iter().map(std::slice::from_ref))
         {
             scanned += 1 + row.len() as u64;
-            let mut a = row.to_vec();
-            let mut b = Vec::with_capacity(row.len());
-            for &l in row {
-                let v = lit_var(l);
-                active[v] = true;
-                b.push(if perm[v] == 0 {
-                    l
-                } else {
-                    lit_pos(perm[v]) | (l & 1)
-                });
-            }
-            sort(&mut a, 4, literal, w);
-            sort(&mut b, 4, literal, w);
-            original.push(a);
-            image.push(b);
+
+            original.push(row.iter().copied(), w);
+            image.push(
+                row.iter().map(|&l| {
+                    let v = lit_var(l);
+                    active[v] = true;
+                    if perm[v] == 0 {
+                        l
+                    } else {
+                        lit_pos(perm[v]) | (l & 1)
+                    }
+                }),
+                w,
+            );
         }
         w.tick(scanned + perm.len() as u64);
         if perm.iter().zip(active).any(|(&v, seen)| v != 0 && !seen) {
@@ -841,22 +937,21 @@ pub(super) fn verified_pairs(
                 "sym-break requires active variables".into(),
             ));
         }
-        for rows in [&mut original, &mut image] {
-            sort(rows, 24, |a, b, w| clause(a, b, w), w);
+        original.order(w);
+        image.order(w);
+        if !original.same(image, w) {
+            return Err(StepError::Target(
+                "permutation",
+                format!(
+                    "sym-break permutation does not preserve the formula (verification work {})",
+                    w.to_json_object()
+                ),
+            ));
         }
-        for (a, b) in original.iter().zip(&image) {
-            if !clause(a, b, w).is_eq() {
-                return Err(StepError::Target(
-                    "permutation",
-                    format!(
-                        "sym-break permutation does not preserve the formula (verification work {})",
-                        w.to_json_object()
-                    ),
-                ));
-            }
-        }
-        (pairs, original)
+        s.pairs = pairs;
     };
+    let pairs = &mut s.pairs;
+    let original = &s.original;
     // Truncate only AFTER checking the full permutation. Comparing just a
     // prefix still admits a maximum of every orbit.
     if let Some(n) = prefix_len {
@@ -872,11 +967,12 @@ pub(super) fn verified_pairs(
 }
 
 fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, StepError> {
+    let mut scratch = SymScratch::default();
     let VerifiedSymmetry {
         pairs,
         original,
         compact,
-    } = verified_pairs(f, args, w)?;
+    } = verified_pairs(f, args, w, &mut scratch)?;
     // The last coordinate of each cycle is redundant if the others agree.
     // With equal prefixes, require x >= y. Force the next prefix flag when
     // both are false or both true. A strict win can set all later flags false.
@@ -891,7 +987,7 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
     if count <= 8
         && pairs
             .iter()
-            .all(|&(x, y)| has_binary_exclusion(&original, x, y, w))
+            .all(|&(x, y)| has_binary_exclusion(original, x, y, w))
     {
         let mut out = f.clone();
         w.tick((pairs.len() + f.unit_lits.len()) as u64);
@@ -921,7 +1017,7 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
     }
     let mut out = f.clone();
     let mut prefix = None;
-    for (i, (x, y)) in pairs.into_iter().enumerate() {
+    for (i, (x, y)) in pairs.iter().copied().enumerate() {
         let mut append = |a, b| {
             if let Some(g) = prefix {
                 out.lit_slab.push(lit_neg(g));
@@ -1017,6 +1113,30 @@ mod tests {
         assert!(apply(&f, "1:2").is_ok());
         for bad in ["", "1", "0:1", "1:1", "1:2 2:3", "1:4", "1:5", "1:-2", "1:"] {
             assert!(apply(&f, bad).is_err(), "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+    #[test]
+    fn reused_scratch_preserves_order_and_work() {
+        let mut scratch = SymScratch::default();
+        for text in [
+            "p cnf 3 2\n1 2 3 0\n-1 -2 0",
+            "p cnf 2 1\n1 2 0",
+            "p cnf 2 1\n1 -2 0",
+            "p cnf 3 2\n1 2 3 0\n-1 -2 0",
+        ] {
+            let f = Formula::parse_dimacs(text).unwrap();
+            let (mut a, mut b) = (Work::default(), Work::default());
+            let fresh = discover_pair(&f, 32, &mut a);
+            let reused = discover_pair_in(&f, 32, &mut b, &mut scratch);
+            assert_eq!((fresh, a.ticks), (reused, b.ticks));
+            if !text.contains("1 -2 0") || f.num_vars == 3 {
+                assert_eq!(fresh, Some((1, 2)))
+            }
         }
     }
 }

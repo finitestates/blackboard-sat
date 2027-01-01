@@ -50,8 +50,10 @@ impl Session<'_> {
                 &mut Default::default(),
                 selectors::DiscoveryLimit { remaining: None },
             ),
-            "@top-sym" if i == 0 => symmetry::discover_pair(b, 32, &mut self.work)
-                .map(|(a, b)| SelectorValue::Lits(vec![a as i64, b as i64])),
+            "@top-sym" if i == 0 => {
+                symmetry::discover_pair_in(b, 32, &mut self.work, &mut self.scratch.sym)
+                    .map(|(a, b)| SelectorValue::Lits(vec![a as i64, b as i64]))
+            }
             _ => return Err(format!("Unsupported selector {key}").into()),
         };
         match value {
@@ -140,29 +142,27 @@ impl Session<'_> {
             pairs,
             original,
             compact,
-        } = symmetry::verified_pairs(&self.board, args, &mut self.work)?;
+        } = symmetry::verified_pairs(&self.board, args, &mut self.work, &mut self.scratch.sym)?;
         if !compact
             || pairs.is_empty()
             || pairs.len() > 8
             || !pairs
                 .iter()
-                .all(|&(x, y)| symmetry::has_binary_exclusion(&original, x, y, &mut self.work))
+                .all(|&(x, y)| symmetry::has_binary_exclusion(original, x, y, &mut self.work))
         {
             return Err(miss("missing_exclusion"));
         }
-        let rows = pairs
-            .iter()
-            .enumerate()
-            .map(|(i, &(_, y))| {
-                pairs[..i]
-                    .iter()
-                    .map(|&(x, _)| x)
-                    .chain([lit_neg(y)])
-                    .collect()
-            })
-            .collect::<Vec<_>>();
+        // A compact prefix has at most eight rows of length at most eight.
+        let mut storage = [[0; 8]; 8];
+        for (i, &(_, y)) in pairs.iter().enumerate() {
+            for j in 0..i {
+                storage[i][j] = pairs[j].0;
+            }
+            storage[i][i] = lit_neg(y);
+        }
+        let rows: [&[Lit]; 8] = std::array::from_fn(|i| &storage[i][..=i]);
         self.board
-            .append_clauses(&rows)
+            .append_clauses(&rows[..pairs.len()])
             .map_err(|_| miss("arena_full"))?;
         Ok(())
     }
@@ -269,6 +269,7 @@ impl Session<'_> {
                     .bve_step_fwd(lit_var(xs[0]))
                     .map_err(|_| miss("bve_rejected"))?;
                 if self.board.derived_count() - used > cap {
+                    self.sample();
                     self.board.bve_step_bwd();
                     return Err(miss("resolvent_limit"));
                 }
@@ -371,6 +372,25 @@ impl Session<'_> {
             .as_deref()
             .map(|a| self.arguments(a, l))
             .transpose()?;
+        let target = (s.target != "rec").then(|| s.target.clone());
+        // Single ranked variables need no operand list or heap-backed branch.
+        if s.op == "split"
+            && matches!(s.raw_args_pre.as_str(), "@top-var" | "@top-jw")
+            && !l.handles.contains_key(&s.raw_args_pre)
+        {
+            let x = self
+                .scratch
+                .ranked(&self.board, s.raw_args_pre == "@top-jw", 0)
+                .ok_or_else(|| miss("no_target"))?;
+            if !self.live(x) {
+                return Err(miss("inactive"));
+            }
+            return Ok(Flow::Split(Branch {
+                choices: Choices::Binary([x, lit_neg(x)].into_iter()),
+                target,
+                after,
+            }));
+        }
         let choices = if s.op == "cubesplit" {
             let cubes = s
                 .raw_args_pre
@@ -446,8 +466,8 @@ impl Session<'_> {
             }
         };
         Ok(Flow::Split(Branch {
-            choices: choices.into_iter(),
-            target: s.target.clone(),
+            choices: Choices::General(choices.into_iter()),
+            target,
             after,
         }))
     }

@@ -1,0 +1,14 @@
+engine = reversible
+train = generator:php:3..4;random3:9:35:1..3
+held_out = planted3:10:45:4..6;php:5
+seed = 54
+trials = 16
+threads = 2
+fuel_cap = 100000
+der_cap = 128
+ext_cap = 4
+live_slots = 4096
+mode = pareto
+objectives = fuel, decisions, peak_slots, fires.bve:-1
+aggregate = per_family_mean
+require_solved_all = true

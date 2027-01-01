@@ -11,6 +11,8 @@ impl Session<'_> {
         expr: &ExprAst,
         target: Option<&str>,
     ) -> ResultStep<i64> {
+        self.bulk.held =
+            self.memory.slots() + self.undo.len() + memory::array_slots(locals.scratch.len());
         let mut extra = extra::Extra::default();
         let mut occ = None;
         let hook = self.mode == ExecMode::Hook;
@@ -26,7 +28,19 @@ impl Session<'_> {
         };
         let mut metric = |key: &str, w: &mut Work| {
             if let Some(i) = REGISTERS.iter().position(|&r| r == key) {
-                return Ok(self.registers[i]);
+                if hook && i >= 6 {
+                    return control::unknown(key, w);
+                }
+                return Ok(match key {
+                    "free_der_slots" => self.board.free_der_slots() as i64,
+                    "free_der_lits" => self.board.free_der_lits() as i64,
+                    "free_ext" => self.board.free_ext() as i64,
+                    "used_der_slots" => self.board.used_der_slots() as i64,
+                    "remaining_live_slots" | "used_live_slots" => {
+                        unreachable!("handled by the shared expression evaluator")
+                    }
+                    _ => self.registers[i],
+                });
             }
             if hook {
                 return control::unknown(key, w);
@@ -196,6 +210,8 @@ impl Session<'_> {
         let handles = l.handles.clone();
         let before = self.scratch.metrics(&self.board);
         let prior = self.registers;
+        let start = self.board.used_der_slots();
+        self.probe_peak = start;
         let parent = self.fuel;
         let limit = budget.unwrap_or(parent).min(parent);
         self.fuel = limit;
@@ -229,6 +245,7 @@ impl Session<'_> {
                 if status == 0 { value as i64 } else { 0 },
             );
         }
+        let delta = self.board.used_der_slots() as i64 - start as i64;
         self.leave(depth, false)?;
         l.handles = handles;
         self.registers = [
@@ -238,6 +255,8 @@ impl Session<'_> {
             before[1] - after[1],
             before[2] - after[2],
             prior[5],
+            self.probe_peak as i64,
+            delta,
         ];
         if outcome >= 2 {
             return Ok(Flow::Next);
@@ -273,12 +292,21 @@ impl Session<'_> {
                 self.tick()?;
                 if let Stmt::Int { name, expr } = stmt {
                     let v = self.evaluate(l, expr, None)?;
+                    harness::record("int", self.bulk.held, 0, self.peak_slots)?;
                     declared.push((name.clone(), l.ints.insert(name.clone(), v)));
                     continue;
                 }
                 let flow = self.statement(code, stmt, l, level + 1);
                 self.sample();
                 let flow = flow?;
+                self.bulk.held =
+                    self.memory.slots() + self.undo.len() + memory::array_slots(l.scratch.len());
+                harness::record(
+                    stmt.operation(),
+                    self.bulk.held,
+                    self.board.num_vars(),
+                    self.peak_slots,
+                )?;
                 if !matches!(flow, Flow::Next) {
                     return Ok(flow);
                 }

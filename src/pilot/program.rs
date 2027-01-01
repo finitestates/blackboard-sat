@@ -3434,21 +3434,43 @@ fn eval_cond_with<S, E>(
         CondExpr::Code(v) => v.as_ref(),
         _ => std::slice::from_ref(c),
     };
-    let mut todo = vec![(code.len() - 1, false)];
+    // Keep short guard traversals on stack. Each pending entry is
+    // associated with a different node in the compiled condition tree.
+    let mut small = [(0, false); 16];
+    let mut heap;
+    let todo = if code.len() <= small.len() {
+        &mut small[..]
+    } else {
+        heap = vec![(0, false); code.len()];
+        &mut heap[..]
+    };
+    todo[0] = (code.len() - 1, false);
+    let mut len = 1;
     let mut result = false;
-    while let Some((i, after)) = todo.pop() {
+    while len > 0 {
+        len -= 1;
+        let (i, after) = todo[len];
         if stopped(state) {
             return Ok(false);
         }
         match &code[i] {
-            CondExpr::Not(a) if !after => todo.extend([(i, true), (*a, false)]),
+            CondExpr::Not(a) if !after => {
+                todo[len] = (i, true);
+                todo[len + 1] = (*a, false);
+                len += 2;
+            }
             CondExpr::Not(_) => result = !result,
             CondExpr::And(a, _) | CondExpr::Or(a, _) if !after => {
-                todo.extend([(i, true), (*a, false)])
+                todo[len] = (i, true);
+                todo[len + 1] = (*a, false);
+                len += 2;
             }
             CondExpr::And(_, _) if !result => short(state, "and"),
             CondExpr::Or(_, _) if result => short(state, "or"),
-            CondExpr::And(_, b) | CondExpr::Or(_, b) => todo.push((*b, false)),
+            CondExpr::And(_, b) | CondExpr::Or(_, b) => {
+                todo[len] = (*b, false);
+                len += 1;
+            }
             e => result = leaf(state, e)?,
         }
     }
@@ -3623,6 +3645,8 @@ fn is_dsl_metric_expr(m: &str) -> bool {
             | "clause_count"
             | "unit_count"
             | "remaining_control_fuel"
+            | "remaining_live_slots"
+            | "used_live_slots"
             | "remaining_compute_fuel"
             | "candidate_unsat"
             | "component_count"
@@ -4101,6 +4125,8 @@ impl CondParser<'_> {
             | "clause_count"
             | "unit_count"
             | "remaining_control_fuel"
+            | "remaining_live_slots"
+            | "used_live_slots"
             | "remaining_compute_fuel"
             | "candidate_unsat"
             | "component_count"
@@ -4271,4 +4297,17 @@ fn parse_cond_expr_with_locals(
         return Err(format!("Unexpected token '{extra}' in condition"));
     }
     Ok(expr)
+}
+
+pub(super) fn regular_ops(macros: &Macros, root: &str) -> Result<Vec<String>, String> {
+    let mut ops = Vec::new();
+    for (name, body) in &macros.definitions {
+        let (_, params) = params::signature(name)?;
+        let locals = params.into_iter().map(str::to_owned).collect();
+        let code = macros.compile(name, body, &locals)?;
+        ops.extend(code.iter().flatten().map(|s| s.operation().to_owned()));
+    }
+    let code = ast::parse_sequence(root, &Default::default(), false)?;
+    ops.extend(code.iter().flatten().map(|s| s.operation().to_owned()));
+    Ok(ops)
 }

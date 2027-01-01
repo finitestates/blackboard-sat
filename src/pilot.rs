@@ -914,6 +914,7 @@ mod adaptive;
 mod diff;
 mod explain;
 mod flight;
+pub mod harness;
 mod memory;
 mod params;
 mod program;

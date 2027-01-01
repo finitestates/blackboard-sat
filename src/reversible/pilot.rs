@@ -69,11 +69,14 @@ impl UBoard {
         Ok(conflict)
     }
 
-    pub(crate) fn append_clauses(&mut self, rows: &[Vec<Lit>]) -> Result<(), String> {
-        if rows.len() > self.free_cl || rows.iter().map(Vec::len).sum::<usize>() > self.free_lits {
+    pub(crate) fn append_clauses(&mut self, rows: &[impl AsRef<[Lit]>]) -> Result<(), String> {
+        if rows.len() > self.free_cl
+            || rows.iter().map(|r| r.as_ref().len()).sum::<usize>() > self.free_lits
+        {
             return Err("Pilot derived arena exhausted".into());
         }
         for row in rows {
+            let row = row.as_ref();
             let start = self.lits.len() - self.free_lits;
             self.lits[start..start + row.len()].copy_from_slice(row);
             self.add_der(row.len() as u32);

@@ -519,3 +519,31 @@ fn forbidden_writes_check_permissions_before_interpolation() {
         );
     }
 }
+
+#[test]
+fn slot_headroom_and_engine_boundaries() {
+    let log=run("eval-seq set search.cap = used_live_slots + remaining_live_slots ; set search.used = used_live_slots ; probe { int left = remaining_live_slots } ; solve-leaf\nregisters\nquit\n");
+    assert!(!log.contains(r#""event":"error""#), "{log}");
+    let bank = search_bank(&log);
+    assert_eq!(bank["cap"], 262144);
+    assert!(bank["used"] > 0);
+    for reg in [
+        "free_der_slots",
+        "free_der_lits",
+        "free_ext",
+        "used_der_slots",
+        "probe.peak_slots",
+        "probe.dslots",
+    ] {
+        let log = run(&format!(
+            "eval-seq if n < 0 then set search.bad = {reg} ; solve-leaf\nquit\n"
+        ));
+        assert!(log.contains(r#""event":"error""#), "{reg}: {log}");
+    }
+    for name in ["remaining_live_slots", "used_live_slots"] {
+        for op in ["int", "let", "set"] {
+            let log = run(&format!("eval-seq {op} {name} = 1 ; solve-leaf\nquit\n"));
+            assert!(log.contains(r#""event":"error""#), "{log}");
+        }
+    }
+}

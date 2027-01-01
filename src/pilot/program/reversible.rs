@@ -8,13 +8,21 @@ mod eval;
 mod moves;
 mod normal;
 use normal::PilotScratch;
-const REGISTERS: [&str; 6] = [
+const REGISTERS: [&str; 14] = [
     "last_probe_outcome",
     "last_probe_fuel",
     "last_probe_dvars",
     "last_probe_dclauses",
     "last_probe_dlits",
     "last_ext",
+    "last_probe_peak_slots",
+    "last_probe_dslots",
+    "free_der_slots",
+    "free_der_lits",
+    "free_ext",
+    "used_der_slots",
+    "remaining_live_slots",
+    "used_live_slots",
 ];
 const TIMEOUT: &str = "Fuel exhausted";
 
@@ -238,9 +246,27 @@ enum Choice {
     Cube(Vec<Lit>),
     Clause(Vec<Lit>),
 }
+enum Choices {
+    Binary(std::array::IntoIter<Lit, 2>),
+    General(std::vec::IntoIter<Choice>),
+}
+impl Choices {
+    fn next(&mut self) -> Option<Choice> {
+        match self {
+            Self::Binary(xs) => xs.next().map(Choice::Single),
+            Self::General(xs) => xs.next(),
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Binary(xs) => xs.len(),
+            Self::General(xs) => xs.len(),
+        }
+    }
+}
 struct Branch {
-    choices: std::vec::IntoIter<Choice>,
-    target: String,
+    choices: Choices,
+    target: Option<String>,
     after: Option<(String, Vec<i64>)>,
 }
 struct Parent {
@@ -248,7 +274,7 @@ struct Parent {
     depth: usize,
     path: memory::Bank,
     lit: i64,
-    registers: [i64; 6],
+    registers: [i64; 8],
 }
 
 struct Session<'a> {
@@ -262,10 +288,12 @@ struct Session<'a> {
     parents: Vec<Parent>,
     remaining: usize,
     fuel: u64,
-    registers: [i64; 6],
+    registers: [i64; 8],
     scratch: PilotScratch,
+    answer: Vec<u8>,
     peak_ext: u32,
     peak_slots: usize,
+    probe_peak: usize,
     bulk: control::Bulk,
     restricted: bool,
 }
@@ -280,9 +308,18 @@ impl<'a> Session<'a> {
         ext: usize,
         fuel: u64,
     ) -> Result<Self, String> {
+        Self::limited(policy, f, ext, fuel, None)
+    }
+    fn limited(
+        policy: &'a ReversiblePilot,
+        f: &Formula,
+        ext: usize,
+        fuel: u64,
+        der: Option<usize>,
+    ) -> Result<Self, String> {
         let n = f.num_vars;
         let max = n + ext;
-        let c = f.active_clause_count() + n + 8 + 4 * ext;
+        let c = der.unwrap_or(f.active_clause_count() + n + 8 + 4 * ext);
         let board = UBoard::with_limits(
             f,
             c,
@@ -296,10 +333,12 @@ impl<'a> Session<'a> {
             policy,
             board,
             scratch,
+            answer: vec![],
             fuel,
-            registers: [0; 6],
+            registers: [0; 8],
             peak_ext: 0,
             peak_slots: 0,
+            probe_peak: 0,
             memory: Default::default(),
             undo: Default::default(),
             mode: ExecMode::Node,
@@ -351,7 +390,7 @@ impl<'a> Session<'a> {
         loop {
             let root = self.enter(ExecMode::Node)?;
             self.restricted = false;
-            self.registers = [0; 6];
+            self.registers = [0; 8];
             let result = self.search(f);
             // Errors and restarts discard unfinished children without hooks.
             while let Some(parent) = self.parents.pop() {
@@ -439,7 +478,8 @@ impl<'a> Session<'a> {
                         let name = self
                             .parents
                             .last()
-                            .map_or("rec", |p| p.branch.target.as_str());
+                            .and_then(|p| p.branch.target.as_deref())
+                            .unwrap_or("rec");
                         let routine = self
                             .policy
                             .routines
@@ -496,7 +536,11 @@ impl<'a> Session<'a> {
         self.peak_ext = self
             .peak_ext
             .max(self.board.num_vars() as u32 - self.board.orig_vars);
-        self.peak_slots = self.peak_slots.max(self.board.derived_count());
+        let used = self.board.used_der_slots();
+        self.peak_slots = self.peak_slots.max(used);
+        if self.mode == ExecMode::Probe {
+            self.probe_peak = self.probe_peak.max(used);
+        }
     }
     fn charge(&mut self, cost: u64) -> ResultStep<()> {
         if cost > self.fuel {
@@ -507,7 +551,9 @@ impl<'a> Session<'a> {
         Ok(())
     }
     fn dfs(&mut self) -> ResultStep<Flow> {
-        let mut answer = vec![0; self.board.num_vars() + 1];
+        let mut answer = std::mem::take(&mut self.answer);
+        answer.resize(self.board.num_vars() + 1, 0);
+        answer.fill(0);
         let mut s = SearchStats::default();
         let sat = self
             .board
@@ -520,6 +566,7 @@ impl<'a> Session<'a> {
         if sat? {
             self.finish(answer)
         } else {
+            self.answer = answer;
             Ok(Flow::Answer(None))
         }
     }
@@ -587,13 +634,30 @@ impl ReversiblePilot {
         cap: u64,
         ext: Option<u32>,
     ) -> Result<Evaluation, PolicyError> {
+        self.evaluate_with_limits(f, cap, ext, None, 262_144)
+    }
+    pub fn evaluate_with_limits(
+        &self,
+        f: &Formula,
+        cap: u64,
+        ext: Option<u32>,
+        der: Option<usize>,
+        live_slots: usize,
+    ) -> Result<Evaluation, PolicyError> {
+        if der.is_some_and(|v| v > 1_000_000) {
+            return Err(PolicyError::Invalid(
+                "Derived capacity exceeds sweep limit".into(),
+            ));
+        }
         let ext = ext.map_or_else(|| UBoard::default_ext(f), |e| e as usize);
         if ext > 1_000_000 {
             return Err(PolicyError::Invalid(
                 "Extension capacity exceeds sweep limit".into(),
             ));
         }
-        let mut session = Session::configured(self, f, ext, cap).map_err(PolicyError::Execution)?;
+        let mut session =
+            Session::limited(self, f, ext, cap, der).map_err(PolicyError::Execution)?;
+        session.bulk.slots = live_slots.min(262_144);
         let status = match session.solve(f) {
             Ok(Some(_)) => "SAT",
             Ok(None) => "UNSAT",
@@ -622,5 +686,15 @@ impl ReversiblePilot {
             ext_vars_used: session.peak_ext,
             peak_slots: session.peak_slots,
         })
+    }
+}
+
+impl ReversiblePilot {
+    pub(in crate::pilot) fn operations(&self) -> Vec<String> {
+        self.routines
+            .values()
+            .flat_map(|r| r.code.iter().flatten())
+            .map(|s| s.operation().to_owned())
+            .collect()
     }
 }
