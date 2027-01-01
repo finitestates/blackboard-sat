@@ -53,7 +53,11 @@ impl Extra {
             _ => self.largest.0,
         }) as i64
     }
-    pub fn active(&mut self, f: &impl crate::reversible::BoardView, w: &mut Work) -> Arc<Vec<i64>> {
+    pub fn active(
+        &mut self,
+        f: &(impl crate::reversible::BoardView + ?Sized),
+        w: &mut Work,
+    ) -> Arc<Vec<i64>> {
         w.tick(1);
         if let Some(v) = &self.active {
             return v.clone();

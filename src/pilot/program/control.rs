@@ -20,7 +20,7 @@ pub(in crate::pilot) fn identifier(s: &str) -> bool {
 #[derive(Default)]
 pub(in crate::pilot) struct EvalEnv<'a> {
     pub(super) fns: Option<&'a FnDefs>,
-    pub formula: Option<&'a Formula>,
+    pub formula: Option<&'a dyn crate::reversible::BoardView>,
     pub(super) ranges: Option<&'a BTreeSet<String>>,
     pub(super) extra: Option<&'a mut extra::Extra>,
     pub fuel: (usize, usize),
@@ -78,7 +78,7 @@ impl Expr<'_, '_> {
             .env
             .formula
             .ok_or("var_active requires an active formula")?;
-        if v <= 0 || v as usize > f.num_vars {
+        if v <= 0 || v as usize > f.num_vars() {
             self.work.tick(1);
             return Ok(0);
         }
@@ -457,7 +457,10 @@ impl Expr<'_, '_> {
                 } else {
                     self.env.extra.as_mut().ok_or("Missing node")?.summary(
                         word,
-                        self.env.formula.ok_or("Missing formula")?,
+                        self.env
+                            .formula
+                            .and_then(|f| f.input_formula())
+                            .ok_or("Components require a static formula")?,
                         &mut self.work,
                     )
                 }
@@ -566,7 +569,7 @@ impl Expr<'_, '_> {
                     0
                 } else {
                     let f = self.env.formula.ok_or("clause_len requires a formula")?;
-                    if cid < 0 || cid as usize >= f.num_clauses() {
+                    if cid < 0 || cid as usize >= f.indexed_count() {
                         return Err("Clause index out of range".into());
                     }
                     crate::lit::MeteredFormula::new(f, &mut self.work).clause_len(cid as usize)
@@ -589,10 +592,10 @@ impl Expr<'_, '_> {
                     0
                 } else {
                     let f = self.env.formula.ok_or("clause_lit requires a formula")?;
-                    if cid < 0 || cid as usize >= f.num_clauses() {
+                    if cid < 0 || cid as usize >= f.indexed_count() {
                         return Err("Clause index out of range".into());
                     }
-                    let cl = f.clause(cid as usize);
+                    let cl = f.indexed_clause(cid as usize);
                     if pos < 0 || pos as usize >= cl.len() {
                         return Err("Clause literal index out of range".into());
                     }
@@ -614,11 +617,11 @@ impl Expr<'_, '_> {
                     0
                 } else {
                     let f = self.env.formula.ok_or("unit_lit requires a formula")?;
-                    if idx < 0 || idx as usize >= f.unit_lits.len() {
+                    if idx < 0 || idx as usize >= f.separate_units().len() {
                         return Err("Unit literal index out of range".into());
                     }
                     self.work.tick(1);
-                    lit_to_dimacs(f.unit_lits[idx as usize]) as i64
+                    lit_to_dimacs(f.separate_units()[idx as usize]) as i64
                 }
             } else if word == "var_active" && call.is_some() {
                 let v = numbers.next().ok_or("Missing builtin argument")?;
@@ -640,7 +643,7 @@ impl Expr<'_, '_> {
                         .env
                         .formula
                         .ok_or_else(|| format!("{word} requires a formula"))?
-                        .num_vars;
+                        .num_vars();
                     if v <= 0 || v as usize > num_vars {
                         self.work.tick(1);
                         0
@@ -671,7 +674,7 @@ impl Expr<'_, '_> {
                         .env
                         .formula
                         .ok_or("lit_occ_count requires a formula")?
-                        .num_vars;
+                        .num_vars();
                     let v = l.unsigned_abs() as usize;
                     if v == 0 || v > num_vars {
                         self.work.tick(1);
@@ -705,7 +708,7 @@ impl Expr<'_, '_> {
                         .env
                         .formula
                         .ok_or("lit_occ_clause requires a formula")?
-                        .num_vars;
+                        .num_vars();
                     let v = l.unsigned_abs() as usize;
                     if v == 0 || v > num_vars {
                         return Err("Literal variable out of range in lit_occ_clause".into());
@@ -830,9 +833,9 @@ impl Expr<'_, '_> {
                         .ok_or_else(|| format!("{word} requires a formula"))?;
                     self.work.tick(1);
                     match word {
-                        "num_vars" => f.num_vars as i64,
-                        "clause_count" => f.num_clauses() as i64,
-                        _ => f.unit_lits.len() as i64,
+                        "num_vars" => f.num_vars() as i64,
+                        "clause_count" => f.indexed_count() as i64,
+                        _ => f.separate_units().len() as i64,
                     }
                 }
             } else if word == "scratch_len" {

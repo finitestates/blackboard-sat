@@ -67,7 +67,7 @@ fn hidden_derivations_hold_their_budget_and_witnesses() {
     let initial = b.clone();
     b.bve_step_fwd(1).unwrap();
     b.bve_step_fwd(2).unwrap();
-    assert_eq!(b.der_hidden.len(), 1);
+    assert_eq!(b.der.len() - b.der_sparse.active, 1);
     assert_eq!(b.active_cnf().collect::<Vec<_>>(), vec![&[lit_pos(3)][..]]);
     let mut model = [0; 4];
     assert!(b.solve_into(&mut model).unwrap());

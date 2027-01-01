@@ -53,8 +53,11 @@ pub(super) fn apply_with_work(
 
 type VarSig = (u32, u32, u32, u32, u32, u32, u64, u64, u64, u64);
 
-fn build_original_and_sigs(f: &Formula, w: &mut Work) -> (Vec<Vec<Lit>>, Vec<bool>, Vec<VarSig>) {
-    let n = f.num_vars;
+fn build_original_and_sigs(
+    f: &impl crate::reversible::BoardView,
+    w: &mut Work,
+) -> (Vec<Vec<Lit>>, Vec<bool>, Vec<VarSig>) {
+    let n = f.num_vars();
     let mut active = vec![false; n + 1];
     let mut pos_cnt = vec![0u32; n + 1];
     let mut neg_cnt = vec![0u32; n + 1];
@@ -67,11 +70,11 @@ fn build_original_and_sigs(f: &Formula, w: &mut Work) -> (Vec<Vec<Lit>>, Vec<boo
     let mut bin_pos = vec![0u64; n + 1];
     let mut bin_neg = vec![0u64; n + 1];
 
-    let mut original = Vec::with_capacity(f.num_clauses() + f.unit_lits.len());
+    let mut original = Vec::with_capacity(f.indexed_count() + f.separate_units().len());
     let mut scanned = (n + 1) as u64;
-    for row in (0..f.num_clauses())
-        .map(|id| f.clause(id))
-        .chain(f.unit_lits.iter().map(std::slice::from_ref))
+    for row in (0..f.indexed_count())
+        .map(|id| f.indexed_clause(id))
+        .chain(f.separate_units().iter().map(std::slice::from_ref))
     {
         let mut a = row.to_vec();
         let len = row.len();
@@ -102,8 +105,8 @@ fn build_original_and_sigs(f: &Formula, w: &mut Work) -> (Vec<Vec<Lit>>, Vec<boo
     }
     w.tick(scanned);
     // Second quick pass over binary clauses to fold partner degrees into each signature.
-    for id in 0..f.num_clauses() {
-        let row = f.clause(id);
+    for id in 0..f.indexed_count() {
+        let row = f.indexed_clause(id);
         if let &[a, b] = row {
             let (va, vb) = (lit_var(a), lit_var(b));
             let da = (pos_cnt[va] + neg_cnt[va]) as u64;
@@ -120,7 +123,7 @@ fn build_original_and_sigs(f: &Formula, w: &mut Work) -> (Vec<Vec<Lit>>, Vec<boo
             }
         }
     }
-    w.tick(f.num_clauses() as u64);
+    w.tick(f.indexed_count() as u64);
     sort(&mut original, 24, |a, b, w| clause(a, b, w), w);
     let mut sigs = vec![(0, 0, 0, 0, 0, 0, 0, 0, 0, 0); n + 1];
     for v in 1..=n {
@@ -141,7 +144,7 @@ fn build_original_and_sigs(f: &Formula, w: &mut Work) -> (Vec<Vec<Lit>>, Vec<boo
     (original, active, sigs)
 }
 
-fn has_binary_exclusion(original: &[Vec<Lit>], x: Lit, y: Lit, w: &mut Work) -> bool {
+pub(super) fn has_binary_exclusion(original: &[Vec<Lit>], x: Lit, y: Lit, w: &mut Work) -> bool {
     let exclusion = [lit_neg(x.min(y)), lit_neg(x.max(y))];
     w.tick(1);
     let (mut lo, mut hi) = (0, original.len());
@@ -156,8 +159,13 @@ fn has_binary_exclusion(original: &[Vec<Lit>], x: Lit, y: Lit, w: &mut Work) -> 
     false
 }
 
-fn verify_cycles(f: &Formula, original: &[Vec<Lit>], cycles: &[Vec<usize>], w: &mut Work) -> bool {
-    let mut perm = vec![0usize; f.num_vars + 1];
+fn verify_cycles(
+    f: &impl crate::reversible::BoardView,
+    original: &[Vec<Lit>],
+    cycles: &[Vec<usize>],
+    w: &mut Work,
+) -> bool {
+    let mut perm = vec![0usize; f.num_vars() + 1];
     w.tick(perm.len() as u64);
     for cyc in cycles {
         if cyc.len() < 2 {
@@ -166,7 +174,7 @@ fn verify_cycles(f: &Formula, original: &[Vec<Lit>], cycles: &[Vec<usize>], w: &
         for i in 0..cyc.len() {
             let u = cyc[i];
             let v = cyc[(i + 1) % cyc.len()];
-            if u == 0 || v == 0 || u == v || u > f.num_vars || v > f.num_vars || perm[u] != 0 {
+            if u == 0 || v == 0 || u == v || u > f.num_vars() || v > f.num_vars() || perm[u] != 0 {
                 return false;
             }
             perm[u] = v;
@@ -175,9 +183,9 @@ fn verify_cycles(f: &Formula, original: &[Vec<Lit>], cycles: &[Vec<usize>], w: &
     }
     let mut image = Vec::with_capacity(original.len());
     let mut scanned = 0u64;
-    for row in (0..f.num_clauses())
-        .map(|id| f.clause(id))
-        .chain(f.unit_lits.iter().map(std::slice::from_ref))
+    for row in (0..f.indexed_count())
+        .map(|id| f.indexed_clause(id))
+        .chain(f.separate_units().iter().map(std::slice::from_ref))
     {
         scanned += 1 + row.len() as u64;
         let mut b = Vec::with_capacity(row.len());
@@ -203,7 +211,7 @@ fn verify_cycles(f: &Formula, original: &[Vec<Lit>], cycles: &[Vec<usize>], w: &
 }
 
 fn discover_symmetry(
-    f: &Formula,
+    f: &impl crate::reversible::BoardView,
     compact: bool,
     prefix_len: Option<usize>,
     limit: usize,
@@ -211,12 +219,12 @@ fn discover_symmetry(
 ) -> Result<(Vec<(Lit, Lit)>, Vec<Vec<Lit>>), StepError> {
     let (original, active, sigs) = build_original_and_sigs(f, w);
     let mut buckets: BTreeMap<VarSig, Vec<usize>> = BTreeMap::new();
-    for v in 1..=f.num_vars {
+    for v in 1..=f.num_vars() {
         if active[v] {
             buckets.entry(sigs[v]).or_default().push(v);
         }
     }
-    w.tick(f.num_vars as u64);
+    w.tick(f.num_vars() as u64);
     let mut groups: Vec<Vec<usize>> = buckets.into_values().filter(|g| g.len() >= 2).collect();
     groups.sort_unstable_by_key(|g| g[0]);
     if groups.is_empty() {
@@ -277,19 +285,19 @@ fn discover_symmetry(
 
     // Build compact per-variable incidence lists so direct 2-variable transpositions
     // can be checked in O(deg(u) log deg(u)) without starving Pass 2/3 block checks.
-    let n = f.num_vars;
+    let n = f.num_vars();
     let mut occ: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
     let mut unit_mask = vec![0u8; n + 1];
-    for id in 0..f.num_clauses() {
-        let row = f.clause(id);
+    for id in 0..f.indexed_count() {
+        let row = f.indexed_clause(id);
         for &l in row {
             occ[lit_var(l)].push(id);
         }
     }
-    for &u in &f.unit_lits {
+    for &u in f.separate_units() {
         unit_mask[lit_var(u)] |= if lit_is_neg(u) { 2 } else { 1 };
     }
-    w.tick((n + 1) as u64 + f.input_lits() as u64);
+    w.tick((n + 1) as u64 + f.active_lit_count() as u64);
 
     let local_transposition_ok = |u: usize, v: usize, w: &mut Work| -> bool {
         if unit_mask[u] != unit_mask[v] || occ[u].len() != occ[v].len() {
@@ -304,7 +312,7 @@ fn discover_symmetry(
         touched.dedup();
         let mut scanned = touched.len() as u64;
         for id in touched {
-            let row = f.clause(id);
+            let row = f.indexed_clause(id);
             scanned += row.len() as u64;
             let mut a = row.to_vec();
             let mut b = Vec::with_capacity(row.len());
@@ -625,13 +633,27 @@ fn discover_symmetry(
     ))
 }
 
-pub(super) fn discover_pair(f: &Formula, limit: usize, w: &mut Work) -> Option<(usize, usize)> {
+pub(super) fn discover_pair(
+    f: &impl crate::reversible::BoardView,
+    limit: usize,
+    w: &mut Work,
+) -> Option<(usize, usize)> {
     discover_symmetry(f, false, None, limit, w)
         .ok()
         .and_then(|(pairs, _)| pairs.first().map(|&(a, b)| (lit_var(a), lit_var(b))))
 }
 
-fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, StepError> {
+pub(super) struct VerifiedSymmetry {
+    pub pairs: Vec<(Lit, Lit)>,
+    pub original: Vec<Vec<Lit>>,
+    pub compact: bool,
+}
+
+pub(super) fn verified_pairs(
+    f: &impl crate::reversible::BoardView,
+    args: &str,
+    w: &mut Work,
+) -> Result<VerifiedSymmetry, StepError> {
     let mut cycles = args.split_whitespace().peekable();
     let mut prefix_len: Option<usize> = None;
     let mut compact = false;
@@ -725,7 +747,7 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
         if limit_opt.is_some() {
             return Err("sym-break limit= requires sym-break auto".into());
         }
-        let mut perm = vec![0usize; f.num_vars + 1];
+        let mut perm = vec![0usize; f.num_vars() + 1];
         let mut active = vec![false; perm.len()];
         let mut pairs = Vec::new();
         let (cnt, stride) = blocks.unwrap_or((1, 1));
@@ -736,10 +758,10 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
         // Each cycle needs at least two distinct variables. Bound the work
         // before expansion and stream offsets without a count-sized allocation.
         w.tick((perm.len() + templates.len()) as u64);
-        if cnt > f.num_vars / 2 / templates.len()
+        if cnt > f.num_vars() / 2 / templates.len()
             || (cnt - 1)
                 .checked_mul(stride)
-                .is_none_or(|off| off >= f.num_vars)
+                .is_none_or(|off| off >= f.num_vars())
         {
             return Err("sym-break block expansion exceeds formula capacity".into());
         }
@@ -756,7 +778,7 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
                         .ok_or("sym-break expects positive in-range cycles such as 1:2 3:4")?;
                     let v = base
                         .checked_add(off)
-                        .filter(|&v| v > 0 && v <= f.num_vars)
+                        .filter(|&v| v > 0 && v <= f.num_vars())
                         .ok_or("sym-break expects positive in-range cycles such as 1:2 3:4")?;
                     if perm[v] != 0 {
                         return Err("sym-break requires disjoint cycles".into());
@@ -791,9 +813,9 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
         let mut original = Vec::new();
         let mut image = Vec::new();
         let mut scanned = 0u64;
-        for row in (0..f.num_clauses())
-            .map(|id| f.clause(id))
-            .chain(f.unit_lits.iter().map(std::slice::from_ref))
+        for row in (0..f.indexed_count())
+            .map(|id| f.indexed_clause(id))
+            .chain(f.separate_units().iter().map(std::slice::from_ref))
         {
             scanned += 1 + row.len() as u64;
             let mut a = row.to_vec();
@@ -842,6 +864,19 @@ fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, 
     } else if compact && pairs.len() > 8 {
         pairs.truncate(8);
     }
+    Ok(VerifiedSymmetry {
+        pairs,
+        original,
+        compact,
+    })
+}
+
+fn apply_inner(f: &Formula, args: &str, w: &mut Work) -> Result<SeqStepOutcome, StepError> {
+    let VerifiedSymmetry {
+        pairs,
+        original,
+        compact,
+    } = verified_pairs(f, args, w)?;
     // The last coordinate of each cycle is redundant if the others agree.
     // With equal prefixes, require x >= y. Force the next prefix flag when
     // both are false or both true. A strict win can set all later flags false.

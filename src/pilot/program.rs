@@ -6,6 +6,7 @@ pub(super) mod control;
 mod dispatch;
 mod extra;
 mod flow;
+pub(super) mod reversible;
 use dispatch::{Items, Pending, PendingStack};
 
 mod hook;

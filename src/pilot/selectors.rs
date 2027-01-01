@@ -969,12 +969,12 @@ pub(super) fn parse_selector_token(tok: &str) -> Result<(&str, usize, bool), Str
     Ok((sel, rank, negate))
 }
 
-pub(super) fn discover_jw_lits(f: &Formula) -> Vec<i64> {
-    let n = f.num_vars;
+pub(super) fn discover_jw_lits(f: &impl crate::reversible::BoardView) -> Vec<i64> {
+    let n = f.num_vars();
     let mut pos_w = vec![0u64; n + 1];
     let mut neg_w = vec![0u64; n + 1];
-    for cid in 0..f.num_clauses() {
-        let cl = f.clause(cid);
+    for cid in 0..f.indexed_count() {
+        let cl = f.indexed_clause(cid);
         let w = 1u64 << 16usize.saturating_sub(cl.len().min(16));
         for &l in cl {
             let v = lit_var(l);
@@ -987,7 +987,7 @@ pub(super) fn discover_jw_lits(f: &Formula) -> Vec<i64> {
             }
         }
     }
-    for &l in &f.unit_lits {
+    for &l in f.separate_units() {
         let v = lit_var(l);
         if v > 0 && v <= n {
             let w = 1u64 << 16;
@@ -1011,13 +1011,13 @@ pub(super) fn discover_jw_lits(f: &Formula) -> Vec<i64> {
     cands.into_iter().map(|c| c.3).collect()
 }
 
-pub(super) fn discover_bal_vars(f: &Formula) -> Vec<usize> {
-    let n = f.num_vars;
+pub(super) fn discover_bal_vars(f: &impl crate::reversible::BoardView) -> Vec<usize> {
+    let n = f.num_vars();
     let mut pos_w = vec![0u64; n + 1];
     let mut neg_w = vec![0u64; n + 1];
     let mut deg = vec![0usize; n + 1];
-    for cid in 0..f.num_clauses() {
-        let cl = f.clause(cid);
+    for cid in 0..f.indexed_count() {
+        let cl = f.indexed_clause(cid);
         let w = 1u64 << 16usize.saturating_sub(cl.len().min(16));
         for &l in cl {
             let v = lit_var(l);
@@ -1031,7 +1031,7 @@ pub(super) fn discover_bal_vars(f: &Formula) -> Vec<usize> {
             }
         }
     }
-    for &l in &f.unit_lits {
+    for &l in f.separate_units() {
         let v = lit_var(l);
         if v > 0 && v <= n {
             deg[v] += 1;
@@ -1045,13 +1045,13 @@ pub(super) fn discover_bal_vars(f: &Formula) -> Vec<usize> {
     cands.into_iter().map(|c| c.2).collect()
 }
 
-pub(super) fn discover_big_vars(f: &Formula) -> Vec<usize> {
-    let n = f.num_vars;
+pub(super) fn discover_big_vars(f: &impl crate::reversible::BoardView) -> Vec<usize> {
+    let n = f.num_vars();
     let mut bpos = vec![0usize; n + 1];
     let mut bneg = vec![0usize; n + 1];
     let mut deg = vec![0usize; n + 1];
-    for cid in 0..f.num_clauses() {
-        let cl = f.clause(cid);
+    for cid in 0..f.indexed_count() {
+        let cl = f.indexed_clause(cid);
         let is_bin = cl.len() == 2;
         for &l in cl {
             let v = lit_var(l);
@@ -1080,10 +1080,13 @@ pub(super) fn discover_big_vars(f: &Formula) -> Vec<usize> {
     cands.into_iter().map(|c| c.3).collect()
 }
 
-pub(super) fn discover_bve_vars(f: &Formula, shrink_only: bool) -> Vec<usize> {
-    let n = f.num_vars;
+pub(super) fn discover_bve_vars(
+    f: &impl crate::reversible::BoardView,
+    shrink_only: bool,
+) -> Vec<usize> {
+    let n = f.num_vars();
     let mut is_unit = vec![false; n + 1];
-    for &u in &f.unit_lits {
+    for &u in f.separate_units() {
         let v = lit_var(u);
         if v > 0 && v <= n {
             is_unit[v] = true;
@@ -1091,8 +1094,8 @@ pub(super) fn discover_bve_vars(f: &Formula, shrink_only: bool) -> Vec<usize> {
     }
     let mut pos = vec![0usize; n + 1];
     let mut neg = vec![0usize; n + 1];
-    for cid in 0..f.num_clauses() {
-        for &l in f.clause(cid) {
+    for cid in 0..f.indexed_count() {
+        for &l in f.indexed_clause(cid) {
             let v = lit_var(l);
             if v > 0 && v <= n && !is_unit[v] {
                 if lit_is_neg(l) {

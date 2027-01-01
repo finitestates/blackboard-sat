@@ -2,6 +2,7 @@
 //! during board construction. The caller supplies a one-based model buffer.
 mod board;
 mod bve;
+mod pilot;
 mod search;
 mod view;
 pub use board::{UBoard, UBoard as Board};

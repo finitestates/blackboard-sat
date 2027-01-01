@@ -40,14 +40,20 @@ fn main() {
     let help = matches!(args.get(1).map(String::as_str), Some("-h" | "--help"));
     if args.len() < 2 || help {
         eprintln!(
-            "Usage:\n  blackboard_sat --reversible <file.cnf> [--model]\n  blackboard_sat <file.cnf> (-e PROGRAM | --pilot-eval PROGRAM | --pilot-file PATH) [--pilot | --pilot-solo] [--json] [--cutoff COST]\n    Default solo. Exit 10 SAT, 20 UNSAT, 2 error, 0 otherwise.\n  blackboard_sat <file.cnf> [--threads N] [--cutoff <cost>] [--verify] [--model] [--meter] [--stats] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--sat-rod <N|ballistic|off>] [--ladder <csv|default|none>] [--split <sp-cube4|sp-tau4|beam2-tau4|up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--observe <trace.jsonl>] [--obs-level <nodes|passes>] [--seed N]\n  blackboard_sat <file.cnf> --compile|--compile-fast|--reduce-only [--out <compiled.cnf>] [--witness <file.undo>] [--verify] [--model] [--ladder <spec>]\n  blackboard_sat [orig.cnf] --reconstruct <file.undo> <solver_model.txt> [--verify] [--out <full_model.txt>]\n  blackboard_sat --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--strict-replay] [--out <node.cnf>] [--counterfactual] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--threads N] [--observe <cf.jsonl>] [--obs-level <nodes|passes>] [--verify]\n  blackboard_sat --pilot|--pilot-solo <file.cnf> [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--json] [--eval-all] [--profile <auto|full|in-tree|low>] [--cutoff <cost>]\n  blackboard_sat --pilot|--pilot-solo --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--strict-replay] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--json] [--eval-all] [--profile <auto|full|in-tree|low>] [--cutoff <cost>]"
+            "Usage:\n  blackboard_sat --reversible-pilot <file.cnf> PROGRAM [--model]\n  blackboard_sat --reversible <file.cnf> [--model]\n  blackboard_sat <file.cnf> (-e PROGRAM | --pilot-eval PROGRAM | --pilot-file PATH) [--pilot | --pilot-solo] [--json] [--cutoff COST]\n    Default solo. Exit 10 SAT, 20 UNSAT, 2 error, 0 otherwise.\n  blackboard_sat <file.cnf> [--threads N] [--cutoff <cost>] [--verify] [--model] [--meter] [--stats] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--sat-rod <N|ballistic|off>] [--ladder <csv|default|none>] [--split <sp-cube4|sp-tau4|beam2-tau4|up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--observe <trace.jsonl>] [--obs-level <nodes|passes>] [--seed N]\n  blackboard_sat <file.cnf> --compile|--compile-fast|--reduce-only [--out <compiled.cnf>] [--witness <file.undo>] [--verify] [--model] [--ladder <spec>]\n  blackboard_sat [orig.cnf] --reconstruct <file.undo> <solver_model.txt> [--verify] [--out <full_model.txt>]\n  blackboard_sat --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--strict-replay] [--out <node.cnf>] [--counterfactual] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--threads N] [--observe <cf.jsonl>] [--obs-level <nodes|passes>] [--verify]\n  blackboard_sat --pilot|--pilot-solo <file.cnf> [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--json] [--eval-all] [--profile <auto|full|in-tree|low>] [--cutoff <cost>]\n  blackboard_sat --pilot|--pilot-solo --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--strict-replay] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--json] [--eval-all] [--profile <auto|full|in-tree|low>] [--cutoff <cost>]"
         );
         process::exit(if help { 0 } else { 2 });
     }
 
-    if args[1] == "--reversible" {
-        if args.len() != 3 && !(args.len() == 4 && args[3] == "--model") {
-            eprintln!("Usage: blackboard_sat --reversible <file.cnf> [--model]");
+    if matches!(args[1].as_str(), "--reversible" | "--reversible-pilot") {
+        let pilot = args[1] == "--reversible-pilot";
+        let required = 3 + usize::from(pilot);
+        if args.len() != required && !(args.len() == required + 1 && args[required] == "--model") {
+            eprintln!(
+                "Usage: blackboard_sat {} <file.cnf>{} [--model]",
+                args[1],
+                if pilot { " PROGRAM" } else { "" }
+            );
             process::exit(2);
         }
         let outcome = (|| -> Result<_, String> {
@@ -64,9 +70,15 @@ fn main() {
                     break;
                 }
             }
-            let mut board = blackboard_sat::reversible::Board::new(&formula)?;
             let mut model = vec![0; formula.num_vars + 1];
-            if !board.solve_into(&mut model)? {
+            let sat = if pilot {
+                blackboard_sat::pilot::ReversiblePilot::compile(&args[3])
+                    .and_then(|p| p.solve_into(&formula, &mut model, &mut Default::default()))
+                    .map_err(|e| e.to_string())?
+            } else {
+                blackboard_sat::reversible::Board::new(&formula)?.solve_into(&mut model)?
+            };
+            if !sat {
                 return Ok(None);
             }
             if !formula.verify_model(&model) {
@@ -77,7 +89,7 @@ fn main() {
         match outcome {
             Ok(Some(model)) => {
                 println!("s SATISFIABLE");
-                if args.len() == 4 {
+                if args.len() == required + 1 {
                     print!("{}", format_dimacs_model(&model));
                 }
                 process::exit(10);

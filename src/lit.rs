@@ -587,7 +587,7 @@ impl ArticulationScratch {
 }
 
 /// Fuel-charging view over a formula or reversible board.
-pub struct MeteredFormula<'a, F = Formula> {
+pub struct MeteredFormula<'a, F: ?Sized = Formula> {
     formula: &'a F,
     work: &'a mut crate::work::Work,
 }
@@ -595,7 +595,7 @@ pub struct MeteredClause<'a> {
     lits: &'a [Lit],
     work: &'a mut crate::work::Work,
 }
-impl<'a, F: crate::reversible::BoardView> MeteredFormula<'a, F> {
+impl<'a, F: crate::reversible::BoardView + ?Sized> MeteredFormula<'a, F> {
     pub fn new(formula: &'a F, work: &'a mut crate::work::Work) -> Self {
         Self { formula, work }
     }

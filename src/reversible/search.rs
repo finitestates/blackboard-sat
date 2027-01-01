@@ -66,27 +66,43 @@ impl UBoard {
                 consistent &= self.enqueue(self.clauses[id], stats);
             }
         }
-        // Resolvents can contain repeated literals. Revisit the swapped
-        // position after shortening, and the same header index after hiding.
-        let mut id = 0;
-        'derived: while id < self.der.len() {
+        stats.clause_visits += self.hide_derived_occ(lit);
+        // One node per occurrence, including duplicates in resolvents.
+        let mut head = self.heads[neg as usize - 2];
+        while head != u32::MAX {
+            let (id, prev) = self.nodes[head as usize];
+            head = prev;
+            let id = id as usize;
             stats.clause_visits += 1;
-            let mut i = 0;
-            while i < self.der[id].active as usize {
-                stats.lit_inspections += 1;
-                let l = self.lits[self.der[id].start + i];
-                if l == lit {
-                    self.hide_der(id);
-                    continue 'derived;
-                }
-                if l == neg {
-                    self.shorten_der(id, i);
-                    consistent &= self.enqueue(self.der[id], stats);
-                } else {
-                    i += 1;
-                }
+            if self.der_sparse.contains(id) {
+                let i = self.der[id]
+                    .read(&self.lits)
+                    .iter()
+                    .position(|&l| l == neg)
+                    .unwrap();
+                stats.lit_inspections += i as u64 + 1;
+                self.shorten_der(id, i);
+                consistent &= self.enqueue(self.der[id], stats);
             }
-            id += 1;
+        }
+        consistent
+    }
+
+    pub(super) fn seed_units(&mut self, stats: &mut SearchStats) -> bool {
+        let mut consistent = true;
+        for i in 0..self.active_clause_count() {
+            stats.clause_visits += 1;
+            match self.indexed_clause(i) {
+                [] => {
+                    consistent = false;
+                    break;
+                }
+                &[l] => {
+                    stats.lit_inspections += 1;
+                    self.pending.push(l);
+                }
+                _ => {}
+            }
         }
         consistent
     }
@@ -105,24 +121,13 @@ impl UBoard {
         if model.len() != self.assign.len() + 1 {
             return Err("Incorrect reversible model buffer length".into());
         }
+        if self.free_marks <= self.assign.iter().filter(|v| v.is_none()).count() {
+            return Err("Insufficient marks for reversible DFS".into());
+        }
         *stats = SearchStats::default();
         let base = self.trail.len();
         self.mark(None);
-        let mut consistent = true;
-        for i in 0..self.active_clause_count() {
-            stats.clause_visits += 1;
-            match self.indexed_clause(i) {
-                [] => {
-                    consistent = false;
-                    break;
-                }
-                &[l] => {
-                    stats.lit_inspections += 1;
-                    self.pending.push(l);
-                }
-                _ => {}
-            }
-        }
+        let mut consistent = self.seed_units(stats);
         loop {
             if !consistent {
                 while self.trail.len() > base {

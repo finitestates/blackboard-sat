@@ -1072,3 +1072,24 @@ The equivalent command-line experiment is `blackboard_sat problem.cnf --root-lea
 | Discovery and transformation | [Selectors](src/pilot/selectors.rs), [steps](src/pilot/steps.rs), [symmetry](src/pilot/symmetry.rs) |
 | Specialized operations | [Normalization](src/pilot/program/normal.rs), [candidate state](src/pilot/program/extra.rs), [polynomial exits](src/pilot/program/poly.rs) |
 | Search and persistence | [DFS](src/pilot/search.rs), [checkpoints](src/pilot/search/checkpoint.rs), [REPL](src/pilot/repl.rs) |
+
+## Reversible Pilot
+
+Run `blackboard_sat --reversible-pilot FILE.cnf PROGRAM [--model]`. Exit codes are 10 for SAT, 20 for UNSAT and 2 for errors. In Rust, use `pilot::ReversiblePilot::compile(source)` followed by `solve_into(&formula, &mut model, &mut stats)`. The model has one slot per declared variable plus slot zero. The caller can reuse the compiled policy. This mode does not load or write normal Pilot checkpoints.
+
+The program is a sequence, optionally preceded by one macro definition per line. A recursive target of `rec` repeats the entry sequence. The following policy counts child returns and tries both polarity and multiway splits.
+
+```text
+macro done(v) = set search.returns = get(search.returns) + 1 ; set table.visits[v] = table.visits[v] + 1
+if n <= 22 then solve-leaf else {
+    try choicesplit @tightest-eo order=degree recurse rec after done(0)
+    else split @top-jw recurse rec after done(1)
+}
+```
+
+- **Control.** Use `if`, `else`, `while`, `for`, `repeat`, `loop`, `break`, `continue`, `return`, `try`, `restart`, integer locals and selector bindings. The interpreter shares the Pilot statement parser, checked integer evaluator and Iverson reduction cursors. `set`, `get`, indexed reads and `decay table.NAME A/B` use Pilot memory. Outer integer updates and scratch writes survive a probe. Persistent writes, nested probes, restarts and search transfers are forbidden inside probes.
+- **Scope.** A branch restores its parent board, elimination depth and path bank. An `after NAME(args)` hook runs on each completed child, including immediate conflict. It can commit search and table updates. An error rolls back its writes. Hooks cannot change the board. A restart clears unfinished branches. Search and table state carry over.
+- **Selection.** Use `@top-var`, `@top-jw`, `@top-bal-var`, `@top-big-var`, `@top-bve-shrink`, `@top-amo-var`, `@top-eo-var`, `@smallest-eo`, `@tightest-eo` or `@top-sym`. Branches include literal `split`, `clausesplit`, explicit `cubesplit` covers and `choicesplit` with all four value orders. Cube covers are limited to 16 cubes over 12 variables. Uncovered assignments must conflict under unit propagation. A choice group is rechecked against its positive row and binary exclusions.
+- **Moves.** Use `resolve`, `res-pair`, `add-clause --rup`, `del-clause --rup`, `assume`, `sym-break mode=compact` and `fl-local cands`. Compact symmetry requires a verified permutation and binary exclusions. Failed-literal probing tests each sign in a bounded breadth-first neighborhood and forces the opposite of a conflicting trial. The default is one hop and four variables in the benchmark, eight variables in the interpreter. A negative search result reached using an explicit node assumption is rechecked on the restored input before reporting UNSAT.
+- **Exits.** `solve-2sat`, `solve-horn` and `try-model` read the current residual. In this mode `solve-leaf` and falling off a sequence use indexed DFS on the same board, including above 22 variables. SAT witnesses are completed, lifted and checked against the input. A capability error names unsupported operations such as fresh-variable definitions, substitution, noncompact symmetry, cone probing and component factoring.
+- **Resources.** For n variables the board reserves n BVE frames and 2n + 8 marks. Derived budgets are the initial active clause count plus n + 8 headers and the initial literal count plus 4n + 36 literals. The policy has one million statement and loop steps, ten million compute units, a 262,144-slot expression budget and a 32-level block and helper nesting limit. OR search uses an explicit stack. The fixed board buffers are separate from allocations for policy evaluation, selectors and return frames.

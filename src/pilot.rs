@@ -613,17 +613,20 @@ fn emit_info<W: Write>(out: &mut W, json_mode: bool, event: &str, msg: &str) {
     }
 }
 
-fn top_degree_vars(f: &Formula, k: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
-    let mut deg = vec![0usize; f.num_vars + 1];
-    let mut bdeg = vec![0usize; f.num_vars + 1];
-    for &u in &f.unit_lits {
+fn top_degree_vars(
+    f: &impl crate::reversible::BoardView,
+    k: usize,
+) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let mut deg = vec![0usize; f.num_vars() + 1];
+    let mut bdeg = vec![0usize; f.num_vars() + 1];
+    for &u in f.separate_units() {
         let v = lit_var(u);
-        if v <= f.num_vars {
+        if v <= f.num_vars() {
             deg[v] += 1;
         }
     }
-    for cid in 0..f.num_clauses() {
-        let cl = f.clause(cid);
+    for cid in 0..f.indexed_count() {
+        let cl = f.indexed_clause(cid);
         let is_bin = cl.len() == 2;
         for &l in cl {
             let v = lit_var(l);
@@ -633,7 +636,7 @@ fn top_degree_vars(f: &Formula, k: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>
             }
         }
     }
-    let mut vars: Vec<usize> = (1..=f.num_vars).filter(|&v| deg[v] > 0).collect();
+    let mut vars: Vec<usize> = (1..=f.num_vars()).filter(|&v| deg[v] > 0).collect();
     vars.sort_by(|&a, &b| (deg[b], bdeg[b]).cmp(&(deg[a], bdeg[a])));
     vars.truncate(k);
     (vars, deg, bdeg)
@@ -914,6 +917,9 @@ mod flight;
 mod memory;
 mod params;
 mod program;
+#[cfg(test)]
+pub(crate) use program::reversible::transaction_trace;
+pub use program::reversible::{PolicyError, ReversiblePilot};
 mod repl;
 mod search;
 mod selectors;

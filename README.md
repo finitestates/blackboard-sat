@@ -154,13 +154,25 @@ Pilot v48 uses `fuel-v2` exclusively. A stopped expression contributes its perfo
 
 ## Benchmarks & Experiments
 
-The [v50 comparison](benchmarks/reversible-v50.md) measures production RFS, reversible DFS and reversible BVE followed by DFS. To replay the separate [Coq correspondence tests](spec/reversible/README.md#compare-rust-with-extracted-coq), run `make -C spec/reversible correspondence`.
+The [v51 comparison](benchmarks/reversible-v51.md) measures production RFS, indexed DFS, BVE followed by DFS and Reversible Pilot on the [v50 inputs](benchmarks/reversible-v50.md). To replay the separate [Coq correspondence tests](spec/reversible/README.md#compare-rust-with-extracted-coq), run `make -C spec/reversible correspondence`.
 
 Detailed historical benchmark tables (v30–v36) and ongoing experimental results live in [EXPERIMENTS_LOG.md](EXPERIMENTS_LOG.md). Highlights from the native solver baselines:
 
 - **Stateless multi-core RFS (`--split sp-cube4`, v30–v31):** `3.44×–3.83×` 4-thread speedup (`~3–4 MB` peak RAM) on random 3-SAT UNSAT `n = 200..250`, with `183/212` solved on SATLIB (1T, 6s) and `23/23` on the synthetic structured suite.
 - **Standalone logical compiler (`--compile-fast`, v30):** `1.43×–1.46×` overall wall-time speedup (`+9` to `+10` solved out of 173) in front of MiniSat, CaDiCaL, and CryptoMiniSat5, including `668×–705×` on PHP 6–13 and `205×–233×` on algebraic-structured families.
 - **FSS constant-reach gate & SAT sniper (v34–v36):** `--fl-reach 75` cuts random 3-SAT wall time to `0.66×–0.82×`; opt-in `--sat-rod 16` cuts 1T SAT wall time to `0.328×` (`0.615×` overall).
+
+## Reversible Pilot (experimental)
+
+The opt-in engine runs a Pilot sequence on one reversible board. RFS remains the default.
+
+```sh
+cargo build --release
+target/release/blackboard_sat --reversible-pilot problem.cnf \
+  'try fl-local cands hops=1 limit=4 @top-var else noop ; try choicesplit @tightest-eo else split @top-jw' --model
+```
+
+See the [policy subset](PILOT_MANUAL.md#reversible-pilot) for scope rules, limits and the Rust API.
 
 ## Experimental reversible elimination
 

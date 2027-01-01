@@ -139,7 +139,7 @@ impl Cache {
 // A binary (!a OR !b) is evidence of mutual exclusion, even for signed choices.
 // Only a matching at-least-one clause and ALL pair edges permit a multiway split.
 pub(super) fn group(
-    f: &Formula,
+    f: &impl crate::reversible::BoardView,
     sel: &str,
     index: usize,
     work: &mut Work,
@@ -152,12 +152,12 @@ pub(super) fn group(
             return g.pick(sel, index, work);
         }
     }
-    work.tick((f.num_vars + 1) as u64);
+    work.tick((f.num_vars() + 1) as u64);
     let mut edges = BTreeSet::new();
-    let mut degree = vec![0usize; f.num_vars + 1];
+    let mut degree = vec![0usize; f.num_vars() + 1];
 
     let pair = |a: Lit, b: Lit| (a.min(b), a.max(b));
-    for id in 0..f.num_clauses() {
+    for id in 0..f.indexed_count() {
         if cap.reached(*work) {
             return None;
         }
@@ -197,7 +197,7 @@ pub(super) fn group(
     if sel == "@top-amo-var" {
         // Orient the exclusion graph by literal ID to visit each triangle once.
         let mut forward = BTreeMap::<Lit, Vec<Lit>>::new();
-        let mut amo = vec![0usize; f.num_vars + 1];
+        let mut amo = vec![0usize; f.num_vars() + 1];
         for &(a, b) in &edges {
             if cap.reached(*work) {
                 return None;
@@ -205,7 +205,7 @@ pub(super) fn group(
             work.tick(1);
             forward.entry(a).or_default().push(b);
         }
-        work.tick((f.num_vars + 1) as u64);
+        work.tick((f.num_vars() + 1) as u64);
         for (&a, next) in &forward {
             for (i, &b) in next.iter().enumerate() {
                 if cap.reached(*work) {
@@ -228,7 +228,7 @@ pub(super) fn group(
     }
     let mut groups = BTreeSet::new();
     let mut buf = Vec::new();
-    for id in 0..f.num_clauses() {
+    for id in 0..f.indexed_count() {
         if cap.reached(*work) {
             return None;
         }

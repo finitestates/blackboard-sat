@@ -3,6 +3,7 @@ mod inputs;
 use blackboard_sat::{
     alloc,
     lit::Formula,
+    pilot::ReversiblePilot,
     reversible::{Board, SearchStats, UBoard},
     rfs::{solve_rfs_parallel, RfsConfig},
     scheduler::SolveOutcome,
@@ -17,16 +18,43 @@ enum Engine {
     Rfs,
     Dfs,
     Bve,
+    Pilot,
 }
 
-fn solve(engine: Engine, f: &Formula) -> (SolveOutcome, Option<u64>, Option<SearchStats>) {
+const POLICY: &str = "
+    if depth == 0 then {
+        try sym-break mode=compact auto else noop ;
+        try fl-local cands hops=1 limit=4 @top-var else noop
+    } ;
+    if depth >= 2 or n <= 22 then solve-leaf else {
+        try choicesplit @tightest-eo else split @top-jw
+    }";
+
+fn solve(
+    engine: Engine,
+    f: &Formula,
+    policy: &ReversiblePilot,
+) -> (SolveOutcome, Option<u64>, SearchStats) {
     if matches!(engine, Engine::Rfs) {
-        let (out, stats, _) = solve_rfs_parallel(f, RfsConfig::default(), 1);
-        return (out, Some(stats.work.ticks), None);
+        let (out, stats, root) = solve_rfs_parallel(f, RfsConfig::default(), 1);
+        // RFS exposes split, unit-removal and bit-leaf counters. The tree
+        // has one first child per expanded node and one root.
+        let native = SearchStats {
+            decisions: stats.splits,
+            propagations: (root.units_removed + stats.tree_reduce.units_removed) as u64,
+            backtracks: stats
+                .nodes
+                .saturating_sub(1 + stats.splits + stats.comp_splits),
+            clause_visits: stats.leaf_stats.clause_checks,
+            lit_inspections: 0,
+        };
+        return (out, Some(stats.work.ticks), native);
     }
     let mut stats = SearchStats::default();
     let mut model = vec![0; f.num_vars + 1];
-    let sat = if matches!(engine, Engine::Bve) {
+    let sat = if matches!(engine, Engine::Pilot) {
+        policy.solve_into(f, &mut model, &mut stats).unwrap()
+    } else if matches!(engine, Engine::Bve) {
         // A reproducible baseline policy: one ascending pass, one input's
         // worth of literal space and one frame per variable.
         let mut bve =
@@ -54,20 +82,21 @@ fn solve(engine: Engine, f: &Formula) -> (SolveOutcome, Option<u64>, Option<Sear
             SolveOutcome::Unsat
         },
         None,
-        Some(stats),
+        stats,
     )
 }
 
 fn benchmark(family: &str, id: usize, f: Formula) {
+    let policy = ReversiblePilot::compile(POLICY).unwrap();
     let mut verdict = None;
-    let mut engines = [Engine::Rfs, Engine::Dfs, Engine::Bve];
+    let mut engines = [Engine::Rfs, Engine::Dfs, Engine::Bve, Engine::Pilot];
     for round in 0..=9 {
         for engine in engines {
             let baseline = alloc::live_bytes();
             let count = alloc::alloc_count();
             alloc::reset_peak();
             let start = Instant::now();
-            let (answer, ticks, stats) = solve(engine, &f);
+            let (answer, ticks, stats) = solve(engine, &f, &policy);
             let ns = start.elapsed().as_nanos();
             let peak = alloc::peak_bytes() - baseline;
             let allocations = alloc::alloc_count() - count;
@@ -90,18 +119,18 @@ fn benchmark(family: &str, id: usize, f: Formula) {
                 f.num_vars
             );
             if round != 0 {
-                let counters = stats.map_or_else(
-                    || ",,,,".to_string(),
-                    |s| {
-                        format!(
-                            "{},{},{},{},{}",
-                            s.decisions,
-                            s.propagations,
-                            s.backtracks,
-                            s.clause_visits,
-                            s.lit_inspections
-                        )
-                    },
+                let inspections = if ticks.is_none() {
+                    stats.lit_inspections.to_string()
+                } else {
+                    String::new()
+                };
+                let counters = format!(
+                    "{},{},{},{},{}",
+                    stats.decisions,
+                    stats.propagations,
+                    stats.backtracks,
+                    stats.clause_visits,
+                    inspections
                 );
                 println!(
                     "{family},{},{id},{engine:?},{round},{sat},{ns},{peak},{allocations},{},{counters}",

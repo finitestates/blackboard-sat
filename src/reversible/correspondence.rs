@@ -23,6 +23,46 @@ impl Oracle {
         line.trim_end().to_owned()
     }
 
+    fn check_pilot(&mut self, f: &Formula, case: usize) -> usize {
+        if f.num_vars == 0 {
+            return 0;
+        }
+        let mut failures = 0;
+        let x = (case % f.num_vars + 1) as i32;
+        let x = if case % 2 == 0 { x } else { -x };
+        let expected = crate::pilot::transaction_trace(f, x);
+        writeln!(
+            self.input,
+            "probe\nwrite 1\nwrite 3\ntrial {x}\nworld\nexit\nworld"
+        )
+        .unwrap();
+        writeln!(self.input, "hook\nwrite 1\nwrite 5\nworld\nabort\nworld").unwrap();
+        writeln!(self.input, "hook\nwrite 1\nwrite 7\nworld\ncommit\nworld").unwrap();
+        for line in expected {
+            assert_eq!(self.reply(), line, "world case {case}");
+        }
+        let mut b = Board::new(f).unwrap();
+        let mut stats = super::SearchStats::default();
+        if b.propagate(None, &mut stats) {
+            for candidate in [x, -x] {
+                let before = b.clone();
+                if b.probe_conflict(&[lit_from_dimacs(candidate)], &mut stats)
+                    .unwrap()
+                {
+                    failures += 1;
+                    writeln!(self.input, "failed {candidate}").unwrap();
+                    assert_eq!(
+                        self.reply(),
+                        "UNSAT",
+                        "failed literal {candidate}, case {case}"
+                    );
+                }
+                assert_eq!(before, b);
+            }
+        }
+        failures
+    }
+
     fn check_search(&mut self, b: &Board, case: usize) {
         use UndoOp::*;
         writeln!(self.input, "show").unwrap();
@@ -52,14 +92,26 @@ impl Oracle {
         for c in &b.clauses {
             clause(&mut out, c);
         }
-        out.push('|');
+        for ids in [&b.der_sparse.ids, &b.der_sparse.positions] {
+            out.push('|');
+            for i in ids {
+                write!(out, ",{i}").unwrap();
+            }
+        }
+        write!(out, "|{}", b.der_sparse.active).unwrap();
         for c in &b.der {
             clause(&mut out, c);
         }
         out.push('|');
-        for (i, c) in b.der_hidden.iter().rev() {
-            write!(out, "h{i}").unwrap();
-            clause(&mut out, c);
+        let mut occ = Vec::new();
+        for v in 1..=b.assign.len() as i32 {
+            for l in [v, -v] {
+                occ.extend(b.derived_occ(lit_from_dimacs(l)).map(|id| (l, id)));
+            }
+        }
+        occ.sort_unstable();
+        for (l, id) in occ {
+            write!(out, "{l}:{id},").unwrap();
         }
         out.push('|');
         for op in b.trail.iter().rev() {
@@ -67,7 +119,7 @@ impl Oracle {
                 OrigShorten(i, j) => write!(out, "s{i},{j}"),
                 OrigHide(i, j) => write!(out, "h{i},{j}"),
                 DerShorten(i, j) => write!(out, "d{i},{j}"),
-                DerHide => write!(out, "H"),
+                DerHide(i, p) => write!(out, "H{i},{p}"),
                 DerAdd => write!(out, "+"),
                 Assign(v) => write!(out, "a{v}"),
                 Mark(_) => write!(out, "m"),
@@ -87,6 +139,12 @@ impl Oracle {
         let n = b.assign.len();
         if n != 0 {
             for x in [1, -1] {
+                if x < 0 && case % 3 == 0 {
+                    // Growing across a hidden boundary moves an existing ID.
+                    b.hide_der(0);
+                    writeln!(self.input, "dh 0").unwrap();
+                    self.check_search(b, case);
+                }
                 let y = n as i32;
                 let start = b.lits.len() - b.free_lits;
                 b.lits[start..start + 2].copy_from_slice(&[lit_from_dimacs(x), lit_from_dimacs(y)]);
@@ -100,7 +158,6 @@ impl Oracle {
         let mut shadow = b.clone();
         for v in 1..=n {
             let start = b.trail.len();
-            let mut hidden = b.der_hidden.len();
             let signed = if (case >> (v - 1)) & 1 == 0 {
                 v as i32
             } else {
@@ -131,10 +188,8 @@ impl Oracle {
                         shadow.shorten_der(i as usize, j as usize);
                         writeln!(self.input, "ds {i} {j}")
                     }
-                    DerHide => {
-                        let i = b.der_hidden[hidden].0;
-                        hidden += 1;
-                        shadow.hide_der(i);
+                    DerHide(i, _) => {
+                        shadow.hide_der(i as usize);
                         writeln!(self.input, "dh {i}")
                     }
                     DerAdd => unreachable!(),
@@ -311,6 +366,7 @@ fn extracted_search_and_elimination() {
         input: BufWriter::new(child.stdin.take().unwrap()),
         output: BufReader::new(child.stdout.take().unwrap()),
     };
+    let mut failed_literals = 0;
     let mut transitions = 0;
     let mut commits = 0;
     let mut rejects = 0;
@@ -341,6 +397,7 @@ fn extracted_search_and_elimination() {
             _ => (4 * n, 16 * n, n),
         };
         let (verdict, steps) = oracle.check_dfs(&f, case, limits);
+        failed_literals += oracle.check_pilot(&f, case);
         sat += usize::from(verdict);
         transitions += steps;
         let depth = oracle.check_bve(&f, case, limits);
@@ -351,5 +408,31 @@ fn extracted_search_and_elimination() {
     }
     drop(oracle);
     assert!(child.wait().unwrap().success());
+    assert!(failed_literals > 0);
+    println!("{failed_literals} failed literals checked");
     println!("{cases} formulas, {sat} SAT, {transitions} search transitions, {commits} eliminations and inverses, {rejects} rejections");
+}
+
+#[test]
+fn mixed_policies_match_truth_tables() {
+    use crate::pilot::ReversiblePilot;
+    let policies=[
+        "try resolve @top-bve-shrink else noop ; try fl-local cands hops=1 limit=4 @top-var else noop ; solve-leaf",
+        "probe { try resolve @top-var else noop } ; try sym-break mode=compact auto else noop ; try split @top-jw else solve-leaf",
+        "try choicesplit @smallest-eo else { try solve-2sat else { try solve-horn else split @top-var } }"
+    ].map(|s|ReversiblePilot::compile(s).unwrap());
+    for case in 1..=1024 {
+        let f = generated(case);
+        let expected = (0..1 << f.num_vars).any(|bits| f.verify_model(&model(f.num_vars, bits)));
+        for (index, p) in policies.iter().enumerate() {
+            let mut witness = vec![9; f.num_vars + 1];
+            let result = p.solve_into(&f, &mut witness, &mut Default::default());
+            assert_eq!(result, Ok(expected), "case {case}, policy {index}");
+            if expected {
+                assert!(f.verify_model(&witness));
+            } else {
+                assert!(witness.iter().all(|&v| v == 9));
+            }
+        }
+    }
 }

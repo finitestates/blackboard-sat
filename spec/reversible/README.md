@@ -1,6 +1,6 @@
 # Two-Sided Blackboard Coq Proof Suite
 
-These seven Coq modules model a reversible SAT machine and Pilot runtime.
+These eight Coq modules model a reversible SAT machine and Pilot runtime.
 Their theorems and corollaries concern the abstract machine. They do
 not establish that the Rust solver implements it.
 
@@ -70,10 +70,31 @@ entry popped during a mark unwind. The independent DFS and BVE comparisons
 retained the same verdict and elimination counts as v49. Both Coq versions
 checked the expanded proof suite without warnings.
 
+## Reversible Pilot correspondence
+
+The v51 proof build includes the 17 theorems in `ReversiblePilot.v`. Both
+Coq 8.16.1 and 8.20.1 passed the source and proof gates without warnings.
+The extracted test used Coq 8.20.1 and OCaml 5.3.0 on the same 8,970 inputs.
+It checked 478,510 forward and inverse transitions, 29,083 accepted
+eliminations and their inverses, and 13,676 rejections. A third of the
+case IDs exercise adding a derived clause across a hidden boundary when
+the variable domain is nonempty.
+
+The oracle tracks the permanent-ID arena and projects it onto the older
+newest-first logical clause list. Rust and Coq compare sparse permutations,
+every backing slice, the occurrence multiset including duplicates, all
+three arena masses and the inverse positions. Transaction traces compare
+a repeatedly written register, board restoration and hook write protection.
+Rust checks its own full board and memory snapshots on abort. The extracted
+DFS also checked that adding each of 2,089 literals reported as failed
+made the input unsatisfiable. This checks the implication used by probing.
+The theorem assumes a valid propagation trace, and the tests do not prove
+the Rust interpreter correct.
+
 ## Proof modules
 
+- `ReversiblePilot.v` — Indexed derived arena, transaction isolation, failed literals, RUP, symmetry and OR partitions.
 - `UnifiedReversibleBoard.v` — Sparse original IDs, occurrence index invariance, derived storage, five conservation laws, trail bound and exact rollback.
-
 - `TwoSidedBlackboard.v` — Fixed-buffer two-sided clause/literal board, chalk conservation, mark-scoped unwind, and `BlackboardSpec.v` `SoundRewrite` bridge.
 - `ReversibleMemory.v` — Generation-stamped first-touch undo memory (`<= N` undo entries), nested rollback, and atomic top-level hook commit.
 - `UnifiedPilotState.v` — Couples `TwoSidedBlackboard` + `ReversibleMemory` across `M_Node`, `M_Probe`, and `M_Hook`.

@@ -2,6 +2,7 @@
    solving, formula evaluation and lifting come from the extracted modules. *)
 module S = ReversibleSearch
 module E = ReversibleBVE
+module P = ReversiblePilot
 module U = UnifiedReversibleBoard
 module L = Stdlib.List
 
@@ -31,7 +32,7 @@ let solve n f =
   | S.ResUnsat -> "UNSAT"
   | _ -> failwith "Coq DFS aborted or returned an invalid model"
 
-let show_search (b : U.coq_UBoard) =
+let show_search (d : P.coq_DerArena) hidden (b : U.coq_UBoard) =
   let open U in
   let print = Printf.printf in
   let clause (c : U.B.coq_ClauseSlice) =
@@ -44,14 +45,22 @@ let show_search (b : U.coq_UBoard) =
   ids b.ub_sparse.sp_id_of_pos;
   ids b.ub_sparse.sp_pos_of_id;
   L.iter clause b.ub_orig;
-  print_char '|'; L.iter clause b.ub_der;
-  print_char '|'; L.iter (fun (i,c) -> print "h%d" i; clause c) b.ub_der_hid;
+  if P.da_clause_mass d <> 2 || P.da_active_lit_mass d <> 4 || P.da_occ_mass d <> 4
+     || d.da_free_cl <> b.ub_free_cl || d.da_free_lits <> b.ub_free_lits
+  then failwith "derived mass";
+  ids d.da_sparse.sp_id_of_pos; ids d.da_sparse.sp_pos_of_id;
+  print "|%d" d.da_sparse.sp_active;
+  L.iter clause d.da_clauses;
+  print_char '|';
+  L.iter (fun (l,id) -> print "%d:%d," l id)
+    (L.sort compare (L.map (fun (l,id) -> signed l,id) d.da_occ));
+  let hidden = ref hidden in
   print_char '|';
   L.iter (function
     | UU_OrigShorten (i,j) -> print "s%d,%d" i j
     | UU_OrigHide (i,j) -> print "h%d,%d" i j
-    | UU_DerShorten (i,j) -> print "d%d,%d" i j
-    | UU_DerHide -> print_char 'H'
+    | UU_DerShorten (_,j) -> let (i,_) = L.hd !hidden in hidden := L.tl !hidden; print "d%d,%d" i j
+    | UU_DerHide -> let (i,p) = L.hd !hidden in hidden := L.tl !hidden; print "H%d,%d" i p
     | UU_DerAdd -> print_char '+'
     | UU_Assign v -> print "a%d" v
     | UU_Mark -> print_char 'm') b.ub_utrail;
@@ -74,6 +83,26 @@ let show_bve n state lifts =
 
 let run n c l k f =
   let search = ref (U.init_uboard f n (n+1) 2 4) in
+  let arena = ref (P.init_der_arena 2 4) in
+  let positions = ref [] in
+  (* The old logical list is newest-first. The arena has permanent IDs. *)
+  let index i =
+    let d = !arena in
+    let ids = L.init (P.da_used d) Fun.id |> L.rev
+      |> L.filter (fun id -> L.nth d.da_sparse.sp_pos_of_id id < d.da_sparse.sp_active) in
+    if L.map (L.nth d.da_clauses) ids <> !search.ub_der then failwith "active projection";
+    L.length (L.filter (fun id -> id > i) ids) in
+  let undo_arena = function
+    | U.UU_DerAdd -> arena := Option.get (P.da_undo_add !arena)
+    | U.UU_DerHide ->
+        let (_,p) = L.hd !positions in positions := L.tl !positions;
+        arena := Option.get (P.da_undo_hide !arena p)
+    | U.UU_DerShorten (_,j) ->
+        let (i,_) = L.hd !positions in positions := L.tl !positions;
+        arena := Option.get (P.da_undo_shorten !arena i j)
+    | _ -> () in
+  let world = ref {P.rp_mode=P.RPNode; rp_board= !search; rp_mem=ReversibleMemory.init_mem [0] 8} in
+  let update fn = world := Option.get (fn !world) in
   let bve = ref (E.init_bve f (n+1) c l k) in
   let lifts = ref [] in
   let step op = search := Option.get (U.ustep_fwd !search op) in
@@ -81,7 +110,7 @@ let run n c l k f =
   let rec loop () =
     match String.split_on_char ' ' (read_line ()) with
     | ["end"] ->
-        if !search <> U.init_uboard f n (n+1) 2 4 || !bve <> E.init_bve f (n+1) c l k
+        if !arena <> P.init_der_arena 2 4 || !positions <> [] || !search <> U.init_uboard f n (n+1) 2 4 || !bve <> E.init_bve f (n+1) c l k
         then failwith "incomplete rollback";
         print_endline "restored"
     | cmd ->
@@ -90,12 +119,42 @@ let run n c l k f =
         | ["assign"; v] -> let x, b = lit (int v) in step (U.UO_Assign (x,b))
         | ["hide"; i] -> step (U.UO_OrigHide (int i))
         | ["shorten"; i; j] -> step (U.UO_OrigShorten (int i,int j))
-        | "add" :: xs -> step (U.UO_DerAdd (L.map (fun x -> lit (int x)) xs))
-        | ["dh"; i] -> step (U.UO_DerHide (int i))
-        | ["ds"; i; j] -> step (U.UO_DerShorten (int i,int j))
-        | ["unwind"] -> search := Option.get (U.unwind_uboard_to_mark !search)
-        | ["back"] -> search := Option.get (U.ustep_bwd !search)
-        | ["show"] -> show_search !search
+        | "add" :: xs ->
+            let cl = L.map (fun x -> lit (int x)) xs in
+            arena := Option.get (P.da_add !arena cl); step (U.UO_DerAdd cl)
+        | ["dh"; i] ->
+            let id = int i in step (U.UO_DerHide (index id));
+            let p,d = Option.get (P.da_hide !arena id) in
+            positions := (id,p) :: !positions; arena := d
+        | ["ds"; i; j] ->
+            let id = int i in step (U.UO_DerShorten (index id,int j));
+            positions := (id,0) :: !positions;
+            arena := Option.get (P.da_shorten !arena id (int j))
+        | ["unwind"] ->
+            let rec pop = function
+              | U.UU_Mark :: _ -> ()
+              | op :: xs -> undo_arena op; pop xs
+              | [] -> failwith "missing mark" in
+            pop !search.ub_utrail;
+            search := Option.get (U.unwind_uboard_to_mark !search)
+        | ["back"] ->
+            undo_arena (L.hd !search.ub_utrail);
+            search := Option.get (U.ustep_bwd !search)
+        | ["show"] -> ignore (index 0); show_search !arena !positions !search
+        | ["failed"; v] -> print_endline (solve n ([lit (int v)] :: f))
+        | ["probe"] -> update P.rp_enter_probe
+        | ["hook"] -> update P.rp_enter_hook
+        | ["abort"] -> update P.rp_abort_hook
+        | ["commit"] -> update P.rp_commit_hook
+        | ["write"; v] -> update (fun w -> P.rp_step w (P.RPA_Write (0,int v)))
+        | ["trial"; v] ->
+            let x,b = lit (int v) in
+            update (fun w -> P.rp_step w (P.RPA_Board (U.UO_Assign (x,b))))
+        | ["exit"] -> update P.rp_exit_probe
+        | ["world"] ->
+            Printf.printf "%d %b %b\n" (L.hd !world.rp_mem.ms_slots).sl_val
+              (!world.rp_board = !search)
+              (P.rp_step !world (P.RPA_Board U.UO_Mark) = None)
         | ["elim"; v] ->
             let x = int v - 1 in
             (match E.bve_step_fwd !bve x with

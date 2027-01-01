@@ -5,11 +5,12 @@ import sys
 from collections import defaultdict
 from statistics import median
 
-ENGINES = ("Rfs", "Dfs", "Bve")
+ENGINES = ("Rfs", "Dfs", "Bve", "Pilot")
 
 
 def summarize(paths):
     samples = defaultdict(list)
+    engines = None
     for path in paths:
         seen = set()
         with open(path, newline="") as file:
@@ -20,7 +21,9 @@ def summarize(paths):
                     raise ValueError(f"Duplicate or unknown sample in {path}: {sample}")
                 seen.add(sample)
                 samples[key].append(row)
-        if len(seen) != 79 * len(ENGINES) * 9:
+        if engines is None:
+            engines = ENGINES if any(e == "Pilot" for _, e, _ in seen) else ENGINES[:3]
+        if len(seen) != 79 * len(engines) * 9:
             raise ValueError(f"Incomplete benchmark run: {path}")
 
     expected = [i for i in range(1, 10) for _ in paths]
@@ -30,7 +33,7 @@ def summarize(paths):
             raise ValueError(f"Inconsistent verdicts for {key}")
         result = dict(zip(("family", "vars", "id"), key))
         result["sat"] = verdicts.pop()
-        for engine in ENGINES:
+        for engine in engines:
             group = [r for r in rows if r["engine"] == engine]
             rounds = sorted(int(r["round"]) for r in group)
             if rounds != expected:
@@ -42,8 +45,10 @@ def summarize(paths):
                 if len(ticks) != 1:
                     raise ValueError(f"Non-deterministic RFS work for {key}")
                 result["rfs_ticks"] = ticks.pop()
-            elif "decisions" in group[0]:
+            if group[0].get("decisions"):
                 for name in ("decisions", "propagations", "backtracks", "clause_visits", "lit_inspections"):
+                    if engine == "Rfs" and name == "lit_inspections":
+                        continue
                     values = {int(r[name]) for r in group}
                     if len(values) != 1:
                         raise ValueError(f"Inconsistent {name} for {key} / {engine}")

@@ -11,17 +11,29 @@ pub trait BoardView {
     }
     fn indexed_count(&self) -> usize;
     fn indexed_clause(&self, i: usize) -> &[Lit];
-    fn active_cnf(&self) -> impl Iterator<Item = &[Lit]> + Clone;
+    fn active_cnf(&self) -> impl Iterator<Item = &[Lit]> + Clone
+    where
+        Self: Sized;
+    fn input_formula(&self) -> Option<&Formula> {
+        None
+    }
     fn active_clause_count(&self) -> usize;
     fn active_lit_count(&self) -> usize {
-        self.active_cnf().map(<[Lit]>::len).sum()
+        (0..self.indexed_count())
+            .map(|i| self.indexed_clause(i).len())
+            .sum::<usize>()
+            + self.separate_units().len()
+    }
+    fn lit_occ_count(&self, lit: Lit) -> usize;
+}
+
+impl BoardView for Formula {
+    fn input_formula(&self) -> Option<&Formula> {
+        Some(self)
     }
     fn lit_occ_count(&self, lit: Lit) -> usize {
         self.active_cnf().flatten().filter(|&&l| l == lit).count()
     }
-}
-
-impl BoardView for Formula {
     fn separate_units(&self) -> &[Lit] {
         &self.unit_lits
     }
@@ -54,7 +66,11 @@ impl UBoard {
         self.sparse.ids[..self.sparse.active]
             .iter()
             .map(|&id| self.clauses[id])
-            .chain(self.der.iter().copied())
+            .chain(
+                self.der_sparse.ids[..self.der_sparse.active]
+                    .iter()
+                    .map(|&id| self.der[id]),
+            )
     }
 }
 
@@ -69,12 +85,12 @@ impl BoardView for UBoard {
         if i < self.sparse.active {
             self.clauses[self.sparse.ids[i]]
         } else {
-            self.der[i - self.sparse.active]
+            self.der[self.der_sparse.ids[i - self.sparse.active]]
         }
         .read(&self.lits)
     }
     fn active_clause_count(&self) -> usize {
-        self.sparse.active + self.der.len()
+        self.sparse.active + self.der_sparse.active
     }
     fn active_cnf(&self) -> impl Iterator<Item = &[Lit]> + Clone {
         self.headers().map(|c| c.read(&self.lits))
@@ -89,10 +105,8 @@ impl BoardView for UBoard {
             .filter(|&&id| self.sparse.contains(id))
             .count();
         orig + self
-            .der
-            .iter()
-            .flat_map(|c| c.read(&self.lits))
-            .filter(|&&l| l == lit)
+            .derived_occ(lit)
+            .filter(|&id| self.der_sparse.contains(id))
             .count()
     }
 }

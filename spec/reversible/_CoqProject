@@ -7,3 +7,4 @@ PilotCESK.v
 ReversibleSearch.v
 ReversibleBVE.v
 UnifiedReversibleBoard.v
+ReversiblePilot.v

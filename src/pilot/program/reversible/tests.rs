@@ -1,0 +1,208 @@
+use super::*;
+const CNF: &str = "p cnf 4 4\n1 2 0\n-1 3 0\n-2 4 0\n-3 -4 0";
+fn run(cnf: &str, source: &str) -> bool {
+    let f = Formula::parse_dimacs(cnf).unwrap();
+    let p = ReversiblePilot::compile(source).unwrap();
+    let mut s = Session::new(&p, &f).unwrap();
+    let initial = s.board.clone();
+    let result = s.solve(&f);
+    assert_eq!(s.board, initial, "{source}");
+    let answer = result.unwrap_or_else(|e| panic!("{source}: {e}"));
+    if let Some(m) = &answer {
+        assert!(f.verify_model(m));
+    }
+    answer.is_some()
+}
+
+#[test]
+fn unsupported_even_in_dead_arms() {
+    for op in [
+        "bva",
+        "def-or 1 2",
+        "bridge",
+        "subst",
+        "eqsplit 1 2",
+        "pass t0",
+        "normalize",
+        "factor compact",
+        "xorsplit 1 2 3 4 5",
+        "card-split",
+        "sym-break auto",
+        "fl-local cone 1",
+        "split @top-bva",
+        "split @top-sim-eq",
+        "split @top-er",
+        "split @top-bridge",
+    ] {
+        assert!(
+            matches!(
+                ReversiblePilot::compile(&format!("if n < 0 then {op}")),
+                Err(PolicyError::Unsupported(_))
+            ),
+            "{op}"
+        );
+    }
+}
+
+#[test]
+fn control_and_reductions() {
+    let p = ReversiblePilot::compile(
+        "
+        int a = 0 ;
+        for v = active do set a = a + 1 ;
+        while a < 6 do set a = a + 1 ;
+        loop { break } ;
+        repeat 2 do { set a = a + 1 ;
+        continue } ;
+        set search.mass = a + +/[clauses](#/[clause(_)](1)) ;
+        set table.t[1] = 10 ;
+        decay table.t 1/2 ;
+        probe { resolve 1 ;
+        set scratch[0] = clause_count ;
+        set a = 11 } ;
+        set search.test = a + scratch[0] ;
+        solve-leaf
+    ",
+    )
+    .unwrap();
+    let f = Formula::parse_dimacs(CNF).unwrap();
+    let mut s = Session::new(&p, &f).unwrap();
+    assert!(s.solve(&f).unwrap().is_some());
+    assert_eq!(s.memory.search["mass"], 16);
+    assert_eq!(s.memory.search["test"], 14);
+    assert_eq!(s.memory.tables["t"][1], 5);
+}
+
+#[test]
+fn hooks_commit_or_abort_and_child_paths_are_local() {
+    let p = ReversiblePilot::compile(
+        "
+        macro child = set path.x = 9 ; solve-leaf
+        macro done(v) = set search.x = v + get(path.x) ; set table.t[2] = last_child_var
+        macro bad = set search.x = 99 ; assume 2
+        set path.x = 3 ; split 1 recurse child after done(4)
+    ",
+    )
+    .unwrap();
+    let f = Formula::parse_dimacs(CNF).unwrap();
+    let mut s = Session::new(&p, &f).unwrap();
+    let before = s.board.clone();
+    assert!(s.solve(&f).unwrap().is_some());
+    assert_eq!(s.memory.search["x"], 7);
+    assert_eq!(s.memory.tables["t"][2], 1);
+    let saved = s.memory.clone();
+    assert!(s.hook("bad", &[]).is_err());
+    assert_eq!(s.memory, saved);
+    assert_eq!(s.board, before);
+}
+
+#[test]
+fn operators_and_exit_paths() {
+    for policy in [
+        "try add-clause --rup 1 else noop ; res-pair 0 1 ; solve-leaf",
+        "add-clause --rup 2 3 ; del-clause --rup 4 ; solve-2sat",
+        "resolve 1 ; try solve-horn else solve-leaf",
+        "try try-model scratch 0..3 else split @top-jw",
+        "macro leaf = solve-leaf\ncubesplit 1 2 | 1 -2 | -1 recurse leaf",
+        "macro leaf = solve-leaf\nclausesplit 1 3 recurse leaf",
+        "let v = @top-bal-var ; split v",
+        "fl-local cands hops=1 limit=4 @top-var ; solve-leaf",
+        "probe { assume 1 } ; solve-leaf",
+    ] {
+        assert!(run(CNF, policy));
+    }
+    let failed = "p cnf 3 3\n-1 2 0\n-1 -2 0\n1 3 0";
+    assert!(run(failed, "fl-local cands hops=0 1 ; solve-leaf"));
+    assert!(run(failed, "assume 1 ; solve-leaf"));
+    let eo = "p cnf 3 4\n1 2 3 0\n-1 -2 0\n-1 -3 0\n-2 -3 0";
+    assert!(run(eo, "sym-break mode=compact 1:2 ; solve-leaf"));
+    for order in ["natural", "reverse", "degree", "least-constraining"] {
+        assert!(run(eo, &format!("choicesplit @tightest-eo order={order}")));
+    }
+}
+
+#[test]
+fn functional_php7_choicesplit() {
+    // The benchmark PHP uses only at-least-one rows. Here each pigeon
+    // additionally has explicit pairwise exclusions, as required for EO.
+    use std::fmt::Write as _;
+    let mut text = String::from("p cnf 56 372\n");
+    for i in 0..8 {
+        for j in 1..=7 {
+            write!(text, "{} ", 7 * i + j).unwrap();
+        }
+        text.push_str("0\n");
+        for j in 1..=7 {
+            for k in 1..j {
+                writeln!(text, "-{} -{} 0", 7 * i + j, 7 * i + k).unwrap();
+            }
+            for k in 0..i {
+                writeln!(text, "-{} -{} 0", 7 * i + j, 7 * k + j).unwrap();
+            }
+        }
+    }
+    assert!(!run(
+        &text,
+        "try sym-break mode=compact auto else noop ; try choicesplit @tightest-eo else solve-leaf"
+    ));
+}
+
+#[test]
+fn cursor_values_and_fuel_match_on_the_same_rows() {
+    fn read(view: &dyn BoardView, expr: &control::ExprAst) -> (i64, Work) {
+        let mut extra = extra::Extra::default();
+        let mut occ = None;
+        let mut bulk = control::Bulk {
+            slots: 262_144,
+            held: 0,
+            fuel: 10000,
+            remaining: None,
+            interrupted: false,
+        };
+        let mut env = control::EvalEnv {
+            formula: Some(view),
+            extra: Some(&mut extra),
+            occ: Some(&mut occ),
+            bulk: Some(&mut bulk),
+            ..Default::default()
+        };
+        let mut work = Work::ZERO;
+        let value = control::eval_expr(
+            expr,
+            &BTreeMap::new(),
+            &memory::Memory::default(),
+            &mut env,
+            &mut work,
+            &mut control::unknown,
+        )
+        .unwrap();
+        (value, work)
+    }
+    let f = Formula::parse_dimacs(CNF).unwrap();
+    let b = UBoard::new(&f).unwrap();
+    for text in [
+        "+/(pos(_))",
+        "+/[clauses](#/[clause(_)](1))",
+        "+/[occ(1)](clause_len(_))",
+    ] {
+        let expr = control::parse_expr(text).unwrap();
+        assert_eq!(read(&f, &expr), read(&b, &expr));
+    }
+}
+
+#[test]
+fn restart_and_sibling_isolation() {
+    let f = Formula::parse_dimacs("p cnf 5 5\n-1 2 0\n-1 -2 0\n1 3 0\n3 4 0\n-4 5 0").unwrap();
+    let p=ReversiblePilot::compile("
+        macro done = set search.calls = get(search.calls) + 1 ; set search.sum = get(search.sum) + get(path.value)
+        macro child = set path.value = 77 ; resolve 4 ; solve-leaf
+        if get(search.ready) == 0 then { set search.ready = 1 ; restart } ;
+        set path.value = 3 ; split 1 recurse child after done
+    ").unwrap();
+    let mut s = Session::new(&p, &f).unwrap();
+    let before = s.board.clone();
+    assert!(f.verify_model(&s.solve(&f).unwrap().unwrap()));
+    assert_eq!(s.memory.search["calls"], 2);
+    assert_eq!(s.memory.search["sum"], 6);
+    assert_eq!(s.board, before);
+}

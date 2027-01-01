@@ -14,18 +14,18 @@ pub(in crate::pilot) struct OccCache {
 }
 
 impl OccCache {
-    pub fn build(f: &Formula, w: &mut Work) -> Self {
-        let n = f.num_vars;
-        let m = f.num_clauses();
+    pub fn build(f: &(impl crate::reversible::BoardView + ?Sized), w: &mut Work) -> Self {
+        let n = f.num_vars();
+        let m = f.indexed_count();
         let mut pos_occ: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
         let mut neg_occ: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
         let mut bin_deg: Vec<u32> = vec![0; n + 1];
-        w.tick((n + 1 + m + f.input_lits()) as u64);
+        w.tick((n + 1 + m + f.active_lit_count()) as u64);
         let mut is_2sat = true;
         let mut is_horn = true;
 
         for cid in 0..m {
-            let cl = f.clause(cid);
+            let cl = f.indexed_clause(cid);
             if cl.len() > 2 {
                 is_2sat = false;
             }
@@ -63,16 +63,16 @@ impl OccCache {
 /// Returns `Err("not_2sat")` if any clause has length > 2.
 /// Returns `Ok(None)` if UNSAT, `Ok(Some(model))` if SAT.
 pub(super) fn solve_2sat_formula(
-    f: &Formula,
+    f: &impl crate::reversible::BoardView,
     w: &mut Work,
 ) -> Result<Option<Vec<u8>>, &'static str> {
-    if f.unsat_on_load {
+    if f.input_formula().is_some_and(|f| f.unsat_on_load) {
         return Ok(None);
     }
-    let n = f.num_vars;
-    let m = f.num_clauses();
+    let n = f.num_vars();
+    let m = f.indexed_count();
     for cid in 0..m {
-        let cl = f.clause(cid);
+        let cl = f.indexed_clause(cid);
         if cl.len() > 2 {
             w.tick(cid as u64 + 1);
             return Err("not_2sat");
@@ -86,9 +86,9 @@ pub(super) fn solve_2sat_formula(
     let num_nodes = 2 * n;
     let node_of = |l: Lit| -> usize { 2 * (lit_var(l) - 1) + usize::from(lit_is_neg(l)) };
     let mut adj: Vec<Vec<u32>> = vec![Vec::new(); num_nodes];
-    w.tick((m + f.unit_lits.len() + num_nodes).max(1) as u64);
+    w.tick((m + f.separate_units().len() + num_nodes).max(1) as u64);
 
-    for &u in &f.unit_lits {
+    for &u in f.separate_units() {
         let v = lit_var(u);
         if v == 0 || v > n {
             continue;
@@ -97,7 +97,7 @@ pub(super) fn solve_2sat_formula(
         adj[node_of(lit_neg(u))].push(node_of(u) as u32);
     }
     for cid in 0..m {
-        let cl = f.clause(cid);
+        let cl = f.indexed_clause(cid);
         if cl.len() == 1 {
             let u = cl[0];
             adj[node_of(lit_neg(u))].push(node_of(u) as u32);
@@ -185,23 +185,23 @@ pub(super) fn solve_2sat_formula(
 /// Returns `Err("not_horn")` if any clause has > 1 positive literal.
 /// Returns `Ok(None)` if UNSAT, `Ok(Some(model))` if SAT.
 pub(super) fn solve_horn_formula(
-    f: &Formula,
+    f: &impl crate::reversible::BoardView,
     w: &mut Work,
 ) -> Result<Option<Vec<u8>>, &'static str> {
-    if f.unsat_on_load {
+    if f.input_formula().is_some_and(|f| f.unsat_on_load) {
         return Ok(None);
     }
-    let n = f.num_vars;
-    let m = f.num_clauses();
+    let n = f.num_vars();
+    let m = f.indexed_count();
     let mut neg_count = vec![0u32; m];
     let mut pos_lit: Vec<Option<usize>> = vec![None; m];
     let mut neg_occ: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
     let mut queue: Vec<usize> = Vec::new();
     let mut forced_true = vec![false; n + 1];
     let mut forced_false = vec![false; n + 1];
-    w.tick((n + 1 + f.unit_lits.len()) as u64);
+    w.tick((n + 1 + f.separate_units().len()) as u64);
 
-    for &u in &f.unit_lits {
+    for &u in f.separate_units() {
         let v = lit_var(u);
         if v == 0 || v > n {
             continue;
@@ -223,7 +223,7 @@ pub(super) fn solve_horn_formula(
     }
 
     for cid in 0..m {
-        let cl = f.clause(cid);
+        let cl = f.indexed_clause(cid);
         w.tick(1 + cl.len() as u64);
         if cl.is_empty() {
             return Ok(None);
@@ -301,11 +301,11 @@ pub(super) fn solve_horn_formula(
 /// `vals[i]` (> 0 => true, <= 0 => false) assigns variable `i + 1`.
 /// Returns `(unsat_count, first_unsat_cid, Some(model) if unsat_count == 0)`.
 pub(super) fn check_candidate_model(
-    f: &Formula,
+    f: &impl crate::reversible::BoardView,
     vals: &[i64],
     w: &mut Work,
 ) -> (usize, i64, Option<Vec<u8>>) {
-    let n = f.num_vars;
+    let n = f.num_vars();
     let mut model = vec![0u8; n + 1];
     w.tick((n + 1 + vals.len()) as u64);
     for (i, &v) in vals.iter().enumerate() {
@@ -314,13 +314,13 @@ pub(super) fn check_candidate_model(
             model[var] = u8::from(v > 0);
         }
     }
-    if f.unsat_on_load {
+    if f.input_formula().is_some_and(|f| f.unsat_on_load) {
         return (1, -1, None);
     }
-    w.tick((f.unit_lits.len() + f.num_clauses() + f.input_lits()) as u64);
+    w.tick((f.separate_units().len() + f.indexed_count() + f.active_lit_count()) as u64);
     let mut unsat = 0usize;
     let mut first_unsat = -1i64;
-    for &u in &f.unit_lits {
+    for &u in f.separate_units() {
         let v = lit_var(u);
         let sat = if v <= n {
             (model[v] == 1) ^ lit_is_neg(u)
@@ -331,8 +331,8 @@ pub(super) fn check_candidate_model(
             unsat += 1;
         }
     }
-    for cid in 0..f.num_clauses() {
-        let cl = f.clause(cid);
+    for cid in 0..f.indexed_count() {
+        let cl = f.indexed_clause(cid);
         let mut sat = false;
         for &l in cl {
             let v = lit_var(l);

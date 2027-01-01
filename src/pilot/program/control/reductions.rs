@@ -52,17 +52,17 @@ impl<'a, 'b> Expr<'a, 'b> {
                     .active(f, &mut self.work),
                 0,
             ),
-            Domain::Clauses => Cursor::Range(0..=f.num_clauses() as i64 - 1),
+            Domain::Clauses => Cursor::Range(0..=f.indexed_count() as i64 - 1),
             Domain::Clause(_) => {
                 let cid = args[0];
-                if cid < 0 || cid as usize >= f.num_clauses() {
+                if cid < 0 || cid as usize >= f.indexed_count() {
                     return Err("Clause ID out of range".into());
                 }
-                Cursor::Clause(f.clause(cid as usize).iter())
+                Cursor::Clause(f.indexed_clause(cid as usize).iter())
             }
             Domain::Occ(_) => {
                 let l = args[0];
-                if l == 0 || l.unsigned_abs() > f.num_vars as u64 {
+                if l == 0 || l.unsigned_abs() > f.num_vars() as u64 {
                     return Err("Occurrence literal out of range".into());
                 }
                 Cursor::Occ(l, 0)

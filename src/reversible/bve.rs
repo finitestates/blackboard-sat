@@ -1,7 +1,7 @@
 //! Reversible bounded variable elimination (spec/reversible/ReversibleBVE.v).
 //! The original board trails swaps. Derived clauses are ranges into one
 //! append-only literal arena. Hiding a range does not release its storage.
-use super::UBoard;
+use super::{board::UndoOp, UBoard};
 use crate::lit::{lit_is_neg, lit_neg, lit_pos, lit_var, Lit};
 use std::ops::Range;
 
@@ -22,8 +22,11 @@ pub(super) struct Frame {
     trail_start: usize,
 }
 
-fn mentions(c: &[Lit], x: usize) -> bool {
-    c.iter().any(|&l| lit_var(l) == x)
+fn hidden_id(op: &UndoOp) -> usize {
+    let UndoOp::DerHide(id, _) = op else {
+        unreachable!("expected derived parent")
+    };
+    *id as usize
 }
 
 // Both passes use exactly the same filter. A clause containing both signs
@@ -77,9 +80,9 @@ impl UBoard {
             let orig = self.sparse.ids[f.originals.clone()]
                 .iter()
                 .map(|&id| self.clauses[id].read(&self.lits));
-            let der = self.der_hidden[f.hidden.clone()]
+            let der = self.trail[f.hidden.clone()]
                 .iter()
-                .map(|(_, c)| c.read(&self.lits));
+                .map(|op| self.der[hidden_id(op)].read(&self.lits));
             lift_bve(f.var, orig.chain(der), model);
         }
         Ok(())
@@ -99,12 +102,17 @@ impl UBoard {
                 (l == pos || !c.contains(&pos)).then_some(c)
             })
         });
-        originals.chain(
-            self.der
-                .iter()
-                .map(|c| c.read(&self.lits))
-                .filter(move |c| mentions(c, x)),
-        )
+        let derived = [pos, lit_neg(pos)].into_iter().flat_map(move |l| {
+            let mut last = None;
+            self.derived_occ(l).filter_map(move |id| {
+                if last.replace(id) == Some(id) || !self.der_sparse.contains(id) {
+                    return None;
+                }
+                let c = self.der[id].read(&self.lits);
+                (l == pos || !c.contains(&pos)).then_some(c)
+            })
+        });
+        originals.chain(derived)
     }
 
     /// A reversible preprocessing session with caller-specified storage limits.
@@ -163,17 +171,10 @@ impl UBoard {
             }
         }
         let originals = self.sparse.active..orig_end;
-        let start = self.der_hidden.len();
-        let mut i = 0;
-        while i < self.der.len() {
-            if mentions(self.der[i].read(&self.lits), x) {
-                self.hide_der(i);
-            } else {
-                i += 1;
-            }
-        }
-        let hidden = start..self.der_hidden.len();
-
+        let start = self.trail.len();
+        self.hide_derived_occ(pos);
+        self.hide_derived_occ(lit_neg(pos));
+        let hidden = start..self.trail.len();
         // All costs have been admitted. Read only the hidden parents and
         // write into disjoint free space. The idle unit stack holds lengths
         // until we can publish the new headers without borrowing parents.
@@ -183,9 +184,9 @@ impl UBoard {
         let orig = self.sparse.ids[originals.clone()]
             .iter()
             .map(|&id| self.clauses[id].read(old));
-        let der = self.der_hidden[hidden.clone()]
+        let der = self.trail[hidden.clone()]
             .iter()
-            .map(|(_, c)| c.read(old));
+            .map(|op| self.der[hidden_id(op)].read(old));
         let mut written = 0;
         for (a, b) in pairs(orig.chain(der), x) {
             let first = written;

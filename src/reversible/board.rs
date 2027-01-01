@@ -78,7 +78,7 @@ pub(super) enum UndoOp {
     OrigShorten(u32, u32),
     OrigHide(u32, u32),
     DerShorten(u32, u32),
-    DerHide,
+    DerHide(u32, u32),
     DerAdd,
     Assign(u32),
     Mark(Option<Lit>),
@@ -91,7 +91,9 @@ pub struct UBoard {
     pub(super) occ: OccIndex,
     pub(super) lits: Vec<Lit>,
     pub(super) der: Vec<ClauseSlice>,
-    pub(super) der_hidden: Vec<(usize, ClauseSlice)>,
+    pub(super) der_sparse: SparseSet,
+    pub(super) heads: Vec<u32>,
+    pub(super) nodes: Vec<(u32, u32)>,
     pub(super) free_cl: usize,
     pub(super) free_lits: usize,
     pub(super) bve_trail: Vec<Frame>,
@@ -120,7 +122,13 @@ impl Clone for UBoard {
             occ: self.occ.clone(),
             lits: self.lits.clone(),
             der: reserved(&self.der),
-            der_hidden: reserved(&self.der_hidden),
+            der_sparse: SparseSet {
+                ids: reserved(&self.der_sparse.ids),
+                positions: reserved(&self.der_sparse.positions),
+                active: self.der_sparse.active,
+            },
+            heads: self.heads.clone(),
+            nodes: reserved(&self.nodes),
             free_cl: self.free_cl,
             free_lits: self.free_lits,
             bve_trail: reserved(&self.bve_trail),
@@ -150,6 +158,16 @@ impl UBoard {
 
     /// Reserve derived headers, derived literal slots and elimination frames.
     pub fn with_capacity(f: &Formula, c: usize, l: usize, frames: usize) -> Result<Self, String> {
+        Self::with_marks(f, c, l, frames, f.num_vars.saturating_add(1))
+    }
+
+    pub(crate) fn with_marks(
+        f: &Formula,
+        c: usize,
+        l: usize,
+        frames: usize,
+        marks: usize,
+    ) -> Result<Self, String> {
         let n = f.num_vars;
         let m = f.active_clause_count();
         let total = f.active_lit_count();
@@ -164,7 +182,7 @@ impl UBoard {
         if [m, total, c, l].into_iter().any(|x| x > u32::MAX as usize) {
             return Err("Reversible board exceeds 32-bit index range".into());
         }
-        let bound = [m, total, c, c, l, n, n + 1]
+        let bound = [m, total, c, c, l, n, marks]
             .into_iter()
             .try_fold(0usize, usize::checked_add)
             .ok_or("Trail size overflow")?;
@@ -191,18 +209,24 @@ impl UBoard {
                 active: m,
             },
             der: arena(c)?,
-            der_hidden: arena(c)?,
+            der_sparse: SparseSet {
+                ids: arena(c)?,
+                positions: arena(c)?,
+                active: 0,
+            },
+            heads: vec![u32::MAX; 2 * n],
+            nodes: arena(l)?,
             free_cl: c,
             free_lits: l,
             bve_trail: arena(frames)?,
             free_frames: frames,
             assign: vec![None; n],
-            free_marks: n + 1,
+            free_marks: marks,
             trail: arena(bound)?,
             bound,
             pending: arena(m + c)?,
             #[cfg(any(test, debug_assertions))]
-            initial_mass: [total, c, l, l, 2 * n + 1],
+            initial_mass: [total, c, l, l, n + marks],
         })
     }
 
@@ -216,11 +240,8 @@ impl UBoard {
             .sum::<usize>();
         let mut active = self.free_lits;
         let mut backing = self.free_lits;
-        for c in self
-            .der
-            .iter()
-            .chain(self.der_hidden.iter().map(|(_, c)| c))
-        {
+        assert_eq!(self.nodes.len() + self.free_lits, self.initial_mass[3]);
+        for c in &self.der {
             active += c.active as usize;
             backing += c.len as usize;
         }
@@ -233,13 +254,7 @@ impl UBoard {
                 _ => {}
             }
         }
-        [
-            orig,
-            self.der.len() + self.der_hidden.len() + self.free_cl,
-            active,
-            backing,
-            slots,
-        ]
+        [orig, self.der.len() + self.free_cl, active, backing, slots]
     }
 
     fn check(&self) {
@@ -273,20 +288,58 @@ impl UBoard {
         self.record(UndoOp::DerShorten(id as u32, i as u32));
     }
     pub(super) fn hide_der(&mut self, id: usize) {
-        self.der_hidden.push((id, self.der.remove(id)));
-        self.record(UndoOp::DerHide);
+        let p = self.der_sparse.positions[id];
+        self.der_sparse.active -= 1;
+        self.der_sparse.swap(p, self.der_sparse.active);
+        self.record(UndoOp::DerHide(id as u32, p as u32));
     }
-    // Publish the next preflighted slice of the unused slab suffix.
+
+    pub(super) fn derived_occ(&self, l: Lit) -> impl Iterator<Item = usize> + Clone + '_ {
+        let mut head = self.heads[l as usize - 2];
+        std::iter::from_fn(move || {
+            if head == u32::MAX {
+                return None;
+            }
+            let (id, prev) = self.nodes[head as usize];
+            head = prev;
+            Some(id as usize)
+        })
+    }
+
+    pub(super) fn hide_derived_occ(&mut self, l: Lit) -> u64 {
+        let mut head = self.heads[l as usize - 2];
+        let mut visits = 0;
+        while head != u32::MAX {
+            let (id, prev) = self.nodes[head as usize];
+            head = prev;
+            visits += 1;
+            if self.der_sparse.contains(id as usize) {
+                self.hide_der(id as usize);
+            }
+        }
+        visits
+    }
+
+    // Append at a permanent ID, then exchange it with the first hidden ID.
     pub(super) fn add_der(&mut self, len: u32) {
         assert!(self.free_cl > 0 && self.free_lits >= len as usize);
-        self.der.insert(
-            0,
-            ClauseSlice {
-                start: self.lits.len() - self.free_lits,
-                len,
-                active: len,
-            },
-        );
+        let id = self.der.len();
+        let c = ClauseSlice {
+            start: self.lits.len() - self.free_lits,
+            len,
+            active: len,
+        };
+        for &l in c.read(&self.lits) {
+            let head = &mut self.heads[l as usize - 2];
+            self.nodes.push((id as u32, *head));
+            *head = (self.nodes.len() - 1) as u32;
+        }
+        self.der.push(c);
+        let sp = &mut self.der_sparse;
+        sp.ids.push(id);
+        sp.positions.push(id);
+        sp.swap(sp.active, id);
+        sp.active += 1;
         self.free_cl -= 1;
         self.free_lits -= len as usize;
         self.record(UndoOp::DerAdd);
@@ -310,12 +363,26 @@ impl UBoard {
                 self.sparse.swap(p as usize, self.sparse.active);
                 self.sparse.active += 1;
             }
-            DerHide => {
-                let (i, c) = self.der_hidden.pop().unwrap();
-                self.der.insert(i, c);
+            DerHide(id, p) => {
+                let sp = &mut self.der_sparse;
+                debug_assert_eq!(sp.ids[sp.active], id as usize);
+                sp.swap(p as usize, sp.active);
+                sp.active += 1;
             }
             DerAdd => {
-                let c = self.der.remove(0);
+                let c = self.der.pop().unwrap();
+                let sp = &mut self.der_sparse;
+                sp.active -= 1;
+                sp.swap(sp.active, self.der.len());
+                sp.ids.pop();
+                sp.positions.pop();
+                // Every later shortening has already unwound, so literal
+                // order here is exactly the order used to link the nodes.
+                for &l in c.read(&self.lits).iter().rev() {
+                    let (id, prev) = self.nodes.pop().unwrap();
+                    debug_assert_eq!(id as usize, self.der.len());
+                    self.heads[l as usize - 2] = prev;
+                }
                 self.lits[c.start..c.start + c.len as usize].fill(0);
                 self.free_lits += c.len as usize;
                 self.free_cl += 1;
