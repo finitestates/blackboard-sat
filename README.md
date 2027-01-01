@@ -154,6 +154,8 @@ Pilot v48 uses `fuel-v2` exclusively. A stopped expression contributes its perfo
 
 ## Benchmarks & Experiments
 
+The [v49 comparison](benchmarks/reversible-v49.md) measures production RFS, reversible DFS and reversible BVE followed by DFS. To replay the separate [Coq correspondence tests](spec/reversible/README.md#compare-rust-with-extracted-coq), run `make -C spec/reversible correspondence`.
+
 Detailed historical benchmark tables (v30–v36) and ongoing experimental results live in [EXPERIMENTS_LOG.md](EXPERIMENTS_LOG.md). Highlights from the native solver baselines:
 
 - **Stateless multi-core RFS (`--split sp-cube4`, v30–v31):** `3.44×–3.83×` 4-thread speedup (`~3–4 MB` peak RAM) on random 3-SAT UNSAT `n = 200..250`, with `183/212` solved on SATLIB (1T, 6s) and `23/23` on the synthetic structured suite.

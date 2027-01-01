@@ -40,10 +40,20 @@ ReversibleBVE.vo: ReversibleBVE.v TwoSidedBlackboard.vo
 # CI from the repository root: make -C spec/reversible check
 .PHONY: check-sources
 check-sources:
-	python3 check_proofs.py *.v
+	python3 check_proofs.py *.v oracle/Extract.v
 
 check: check-sources all
 	@echo "Reversible proofs checked."
 
 clean:
 	rm -f *.vo *.vok *.vos *.glob .*.aux .lia.cache .nia.cache
+
+# Extract into Cargo's disposable build directory, never the proof sources.
+ORACLE := ../../target/reversible-oracle
+.PHONY: correspondence
+correspondence: check
+	mkdir -p $(ORACLE)
+	cp oracle/Extract.v oracle/driver.ml $(ORACLE)/
+	cd $(ORACLE) && $(COQC) -Q ../../spec/reversible "" Extract.v
+	cd $(ORACLE) && ocamlopt -o oracle $$(ocamldep -sort *.mli *.ml)
+	cd ../.. && cargo test --lib reversible::correspondence:: -- --ignored --nocapture

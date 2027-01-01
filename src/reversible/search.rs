@@ -2,13 +2,13 @@ use super::board::{Board, UndoOp};
 use crate::lit::{lit_is_neg, lit_neg, lit_var, Lit};
 
 impl Board {
-    fn mark(&mut self, retry: Option<Lit>) {
+    pub(super) fn mark(&mut self, retry: Option<Lit>) {
         debug_assert!(self.free_marks > 0);
         self.record(UndoOp::Mark(retry));
         self.free_marks -= 1;
     }
 
-    fn assume(&mut self, lit: Lit) {
+    pub(super) fn assume(&mut self, lit: Lit) {
         let v = lit_var(lit) - 1;
         debug_assert!(self.assign[v].is_none());
         self.record(UndoOp::Assign(v));

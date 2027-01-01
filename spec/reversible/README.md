@@ -19,6 +19,48 @@ modules. `ListLengths.v` proves four list identities whose standard library
 names changed in Coq 8.20. The suite builds independently of
 [`BlackboardSpec.v`](../BlackboardSpec.v).
 
+## Compare Rust with extracted Coq
+
+Run `make -C spec/reversible correspondence` from the repository root with
+Cargo, Coq, `ocamldep` and `ocamlopt` on the path. The target builds the proofs,
+extracts OCaml under `target/reversible-oracle/`, and runs the one Rust test
+that requires the external oracle. Ordinary `cargo test` skips this test.
+After changing Coq versions, run `make -C spec/reversible clean` first.
+
+[Extract.v](oracle/Extract.v) selects the proof suite's executable definitions.
+The [OCaml driver](oracle/driver.ml) converts signed DIMACS literals to
+zero-based variables and calls those definitions. The [Rust test](../../src/reversible/correspondence.rs)
+sends the canonical input after DIMACS parsing. Case IDs are zero-based and
+deterministic. A failure reports the case and the mismatching operation.
+
+- **Solving.** Both DFS verdicts must agree with exhaustive truth tables.
+  Each SAT witness must satisfy the original formula. The solvers can
+  branch in different orders. Each must restore its own initial state.
+- **Search transitions.** A separate trace assigns variables in ascending
+  order. Rust emits its marks, assignments, hides and shortenings. The test
+  checks assignments, retained literal order, all active boundaries, free
+  marks and trail depth after each assignment group and every inverse step.
+- **BVE.** Both implementations must agree on admission. After each accepted
+  step and inverse, the test compares free budgets, the residual clause
+  multiset and the lifted value of every residual model. Sorting preserves
+  duplicates while allowing Rust's swap removal and Coq's list removal
+  to produce different orders.
+
+The v49 run used Coq 8.20.1 and 8.16.1 with OCaml 5.3.0. Both passed the
+same 8,970 cases, including all clause subsets on zero to two variables,
+all subsets of the eight full-width clauses on three variables and 8,192
+generated mixed-width formulas with three to seven variables. Each run
+covered 5,008 SAT and 3,962 UNSAT cases, 373,888 forward and backward search
+operations, 29,083 eliminations with matching inverses and 13,676 rejected
+attempts. Coq 8.16.1 warns that the extraction output directory option is
+unknown and writes to the current build directory, which is the intended
+destination. The proof builds themselves were warning-free.
+
+These are finite checks of reversible search and BVE. They do not establish
+a Rust refinement proof or cover the Pilot interpreter. See the
+[production comparison](../../benchmarks/reversible-v49.md) for separate
+performance measurements.
+
 ## Proof modules
 
 - `TwoSidedBlackboard.v` — Fixed-buffer two-sided clause/literal board, chalk conservation, mark-scoped unwind, and `BlackboardSpec.v` `SoundRewrite` bridge.

@@ -24,7 +24,7 @@ pub struct Board {
     pub(super) active_clauses: usize,
     pub(super) assign: Vec<Option<bool>>,
     pub(super) free_marks: usize,
-    trail: Vec<UndoOp>,
+    pub(super) trail: Vec<UndoOp>,
     pub(super) top: usize,
 }
 

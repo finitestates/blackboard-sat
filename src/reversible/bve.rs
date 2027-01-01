@@ -102,6 +102,11 @@ fn lift_bve<'a>(x: usize, parents: impl Iterator<Item = &'a [Lit]>, model: &mut 
 }
 
 impl BveBoard {
+    #[cfg(test)]
+    pub(super) fn remaining(&self) -> (usize, usize, usize) {
+        (self.free_cl, self.free_lits, self.free_frames)
+    }
+
     /// Capacities count derived clauses, derived literal occurrences and
     /// elimination frames independently. Variables use DIMACS numbering.
     pub fn new(

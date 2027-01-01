@@ -5,3 +5,6 @@ mod bve;
 mod search;
 pub use board::Board;
 pub use bve::{BveBoard, BveRejection};
+
+#[cfg(test)]
+mod correspondence;
