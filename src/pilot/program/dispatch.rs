@@ -151,7 +151,10 @@ impl Program {
     ) -> Result<(), StepError> {
         let outer = self.suspended;
         let limit = ctx.config.live_slots.min(262_144);
-        reserve_slots(outer + self.memory.slots() + self.integers.slots + 1, limit)?;
+        reserve_slots(
+            outer + self.memory.slots() + self.memory_undo.len() + self.integers.slots + 1,
+            limit,
+        )?;
         let mut stack = Vec::new();
         stack
             .try_reserve_exact(1)
@@ -165,6 +168,7 @@ impl Program {
                     + self.integers.slots
                     + memory::array_slots(self.scratch.len())
                     + self.memory.slots()
+                    + self.memory_undo.len()
                     + self.output_slots
                     + self.undo_slots
                     + self.binding_slots

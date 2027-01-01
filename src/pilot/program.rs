@@ -445,6 +445,7 @@ pub(super) enum ExecMode {
 pub(super) struct Program {
     extra: extra::Extra,
     pub memory: memory::Memory,
+    memory_undo: memory::MemoryUndo,
     pub after: Option<Arc<str>>,
     pub limits: FlightLimits,
     pub solver_limit: Option<u64>,
@@ -727,6 +728,7 @@ impl Program {
         Self {
             extra: Default::default(),
             memory: prior.memory.clone(),
+            memory_undo: Default::default(),
             after: None,
             limits: config.flight,
             solver_limit: limit,
@@ -1503,7 +1505,7 @@ impl Program {
                 rhs,
                 self.integers.values(),
                 &mut self.work,
-                true,
+                &mut self.memory_undo,
                 &mut env,
                 &mut control::unknown,
             )?;
@@ -1556,7 +1558,7 @@ impl Program {
                 rhs,
                 self.integers.values(),
                 &mut w,
-                false,
+                &mut self.memory_undo,
                 &mut env,
                 &mut metric_fn,
             )
@@ -1671,8 +1673,14 @@ impl Program {
             .ok_or_else(|| self.hook_exhausted())?;
         self.bulk.fuel = self.fuel;
         self.work.tick(len as u64);
-        self.memory
-            .decay(name, a, b, 0, len, &mut self.work, true)?;
+        self.memory.decay(
+            name,
+            (a, b),
+            0..len,
+            &mut self.work,
+            &mut self.memory_undo,
+            (self.bulk.held, self.bulk.slots),
+        )?;
         self.record_hook_write(format!("decay table.{name} {a}/{b}"));
         Ok(())
     }
@@ -2015,10 +2023,12 @@ impl Program {
                 let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
                 let saved_macro_depth =
                     std::mem::replace(&mut self.probe_macro_depth, self.macro_depth);
+                self.memory_undo.begin(ExecMode::Probe);
                 self.mode = ExecMode::Probe;
                 self.suspended += stack.len();
                 let res = self.execute_scoped(ctx, code.clone(), *body, depth);
                 self.suspended -= stack.len();
+                self.memory_undo.rollback(&mut self.memory);
                 self.mode = ExecMode::Node;
                 self.probe_loop_depth = saved_probe_depth;
                 self.loop_depth = saved_loop_depth;

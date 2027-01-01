@@ -1,6 +1,9 @@
 //! Persistent policy state, O(1) metered dense arrays (`scratch` / `table`),
 //! decision trails, and structured non-recursive `after` return hooks.
 use super::*;
+mod undo;
+use undo::Journal;
+pub(super) use undo::MemoryUndo;
 
 pub(super) type Bank = Arc<BTreeMap<String, i64>>;
 pub(super) type Tables = BTreeMap<String, Arc<Vec<i64>>>;
@@ -10,6 +13,7 @@ pub(super) const MAX_ARRAY_LEN: usize = 1_048_576;
 pub(super) const MAX_TABLES: usize = 64;
 
 #[derive(Clone, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) struct Decision {
     pub kind: u8,
     pub cube: TrailLits,
@@ -19,7 +23,7 @@ pub(super) struct Decision {
 pub(in crate::pilot) struct IntScopes {
     pub(super) slots: usize,
     values: BTreeMap<String, i64>,
-    frames: Vec<BTreeMap<String, Option<i64>>>,
+    declarations: Journal<String, Option<i64>>,
 }
 
 impl Default for IntScopes {
@@ -53,10 +57,12 @@ impl Memory {
 
 impl IntScopes {
     pub(in crate::pilot) fn new() -> Self {
+        let mut declarations = Journal::default();
+        declarations.begin(program::ExecMode::Node);
         Self {
             slots: 0,
             values: BTreeMap::new(),
-            frames: vec![BTreeMap::new()],
+            declarations,
         }
     }
 
@@ -73,16 +79,11 @@ impl IntScopes {
     }
 
     pub(in crate::pilot) fn is_declared_in_current_scope(&self, name: &str) -> bool {
-        self.frames
-            .last()
-            .is_some_and(|frame| frame.contains_key(name))
+        self.declarations.current(name)
     }
 
     pub(in crate::pilot) fn is_root_declaration(&self, name: &str) -> bool {
-        self.frames
-            .iter()
-            .rposition(|frame| frame.contains_key(name))
-            == Some(0)
+        self.declarations.root(name)
     }
 
     pub(in crate::pilot) fn keys_set(&self) -> BTreeSet<String> {
@@ -90,59 +91,52 @@ impl IntScopes {
     }
 
     pub(in crate::pilot) fn clear(&mut self) {
-        self.slots = 0;
-        self.values.clear();
-        self.frames.clear();
-        self.frames.push(BTreeMap::new());
+        *self = Self::new();
     }
 
     pub(in crate::pilot) fn push(&mut self) {
-        self.frames.push(BTreeMap::new());
+        self.declarations.begin(program::ExecMode::Node);
     }
 
     pub(in crate::pilot) fn pop(&mut self) {
-        if self.frames.len() > 1 {
-            if let Some(frame) = self.frames.pop() {
-                for (name, prev) in frame {
-                    self.slots -= 1 + name.len().div_ceil(128);
-                    match prev {
-                        Some(old) => {
-                            self.values.insert(name, old);
-                        }
-                        None => {
-                            self.values.remove(&name);
-                        }
-                    }
+        if self.declarations.nested() {
+            self.declarations.unwind(|name, prev| {
+                self.slots -= 1 + name.len().div_ceil(128);
+                if let Some(old) = prev {
+                    *self.values.get_mut(&name).unwrap() = old;
+                } else {
+                    self.values.remove(&name);
                 }
-            }
+            });
         }
     }
 
     pub(in crate::pilot) fn declare(&mut self, name: &str, val: i64) -> Result<(), String> {
-        let frame = self.frames.last_mut().expect("root scope exists");
-        if frame.contains_key(name) {
+        if self.is_declared_in_current_scope(name) {
             return Err(format!(
                 "Integer '{name}' is already declared in this scope; use 'set {name} = ...' to update it"
             ));
         }
+        // Declaration admission already pays for the saved binding. A set
+        // targets the declaring frame, even from a probe or a nested block.
+        self.declarations
+            .record(name.to_owned(), self.values.get(name).copied())?;
         self.slots += 1 + name.len().div_ceil(128);
-        let prev = self.values.insert(name.to_owned(), val);
-        frame.insert(name.to_owned(), prev);
+        self.values.insert(name.to_owned(), val);
         Ok(())
     }
 
     pub(in crate::pilot) fn assign(&mut self, name: &str, val: i64) -> Result<(), String> {
-        if !self.values.contains_key(name) {
-            return Err(format!(
-                "Unknown local integer '{name}' (declare it first with 'int {name} = ...')"
-            ));
-        }
-        self.values.insert(name.to_owned(), val);
+        let slot = self.values.get_mut(name).ok_or_else(|| {
+            format!("Unknown local integer '{name}' (declare it first with 'int {name} = ...')")
+        })?;
+        *slot = val;
         Ok(())
     }
 }
 
 #[derive(Clone, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) struct Memory {
     pub path: Bank,
     pub search: Bank,
@@ -153,6 +147,7 @@ pub(super) struct Memory {
 }
 
 #[derive(Default, Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) struct Child {
     pub work: Work,
     pub decision: Decision,
@@ -322,17 +317,18 @@ impl Memory {
     pub fn decay(
         &mut self,
         name: &str,
-        a: i64,
-        b: i64,
-        start: i64,
-        len: i64,
+        (a, b): (i64, i64),
+        indices: std::ops::Range<i64>,
         w: &mut Work,
-        hook: bool,
+        undo: &mut MemoryUndo,
+        budget: (usize, usize),
     ) -> Result<(), String> {
+        let hook = undo.hook();
+        let initial = undo.len();
         if b == 0 {
             return Err("Zero decay divisor".into());
         }
-        for i in start..len {
+        for i in indices {
             if hook && i > 0 {
                 trace::hook_start(*w)
             }
@@ -341,7 +337,8 @@ impl Memory {
                 .checked_mul(a)
                 .and_then(|v| v.checked_div(b))
                 .ok_or("Decay overflow")?;
-            self.table_set(name, i, x, w, hook)?;
+            let held = budget.0 + (undo.len() - initial);
+            self.table_set(name, i, x, w, undo, (held, budget.1))?;
         }
         Ok(())
     }
@@ -351,7 +348,8 @@ impl Memory {
         index: i64,
         val: i64,
         w: &mut Work,
-        hook: bool,
+        undo: &mut MemoryUndo,
+        budget: (usize, usize),
     ) -> Result<String, String> {
         table_name(name)?;
         if index < 0 || index as usize >= MAX_ARRAY_LEN {
@@ -361,6 +359,7 @@ impl Memory {
             return Err(format!("Exceeded {MAX_TABLES} named tables"));
         }
         let idx = index as usize;
+        undo.cell(self, name, idx, budget.0, budget.1)?;
         let arc = self
             .tables
             .entry(name.to_owned())
@@ -385,7 +384,7 @@ impl Memory {
         w.tick(1);
         let old = vec[idx];
         vec[idx] = val;
-        trace::write(&format!("table.{name}"), old, val, hook, *w);
+        trace::write(&format!("table.{name}"), old, val, undo.hook(), *w);
         Ok(format!("table.{name}[{idx}] {old} -> {val}"))
     }
 
@@ -451,9 +450,9 @@ impl Memory {
         env: &mut program::control::EvalEnv<'_>,
         index: i64,
         len: usize,
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         if index < 0 || index as u64 >= MAX_ARRAY_LEN as u64 {
-            return Ok(());
+            return Ok(0);
         }
         let growth = (index as usize + 1).saturating_sub(len);
         if let Some(bulk) = env.bulk.as_deref_mut() {
@@ -464,8 +463,9 @@ impl Memory {
             let extra = array_slots(index as usize + 1).saturating_sub(array_slots(len));
             reserve_slots(bulk.held + extra, bulk.slots)?;
             bulk.fuel -= growth;
+            return Ok(extra);
         }
-        Ok(())
+        Ok(0)
     }
 
     pub fn assign(
@@ -475,10 +475,11 @@ impl Memory {
         rhs: &program::control::ExprAst,
         vars: &BTreeMap<String, i64>,
         w: &mut Work,
-        hook: bool,
+        undo: &mut MemoryUndo,
         env: &mut program::control::EvalEnv<'_>,
         metric: &mut dyn FnMut(&str, &mut Work) -> Result<i64, String>,
     ) -> Result<String, String> {
+        let hook = undo.hook();
         let target = parse_assign_target(lhs)?;
         match target {
             AssignTarget::Scratch(idx_expr) => {
@@ -522,8 +523,12 @@ impl Memory {
                     }
                 }
                 let len = self.tables.get(tname).map_or(0, |v| v.len());
-                Self::charge_growth(env, index, len)?;
-                self.table_set(tname, index, v, w, hook)
+                let extra = Self::charge_growth(env, index, len)?;
+                let budget = env
+                    .bulk
+                    .as_ref()
+                    .map_or((0, usize::MAX), |b| (b.held + extra, b.slots));
+                self.table_set(tname, index, v, w, undo, budget)
             }
             AssignTarget::IndexedBank(scope, idx_expr) => {
                 if hook && scope != "search" {
@@ -539,7 +544,7 @@ impl Memory {
                 )?;
                 let slot = indexed(scope, index, w)?;
                 let v = program::control::eval_expr(rhs, vars, self, env, w, metric)?;
-                self.assign_bank(&slot, v, w, hook, env)
+                self.assign_bank(&slot, v, w, undo, env)
             }
             AssignTarget::Named(full) => {
                 let (scope, _) = key(full)?;
@@ -547,7 +552,7 @@ impl Memory {
                     return Err("Hooks may only update search registers".into());
                 }
                 let v = program::control::eval_expr(rhs, vars, self, env, w, metric)?;
-                self.assign_bank(full, v, w, hook, env)
+                self.assign_bank(full, v, w, undo, env)
             }
         }
     }
@@ -557,7 +562,7 @@ impl Memory {
         lhs: &str,
         v: i64,
         w: &mut Work,
-        hook: bool,
+        undo: &mut MemoryUndo,
         env: &program::control::EvalEnv<'_>,
     ) -> Result<String, String> {
         let (scope, name) = key(lhs)?;
@@ -572,11 +577,16 @@ impl Memory {
                 reserve_slots(b.held + 1, b.slots)?;
             }
         }
+        let (held, limit) = env
+            .bulk
+            .as_ref()
+            .map_or((0, usize::MAX), |b| (b.held, b.slots));
+        undo.register(lhs, old, held + usize::from(old.is_none()), limit)?;
         // A named register is a native scalar, independent of its spelling
         // and the interpreter’s snapshot representation.
         w.tick(1);
         Arc::make_mut(bank).insert(name.to_owned(), v);
-        trace::write(lhs, old.unwrap_or(0), v, hook, *w);
+        trace::write(lhs, old.unwrap_or(0), v, undo.hook(), *w);
         Ok(format!("{lhs} {} -> {v}", old.unwrap_or(0)))
     }
 

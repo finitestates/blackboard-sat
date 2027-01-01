@@ -333,8 +333,14 @@ impl Program {
                         return Ok(());
                     }
                     self.compute_fuel = self.compute_fuel.min(self.bulk.fuel) - count as usize;
-                    self.memory
-                        .decay(name, a, b, start, start + count, &mut w, false)?;
+                    self.memory.decay(
+                        name,
+                        (a, b),
+                        start..start + count,
+                        &mut w,
+                        &mut self.memory_undo,
+                        (self.bulk.held, self.bulk.slots),
+                    )?;
                     start += count;
                     if start < len {
                         self.bill_work(ctx, op, std::mem::take(&mut w));
