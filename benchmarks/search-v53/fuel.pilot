@@ -1,0 +1,4 @@
+if depth >= 3 then solve-leaf ;
+probe budget=8 { fl-local cands hops=1 limit=3 @top-var ; scc ; compact } ;
+int signal = hash((probe.fuel ^ ((((n + m) & (m + n)) ^ ((probe.outcome - 29) + (29 ^ probe.dvars))) & probe.dclauses))) & 15 ;
+if signal < 14 then { try sym-break mode=compact auto else noop ; try split @top-bal-var else solve-leaf } else { try fl-local cands hops=1 limit=4 @top-var else noop ; try split @top-bal-var else solve-leaf }

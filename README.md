@@ -174,6 +174,16 @@ target/release/blackboard_sat --reversible-pilot problem.cnf \
 
 See the [policy subset](PILOT_MANUAL.md#reversible-pilot) for scope rules, limits and the Rust API.
 
+### Automatic policy search
+
+Evolve fuel-dependent Pilot expressions and branching tactics on the built-in suite. The search saves runnable policies, a CSV of every trial and a held-out comparison with fixed-branch controls.
+
+```sh
+cargo run --release --example search-policy -- --seed 53 --trials 512 --out target/sweep
+```
+
+See the [search guide and sample results](benchmarks/search-v53.md) for custom suites, scoring, and an [alien policy](benchmarks/search-v53/alien.pilot) that uses probe fuel to choose between symmetry breaking and an XOR extension.
+
 ## Experimental reversible elimination
 
 The Rust API [UBoard::with_capacity](src/reversible/board.rs) accepts separate limits for derived clauses, literal occurrences and undo frames. An elimination that exceeds a limit or increases the active clause count leaves the board unchanged. Hidden derived clauses retain their storage until rollback.

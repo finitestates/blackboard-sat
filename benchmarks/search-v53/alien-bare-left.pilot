@@ -1,0 +1,2 @@
+if depth >= 3 then solve-leaf ;
+try sym-break mode=compact auto else noop ; try split @top-bal-var else solve-leaf
