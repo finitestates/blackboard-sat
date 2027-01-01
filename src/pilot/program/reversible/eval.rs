@@ -245,7 +245,7 @@ impl Session<'_> {
                 if status == 0 { value as i64 } else { 0 },
             );
         }
-        let delta = self.board.used_der_slots() as i64 - start as i64;
+        let delta = start as i64 - self.board.used_der_slots() as i64;
         self.leave(depth, false)?;
         l.handles = handles;
         self.registers = [

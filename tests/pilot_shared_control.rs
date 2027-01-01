@@ -547,3 +547,18 @@ fn slot_headroom_and_engine_boundaries() {
         }
     }
 }
+
+#[test]
+fn hook_errors_distinguish_live_slots_from_fuel() {
+    for (name, message) in [
+        ("remaining_live_slots", "Live slots are node-only"),
+        ("used_live_slots", "Live slots are node-only"),
+        ("remaining_control_fuel", "Fuel is node-only"),
+        ("remaining_compute_fuel", "Fuel is node-only"),
+    ] {
+        let log = run(&format!(
+            "macro h = set search.bad = {name}\nmacro child = solve-leaf\neval-seq split 1 recurse child after h\nquit\n"
+        ));
+        assert!(log.contains(message), "{name}: {log}");
+    }
+}

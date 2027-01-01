@@ -247,16 +247,22 @@ fn telemetry(w: &str) -> bool {
 }
 
 thread_local! {
- static ALLOCS:Cell<u64>=const{Cell::new(0)};
- static MONITOR:RefCell<Option<Monitor>>=const{RefCell::new(None)};
+    static ALLOCS: Cell<u64> = const { Cell::new(0) };
+    static MONITOR: RefCell<Option<Monitor>> = const { RefCell::new(None) };
 }
+
+fn count_allocation() {
+    // The allocator may also run during TLS teardown. Never panic there.
+    let _ = ALLOCS.try_with(|count| count.set(count.get().wrapping_add(1)));
+}
+
 /// Counts allocations and reallocations on just the calling worker.
 pub struct CountingAllocator;
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let p = unsafe { System.alloc(l) };
         if !p.is_null() {
-            ALLOCS.set(ALLOCS.get().wrapping_add(1))
+            count_allocation();
         }
         p
     }
@@ -266,7 +272,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         let p = unsafe { System.realloc(p, l, n) };
         if !p.is_null() {
-            ALLOCS.set(ALLOCS.get().wrapping_add(1))
+            count_allocation();
         }
         p
     }

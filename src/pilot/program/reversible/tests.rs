@@ -345,7 +345,7 @@ fn space_observers_survive_probe_rollback() {
     assert_eq!(b["used"], 1);
     assert_eq!(b["free"], 3);
     assert_eq!(b["lits"], before.free_der_lits() as i64);
-    assert_eq!((b["peak"], b["delta"], b["post"], b["ext"]), (3, 3, 0, 1));
+    assert_eq!((b["peak"], b["delta"], b["post"], b["ext"]), (3, -3, 0, 1));
     let limited = p
         .evaluate_with_limits(&f, 500, Some(1), Some(2), 128)
         .unwrap();

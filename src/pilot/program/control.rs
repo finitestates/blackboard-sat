@@ -375,10 +375,6 @@ impl Expr<'_, '_> {
                     | "component_count"
                     | "largest_component_n"
                     | "largest_component_lits"
-                    | "remaining_control_fuel"
-                    | "remaining_live_slots"
-                    | "used_live_slots"
-                    | "remaining_compute_fuel"
                     | "n"
             )
         {
@@ -417,7 +413,11 @@ impl Expr<'_, '_> {
                     | "remaining_compute_fuel"
             ) {
                 if self.hook_mode {
-                    return Err("Fuel is node-only".into());
+                    return Err(match word {
+                        "remaining_live_slots" | "used_live_slots" => "Live slots are node-only",
+                        _ => "Fuel is node-only",
+                    }
+                    .into());
                 }
                 self.work.tick(1);
                 match word {
