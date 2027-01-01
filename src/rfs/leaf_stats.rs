@@ -50,7 +50,7 @@ impl LeafStats {
             concat!(
                 r#"{{"calls":{},"sat":{},"unsat":{},"tiers":[{},{},{}],"possible_blocks":{},"tested_blocks":{},"sieved_blocks":{},"unvisited_blocks":{},"#,
                 r#""top_visited":{},"mid_survivors":{},"partition_checks":{},"clause_checks":{},"mask_unions":{},"intersections":{},"early_breaks":{},"#,
-                r#""ticks":{},"mem_cost":{},"legacy_cost":{},"work":{}}}"#
+                r#""ticks":{},"solver_cost":{},"legacy_cost":{},"work":{}}}"#
             ),
             self.calls,
             self.sat,

@@ -5,30 +5,82 @@ use crate::reduce::{normalize_with, ReduceCtx, Tier0Step};
 use crate::reduce::{ResidualCounts, SccMode};
 
 enum Op {
-    Guard(CondExpr, Box<Op>, Option<Box<Op>>),
+    Guard(CondExpr, usize, Option<usize>),
     Compact(bool),
     Scc(SccMode),
-    Fixpoint(Box<Op>),
-    Macro(String, Vec<Op>),
+    Fixpoint(usize),
+    Macro(String, Vec<usize>),
 }
 impl Op {
-    fn parse(text: &str, macros: &Macros, depth: usize, left: &mut usize) -> Result<Self, String> {
-        if depth > 24 {
-            return Err("Normalization nesting exceeds 24 levels".into());
+    fn parse<'a>(
+        text: &'a str,
+        macros: &'a Macros,
+        held: usize,
+        limit: usize,
+    ) -> Result<Vec<Self>, String> {
+        enum Task<'a> {
+            Read(&'a str, usize),
+            Leave(&'a str),
         }
-        *left = left
-            .checked_sub(1)
-            .ok_or("Normalization expansion exceeds 4096 instructions")?;
-        let text = text.trim();
-        match text {
-            "compact" => Ok(Self::Compact(true)),
-            "compact plain" => Ok(Self::Compact(false)),
-            "scc" => Ok(Self::Scc(SccMode::Full)),
-            "scc solve" => Ok(Self::Scc(SccMode::Solve)),
-            "scc equiv" => Ok(Self::Scc(SccMode::Equiv)),
-            _ => {
-                if let Some(cond) = text.strip_prefix("if ") {
-                    let (test, arms) = cond
+        reserve_slots(held + 1, limit)?;
+        let mut active = BTreeSet::new();
+        let mut queue = vec![Task::Read(text, 0)];
+        let mut code = vec![Self::Compact(false)];
+        let mut bytes = 0usize;
+        let mut guard_slots = 0usize;
+        while let Some(task) = queue.pop() {
+            let (text, id) = match task {
+                Task::Leave(name) => {
+                    active.remove(name);
+                    continue;
+                }
+                Task::Read(s, id) => (s.trim(), id),
+            };
+            // Prefix lowering only consumes the keyword and separator.
+            let scanned = if text.starts_with("fixpoint ") {
+                9
+            } else {
+                text.len()
+            };
+            bytes = bytes.saturating_add(scanned);
+            if bytes > 67_108_864 {
+                return Err(format!(
+                    "Normalization requested {bytes} scan bytes, available 67108864"
+                ));
+            }
+            if let Some((test, _)) = text
+                .strip_prefix("if ")
+                .and_then(|s| s.split_once(" then "))
+            {
+                guard_slots += test.len().div_ceil(4);
+                reserve_slots(held + guard_slots + code.len(), limit)?;
+            }
+            let mut child = |s: &'a str| -> Result<usize, String> {
+                let next = code.len();
+                if next >= 262_144 {
+                    return Err(format!(
+                        "Normalization requested {} slots, available 262144",
+                        next + 1
+                    ));
+                }
+                reserve_slots(held + guard_slots + next + 1, limit)?;
+                queue
+                    .try_reserve(2)
+                    .map_err(|_| "Normalization queue allocation failed")?;
+                code.try_reserve(1)
+                    .map_err(|_| "Normalization allocation failed")?;
+                code.push(Self::Compact(false));
+                queue.push(Task::Read(s, next));
+                Ok(next)
+            };
+            let op = match text {
+                "compact" => Self::Compact(true),
+                "compact plain" => Self::Compact(false),
+                "scc" => Self::Scc(SccMode::Full),
+                "scc solve" => Self::Scc(SccMode::Solve),
+                "scc equiv" => Self::Scc(SccMode::Equiv),
+                _ if text.starts_with("if ") => {
+                    let (test, arms) = text[3..]
                         .split_once(" then ")
                         .ok_or("Expected if METRIC OP VALUE then STEP")?;
                     let expr = parse_cond_expr(&test.split_whitespace().collect::<Vec<_>>())?;
@@ -36,35 +88,35 @@ impl Op {
                     let (yes, no) = arms
                         .split_once(" else ")
                         .map_or((arms, None), |(a, b)| (a, Some(b)));
-                    let yes = Box::new(Self::parse(yes, macros, depth + 1, left)?);
-                    let no = no
-                        .map(|x| Self::parse(x, macros, depth + 1, left).map(Box::new))
-                        .transpose()?;
-                    return Ok(Self::Guard(expr, yes, no));
+                    let no = no.map(&mut child).transpose()?;
+                    Self::Guard(expr, child(yes)?, no)
                 }
-                if let Some(body) = text.strip_prefix("fixpoint ") {
-                    return Ok(Self::Fixpoint(Box::new(Self::parse(
-                        body,
-                        macros,
-                        depth + 1,
-                        left,
-                    )?)));
+                _ if text.starts_with("fixpoint ") => Self::Fixpoint(child(&text[9..])?),
+                _ => {
+                    let body=macros.get(text).ok_or_else(||format!("Expected compact, compact plain, scc, fixpoint STEP or a normalization macro, got '{text}'"))?;
+                    if !active.insert(text) {
+                        return Err(format!("Cyclic normalization macro: {:.96}", text));
+                    }
+                    let mut ids = vec![];
+                    for part in body
+                        .split(';')
+                        .rev()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        ids.push(child(part)?)
+                    }
+                    if ids.is_empty() {
+                        return Err("Empty normalization macro".into());
+                    }
+                    queue.insert(queue.len() - ids.len(), Task::Leave(text));
+                    ids.reverse();
+                    Self::Macro(text.into(), ids)
                 }
-                let body = macros.get(text).ok_or_else(|| {
-                    format!("Expected compact, compact plain, scc, fixpoint STEP or a normalization macro, got '{text}'")
-                })?;
-                let items = body
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| Self::parse(s, macros, depth + 1, left))
-                    .collect::<Result<Vec<_>, _>>()?;
-                if items.is_empty() {
-                    return Err("Empty normalization macro".into());
-                }
-                Ok(Self::Macro(text.into(), items))
-            }
+            };
+            code[id] = op;
         }
+        Ok(code)
     }
 }
 
@@ -153,233 +205,237 @@ impl Runner<'_> {
     fn run(
         &mut self,
         ctx: &mut ReduceCtx,
-        op: &Op,
+        code: &[Op],
         owner: &str,
     ) -> Result<Option<Tier0Step>, String> {
-        if self.stopped || *self.fuel == 0 {
-            return Ok(None);
-        }
-        *self.fuel -= 1;
-        match op {
-            Op::Guard(expr, yes, no) => {
+        let mut todo = Vec::new();
+        todo.try_reserve_exact(code.len() + 1)
+            .map_err(|_| "Normalization task allocation failed")?;
+        todo.push((0, owner, false));
+        while let Some((id, owner, recheck)) = todo.pop() {
+            if recheck {
                 if !self.clean {
-                    return Err("Normalization conditions require stable compaction".into());
+                    todo.extend([(id, owner, true), (id, owner, false)])
                 }
-                let ok = self.condition(ctx, expr, owner)?;
-                trace::record(self.node, self.depth, "branch", 0, || {
+                continue;
+            }
+            let op = &code[id];
+            if self.stopped || *self.fuel == 0 {
+                return Ok(None);
+            }
+            *self.fuel -= 1;
+            match op {
+                Op::Guard(expr, yes, no) => {
+                    if !self.clean {
+                        return Err("Normalization conditions require stable compaction".into());
+                    }
+                    let ok = self.condition(ctx, expr, owner)?;
+                    trace::record(self.node, self.depth, "branch", 0, || {
+                        if self.stopped {
+                            "budget"
+                        } else if ok {
+                            "then"
+                        } else if no.is_some() {
+                            "else"
+                        } else {
+                            "skip"
+                        }
+                        .into()
+                    });
                     if self.stopped {
-                        "budget"
-                    } else if ok {
-                        "then"
-                    } else if no.is_some() {
-                        "else"
-                    } else {
-                        "skip"
+                        return Ok(None);
                     }
-                    .into()
-                });
-                if self.stopped {
-                    return Ok(None);
-                }
-                if ok {
-                    return self.run(ctx, yes, owner);
-                }
-                if let Some(other) = no {
-                    return self.run(ctx, other, owner);
-                }
-            }
-            Op::Macro(name, body) => {
-                *self.profile.invocations.entry(name.clone()).or_default() += 1;
-                for step in body {
-                    match self.run(ctx, step, name)? {
-                        Some(Tier0Step::Continue) => (),
-                        done => return Ok(done),
+                    if ok {
+                        todo.push((*yes, owner, false))
+                    } else if let Some(other) = no {
+                        todo.push((*other, owner, false))
                     }
                 }
-            }
-            Op::Fixpoint(body) => loop {
-                match self.run(ctx, body, owner)? {
-                    Some(Tier0Step::Continue) if self.clean => break,
-                    Some(Tier0Step::Continue) => (),
-                    done => return Ok(done),
+                Op::Macro(name, body) => {
+                    *self.profile.invocations.entry(name.clone()).or_default() += 1;
+                    todo.extend(body.iter().rev().map(|id| (*id, name.as_str(), false)))
                 }
-            },
-            Op::Compact(_) | Op::Scc(_) => {
-                let mut counts = ResidualCounts::default();
-                counts.active = self.cached.active;
-                counts.binary = self.cached.binary;
-                counts.lengths = self.cached.lengths;
-                let before = ctx.epoch();
-                let (u, e) = ctx.publications();
-                let old = ctx.residual().input_lits();
-                let prior_cost = self.cost;
-                let scc_ran = match op {
-                    Op::Scc(mode) => {
-                        let cur = ctx.residual();
-                        let all_bin = *mode != SccMode::Solve
-                            || self
-                                .metrics
-                                .get("residual_all_binary")
-                                .map(|v| *v == 1.)
-                                .unwrap_or_else(|| {
-                                    (0..cur.num_clauses()).all(|i| cur.clause(i).len() == 2)
-                                });
-                        all_bin && (0..cur.num_clauses()).any(|i| cur.clause(i).len() == 2)
-                    }
-                    _ => false,
-                };
-                let (label, result) = match op {
-                    Op::Compact(resolve) => (
-                        if *resolve { "compact" } else { "compact:plain" },
-                        ctx.compact_once(
-                            *resolve,
-                            (counts.active || counts.binary || counts.lengths)
-                                .then_some(&mut counts),
+                Op::Fixpoint(body) => todo.extend([(*body, owner, true), (*body, owner, false)]),
+                Op::Compact(_) | Op::Scc(_) => {
+                    let mut counts = ResidualCounts::default();
+                    counts.active = self.cached.active;
+                    counts.binary = self.cached.binary;
+                    counts.lengths = self.cached.lengths;
+                    let before = ctx.epoch();
+                    let (u, e) = ctx.publications();
+                    let old = ctx.residual().input_lits();
+                    let prior_cost = self.cost;
+                    let scc_ran = match op {
+                        Op::Scc(mode) => {
+                            let cur = ctx.residual();
+                            let all_bin = *mode != SccMode::Solve
+                                || self
+                                    .metrics
+                                    .get("residual_all_binary")
+                                    .map(|v| *v == 1.)
+                                    .unwrap_or_else(|| {
+                                        (0..cur.num_clauses()).all(|i| cur.clause(i).len() == 2)
+                                    });
+                            all_bin && (0..cur.num_clauses()).any(|i| cur.clause(i).len() == 2)
+                        }
+                        _ => false,
+                    };
+                    let (label, result) = match op {
+                        Op::Compact(resolve) => (
+                            if *resolve { "compact" } else { "compact:plain" },
+                            ctx.compact_once(
+                                *resolve,
+                                (counts.active || counts.binary || counts.lengths)
+                                    .then_some(&mut counts),
+                            ),
                         ),
-                    ),
-                    _ => {
-                        if !self.clean {
-                            return Err(
+                        _ => {
+                            if !self.clean {
+                                return Err(
                                 "scc requires a stable compact sweep. Use fixpoint compact first"
                                     .into(),
                             );
+                            }
+                            let Op::Scc(mode) = op else { unreachable!() };
+                            (
+                                "scc",
+                                ctx.scc_once(
+                                    *mode,
+                                    self.metrics.get("residual_all_binary").map(|v| *v == 1.),
+                                ),
+                            )
                         }
-                        let Op::Scc(mode) = op else { unreachable!() };
-                        (
-                            "scc",
-                            ctx.scc_once(
-                                *mode,
-                                self.metrics.get("residual_all_binary").map(|v| *v == 1.),
-                            ),
-                        )
-                    }
-                };
-                self.charge(label, owner, ctx.normal_work());
-                let (nu, ne) = ctx.publications();
-                let cost = self.cost - prior_cost;
-                let step = match op {
-                    Op::Scc(SccMode::Equiv) => "scc equiv",
-                    Op::Scc(SccMode::Solve) => "scc solve",
-                    _ => label,
-                };
-                trace::primitive(
-                    self.node,
-                    self.depth,
-                    step,
-                    cost,
-                    nu - u,
-                    ne - e,
-                    ctx.residual().num_clauses(),
-                );
-                let units = nu - u;
-                let equivs = ne - e;
-                let mut add =
-                    |k: &str, v: u64| *self.metrics.entry(k.into()).or_default() += v as f64;
-                if label == "scc" {
-                    add("scc_calls", 1);
-                    add("scc_cost", cost);
-                    add("scc_equivs", equivs as u64);
-                    add("scc_units", units as u64);
-                    let (key, code) = match result {
-                        Tier0Step::Sat(_) => ("models", 2),
-                        Tier0Step::Unsat => ("conflicts", 1),
-                        _ if !scc_ran => ("skipped", 3),
-                        _ if equivs + units == 0 => ("idle", 4),
-                        _ => ("productive", 5),
                     };
-                    trace::record(self.node, self.depth, "outcome", 0, || key.into());
-                    add(&format!("scc_{key}"), 1);
-                    *self.profile.probes.entry(format!("scc_{key}")).or_default() += 1;
-                    *self.profile.probes.entry("scc_equivs".into()).or_default() += equivs as u64;
-                    if self.track {
-                        let mut w = self.history.push(adaptive::Sample {
-                            conflicts: code,
-                            forced: units as u64,
-                            removed: equivs as u64,
-                            cost: cost,
-                        });
-                        w.tick(1);
-                        if code != 3 {
-                            *self.graph_node = self.node;
-                            *self.graph_cost = self
-                                .cost
-                                .saturating_add(self.prior)
-                                .saturating_add(*self.selectors);
+                    self.charge(label, owner, ctx.normal_work());
+                    let (nu, ne) = ctx.publications();
+                    let cost = self.cost - prior_cost;
+                    let step = match op {
+                        Op::Scc(SccMode::Equiv) => "scc equiv",
+                        Op::Scc(SccMode::Solve) => "scc solve",
+                        _ => label,
+                    };
+                    trace::primitive(
+                        self.node,
+                        self.depth,
+                        step,
+                        cost,
+                        nu - u,
+                        ne - e,
+                        ctx.residual().num_clauses(),
+                    );
+                    let units = nu - u;
+                    let equivs = ne - e;
+                    let mut add =
+                        |k: &str, v: u64| *self.metrics.entry(k.into()).or_default() += v as f64;
+                    if label == "scc" {
+                        add("scc_calls", 1);
+                        add("scc_cost", cost);
+                        add("scc_equivs", equivs as u64);
+                        add("scc_units", units as u64);
+                        let (key, code) = match result {
+                            Tier0Step::Sat(_) => ("models", 2),
+                            Tier0Step::Unsat => ("conflicts", 1),
+                            _ if !scc_ran => ("skipped", 3),
+                            _ if equivs + units == 0 => ("idle", 4),
+                            _ => ("productive", 5),
+                        };
+                        trace::record(self.node, self.depth, "outcome", 0, || key.into());
+                        add(&format!("scc_{key}"), 1);
+                        *self.profile.probes.entry(format!("scc_{key}")).or_default() += 1;
+                        *self.profile.probes.entry("scc_equivs".into()).or_default() +=
+                            equivs as u64;
+                        if self.track {
+                            let mut w = self.history.push(adaptive::Sample {
+                                conflicts: code,
+                                forced: units as u64,
+                                removed: equivs as u64,
+                                cost: cost,
+                            });
                             w.tick(1);
+                            if code != 3 {
+                                *self.graph_node = self.node;
+                                *self.graph_cost = self
+                                    .cost
+                                    .saturating_add(self.prior)
+                                    .saturating_add(*self.selectors);
+                                w.tick(1);
+                            }
+                            let before = *self.selectors;
+                            self.bill("scc-history", owner, w);
+                            trace::record(
+                                self.node,
+                                self.depth,
+                                "history",
+                                *self.selectors - before,
+                                || format!("push {key} samples={}", self.history.0.len()),
+                            );
                         }
-                        let before = *self.selectors;
-                        self.bill("scc-history", owner, w);
-                        trace::record(
-                            self.node,
-                            self.depth,
-                            "history",
-                            *self.selectors - before,
-                            || format!("push {key} samples={}", self.history.0.len()),
+                    } else {
+                        add("compact_rounds", 1);
+                        add("compact_cost", cost);
+                        add("compact_units", units as u64);
+                        add("compact_equivs", equivs as u64);
+                        add(
+                            "compact_removed",
+                            old.saturating_sub(ctx.residual().input_lits()) as u64,
                         );
                     }
-                } else {
-                    add("compact_rounds", 1);
-                    add("compact_cost", cost);
-                    add("compact_units", units as u64);
-                    add("compact_equivs", equivs as u64);
-                    add(
-                        "compact_removed",
-                        old.saturating_sub(ctx.residual().input_lits()) as u64,
-                    );
-                }
-                // As for cumulative profile counters, expose the already observed
-                // deltas. Reading the resulting metric is a charged operation.
-                let last: &[(&str, u64)] = if label == "scc" {
-                    &[
-                        ("last_scc_cost", cost),
-                        ("last_scc_equivs", equivs as u64),
-                        ("last_scc_units", units as u64),
-                        (
-                            "last_scc_productive",
-                            u64::from(
-                                matches!(result, Tier0Step::Continue)
-                                    && scc_ran
-                                    && equivs + units > 0,
+                    // As for cumulative profile counters, expose the already observed
+                    // deltas. Reading the resulting metric is a charged operation.
+                    let last: &[(&str, u64)] = if label == "scc" {
+                        &[
+                            ("last_scc_cost", cost),
+                            ("last_scc_equivs", equivs as u64),
+                            ("last_scc_units", units as u64),
+                            (
+                                "last_scc_productive",
+                                u64::from(
+                                    matches!(result, Tier0Step::Continue)
+                                        && scc_ran
+                                        && equivs + units > 0,
+                                ),
                             ),
-                        ),
-                    ]
-                } else {
-                    &[
-                        ("last_compact_cost", cost),
-                        (
-                            "last_compact_removed",
-                            old.saturating_sub(ctx.residual().input_lits()) as u64,
-                        ),
-                        ("last_compact_units", units as u64),
-                        ("last_compact_equivs", equivs as u64),
-                    ]
-                };
-                for &(key, v) in last {
-                    self.metrics.insert(key.into(), v as f64);
-                }
-                if label != "scc" {
-                    if counts.active {
-                        self.metrics.insert("residual_n".into(), counts.n as f64);
+                        ]
+                    } else {
+                        &[
+                            ("last_compact_cost", cost),
+                            (
+                                "last_compact_removed",
+                                old.saturating_sub(ctx.residual().input_lits()) as u64,
+                            ),
+                            ("last_compact_units", units as u64),
+                            ("last_compact_equivs", equivs as u64),
+                        ]
+                    };
+                    for &(key, v) in last {
+                        self.metrics.insert(key.into(), v as f64);
                     }
-                    if counts.binary && !counts.lengths {
-                        self.metrics
-                            .insert("residual_all_binary".into(), (!counts.mixed) as u8 as f64);
-                    }
-                    if counts.lengths {
-                        for (k, v) in [
-                            ("residual_m2", counts.m2),
-                            ("residual_m3", counts.m3),
-                            ("residual_long", counts.long),
-                            ("residual_all_binary", (counts.m3 + counts.long == 0) as u64),
-                        ] {
-                            self.metrics.insert(k.into(), v as f64);
+                    if label != "scc" {
+                        if counts.active {
+                            self.metrics.insert("residual_n".into(), counts.n as f64);
+                        }
+                        if counts.binary && !counts.lengths {
+                            self.metrics
+                                .insert("residual_all_binary".into(), (!counts.mixed) as u8 as f64);
+                        }
+                        if counts.lengths {
+                            for (k, v) in [
+                                ("residual_m2", counts.m2),
+                                ("residual_m3", counts.m3),
+                                ("residual_long", counts.long),
+                                ("residual_all_binary", (counts.m3 + counts.long == 0) as u64),
+                            ] {
+                                self.metrics.insert(k.into(), v as f64);
+                            }
                         }
                     }
+                    // A publication invalidates earlier clauses even if none of
+                    // their bytes changed. Never expose a dirty board to search.
+                    self.clean = before == ctx.epoch();
+                    if !matches!(result, Tier0Step::Continue) {
+                        return Ok(Some(result));
+                    }
                 }
-                // A publication invalidates earlier clauses even if none of
-                // their bytes changed. Never expose a dirty board to search.
-                self.clean = before == ctx.epoch();
-                return Ok(Some(result));
             }
         }
         Ok(Some(Tier0Step::Continue))
@@ -400,7 +456,7 @@ impl Program {
             .map_or((false, spec), |s| (true, s));
         let (cached, spec) = Cache::parse(spec)?;
         self.metrics.retain(|k, _| !known(k));
-        let op = Op::parse(spec, ctx.macros, 0, &mut 4096)?;
+        let op = Op::parse(spec, ctx.macros, self.bulk.held, self.bulk.slots)?;
         let mut runner = Runner {
             track,
             cached,
@@ -509,6 +565,26 @@ mod tests {
         ]);
         Program::run(&frame, &cfg, &macros, step, None)
     }
+    #[test]
+    fn operands_read_derived_clauses_directly() {
+        let input = Formula::parse_dimacs("p cnf 4 3\n1 2 0\n-1 3 0\n-2 4 0").unwrap();
+        let mut b = crate::reversible::UBoard::with_capacity(&input, 1, 2, 1).unwrap();
+        b.bve_step_fwd(1).unwrap();
+        let residual = Formula::parse_dimacs("p cnf 4 2\n2 3 0\n-2 4 0").unwrap();
+        let metrics = BTreeMap::new();
+        let history = adaptive::Window::default();
+        for key in ["n", "m", "m2", "big_dual", "big_acyclic"] {
+            let mut work = Work::default();
+            let mut reference = Work::default();
+            assert_eq!(
+                operand(key, &b, &metrics, &history, &mut work),
+                operand(key, &residual, &metrics, &history, &mut reference),
+                "{key}"
+            );
+            assert_eq!(work, reference);
+        }
+    }
+
     #[test]
     fn bounded_active_is_exact_and_charges_the_prefix() {
         let f = Formula::parse_dimacs("p cnf 50 5\n1 0\n-2 0\n1 3 0\n-3 4 0\n4 5 0\n").unwrap();
@@ -774,7 +850,7 @@ pub(super) fn read(x: &str, m: &BTreeMap<String, f64>, h: &adaptive::Window, w: 
 
 pub(super) fn operand(
     x: &str,
-    f: &Formula,
+    f: &impl crate::reversible::BoardView,
     m: &BTreeMap<String, f64>,
     h: &adaptive::Window,
     w: &mut Work,
@@ -785,9 +861,9 @@ pub(super) fn operand(
     if known(x) {
         return read(x, m, h, w);
     }
-    let count = f.num_clauses();
+    let count = f.indexed_count();
     if x == "m" {
-        return (count + f.unit_lits.len()) as f64;
+        return (count + f.separate_units().len()) as f64;
     }
     if x == "n" {
         return extra::Extra::default().active(f, w).len() as f64;
@@ -796,13 +872,13 @@ pub(super) fn operand(
     let mut bins = 0;
     let mut dual = 0;
     let mut flags = if graph {
-        w.tick((f.num_vars + 1) as u64);
-        vec![0u8; f.num_vars + 1]
+        w.tick((f.num_vars() + 1) as u64);
+        vec![0u8; f.num_vars() + 1]
     } else {
         vec![]
     };
     for i in 0..count {
-        let c = f.clause(i);
+        let c = f.indexed_clause(i);
         if c.len() != 2 {
             continue;
         }
@@ -911,28 +987,30 @@ fn validate(expr: &CondExpr) -> Result<(), String> {
                     || known(x)
                     || matches!(x.as_str(), "m" | "m2" | "n" | "big_dual" | "big_acyclic")
             }
-            Number::Binary(_, l, r) => valid(l) && valid(r),
+            Number::Binary(..) => true,
+            Number::Code(items) => items.iter().all(valid),
         }
     }
     match expr {
         CondExpr::Compare { lhs, rhs, .. } if valid(lhs) && valid(rhs) => Ok(()),
         CondExpr::AtMost(_) => Ok(()),
-        CondExpr::Not(e) => validate(e),
-        CondExpr::And(a, b) | CondExpr::Or(a, b) => {
-            validate(a)?;
-            validate(b)
-        }
+        CondExpr::Code(items) => items.iter().try_for_each(validate),
+        CondExpr::Not(_) | CondExpr::And(..) | CondExpr::Or(..) => Ok(()),
         _ => Err("Unsupported normalization predicate".into()),
     }
 }
 impl Runner<'_> {
-    fn number(&self, f: &Formula, n: &Number, w: &mut Work) -> Result<f64, String> {
-        if matches!(n, Number::Binary(..)) {
-            w.tick(1);
-        }
-        match n {
-            Number::Value(v) => Ok(*v),
-            Number::Metric(x) => {
+    fn number(
+        &self,
+        f: &impl crate::reversible::BoardView,
+        n: &Number,
+        w: &mut Work,
+    ) -> Result<f64, String> {
+        let mut state = w;
+        eval_number_with(
+            n,
+            &mut state,
+            &mut |w, x| {
                 if let Some(v) = self.memory.numeric(x, w)? {
                     return Ok(v);
                 }
@@ -950,30 +1028,27 @@ impl Runner<'_> {
                         .saturating_sub(*self.graph_cost) as f64);
                 }
                 Ok(operand(x, f, self.metrics, self.history, w))
-            }
-            Number::Binary(op, l, r) => {
-                let a = self.number(f, l, w)?;
-                let b = self.number(f, r, w)?;
-                let v = match op {
-                    '+' => a + b,
-                    '-' => a - b,
-                    '*' => a * b,
-                    '/' => a / b,
-                    '%' => a % b,
-                    _ => unreachable!(),
-                };
-                if v.is_finite() {
-                    Ok(v)
-                } else {
-                    Err("Invalid normalization arithmetic".into())
-                }
-            }
-        }
+            },
+            &mut |w| w.tick(1),
+            |e| e,
+        )
     }
     fn condition(&mut self, ctx: &ReduceCtx, e: &CondExpr, owner: &str) -> Result<bool, String> {
-        if self.stopped {
-            return Ok(false);
-        }
+        eval_cond_with(
+            e,
+            self,
+            &mut |p, c| p.condition_leaf(ctx, c, owner),
+            &|p| p.stopped,
+            &mut |p, op| trace::record(p.node, p.depth, "short_circuit", 0, || op.into()),
+        )
+    }
+
+    fn condition_leaf(
+        &mut self,
+        ctx: &ReduceCtx,
+        e: &CondExpr,
+        owner: &str,
+    ) -> Result<bool, String> {
         Ok(match e {
             CondExpr::AtMost(k) => {
                 let mut w = Work::default();
@@ -988,37 +1063,6 @@ impl Runner<'_> {
                     || format!("active-at-most {k} = {ok} ticks={}", w.ticks),
                 );
                 ok
-            }
-            CondExpr::Not(a) => {
-                let v = self.condition(ctx, a, owner)?;
-                if self.stopped {
-                    return Ok(false);
-                }
-                !v
-            }
-            CondExpr::And(a, b) => {
-                let v = self.condition(ctx, a, owner)?;
-                if self.stopped {
-                    return Ok(false);
-                }
-                if v {
-                    self.condition(ctx, b, owner)?
-                } else {
-                    trace::record(self.node, self.depth, "short_circuit", 0, || "and".into());
-                    false
-                }
-            }
-            CondExpr::Or(a, b) => {
-                let v = self.condition(ctx, a, owner)?;
-                if self.stopped {
-                    return Ok(false);
-                }
-                if v {
-                    trace::record(self.node, self.depth, "short_circuit", 0, || "or".into());
-                    true
-                } else {
-                    self.condition(ctx, b, owner)?
-                }
             }
             CondExpr::Compare { lhs, op, rhs } => {
                 let mut w = Work::new(1);

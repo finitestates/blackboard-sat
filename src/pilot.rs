@@ -128,11 +128,10 @@ struct History {
 
 #[derive(Clone, Copy)]
 pub struct FlightLimits {
-    control: usize,
-    compute: usize,
+    pub control: usize,
+    pub compute: usize,
     sample: Option<u64>,
     max_depth: usize,
-    selector: Option<u64>,
     total: Option<u64>,
 }
 impl Default for FlightLimits {
@@ -142,18 +141,13 @@ impl Default for FlightLimits {
             compute: 262144,
             sample: None,
             max_depth: 256,
-            selector: None,
             total: None,
         }
     }
 }
 impl FlightLimits {
     fn budget(self, limit: Option<u64>) -> Option<u64> {
-        limit
-            .into_iter()
-            .chain(self.total)
-            .chain(self.selector)
-            .min()
+        limit.into_iter().chain(self.total).min()
     }
     fn stop(self, limit: Option<u64>, solver: u64, selectors: u64) -> Option<&'static str> {
         let cap = self.budget(limit)?;
@@ -165,7 +159,7 @@ impl FlightLimits {
         } else if limit == Some(cap) {
             "cutoff"
         } else {
-            "selector_cutoff"
+            "cutoff"
         })
     }
     fn solver_limit(self, limit: Option<u64>, selectors: u64) -> Option<u64> {
@@ -175,6 +169,10 @@ impl FlightLimits {
 
 #[derive(Clone)]
 pub struct PilotConfig {
+    /// Shared allowance for one completed child return.
+    pub hook_fuel: usize,
+    /// Maximum simultaneously live interpreter slots.
+    pub live_slots: usize,
     pub flight: FlightLimits,
     pub leaf_limit: usize,
     /// Opt in to the pre-reduction bit solver at depth zero.
@@ -197,6 +195,8 @@ impl Default for PilotConfig {
     fn default() -> Self {
         Self {
             flight: Default::default(),
+            hook_fuel: 65_536,
+            live_slots: 262_144,
             root_leaf: false,
             leaf_limit: 14,
             fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
@@ -426,7 +426,7 @@ fn make_rfs_cfg(
     frame: &PilotFrame,
     cfg: &PilotConfig,
     is_child: bool,
-    max_mem_cost: Option<u64>,
+    max_solver_cost: Option<u64>,
 ) -> RfsConfig {
     RfsConfig {
         leaf_limit: cfg.leaf_limit,
@@ -437,7 +437,7 @@ fn make_rfs_cfg(
         fl_fss_reach: cfg.fl_fss_reach,
         fl_fss_metric: cfg.fl_fss_metric,
         start_in_tree: active_in_tree_flags(frame, cfg, is_child),
-        max_mem_cost,
+        max_solver_cost,
     }
 }
 
@@ -557,7 +557,7 @@ fn json_branches(per: &[(String, String, u64, u64, u64)]) -> String {
             s.push(',');
         }
         s.push_str(&format!(
-            "{{\"label\":\"{}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{}}}",
+            "{{\"label\":\"{}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"solver_cost\":{}}}",
             json_escape(lbl),
             json_escape(v),
             n,
@@ -569,7 +569,25 @@ fn json_branches(per: &[(String, String, u64, u64, u64)]) -> String {
     s
 }
 
-fn emit_error<W: Write>(out: &mut W, json_mode: bool, cmd: &str, msg: &str) {
+// Capture command outcomes before rendering them in either output format.
+struct PilotOutput<W> {
+    writer: W,
+    failed: bool,
+    last_eval: Option<&'static str>,
+}
+
+impl<W: Write> Write for PilotOutput<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.writer.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+fn emit_error<W: Write>(out: &mut PilotOutput<W>, json_mode: bool, cmd: &str, msg: &str) {
+    out.failed = true;
     if json_mode {
         let _ = writeln!(
             out,
@@ -595,17 +613,20 @@ fn emit_info<W: Write>(out: &mut W, json_mode: bool, event: &str, msg: &str) {
     }
 }
 
-fn top_degree_vars(f: &Formula, k: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
-    let mut deg = vec![0usize; f.num_vars + 1];
-    let mut bdeg = vec![0usize; f.num_vars + 1];
-    for &u in &f.unit_lits {
+fn top_degree_vars(
+    f: &impl crate::reversible::BoardView,
+    k: usize,
+) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let mut deg = vec![0usize; f.num_vars() + 1];
+    let mut bdeg = vec![0usize; f.num_vars() + 1];
+    for &u in f.separate_units() {
         let v = lit_var(u);
-        if v <= f.num_vars {
+        if v <= f.num_vars() {
             deg[v] += 1;
         }
     }
-    for cid in 0..f.num_clauses() {
-        let cl = f.clause(cid);
+    for cid in 0..f.indexed_count() {
+        let cl = f.indexed_clause(cid);
         let is_bin = cl.len() == 2;
         for &l in cl {
             let v = lit_var(l);
@@ -615,7 +636,7 @@ fn top_degree_vars(f: &Formula, k: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>
             }
         }
     }
-    let mut vars: Vec<usize> = (1..=f.num_vars).filter(|&v| deg[v] > 0).collect();
+    let mut vars: Vec<usize> = (1..=f.num_vars()).filter(|&v| deg[v] > 0).collect();
     vars.sort_by(|&a, &b| (deg[b], bdeg[b]).cmp(&(deg[a], bdeg[a])));
     vars.truncate(k);
     (vars, deg, bdeg)
@@ -816,8 +837,8 @@ impl Score {
     }
 
     fn solve(&mut self, f: &Formula, mut cfg: RfsConfig) -> (&'static str, u64, u64) {
-        if let Some(limit) = cfg.max_mem_cost {
-            cfg.max_mem_cost = Some(limit.saturating_sub(self.cost()));
+        if let Some(limit) = cfg.max_solver_cost {
+            cfg.max_solver_cost = Some(limit.saturating_sub(self.cost()));
         }
         let (out, stats, _) = solve_rfs_parallel_obs(f, cfg, 1, None);
         self.nodes += stats.nodes;
@@ -867,7 +888,7 @@ fn eval_branches(
             break;
         }
         let before = score.cost();
-        if cfg.max_mem_cost.is_some_and(|lim| before >= lim) {
+        if cfg.max_solver_cost.is_some_and(|lim| before >= lim) {
             score.stopped = true;
             break;
         }
@@ -896,6 +917,9 @@ mod flight;
 mod memory;
 mod params;
 mod program;
+#[cfg(test)]
+pub(crate) use program::reversible::transaction_trace;
+pub use program::reversible::{Evaluation, PolicyError, ReversiblePilot};
 mod repl;
 mod search;
 mod selectors;
@@ -977,4 +1001,61 @@ pub fn run_pilot(initial: Formula, cfg: PilotConfig) {
     run_pilot_io(initial, cfg, stdin.lock(), stdout.lock());
 }
 
-pub use repl::run_pilot_io;
+pub use repl::{run_pilot_io, run_pilot_io_with_status};
+
+thread_local! {
+    // Keep an emergency message outside the user-controlled pool. The first
+    // successful check reserves it, a refusal transfers it to the caller.
+    static STORAGE_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static SLOT_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset per-thread diagnostic counters without affecting policy admission.
+pub fn reset_slot_peak() {
+    SLOT_PEAK.set(0);
+}
+pub fn slot_peak() -> usize {
+    SLOT_PEAK.get()
+}
+
+fn reserve_slots(request: usize, limit: usize) -> Result<(), String> {
+    STORAGE_ERROR.with(|slot| -> Result<(), String> {
+        use std::fmt::Write;
+        let mut buffer = slot.borrow_mut();
+        if buffer.capacity() < 256 {
+            buffer
+                .try_reserve_exact(256)
+                .map_err(|_| "Diagnostic allocation failed")?;
+        }
+        if request > limit {
+            let _ = write!(
+                buffer,
+                "Interpreter storage requested {request} slots, available {limit}"
+            );
+            return Err(std::mem::take(&mut *buffer));
+        }
+        Ok(())
+    })?;
+    SLOT_PEAK.set(SLOT_PEAK.get().max(request));
+    Ok(())
+}
+
+// Temporary expansions share the single-command byte limit. Append in
+// place so a repeated tuple never materializes a vector of decimal strings.
+fn append_source(out: &mut String, part: &str, word: bool) -> Result<(), String> {
+    let space = word && !out.is_empty();
+    let extra = part.len().saturating_add(usize::from(space));
+    let requested = out.len().saturating_add(extra);
+    if requested > 1_048_576 {
+        return Err(format!(
+            "Expansion storage requested {requested} bytes, available 1048576"
+        ));
+    }
+    out.try_reserve(extra)
+        .map_err(|_| "Expansion allocation failed")?;
+    if space {
+        out.push(' ')
+    }
+    out.push_str(part);
+    Ok(())
+}

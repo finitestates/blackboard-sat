@@ -53,12 +53,16 @@ impl Extra {
             _ => self.largest.0,
         }) as i64
     }
-    pub fn active(&mut self, f: &Formula, w: &mut Work) -> Arc<Vec<i64>> {
+    pub fn active(
+        &mut self,
+        f: &(impl crate::reversible::BoardView + ?Sized),
+        w: &mut Work,
+    ) -> Arc<Vec<i64>> {
         w.tick(1);
         if let Some(v) = &self.active {
             return v.clone();
         }
-        let mut seen = vec![false; f.num_vars + 1];
+        let mut seen = vec![false; f.num_vars() + 1];
         crate::lit::MeteredFormula::new(f, w).mark_active(&mut seen);
         w.tick(seen.len() as u64);
         self.bitmap = Arc::new(seen);
@@ -302,7 +306,7 @@ impl Program {
                 }
             }
             "decay" => {
-                if self.in_probe {
+                if self.in_probe() {
                     return Err("decay cannot write persistent tables in probe".into());
                 }
                 let (t, ratio) = args
@@ -333,8 +337,14 @@ impl Program {
                         return Ok(());
                     }
                     self.compute_fuel = self.compute_fuel.min(self.bulk.fuel) - count as usize;
-                    self.memory
-                        .decay(name, a, b, start, start + count, &mut w, false)?;
+                    self.memory.decay(
+                        name,
+                        (a, b),
+                        start..start + count,
+                        &mut w,
+                        &mut self.memory_undo,
+                        (self.bulk.held, self.bulk.slots),
+                    )?;
                     start += count;
                     if start < len {
                         self.bill_work(ctx, op, std::mem::take(&mut w));

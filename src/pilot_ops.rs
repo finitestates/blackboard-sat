@@ -451,7 +451,6 @@ impl RupCheckResult {
 
 /// Strict RUP requires a unit-propagation conflict under the negated clause.
 /// A separate T0 fallback can give additional evidence for exploratory use.
-#[allow(dead_code)]
 pub fn check_clause_rup(f: &Formula, lits: &[Lit]) -> RupCheckResult {
     rup_mode(f, lits, false)
 }

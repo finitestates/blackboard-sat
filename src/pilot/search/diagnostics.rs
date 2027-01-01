@@ -55,7 +55,7 @@ impl Search {
         };
         let depth = edges.last().map_or(0, |e| e.depth);
         let coverage = self.covered.min(1.0);
-        self.progress.push(format!(r#"{{"total_cost":{total},"mem_cost":{solver},"selector_cost":{selectors},"completed_subtrees":{},"tree_coverage":{coverage},"pending_branches":{pending},"next_depth":{depth},"max_depth":{},"final":{end}}}"#,self.completed,self.max_depth));
+        self.progress.push(format!(r#"{{"total_cost":{total},"solver_cost":{solver},"selector_cost":{selectors},"completed_subtrees":{},"tree_coverage":{coverage},"pending_branches":{pending},"next_depth":{depth},"max_depth":{},"final":{end}}}"#,self.completed,self.max_depth));
     }
     pub(in crate::pilot) fn samples_json(&self, interval: Option<u64>) -> String {
         let Some(interval) = interval else {

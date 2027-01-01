@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Blackboard-SAT Observatory Analyzer (`obs-v1` / `fuel-v1`).
+Blackboard-SAT Observatory Analyzer (`obs-v1` / `fuel-v2`).
 Zero-dependency Python 3 (stdlib only) offline analyzer for JSONL traces emitted by
 `blackboard_sat --observe <trace.jsonl> [--obs-level nodes|passes]`.
 
 Features:
-  - Deterministic `fuel-v1` (`{"ticks": N}`) journal conservation verification
+  - Deterministic `fuel-v2` (`{"ticks": N}`) journal conservation verification
   - Per-pass fuel expenditure vs. literal/variable elimination & permanent deductions
   - Mathematical-clock trajectory & percolation-cliff characterization with (2+p)-SAT densities (a_tot, a_2, p)
   - Effective (2+p)-SAT regime separation (split nodes vs. pre-collapse refuted nodes)
@@ -17,11 +17,13 @@ import json
 from typing import Any, Dict, List, Optional, Tuple
 
 
-JOURNAL_VERSIONS = ("fuel-v1",)
+# Both journal formats contain the same scalar ticks. Validate historical
+# files, but require identical accounting versions before reporting ratios.
+JOURNAL_VERSIONS = ("fuel-v1", "fuel-v2")
 
 
 def work_ticks(w: Dict[str, Any]) -> int:
-    """Extracts deterministic fuel ticks from a `fuel-v1` work object `{"ticks": N}`."""
+    """Extracts deterministic fuel ticks from a `fuel-v2` work object `{"ticks": N}`."""
     return int(w.get("ticks", 0))
 
 
@@ -64,7 +66,7 @@ def load_trace(path: str) -> Dict[str, Any]:
             if "work_delta" in event:
                 wd = event["work_delta"]
                 if not isinstance(wd, dict) or set(wd.keys()) != {"ticks"}:
-                    raise SystemExit(f"Invalid fuel-v1 work_delta at step {index}")
+                    raise SystemExit(f"Invalid fuel work_delta at step {index}")
                 running += int(wd["ticks"])
             for key in ("cum_work", "total_work"):
                 if key in event:
@@ -304,7 +306,7 @@ def print_single_report(trace: Dict[str, Any], max_clock_rows: int = 12) -> None
             )
 
     if hdr.get("accounting_version") not in JOURNAL_VERSIONS:
-        print("Legacy traces cannot establish a fuel-v1 run-wide collapse window.")
+        print("Unversioned or older work records cannot establish a run-wide collapse window.")
         return
     points = extract_clock_series(trace)
     cliff = characterize_cliff(points)
@@ -414,7 +416,7 @@ def print_comparison(trace_a: Dict[str, Any], trace_b: Dict[str, Any]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Analyze Blackboard-SAT obs-v1 / fuel-v1 JSONL observatory traces."
+        description="Analyze Blackboard-SAT obs-v1 / fuel-v2 JSONL observatory traces."
     )
     parser.add_argument("trace", nargs="?", help="Path to a single obs-v1 JSONL trace file.")
     parser.add_argument(

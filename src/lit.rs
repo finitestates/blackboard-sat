@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 /// Literal encoding: `2 * var` for positive `+var`, `2 * var + 1` for negative `-var`.
 /// Variables are 1-indexed (`1..=num_vars`); `0` is reserved as invalid/sentinel.
 pub type Lit = u32;
@@ -587,42 +586,42 @@ impl ArticulationScratch {
     }
 }
 
-/// Thin fuel-charging view over a `Formula`.
-pub struct MeteredFormula<'a> {
-    formula: &'a Formula,
+/// Fuel-charging view over a formula or reversible board.
+pub struct MeteredFormula<'a, F: ?Sized = Formula> {
+    formula: &'a F,
     work: &'a mut crate::work::Work,
 }
 pub struct MeteredClause<'a> {
     lits: &'a [Lit],
     work: &'a mut crate::work::Work,
 }
-impl<'a> MeteredFormula<'a> {
-    pub fn new(formula: &'a Formula, work: &'a mut crate::work::Work) -> Self {
+impl<'a, F: crate::reversible::BoardView + ?Sized> MeteredFormula<'a, F> {
+    pub fn new(formula: &'a F, work: &'a mut crate::work::Work) -> Self {
         Self { formula, work }
     }
     pub fn clause_len(&mut self, id: usize) -> usize {
         self.work.tick(1);
-        (self.formula.clause_offs[id + 1] - self.formula.clause_offs[id]) as usize
+        self.formula.indexed_clause(id).len()
     }
     pub fn clause_jump(&mut self, id: usize) -> MeteredClause<'_> {
         self.work.tick(1);
         MeteredClause {
-            lits: self.formula.clause(id),
+            lits: self.formula.indexed_clause(id),
             work: self.work,
         }
     }
     pub fn scan_clause(&mut self, id: usize) -> MeteredClause<'_> {
         self.work.tick(1);
         MeteredClause {
-            lits: self.formula.clause(id),
+            lits: self.formula.indexed_clause(id),
             work: self.work,
         }
     }
     pub fn mark_active(&mut self, seen: &mut [bool]) {
-        for &l in &self.formula.unit_lits {
+        for &l in self.formula.separate_units() {
             mark_active(l, seen, self.work);
         }
-        for id in 0..self.formula.num_clauses() {
+        for id in 0..self.formula.indexed_count() {
             let c = self.scan_clause(id);
             for &l in c.lits {
                 mark_active(l, seen, c.work);
@@ -631,10 +630,12 @@ impl<'a> MeteredFormula<'a> {
     }
     pub fn units(&mut self) -> MeteredClause<'_> {
         MeteredClause {
-            lits: &self.formula.unit_lits,
+            lits: self.formula.separate_units(),
             work: self.work,
         }
     }
+}
+impl MeteredFormula<'_> {
     pub fn verify(&mut self, model: &[u8]) -> bool {
         self.work.tick(1);
         if self.formula.unsat_on_load || model.len() <= self.formula.num_vars {

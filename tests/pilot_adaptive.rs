@@ -1,4 +1,4 @@
-//! Solo policy, timing and persistence regressions for v37-d.
+//! Solo policy, timing and persistence regressions.
 use blackboard_sat::{
     lit::Formula,
     pilot::{run_pilot_io, PilotConfig},
@@ -59,13 +59,13 @@ fn numeric_bindings_recursive_forwarding_and_cartesian_sweep() {
         assert_eq!(count(r, "native_calls"), 0);
         assert_eq!(
             count(r, "total_cost"),
-            count(r, "mem_cost") + count(r, "selector_cost")
+            count(r, "solver_cost") + count(r, "selector_cost")
         );
     }
     let r = events(&log, "eval_seq")[0];
     assert!(r.contains("split -1 recurse mix(2,1)"));
-    assert_eq!(count(r, "mem_cost"), count(rows[2], "mem_cost"));
-    assert_ne!(count(rows[0], "mem_cost"), count(rows[2], "mem_cost"));
+    assert_eq!(count(r, "solver_cost"), count(rows[2], "solver_cost"));
+    assert_ne!(count(rows[0], "solver_cost"), count(rows[2], "solver_cost"));
 }
 #[test]
 fn malformed_sweeps_do_not_run() {
@@ -75,12 +75,12 @@ fn malformed_sweeps_do_not_run() {
 }
 #[test]
 fn independent_selector_and_combined_caps_are_resumable() {
-    for (setting, reason) in [("selector", "selector_cutoff"), ("total", "total_cutoff")] {
+    for (setting, reason) in [("cost", "total_cutoff")] {
         let log=run(FORCED,&format!("{POLICY}cutoff-{setting} 1\nexpand-seq p\neval-seq p\nresume-latest 10000\ncutoff-{setting} off\neval-seq p\n"));
         assert!(events(&log, "expand_seq")[0].contains("split 1"));
         let evals = events(&log, "eval_seq");
         assert!(evals[0].contains(reason), "{log}");
-        assert_eq!(count(evals[0], "mem_cost"), 0);
+        assert_eq!(count(evals[0], "solver_cost"), 0);
         assert!(count(evals[0], "selector_cost") > 0);
         let resumed = events(&log, "resume")[0];
         assert!(resumed.contains(r#""verdict":"SAT""#));

@@ -1,0 +1,13 @@
+{"instance":"target/transfer52/held/planted3-96-101.cnf","status":"SAT","fuel":15281,"decisions":603,"ext_vars_used":1,"peak_slots":3,"allocs":55,"us":6769}
+{"instance":"target/transfer52/held/planted3-96-102.cnf","status":"SAT","fuel":30565,"decisions":1338,"ext_vars_used":1,"peak_slots":3,"allocs":55,"us":14647}
+{"instance":"target/transfer52/held/planted3-96-103.cnf","status":"SAT","fuel":6530,"decisions":219,"ext_vars_used":1,"peak_slots":3,"allocs":55,"us":2025}
+{"instance":"target/transfer52/held/planted3-96-104.cnf","status":"SAT","fuel":10877,"decisions":403,"ext_vars_used":1,"peak_slots":3,"allocs":55,"us":3985}
+{"instance":"target/transfer52/held/planted3-96-105.cnf","status":"SAT","fuel":9523,"decisions":316,"ext_vars_used":1,"peak_slots":3,"allocs":55,"us":4831}
+{"instance":"target/transfer52/held/planted3-96-106.cnf","status":"SAT","fuel":48368,"decisions":2114,"ext_vars_used":1,"peak_slots":3,"allocs":55,"us":22863}
+{"instance":"target/transfer52/held/random3-64-101.cnf","status":"UNSAT","fuel":6200,"decisions":279,"ext_vars_used":1,"peak_slots":3,"allocs":55,"us":1363}
+{"instance":"target/transfer52/held/random3-64-102.cnf","status":"SAT","fuel":4781,"decisions":207,"ext_vars_used":1,"peak_slots":3,"allocs":55,"us":1328}
+{"instance":"target/transfer52/held/random3-64-103.cnf","status":"SAT","fuel":5054,"decisions":211,"ext_vars_used":1,"peak_slots":3,"allocs":55,"us":1076}
+{"instance":"target/transfer52/held/random3-64-104.cnf","status":"SAT","fuel":1186,"decisions":12,"ext_vars_used":1,"peak_slots":3,"allocs":55,"us":63}
+{"instance":"target/transfer52/held/random3-64-105.cnf","status":"SAT","fuel":1673,"decisions":46,"ext_vars_used":1,"peak_slots":3,"allocs":55,"us":233}
+{"instance":"target/transfer52/held/random3-64-106.cnf","status":"SAT","fuel":1875,"decisions":62,"ext_vars_used":1,"peak_slots":3,"allocs":55,"us":256}
+{"solved":12,"total_fuel":141913,"sum_median_us":59439,"agreement_verified":true}

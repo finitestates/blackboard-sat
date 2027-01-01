@@ -1,58 +1,108 @@
-mod alloc;
-mod amk;
-mod autarky;
-mod blackboard;
-mod branch;
-mod fl_probe;
-mod gates;
-mod lit;
-mod observatory;
-mod oneway_bin;
-mod parallel;
-mod pilot;
-mod pilot_ops;
-mod prop;
-mod reduce;
-mod rfs;
-mod scheduler;
-mod subsumption;
-mod trail;
-mod vivify;
-mod work;
-
 use std::env;
 use std::fs;
 use std::process;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::alloc::TrackingAlloc;
-use crate::blackboard::GlobalBlackboard;
-use crate::lit::Formula;
-use crate::observatory::{
+use blackboard_sat::alloc::{self, TrackingAlloc};
+use blackboard_sat::blackboard::GlobalBlackboard;
+use blackboard_sat::lit::Formula;
+use blackboard_sat::observatory::{
     formula_fingerprint, json_escape, FormulaSnap, ObsLevel, Observatory, ParsedTrace,
 };
-use crate::parallel::solve_parallel_detailed;
-use crate::reduce::{
+use blackboard_sat::parallel::solve_parallel_detailed;
+use blackboard_sat::pilot;
+use blackboard_sat::reduce::{
     format_dimacs_model, parse_solver_model, reduce_with_config, FlFssMetric, LadderSpec,
     ReduceConfig, ReduceOutcome, WitnessFile, DEFAULT_FL_FSS_REACH,
 };
-use crate::rfs::{
+use blackboard_sat::rfs::{
     replay_to_node, solve_rfs_parallel_obs_at_depth, solve_rfs_parallel_obs_with_rod, RfsConfig,
-    SatRodMode, SplitRule,
+    SatRodMode, SplitRule, SubtreeFlags,
 };
-use crate::scheduler::SolveOutcome;
+use blackboard_sat::scheduler::SolveOutcome;
 
 #[global_allocator]
 static GLOBAL_ALLOC: TrackingAlloc = TrackingAlloc;
 
+fn start_pilot(input: Option<Box<dyn std::io::BufRead>>, formula: Formula, config: pilot::PilotConfig) {
+    if let Some(input) = input {
+        let status = pilot::run_pilot_io_with_status(
+            formula, config, input, std::io::stdout().lock(),
+        );
+        process::exit(status);
+    }
+    pilot::run_pilot(formula, config);
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
+    let help = matches!(args.get(1).map(String::as_str), Some("-h" | "--help"));
+    if args.len() < 2 || help {
         eprintln!(
-            "Usage:\n  blackboard_sat <file.cnf> [--threads N] [--cutoff <cost>] [--verify] [--model] [--meter] [--stats] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--sat-rod <N|ballistic|off>] [--ladder <csv|default|none>] [--split <sp-cube4|sp-tau4|beam2-tau4|up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--observe <trace.jsonl>] [--obs-level <nodes|passes>] [--seed N]\n  blackboard_sat <file.cnf> --compile|--compile-fast|--reduce-only [--out <compiled.cnf>] [--witness <file.undo>] [--verify] [--model] [--ladder <spec>]\n  blackboard_sat [orig.cnf] --reconstruct <file.undo> <solver_model.txt> [--verify] [--out <full_model.txt>]\n  blackboard_sat --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--strict-replay] [--out <node.cnf>] [--counterfactual] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--threads N] [--observe <cf.jsonl>] [--obs-level <nodes|passes>] [--verify]\n  blackboard_sat --pilot|--pilot-solo <file.cnf> [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--json] [--eval-all] [--profile <auto|full|in-tree|low>] [--cutoff <cost>]\n  blackboard_sat --pilot|--pilot-solo --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--strict-replay] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--json] [--eval-all] [--profile <auto|full|in-tree|low>] [--cutoff <cost>]"
+            "Usage:\n  blackboard_sat --reversible-pilot <file.cnf> PROGRAM [--model]\n  blackboard_sat --reversible <file.cnf> [--model]\n  blackboard_sat <file.cnf> (-e PROGRAM | --pilot-eval PROGRAM | --pilot-file PATH) [--pilot | --pilot-solo] [--json] [--cutoff COST]\n    Default solo. Exit 10 SAT, 20 UNSAT, 2 error, 0 otherwise.\n  blackboard_sat <file.cnf> [--threads N] [--cutoff <cost>] [--verify] [--model] [--meter] [--stats] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--sat-rod <N|ballistic|off>] [--ladder <csv|default|none>] [--split <sp-cube4|sp-tau4|beam2-tau4|up-big|big-ms|polar-heavy|asymm-ms|sym-ms|vanilla-ms>] [--trace-depth D] [--observe <trace.jsonl>] [--obs-level <nodes|passes>] [--seed N]\n  blackboard_sat <file.cnf> --compile|--compile-fast|--reduce-only [--out <compiled.cnf>] [--witness <file.undo>] [--verify] [--model] [--ladder <spec>]\n  blackboard_sat [orig.cnf] --reconstruct <file.undo> <solver_model.txt> [--verify] [--out <full_model.txt>]\n  blackboard_sat --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--strict-replay] [--out <node.cnf>] [--counterfactual] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--threads N] [--observe <cf.jsonl>] [--obs-level <nodes|passes>] [--verify]\n  blackboard_sat --pilot|--pilot-solo <file.cnf> [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--json] [--eval-all] [--profile <auto|full|in-tree|low>] [--cutoff <cost>]\n  blackboard_sat --pilot|--pilot-solo --replay <orig.cnf> <trace.jsonl> [--at-node <node_path>] [--strict-replay] [--split <rule>] [--ladder <spec>] [--leaf-limit N] [--root-leaf] [--fl-reach <R|off>] [--fl-metric <raw|effective>] [--json] [--eval-all] [--profile <auto|full|in-tree|low>] [--cutoff <cost>]"
         );
-        process::exit(2);
+        process::exit(if help { 0 } else { 2 });
+    }
+
+    if matches!(args[1].as_str(), "--reversible" | "--reversible-pilot") {
+        let pilot = args[1] == "--reversible-pilot";
+        let required = 3 + usize::from(pilot);
+        if args.len() != required && !(args.len() == required + 1 && args[required] == "--model") {
+            eprintln!(
+                "Usage: blackboard_sat {} <file.cnf>{} [--model]",
+                args[1],
+                if pilot { " PROGRAM" } else { "" }
+            );
+            process::exit(2);
+        }
+        let outcome = (|| -> Result<_, String> {
+            let text = fs::read_to_string(&args[2]).map_err(|e| e.to_string())?;
+            let formula = Formula::parse_dimacs(&text)?;
+            // The shared parser expands the variable count for oversized
+            // literals. This solver requires the declared bound up front.
+            for line in text.lines() {
+                let mut fields = line.split_whitespace();
+                if fields.next() == Some("p") && fields.next() == Some("cnf") {
+                    if fields.next().and_then(|s| s.parse().ok()) != Some(formula.num_vars) {
+                        return Err("Invalid DIMACS variable bound".into());
+                    }
+                    break;
+                }
+            }
+            let mut model = vec![0; formula.num_vars + 1];
+            let sat = if pilot {
+                blackboard_sat::pilot::ReversiblePilot::compile(&args[3])
+                    .and_then(|p| p.solve_into(&formula, &mut model, &mut Default::default()))
+                    .map_err(|e| e.to_string())?
+            } else {
+                blackboard_sat::reversible::Board::new(&formula)?.solve_into(&mut model)?
+            };
+            if !sat {
+                return Ok(None);
+            }
+            if !formula.verify_model(&model) {
+                return Err("Reversible model verification failed".into());
+            }
+            Ok(Some(model))
+        })();
+        match outcome {
+            Ok(Some(model)) => {
+                println!("s SATISFIABLE");
+                if args.len() == required + 1 {
+                    print!("{}", format_dimacs_model(&model));
+                }
+                process::exit(10);
+            }
+            Ok(None) => {
+                println!("s UNSATISFIABLE");
+                process::exit(20);
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                process::exit(2);
+            }
+        }
     }
 
     let mut path: Option<String> = None;
@@ -62,6 +112,7 @@ fn main() {
     let mut replay_paths: Option<(String, String)> = None;
     let mut at_node: String = String::from("0");
     let mut counterfactual = false;
+    let mut pilot_input:Option<Box<dyn std::io::BufRead>> = None;
     let mut pilot_mode = false;
     let mut pilot_solo = false;
     let mut json_mode = false;
@@ -139,6 +190,31 @@ fn main() {
             }
             "--strict-replay" => strict_replay = true,
             "--counterfactual" => counterfactual = true,
+            "-e" | "--pilot-eval" | "--pilot-file" => {
+                if pilot_input.is_some() {
+                    eprintln!("Specify only one of -e/--pilot-eval and --pilot-file");
+                    process::exit(2);
+                }
+                let flag = &args[i];
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    eprintln!("Missing argument for {flag}");
+                    process::exit(2);
+                };
+                pilot_input = Some(if flag == "--pilot-file" {
+                    let file = fs::File::open(value).unwrap_or_else(|err| {
+                        eprintln!("Cannot read Pilot file {value}: {err}");
+                        process::exit(2);
+                    });
+                    Box::new(std::io::BufReader::new(file))
+                } else {
+                    if value.trim().is_empty() || value.contains(['\r', '\n']) {
+                        eprintln!("Expected one nonempty Pilot sequence for {flag}");
+                        process::exit(2);
+                    }
+                    Box::new(std::io::Cursor::new(format!("eval-seq --model {value}\nquit\n")))
+                });
+            }
             "--pilot" => pilot_mode = true,
             "--pilot-solo" => {
                 pilot_mode = true;
@@ -169,7 +245,7 @@ fn main() {
                 match args[i].parse::<u64>() {
                     Ok(v) => pilot_cutoff_cost = Some(v),
                     Err(_) => {
-                        eprintln!("Invalid --cutoff '{}': expected integer MemCost", args[i]);
+                        eprintln!("Invalid --cutoff '{}': expected integer SolverCost", args[i]);
                         process::exit(2);
                     }
                 }
@@ -322,6 +398,11 @@ fn main() {
         i += 1;
     }
 
+    if pilot_input.is_some() && !pilot_mode {
+        pilot_mode = true;
+        pilot_solo = true;
+    }
+
     // Standalone observatory replay & counterfactual analysis mode.
     if let Some((orig_cnf_path, trace_path)) = replay_paths {
         let cnf_text = fs::read_to_string(&orig_cnf_path).unwrap_or_else(|e| {
@@ -392,10 +473,13 @@ fn main() {
             }
         }
         if pilot_mode {
-            pilot::run_pilot(
+            start_pilot(
+                pilot_input,
                 replayed.formula,
                 pilot::PilotConfig {
                     flight: Default::default(),
+                    hook_fuel: 65_536,
+                    live_slots: 262_144,
                     leaf_limit,
                     root_leaf,
                     fl_fss_reach,
@@ -450,7 +534,7 @@ fn main() {
                 fl_fss_reach,
                 fl_fss_metric,
                 start_in_tree: (replayed.depth > 0).then_some(replayed.subtree_flags),
-                max_mem_cost: pilot_cutoff_cost,
+                max_solver_cost: pilot_cutoff_cost,
             };
             let (outcome, rfs_stats, _rstats) = solve_rfs_parallel_obs_at_depth(
                 &replayed.formula,
@@ -566,10 +650,13 @@ fn main() {
     let t0 = Instant::now();
 
     if pilot_mode {
-        pilot::run_pilot(
+        start_pilot(
+            pilot_input,
             formula,
             pilot::PilotConfig {
                 flight: Default::default(),
+                hook_fuel: 65_536,
+                live_slots: 262_144,
                 leaf_limit,
                 root_leaf,
                 fl_fss_reach,
@@ -578,7 +665,7 @@ fn main() {
                 eval_all_branches,
                 start_label: "root".to_string(),
                 start_depth: 0,
-                start_flags: crate::rfs::SubtreeFlags::default(),
+                start_flags: SubtreeFlags::default(),
                 profile_mode: pilot_profile_mode,
                 cutoff_cost: pilot_cutoff_cost,
                 split_rule,
@@ -693,7 +780,7 @@ fn main() {
             split_rule,
             fl_fss_reach,
             fl_fss_metric,
-            max_mem_cost: pilot_cutoff_cost,
+            max_solver_cost: pilot_cutoff_cost,
             ..RfsConfig::default()
         };
         let (outcome, rfs_stats, rstats, sat_rod_report) =

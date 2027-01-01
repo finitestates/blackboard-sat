@@ -1,0 +1,7 @@
+{"instance":"target/transfer52/train/planted3-80-101.cnf","status":"SAT","fuel":2128,"decisions":32,"ext_vars_used":1,"peak_slots":3,"allocs":55,"us":220}
+{"instance":"target/transfer52/train/planted3-80-102.cnf","status":"SAT","fuel":2881,"decisions":79,"ext_vars_used":1,"peak_slots":3,"allocs":55,"us":513}
+{"instance":"target/transfer52/train/planted3-80-103.cnf","status":"SAT","fuel":6089,"decisions":227,"ext_vars_used":1,"peak_slots":3,"allocs":55,"us":1492}
+{"instance":"target/transfer52/train/planted3-80-104.cnf","status":"SAT","fuel":2341,"decisions":53,"ext_vars_used":1,"peak_slots":3,"allocs":55,"us":279}
+{"instance":"target/transfer52/train/planted3-80-105.cnf","status":"SAT","fuel":2549,"decisions":53,"ext_vars_used":1,"peak_slots":3,"allocs":55,"us":346}
+{"instance":"target/transfer52/train/planted3-80-106.cnf","status":"SAT","fuel":2745,"decisions":57,"ext_vars_used":1,"peak_slots":3,"allocs":55,"us":362}
+{"solved":6,"total_fuel":18733,"sum_median_us":3212,"agreement_verified":true}

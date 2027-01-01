@@ -1,0 +1,431 @@
+[
+  {
+    "event": "status",
+    "step": 0,
+    "depth": 0,
+    "profile": "full",
+    "label": "root",
+    "hash": "2e242e29dcaa",
+    "n": 2,
+    "m": 4,
+    "m2": 4,
+    "m3": 0,
+    "lits": 8,
+    "a_tot": 2.0,
+    "a2": 2.0,
+    "p": 0.0,
+    "fss_deficit": -2.3,
+    "fl_gate": "OPEN",
+    "cum_cost": 0,
+    "siblings": 0,
+    "fl_metric": "raw",
+    "m2_eff": 4.0
+  },
+  {
+    "event": "ready",
+    "step": 0
+  },
+  {
+    "event": "macro",
+    "message": "child = solve-leaf"
+  },
+  {
+    "event": "ready",
+    "step": 0
+  },
+  {
+    "event": "macro",
+    "message": "record(x) = set search.order = 10*get(search.order) + (last_child_lit > 0) + 1 ; set table.log[get(search.returns)] = last_child_lit+x ; set search.returns = get(search.returns)+1"
+  },
+  {
+    "event": "ready",
+    "step": 0
+  },
+  {
+    "event": "eval_seq",
+    "total_cost": 112,
+    "logical_cost": 112,
+    "replay_cost": 0,
+    "physical_total_cost": 112,
+    "expanded": [
+      "split 1 recurse child after record(3)"
+    ],
+    "exploratory": false,
+    "steps": [
+      "split 1 recurse child after record(3)"
+    ],
+    "profile": "full",
+    "verdict": "UNSAT",
+    "nodes": 3,
+    "splits": 1,
+    "solver_cost": 40,
+    "move_cost": 28,
+    "downstream_cost": 12,
+    "complete": true,
+    "logical_verdict": "UNSAT",
+    "leaf": {
+      "calls": 2,
+      "sat": 0,
+      "unsat": 2,
+      "tiers": [
+        2,
+        0,
+        0
+      ],
+      "possible_blocks": 2,
+      "tested_blocks": 2,
+      "sieved_blocks": 0,
+      "unvisited_blocks": 0,
+      "top_visited": 0,
+      "mid_survivors": 0,
+      "partition_checks": 0,
+      "clause_checks": 0,
+      "mask_unions": 0,
+      "intersections": 4,
+      "early_breaks": 2,
+      "ticks": 12,
+      "solver_cost": 12,
+      "legacy_cost": 6,
+      "work": {
+        "ticks": 12
+      }
+    },
+    "accounting_version": "fuel-v1",
+    "child_profile": "tree",
+    "branches": [
+      {
+        "label": "[+1]",
+        "verdict": "UNSAT",
+        "nodes": 1,
+        "splits": 0,
+        "solver_cost": 20
+      },
+      {
+        "label": "[-1]",
+        "verdict": "UNSAT",
+        "nodes": 1,
+        "splits": 0,
+        "solver_cost": 20
+      }
+    ],
+    "eval_all": false,
+    "policy_nodes": 3,
+    "policy_splits": 1,
+    "leaf_calls": 2,
+    "native_calls": 0,
+    "max_policy_depth": 1,
+    "cost_model": "SolverCost",
+    "total_work": {
+      "ticks": 112
+    },
+    "selector_cost": 72,
+    "by_depth": [
+      {
+        "depth": 0,
+        "policy_nodes": 1,
+        "splits": 1,
+        "immediate_conflicts": 0,
+        "terminal_sat": 0,
+        "terminal_unsat": 0,
+        "t0_sat": 0,
+        "t0_unsat": 0,
+        "pass_lits_removed": 0,
+        "leaf_sizes": {},
+        "sibling_pairs": 0,
+        "sibling_lit_gap_sum": 0,
+        "profile": {
+          "costs": {
+            "active-vars": {
+              "calls": 1,
+              "cost": 18,
+              "cache_hits": 0,
+              "no_candidate": 0
+            },
+            "integer": {
+              "calls": 1,
+              "cost": 0,
+              "cache_hits": 0,
+              "no_candidate": 0
+            },
+            "macro:root": {
+              "calls": 2,
+              "cost": 18,
+              "cache_hits": 0,
+              "no_candidate": 0
+            }
+          },
+          "macro_calls": {},
+          "probing": {},
+          "last_operation": "active-vars",
+          "policy_work": {
+            "ticks": 18
+          },
+          "billed_policy_cost": 18,
+          "control_fuel_used": 1,
+          "compute_fuel_used": 0
+        }
+      },
+      {
+        "depth": 1,
+        "policy_nodes": 2,
+        "splits": 0,
+        "immediate_conflicts": 0,
+        "terminal_sat": 0,
+        "terminal_unsat": 0,
+        "t0_sat": 0,
+        "t0_unsat": 0,
+        "pass_lits_removed": 0,
+        "leaf_sizes": {
+          "1": 2
+        },
+        "sibling_pairs": 1,
+        "sibling_lit_gap_sum": 0,
+        "profile": {
+          "costs": {
+            "active-vars": {
+              "calls": 2,
+              "cost": 16,
+              "cache_hits": 0,
+              "no_candidate": 0
+            },
+            "after": {
+              "calls": 2,
+              "cost": 38,
+              "cache_hits": 0,
+              "no_candidate": 0
+            },
+            "macro:child": {
+              "calls": 4,
+              "cost": 28,
+              "cache_hits": 0,
+              "no_candidate": 0
+            },
+            "macro:record": {
+              "calls": 2,
+              "cost": 38,
+              "cache_hits": 0,
+              "no_candidate": 0
+            },
+            "macro:root": {
+              "calls": 2,
+              "cost": 28,
+              "cache_hits": 0,
+              "no_candidate": 0
+            },
+            "solve-leaf": {
+              "calls": 2,
+              "cost": 12,
+              "cache_hits": 0,
+              "no_candidate": 0
+            },
+            "split": {
+              "calls": 2,
+              "cost": 28,
+              "cache_hits": 0,
+              "no_candidate": 0
+            }
+          },
+          "macro_calls": {
+            "child": 2,
+            "record": 2
+          },
+          "probing": {},
+          "last_operation": "after",
+          "policy_work": {
+            "ticks": 54
+          },
+          "billed_policy_cost": 54,
+          "control_fuel_used": 4,
+          "compute_fuel_used": 0
+        }
+      }
+    ],
+    "policy_profile": {
+      "costs": {
+        "active-vars": {
+          "calls": 3,
+          "cost": 34,
+          "cache_hits": 0,
+          "no_candidate": 0
+        },
+        "after": {
+          "calls": 2,
+          "cost": 38,
+          "cache_hits": 0,
+          "no_candidate": 0
+        },
+        "integer": {
+          "calls": 1,
+          "cost": 0,
+          "cache_hits": 0,
+          "no_candidate": 0
+        },
+        "macro:child": {
+          "calls": 4,
+          "cost": 28,
+          "cache_hits": 0,
+          "no_candidate": 0
+        },
+        "macro:record": {
+          "calls": 2,
+          "cost": 38,
+          "cache_hits": 0,
+          "no_candidate": 0
+        },
+        "macro:root": {
+          "calls": 4,
+          "cost": 46,
+          "cache_hits": 0,
+          "no_candidate": 0
+        },
+        "solve-leaf": {
+          "calls": 2,
+          "cost": 12,
+          "cache_hits": 0,
+          "no_candidate": 0
+        },
+        "split": {
+          "calls": 2,
+          "cost": 28,
+          "cache_hits": 0,
+          "no_candidate": 0
+        }
+      },
+      "macro_calls": {
+        "child": 2,
+        "record": 2
+      },
+      "probing": {},
+      "last_operation": "after",
+      "policy_work": {
+        "ticks": 72
+      },
+      "billed_policy_cost": 72,
+      "control_fuel_used": 5,
+      "compute_fuel_used": 0,
+      "registers": {
+        "path": {},
+        "search": {
+          "order": 21,
+          "returns": 2
+        },
+        "tables": {
+          "log": {
+            "len": 2
+          }
+        }
+      },
+      "last_child": {
+        "work": {
+          "ticks": 28
+        },
+        "depth": 1,
+        "cost": 28,
+        "nodes": 1,
+        "removed": 6,
+        "conflict": true,
+        "imbalance": 0,
+        "solver_cost": 20,
+        "selector_cost": 8,
+        "leaf_cost": 6,
+        "scc_cost": 0,
+        "equivs": 0,
+        "splits": 0,
+        "leaf_calls": 1,
+        "lit": -1,
+        "kind": 1,
+        "cube": [
+          -1
+        ]
+      },
+      "overshoot_cost": 0
+    },
+    "model_available": false
+  },
+  {
+    "event": "ready",
+    "step": 0
+  },
+  {
+    "event": "registers",
+    "registers": {
+      "path": {},
+      "search": {
+        "order": 21,
+        "returns": 2
+      },
+      "tables": {
+        "log": {
+          "len": 2
+        }
+      }
+    },
+    "last_child": {
+      "work": {
+        "ticks": 28
+      },
+      "depth": 1,
+      "cost": 28,
+      "nodes": 1,
+      "removed": 6,
+      "conflict": true,
+      "imbalance": 0,
+      "solver_cost": 20,
+      "selector_cost": 8,
+      "leaf_cost": 6,
+      "scc_cost": 0,
+      "equivs": 0,
+      "splits": 0,
+      "leaf_calls": 1,
+      "lit": -1,
+      "kind": 1,
+      "cube": [
+        -1
+      ]
+    }
+  },
+  {
+    "event": "ready",
+    "step": 0
+  },
+  {
+    "event": "table",
+    "name": "log",
+    "len": 2,
+    "nonzero": 2,
+    "range": [
+      0,
+      1
+    ],
+    "truncated": false,
+    "entries": [
+      {
+        "index": 0,
+        "value": 4
+      },
+      {
+        "index": 1,
+        "value": 2
+      }
+    ]
+  },
+  {
+    "event": "ready",
+    "step": 0
+  },
+  {
+    "event": "audit_work",
+    "accounting_version": "fuel-v1",
+    "consistent": true,
+    "total_cost": 112,
+    "total_delta": 0,
+    "policy_delta": 0,
+    "operation_delta": 0,
+    "macro_delta": 0,
+    "depth_delta": 0
+  },
+  {
+    "event": "ready",
+    "step": 0
+  }
+]

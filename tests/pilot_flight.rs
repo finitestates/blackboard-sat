@@ -1,4 +1,4 @@
-//! v37-c Solo flight regression tests against the public Pilot protocol.
+//! Solo flight regression tests against the public Pilot protocol.
 use blackboard_sat::{
     lit::Formula,
     pilot::{run_pilot_io, PilotConfig},
@@ -84,16 +84,16 @@ fn undo_reduction_resolution_and_auxiliary_variables() {
 fn resume_matches_uninterrupted_across_cutoffs_and_macro_changes() {
     let baseline = run(FORCED, &format!("{POLICY}eval-all on\neval-seq p\n"));
     let full = events(&baseline, "eval_seq")[0];
-    for limit in (0..count(full, "mem_cost")).step_by(7) {
+    for limit in (0..count(full, "solver_cost")).step_by(7) {
         let log=run(FORCED,&format!("{POLICY}eval-all on\ncutoff {limit}\neval-seq p\ncheckpoint a\nmacro p = solve\neval-all off\nresume a 10000\nmodel\n"));
         let first = events(&log, "eval_seq")[0];
         if !first.contains("CUTOFF") {
-            assert_eq!(count(first, "mem_cost"), count(full, "mem_cost"));
+            assert_eq!(count(first, "solver_cost"), count(full, "solver_cost"));
             continue;
         }
         let resumed = events(&log, "resume")[0];
         for k in [
-            "mem_cost",
+            "solver_cost",
             "policy_nodes",
             "policy_splits",
             "selector_cost",
@@ -128,7 +128,7 @@ fn selector_cost_includes_validation_and_is_deterministic() {
     let values: Vec<_> = rows.iter().map(|r| count(r, "selector_cost")).collect();
     assert!(values[0] > 0 && values[1] > values[0]);
     assert!(values[1] > 0 && values[2] > values[1] && values[2] == values[3]);
-    assert_eq!(count(rows[0], "mem_cost"), count(rows[1], "mem_cost"));
+    assert_eq!(count(rows[0], "solver_cost"), count(rows[1], "solver_cost"));
 }
 #[test]
 fn signed_rank_flips_one_literal_and_rejects_pairs() {

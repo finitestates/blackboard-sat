@@ -62,10 +62,9 @@ impl ReplSession {
         }
     }
 
-    #[allow(unused_variables, unused_mut)]
     fn dispatch_core<W: Write>(
         &mut self,
-        mut out: &mut W,
+        mut out: &mut PilotOutput<W>,
         cmd: &str,
         rest: &str,
         line: &str,
@@ -104,7 +103,7 @@ impl ReplSession {
                         &mut out,
                         true,
                         "help",
-                        "commands: set-fuel, inspect-learning, registers, tables, table, diff-policy, trace-policy, compare-policy, compare-normalize, sample-total, sym-break, sym-chain, normalize, int, for (in seq), fallbacks, audit-work, portfolio, sweep-param, set-max-depth, cutoff-cost, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, macro, macros, repeat N do STEP, while C do STEP, loop STEP, break, continue, return, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME [after HOOK(EXPR,...)] inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
+                        "commands: set-hook-fuel [N|default], set-live-slots [N|default], set-fuel, inspect-learning, registers, tables, table, diff-policy, trace-policy, compare-policy, compare-normalize, sample-total, sym-break, sym-chain, normalize, int, for (in seq), fallbacks, audit-work, portfolio, sweep-param, set-max-depth, cutoff-cost, checkpoints, checkpoint-info, drop-checkpoint, save-checkpoint, load-checkpoint, resume-latest, checkpoint, resume, model, verify-model, save-model, solo, fn, fns, macro, macros, repeat N do STEP, while C do STEP, loop STEP, break, continue, return, expand-seq, solve-leaf and solve inside eval-seq, split LIT recurse NAME [after HOOK(EXPR,...)] inside eval-seq, status, cands, inspect, clauses, components, cut-check, pairs, motifs, wave, wave-vars, preview-er, preview-bva, preview-bridge, preview-hbr, probe, pass, fl-local, add-clause, del-clause, res-pair, hbr, bridge, assume, subst, def-or, def-or1, def-and, def-xor, def-ite, bva, resolve, split, branch, eqsplit, xorsplit, card-split, clausesplit, seq, next, ascend, path, siblings, diff, eval-pass, eval-add-clause, eval-del-clause, eval-res-pair, eval-hbr, eval-bridge, eval-assume, eval-subst, eval-def-or, eval-def-or1, eval-def-and, eval-def-xor, eval-def-ite, eval-bva, eval-seq, eval-resolve, eval-split, eval-var, eval-eq, eval-xor3, eval-xor, eval-card, eval-clause, eval-branch, eval-all, profile, set-split, set-fl-reach, set-fl-metric, set-ladder, set-root-leaf, set-leaf-limit, cutoff, sweep, sweep-ops, explain, apply, autopilot, undo, mark, goto, marks, save, help, quit",
                     );
                     } else {
                         write_help(&mut out);
@@ -1264,6 +1263,23 @@ impl ReplSession {
                         emit_error(&mut out, cfg.json_mode, &cmd, &e);
                     }
                 }
+                "set-hook-fuel" | "set-live-slots" => {
+                    let (value, default, max, event) = if cmd == "set-hook-fuel" {
+                        (&mut cfg.hook_fuel, 65_536, usize::MAX, "set_hook_fuel")
+                    } else {
+                        (&mut cfg.live_slots, 262_144, 262_144, "set_live_slots")
+                    };
+                    if rest == "default" {
+                        *value = default;
+                    } else if !rest.is_empty() {
+                        let Some(n) = rest.parse::<usize>().ok().filter(|n| (1..=max).contains(n)) else {
+                            emit_error(&mut out, cfg.json_mode, &cmd, &format!("Expected positive limit up to {max}"));
+                            break 'cmd;
+                        };
+                        *value = n;
+                    }
+                    emit_info(&mut out, cfg.json_mode, event, &value.to_string());
+                }
                 "set-fuel" => {
                     if rest == "default" {
                         cfg.flight.control = FlightLimits::default().control;
@@ -1292,14 +1308,10 @@ impl ReplSession {
                         &format!("{} {}", cfg.flight.control, cfg.flight.compute),
                     );
                 }
-                "set-max-depth" | "cutoff-selector" | "cutoff-cost" | "cutoff-total" => {
+                "set-max-depth" | "cutoff-cost" => {
                     let value = if cmd == "set-max-depth" {
                         if !rest.is_empty() {
-                            let Some(n) = rest
-                                .parse::<usize>()
-                                .ok()
-                                .filter(|n| (1..=4096).contains(n))
-                            else {
+                            let Some(n) = rest.parse::<usize>().ok().filter(|n| (1..=4096).contains(n)) else {
                                 emit_error(&mut out, cfg.json_mode, &cmd, "Expected depth 1..4096");
                                 break 'cmd;
                             };
@@ -1307,23 +1319,36 @@ impl ReplSession {
                         }
                         cfg.flight.max_depth.to_string()
                     } else {
-                        let slot = if cmd == "cutoff-total" || cmd == "cutoff-cost" {
-                            &mut cfg.flight.total
-                        } else {
-                            &mut cfg.flight.selector
-                        };
                         if rest == "off" {
-                            *slot = None;
+                            cfg.flight.total = None;
+                            *cutoff = PilotCutoff::Off;
                         } else if !rest.is_empty() {
-                            let Ok(n) = rest.parse() else {
+                            let Ok(n) = rest.parse::<u64>() else {
                                 emit_error(&mut out, cfg.json_mode, &cmd, "Expected cost or off");
                                 break 'cmd;
                             };
-                            *slot = Some(n);
+                            cfg.flight.total = Some(n);
+                            *cutoff = PilotCutoff::Off;
                         }
-                        slot.map_or("off".into(), |v| v.to_string())
+                        cfg.flight.total.map_or("off".into(), |v| v.to_string())
                     };
                     emit_info(&mut out, cfg.json_mode, &cmd.replace('-', "_"), &value);
+                }
+                "fn" => match macros.define_fn(rest) {
+                    Ok(msg) => emit_info(&mut out, cfg.json_mode, "fn", &msg),
+                    Err(e) => emit_error(&mut out, cfg.json_mode, "fn", &e),
+                },
+                "fns" => {
+                    let defs: Vec<_> = macros.fns.values().map(|f| f.source.clone()).collect();
+                    if cfg.json_mode {
+                        let _ = writeln!(
+                            out,
+                            r#"{{"event":"fns","definitions":{}}}"#,
+                            json_str_slice(&defs)
+                        );
+                    } else {
+                        let _ = writeln!(out, "{}", defs.join("\n"));
+                    }
                 }
                 "macro" => match program::define(macros, rest) {
                     Ok(msg) => emit_info(&mut out, cfg.json_mode, "macro", &msg),
@@ -1512,10 +1537,6 @@ impl ReplSession {
                         // Only an interrupted node is re-executed with the enlarged limits.
                         limits.control = limits.control.max(cfg.flight.control);
                         limits.compute = limits.compute.max(cfg.flight.compute);
-                        limits.selector = limits.selector.map(|v| {
-                            v.max(cp.cost.saturating_add(cp.selectors))
-                                .saturating_add(n)
-                        });
                         limits.total = limits.total.map(|v| {
                             v.max(cp.selectors.saturating_add(cp.cost))
                                 .saturating_add(n)
@@ -1694,7 +1715,7 @@ impl ReplSession {
                         stats.push_str(&diagnostics);
                         let physical_total_cost = total_cost.saturating_add(replay);
                         stats.push_str(&format!(
-                            r#","cost_model":"MemCost","total_work":{}"#,
+                            r#","cost_model":"SolverCost","total_work":{}"#,
                             total_work.to_json_object()
                         ));
                         let score = run.score;
@@ -1732,17 +1753,20 @@ impl ReplSession {
                         };
                         let (verdict, nodes, splits, cost) =
                             (score.verdict(), score.nodes, score.splits, score.cost());
+                        if event == "eval_seq" {
+                            out.last_eval = Some(verdict);
+                        }
                         let details = score.details();
                         let wall = wall_ns as f64 / 1_000_000.;
                         let command_wall_ms = command_wall_ns as f64 / 1_000_000.;
                         if cfg.json_mode {
                             let _ = writeln!(
                                 out,
-                                r#"{{"event":"{event}","selector_ns":{selector_ns},"command_selector_ns":{command_selector_ns},"wall_ns":{wall_ns},"command_wall_ns":{command_wall_ns},"command_wall_ms":{command_wall_ms:.3},"total_cost":{total_cost},"logical_cost":{total_cost},"replay_cost":{replay},"physical_total_cost":{physical_total_cost},"expanded":{expanded},"exploratory":{exploratory},"steps":{},"profile":"{bprof}","verdict":"{verdict}","nodes":{nodes},"splits":{splits},"mem_cost":{cost},"solver_cost":{cost},{details},"wall_ms":{wall:.3}{extra}{stats}}}"#,
+                                r#"{{"event":"{event}","selector_ns":{selector_ns},"command_selector_ns":{command_selector_ns},"wall_ns":{wall_ns},"command_wall_ns":{command_wall_ns},"command_wall_ms":{command_wall_ms:.3},"total_cost":{total_cost},"logical_cost":{total_cost},"replay_cost":{replay},"physical_total_cost":{physical_total_cost},"expanded":{expanded},"exploratory":{exploratory},"steps":{},"profile":"{bprof}","verdict":"{verdict}","nodes":{nodes},"splits":{splits},"solver_cost":{cost},{details},"wall_ms":{wall:.3}{extra}{stats}}}"#,
                                 json_str_slice(&step_labels)
                             );
                         } else {
-                            let _ = writeln!(out, "eval-seq [{}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
+                            let _ = writeln!(out, "eval-seq [{}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} SolverCost={cost:11} Wall={wall:.1}ms",
                             step_labels.join(" ; "));
                             let _ = writeln!(out, "  SelectorCost={selector_cost} TotalCost={total_cost} ReplayCost={replay} PhysicalTotalCost={physical_total_cost} CommandWall={command_wall_ms:.3}ms SelectorNs={selector_ns} CommandSelectorNs={command_selector_ns} by_depth={telemetry} profile={profile}");
                             let _ = writeln!(out, "  {}", score.leaf.summary());
@@ -1867,7 +1891,7 @@ impl ReplSession {
                 "cutoff" => {
                     if !rest.is_empty() {
                         match PilotCutoff::parse(rest) {
-                            Ok(c) => *cutoff = c,
+                            Ok(c) => { *cutoff = c; cfg.flight.total = None; },
                             Err(e) => {
                                 emit_error(&mut out, cfg.json_mode, "cutoff", &e);
                                 break 'cmd;
@@ -1972,13 +1996,13 @@ impl ReplSession {
                     if cfg.json_mode {
                         let _ = writeln!(
                         out,
-                        "{{\"event\":\"autopilot\",\"verdict\":\"{}\",\"logical_verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},\"solver_cost\":{},\"selector_cost\":0,\"total_cost\":{},\"split\":\"{}\",\"profile\":\"{bprof}\",\"wall_ms\":{:.3},\"root_leaf\":{},\"leaf\":{},\"accounting_version\":\"{}\"}}",
-                        verdict, verdict, stats.nodes, stats.splits, tk, tk, tk, json_escape(cfg.split_rule.name()), wall, cfg.root_leaf, stats.leaf_stats.json(), crate::work::ACCOUNTING_VERSION
+                        "{{\"event\":\"autopilot\",\"verdict\":\"{}\",\"logical_verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"solver_cost\":{},\"selector_cost\":0,\"total_cost\":{},\"split\":\"{}\",\"profile\":\"{bprof}\",\"wall_ms\":{:.3},\"root_leaf\":{},\"leaf\":{},\"accounting_version\":\"{}\"}}",
+                        verdict, verdict, stats.nodes, stats.splits, tk, tk, json_escape(cfg.split_rule.name()), wall, cfg.root_leaf, stats.leaf_stats.json(), crate::work::ACCOUNTING_VERSION
                     );
                     } else {
                         let _ = writeln!(
                         out,
-                        "autopilot({}) -> {} | prof={bprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms",
+                        "autopilot({}) -> {} | prof={bprof} | Nodes={:4} Splits={:4} SolverCost={:11} Wall={:.1}ms",
                         cfg.split_rule.name(), verdict, stats.nodes, stats.splits, tk, wall
                     );
                         let _ = writeln!(out, "  {}", stats.leaf_stats.summary());
@@ -1997,15 +2021,20 @@ impl ReplSession {
 /// blocks and trailing-`\` line continuations with single spaces while skipping
 /// blank lines and full-line `#` comments.
 fn read_logical_command<R: BufRead>(
-    lines: &mut std::io::Lines<R>,
+    lines: &mut R,
 ) -> Result<Option<String>, String> {
     let mut buf = String::new();
     let mut brace_depth = 0usize;
     let mut continued = false;
-    while let Some(line_res) = lines.next() {
-        let Ok(raw) = line_res else {
-            break;
-        };
+    let mut exceeded=false;
+    loop {
+        let mut raw=String::new();
+        let len=std::io::Read::take(&mut *lines,1_048_578).read_line(&mut raw).map_err(|e|e.to_string())?;
+        if len==0{break}
+        if len>1_048_576 && !raw.ends_with('\n'){
+            lines.skip_until(b'\n').map_err(|e|e.to_string())?;
+            return Err(format!("Input requested at least {len} bytes, available 1048576"))
+        }
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -2021,6 +2050,13 @@ fn read_logical_command<R: BufRead>(
                 _ => {}
             }
         }
+        let added=piece.len()+usize::from(!buf.is_empty());
+        exceeded|=buf.len()+added>1_048_576;
+        if exceeded{
+            if !has_backslash && brace_depth==0{return Err("Input requested over 1048576 bytes, available 1048576".into())}
+            continue
+        }
+        buf.try_reserve(added).map_err(|_|"Command allocation failed")?;
         if !piece.is_empty() {
             if !buf.is_empty() {
                 buf.push(' ');
@@ -2047,8 +2083,18 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
     initial: Formula,
     cfg: PilotConfig,
     reader: R,
-    mut out: W,
+    out: W,
 ) {
+    run_pilot_io_with_status(initial, cfg, reader, out);
+}
+
+pub fn run_pilot_io_with_status<R: BufRead, W: Write>(
+    initial: Formula,
+    cfg: PilotConfig,
+    reader: R,
+    writer: W,
+) -> i32 {
+    let mut out = PilotOutput { writer, failed: false, last_eval: None };
     let mut session = ReplSession::new(initial, cfg);
     if !session.cfg.json_mode {
         let _ = writeln!(
@@ -2061,7 +2107,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
         let _ = writeln!(out, "{{\"event\":\"ready\",\"step\":0}}");
     }
 
-    let mut lines = reader.lines();
+    let mut lines = reader;
     loop {
         let _ = out.flush();
         let raw_cmd = match read_logical_command(&mut lines) {
@@ -2069,6 +2115,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
             Ok(None) => break,
             Err(e) => {
                 emit_error(&mut out, session.cfg.json_mode, "input", &e);
+                if e.starts_with("Input requested"){continue}
                 if session.cfg.json_mode {
                     let _ = writeln!(
                         out,
@@ -2146,7 +2193,7 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 let event = cmd.replace('-', "_");
                 let _ = writeln!(
                     out,
-                    r#"{{"event":"{event}","verdict":"CUTOFF","nodes":0,"splits":0,"mem_cost":0,"move_cost":0,"downstream_cost":0,"complete":false,"logical_verdict":"UNKNOWN","wall_ms":0}}"#
+                    r#"{{"event":"{event}","verdict":"CUTOFF","nodes":0,"splits":0,"solver_cost":0,"move_cost":0,"downstream_cost":0,"complete":false,"logical_verdict":"UNKNOWN","wall_ms":0}}"#
                 );
             } else {
                 let _ = writeln!(out, "{cmd} -> CUTOFF (0 cost)");
@@ -2167,23 +2214,17 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 &cmd,
                 rest,
                 cmd_start,
-                &hash,
                 &state_key,
-                active_baseline_cost,
             ) || session.dispatch_move(
                 &mut out,
                 &cmd,
                 rest,
-                cmd_start,
-                &hash,
                 &state_key,
-                active_baseline_cost,
             ) || session.dispatch_eval(
                 &mut out,
                 &cmd,
                 rest,
                 cmd_start,
-                &hash,
                 &state_key,
                 active_baseline_cost,
             );
@@ -2203,5 +2244,13 @@ pub fn run_pilot_io<R: BufRead, W: Write>(
                 session.stack.len() - 1
             );
         }
+    }
+    if out.failed || out.flush().is_err() {
+        return 2;
+    }
+    match out.last_eval {
+        Some("SAT") => 10,
+        Some("UNSAT") => 20,
+        _ => 0,
     }
 }

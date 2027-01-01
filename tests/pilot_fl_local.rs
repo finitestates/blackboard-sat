@@ -1,5 +1,5 @@
 //! Regression tests for `fl-local` (candidate-scoped and cone-scoped failed-literal probing),
-//! `work-v7` cost accounting, soundness (no false SAT from sub-formula cones), witness lifting,
+//! `fuel-v2` cost accounting, soundness (no false SAT from sub-formula cones), witness lifting,
 //! selector integration, comma-ladder `pass fl1,dl`, and argument validation.
 use blackboard_sat::{
     lit::Formula,
@@ -310,7 +310,7 @@ eval-seq pass fl1,dl ; solve-leaf
         let move_tk = count(row, "move_cost");
         let sel_tk = count(row, "selector_cost");
         let down_tk = count(row, "downstream_cost");
-        let cache_tk = count(row, "mem_cost");
+        let cache_tk = count(row, "solver_cost");
         let total_tk = count(row, "total_cost");
         assert!(move_tk > 0, "row {idx} must bill move_cost > 0: {row}");
         if idx < 2 {
@@ -322,12 +322,12 @@ eval-seq pass fl1,dl ; solve-leaf
         assert_eq!(
             cache_tk,
             move_tk + down_tk,
-            "work-v7 mem_cost conservation violated on row {idx}: {row}"
+            "fuel-v2 solver_cost conservation violated on row {idx}: {row}"
         );
         assert_eq!(
             total_tk,
             cache_tk + sel_tk,
-            "work-v7 total_cost conservation violated on row {idx}: {row}"
+            "fuel-v2 total_cost conservation violated on row {idx}: {row}"
         );
     }
 }

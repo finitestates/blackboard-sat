@@ -179,7 +179,7 @@ fn both_solo_var_forms_charge_the_satisfied_child_and_stop() {
         .collect();
     assert_eq!(rows.len(), 3, "{log}");
     let cost = |row: &str| {
-        row.split_once(r#""mem_cost":"#)
+        row.split_once(r#""solver_cost":"#)
             .unwrap()
             .1
             .split(',')
@@ -226,5 +226,5 @@ fn solo_limits_stop_before_the_next_restriction() {
     assert!(log.contains(r#""verdict":"CUTOFF""#), "{log}");
     assert!(log.contains(r#""stop_reason":"cutoff""#));
     assert!(log.contains(r#""open_branches":1"#));
-    assert!(log.contains(r#""accounting_version":"fuel-v1""#));
+    assert!(log.contains(r#""accounting_version":"fuel-v2""#));
 }

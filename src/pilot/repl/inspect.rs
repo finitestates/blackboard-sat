@@ -2,39 +2,25 @@
 use super::*;
 
 impl ReplSession {
-    #[allow(unused_variables, unused_mut)]
     pub(super) fn dispatch_inspect<W: Write>(
         &mut self,
-        mut out: &mut W,
+        mut out: &mut PilotOutput<W>,
         cmd: &str,
         rest: &str,
         cmd_start: Instant,
-        hash: &str,
         state_key: &str,
-        active_baseline_cost: Option<u64>,
     ) -> bool {
         let ReplSession {
             cfg,
             stack,
             cutoff,
-            baselines,
             last_sweep,
-            last_fallbacks,
-            last_registers,
-            last_tables,
-            last_audit,
-            pending,
-            checkpoints,
-            witness,
-            macros,
-            bookmarks,
+            ..
         } = self;
         let state_key = state_key.to_owned();
-        let hash = hash.to_owned();
         let cmd = cmd.to_owned();
         let mut handled = true;
         'cmd: {
-            let frame = stack.last().unwrap();
             match cmd.as_str() {
                 "inspect" => {
                     let Ok(v) = rest.parse::<usize>() else {
@@ -1477,7 +1463,7 @@ impl ReplSession {
                         if cfg.json_mode {
                             let branches_json = ms.branches.iter().map(|b| {
                             format!(
-                                "{{\"branch\":\"{}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},\"decisive\":{}}}",
+                                "{{\"branch\":\"{}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"solver_cost\":{},\"decisive\":{}}}",
                                 json_escape(&b.label), b.verdict, b.nodes, b.splits, b.cost, format_decisive_json(&b.decisive)
                             )
                         }).collect::<Vec<_>>().join(",");
@@ -1513,12 +1499,12 @@ impl ReplSession {
                                 for b in &ms.branches {
                                     let _ = writeln!(
                                     out,
-                                    "    {:22} -> {:6} | Nodes={:4} Splits={:4} MemCost={:11} | decisive: {}",
+                                    "    {:22} -> {:6} | Nodes={:4} Splits={:4} SolverCost={:11} | decisive: {}",
                                     b.label, b.verdict, b.nodes, b.splits, b.cost, format_decisive_text(&b.decisive)
                                 );
                                 }
                             }
-                            let _ = writeln!(out, "  Pass cost diff (MemCost):");
+                            let _ = writeln!(out, "  Pass cost diff (SolverCost):");
                             for (p, bt, mt, dt) in diffs {
                                 let _ = writeln!(
                                     out,
@@ -1540,14 +1526,14 @@ impl ReplSession {
                         }).collect::<Vec<_>>().join(",");
                             let _ = writeln!(
                             out,
-                            "{{\"event\":\"explain\",\"move\":\"{}\",\"profile\":\"{}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},\"decisive\":{},\"passes\":[{passes_json}],\"wall_ms\":{wall:.3}}}",
+                            "{{\"event\":\"explain\",\"move\":\"{}\",\"profile\":\"{}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"solver_cost\":{},\"decisive\":{},\"passes\":[{passes_json}],\"wall_ms\":{wall:.3}}}",
                             json_escape(&move_label), base_sum.profile, base_sum.verdict, base_sum.nodes, base_sum.splits, base_sum.total_cost,
                             format_decisive_json(&base_sum.decisive)
                         );
                         } else {
                             let _ = writeln!(
                             out,
-                            "explain {} -> {} | prof={} | Nodes={:4} Splits={:4} MemCost={:11} | wall={:.1}ms",
+                            "explain {} -> {} | prof={} | Nodes={:4} Splits={:4} SolverCost={:11} | wall={:.1}ms",
                             move_label, base_sum.verdict, base_sum.profile, base_sum.nodes, base_sum.splits, base_sum.total_cost, wall
                         );
                             let _ = writeln!(

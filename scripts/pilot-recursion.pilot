@@ -1,0 +1,14 @@
+fn down(x) = x == 0 ? 0 : 1 + down(x-1)
+fn tally_steps(x,a) = x == 0 ? a : tally_steps(x-1,a+1)
+fn squares(n) = +/[1..n](_*_)
+set-hook-fuel 500000
+macro work = { set scratch[0] = down(10000) ; set scratch[1] = tally_steps(100000,0) ; set scratch[2] = squares(100000) }
+macro report = { set search.a = scratch[0] ; set search.b = scratch[1] ; set search.c = scratch[2] }
+macro h = { work ; report }
+macro child = solve-leaf
+eval-seq work ; report
+registers
+eval-seq probe { work } ; report
+registers
+eval-seq split 1 recurse child after h
+registers

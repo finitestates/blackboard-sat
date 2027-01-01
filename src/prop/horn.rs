@@ -512,7 +512,6 @@ fn solve_renamed_horn_inner(
 /// Computes a low-residual Horn polarity renaming `flip[1..=num_vars]` in O(L) time
 /// by comparing pure Horn, pure Dual-Horn, and majority-sign initialization, followed by
 /// strictly descending 1-flip greedy local search on the non-Horn clause count.
-#[allow(dead_code)]
 pub fn compute_best_renaming(formula: &Formula) -> Vec<u8> {
     let mut work = Work::default();
     compute_best_renaming_metered(formula, &mut work)

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use crate::blackboard::GlobalBlackboard;
 use crate::lit::{lit_neg, lit_pos, lit_var, Formula, Lit};
 use crate::prop::PropResult;
@@ -28,7 +27,6 @@ pub struct BinaryGraph {
     stack: Vec<Lit>,
     dfs: Vec<(Lit, usize)>,
     comp_rep: Vec<Lit>,
-    comp_val: Vec<i8>,
     // Extra dynamic edges from clauses reduced to binary under current trail (reused buffer).
     dyn_head: Vec<u32>,
     dyn_next: Vec<u32>,
@@ -66,7 +64,6 @@ impl BinaryGraph {
             stack: Vec::with_capacity(num_lits),
             dfs: Vec::with_capacity(num_lits),
             comp_rep: Vec::with_capacity(num_lits),
-            comp_val: Vec::with_capacity(num_lits),
             dyn_head: vec![u32::MAX; num_lits],
             dyn_next: Vec::new(),
             dyn_to: Vec::new(),

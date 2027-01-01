@@ -2,14 +2,12 @@
 use super::*;
 
 impl ReplSession {
-    #[allow(unused_variables, unused_mut)]
     pub(super) fn dispatch_eval<W: Write>(
         &mut self,
-        mut out: &mut W,
+        mut out: &mut PilotOutput<W>,
         cmd: &str,
         rest: &str,
         cmd_start: Instant,
-        hash: &str,
         state_key: &str,
         active_baseline_cost: Option<u64>,
     ) -> bool {
@@ -19,18 +17,9 @@ impl ReplSession {
             cutoff,
             baselines,
             last_sweep,
-            last_fallbacks,
-            last_registers,
-            last_tables,
-            last_audit,
-            pending,
-            checkpoints,
-            witness,
-            macros,
-            bookmarks,
+            ..
         } = self;
         let state_key = state_key.to_owned();
-        let hash = hash.to_owned();
         let cmd = cmd.to_owned();
         let mut handled = true;
         'cmd: {
@@ -89,7 +78,7 @@ impl ReplSession {
                     if cfg.json_mode {
                         let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_split\",\"rule\":\"{}\",\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},{details},\"wall_ms\":{:.3},\"num_branches\":{count},\"cubes\":{},\"branches\":{}}}",
+                        "{{\"event\":\"eval_split\",\"rule\":\"{}\",\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"solver_cost\":{},{details},\"wall_ms\":{:.3},\"num_branches\":{count},\"cubes\":{},\"branches\":{}}}",
                         json_escape(rule.name()),
                         verdict,
                         nodes,
@@ -102,13 +91,13 @@ impl ReplSession {
                     } else {
                         let _ = writeln!(
                         out,
-                        "eval-split {:10} -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms | {count} branches, preview={}",
+                        "eval-split {:10} -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} SolverCost={:11} Wall={:.1}ms | {count} branches, preview={}",
                         rule.name(), verdict, nodes, splits, cost, wall, format_cubes(&cubes)
                     );
                         for (bl, bv, bn, bs, bt) in per {
                             let _ = writeln!(
                                 out,
-                                "    {:20} -> {:6} Nodes={:4} Splits={:4} MemCost={:11}",
+                                "    {:20} -> {:6} Nodes={:4} Splits={:4} SolverCost={:11}",
                                 bl, bv, bn, bs, bt
                             );
                         }
@@ -181,7 +170,7 @@ impl ReplSession {
                     if cfg.json_mode {
                         let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_var\",\"var\":{},\"selector_cost\":{selector_cost},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},{details},\"wall_ms\":{:.3},\"branches\":{}}}",
+                        "{{\"event\":\"eval_var\",\"var\":{},\"selector_cost\":{selector_cost},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"solver_cost\":{},{details},\"wall_ms\":{:.3},\"branches\":{}}}",
                         v,
                         verdict,
                         nodes,
@@ -193,13 +182,13 @@ impl ReplSession {
                     } else {
                         let _ = writeln!(
                         out,
-                        "eval-var   v={:<8} -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms",
+                        "eval-var   v={:<8} -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} SolverCost={:11} Wall={:.1}ms",
                         v, verdict, nodes, splits, cost, wall
                     );
                         for (bl, bv, bn, bs, bt) in per {
                             let _ = writeln!(
                                 out,
-                                "    {:20} -> {:6} Nodes={:4} Splits={:4} MemCost={:11}",
+                                "    {:20} -> {:6} Nodes={:4} Splits={:4} SolverCost={:11}",
                                 bl, bv, bn, bs, bt
                             );
                         }
@@ -274,7 +263,7 @@ impl ReplSession {
                     if cfg.json_mode {
                         let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_eq\",\"v1\":{},\"v2\":{},\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},{details},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"wall_ms\":{:.3},\"branches\":{}}}",
+                        "{{\"event\":\"eval_eq\",\"v1\":{},\"v2\":{},\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"solver_cost\":{},{details},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"wall_ms\":{:.3},\"branches\":{}}}",
                         v1,
                         v2,
                         verdict,
@@ -287,13 +276,13 @@ impl ReplSession {
                     } else {
                         let _ = writeln!(
                         out,
-                        "eval-eq    ({},{:<4}) -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms",
+                        "eval-eq    ({},{:<4}) -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} SolverCost={:11} Wall={:.1}ms",
                         v1, v2, verdict, nodes, splits, cost, wall
                     );
                         for (bl, bv, bn, bs, bt) in per {
                             let _ = writeln!(
                                 out,
-                                "    {:20} -> {:6} Nodes={:4} Splits={:4} MemCost={:11}",
+                                "    {:20} -> {:6} Nodes={:4} Splits={:4} SolverCost={:11}",
                                 bl, bv, bn, bs, bt
                             );
                         }
@@ -386,7 +375,7 @@ impl ReplSession {
                     if cfg.json_mode {
                         let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_xor3\",\"v1\":{},\"v2\":{},\"v3\":{},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},{details},\"wall_ms\":{:.3},\"branches\":{}}}",
+                        "{{\"event\":\"eval_xor3\",\"v1\":{},\"v2\":{},\"v3\":{},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"solver_cost\":{},{details},\"wall_ms\":{:.3},\"branches\":{}}}",
                         v1,
                         v2,
                         v3,
@@ -400,13 +389,13 @@ impl ReplSession {
                     } else {
                         let _ = writeln!(
                         out,
-                        "eval-xor3  ({},{},{}) -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms",
+                        "eval-xor3  ({},{},{}) -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} SolverCost={:11} Wall={:.1}ms",
                         v1, v2, v3, verdict, nodes, splits, cost, wall
                     );
                         for (bl, bv, bn, bs, bt) in per {
                             let _ = writeln!(
                                 out,
-                                "    {:20} -> {:6} Nodes={:4} Splits={:4} MemCost={:11}",
+                                "    {:20} -> {:6} Nodes={:4} Splits={:4} SolverCost={:11}",
                                 bl, bv, bn, bs, bt
                             );
                         }
@@ -457,7 +446,7 @@ impl ReplSession {
                     if cfg.json_mode {
                         let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_clause\",\"clause\":{},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},{details},\"wall_ms\":{:.3},\"branches\":{}}}",
+                        "{{\"event\":\"eval_clause\",\"clause\":{},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"solver_cost\":{},{details},\"wall_ms\":{:.3},\"branches\":{}}}",
                         json_lits(&lits),
                         verdict,
                         nodes,
@@ -469,13 +458,13 @@ impl ReplSession {
                     } else {
                         let _ = writeln!(
                         out,
-                        "eval-clause {} -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms",
+                        "eval-clause {} -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} SolverCost={:11} Wall={:.1}ms",
                         format_cube(&lits), verdict, nodes, splits, cost, wall
                     );
                         for (bl, bv, bn, bs, bt) in per {
                             let _ = writeln!(
                                 out,
-                                "    {:20} -> {:6} Nodes={:4} Splits={:4} MemCost={:11}",
+                                "    {:20} -> {:6} Nodes={:4} Splits={:4} SolverCost={:11}",
                                 bl, bv, bn, bs, bt
                             );
                         }
@@ -540,7 +529,7 @@ impl ReplSession {
                     if cfg.json_mode {
                         let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_branch\",\"cover\":\"{}\",\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},{details},\"wall_ms\":{:.3},\"cubes\":{},\"branches\":{}}}",
+                        "{{\"event\":\"eval_branch\",\"cover\":\"{}\",\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"solver_cost\":{},{details},\"wall_ms\":{:.3},\"cubes\":{},\"branches\":{}}}",
                         json_escape(&format_cover(cov)),
                         verdict,
                         nodes,
@@ -553,13 +542,13 @@ impl ReplSession {
                     } else {
                         let _ = writeln!(
                         out,
-                        "eval-branch [cover={}] -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms | cubes={}",
+                        "eval-branch [cover={}] -> {} | prof={bprof} child={cprof} | Nodes={:4} Splits={:4} SolverCost={:11} Wall={:.1}ms | cubes={}",
                         format_cover(cov), verdict, nodes, splits, cost, wall, format_cubes(&cubes)
                     );
                         for (bl, bv, bn, bs, bt) in per {
                             let _ = writeln!(
                                 out,
-                                "    {:20} -> {:6} Nodes={:4} Splits={:4} MemCost={:11}",
+                                "    {:20} -> {:6} Nodes={:4} Splits={:4} SolverCost={:11}",
                                 bl, bv, bn, bs, bt
                             );
                         }
@@ -701,13 +690,13 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_def_or1\",\"lits\":{},\"new_var\":{},\"rewritten\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_def_or1\",\"lits\":{},\"new_var\":{},\"rewritten\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"solver_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
                                 json_lits(&lits), z, rew
                             );
                             } else {
                                 let _ = writeln!(
                                 out,
-                                "eval-def-or1 ({},{}) z={z} (rew={rew}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
+                                "eval-def-or1 ({},{}) z={z} (rew={rew}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} SolverCost={cost:11} Wall={wall:.1}ms",
                                 lit_to_dimacs(lits[0]), lit_to_dimacs(lits[1])
                             );
                             }
@@ -758,13 +747,13 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_bva\",\"lits\":{},\"new_var\":{},\"matched_clauses\":{},\"rem_count\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_bva\",\"lits\":{},\"new_var\":{},\"matched_clauses\":{},\"rem_count\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"solver_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
                                 json_lits(&lits), z, matched, q
                             );
                             } else {
                                 let _ = writeln!(
                                 out,
-                                "eval-bva [{}] z={z} ({matched}->{}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
+                                "eval-bva [{}] z={z} ({matched}->{}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} SolverCost={cost:11} Wall={wall:.1}ms",
                                 format_cube(&lits), lits.len() + q
                             );
                             }
@@ -804,11 +793,11 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_def_ite\",\"lits\":{},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_def_ite\",\"lits\":{},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"solver_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
                                 json_lits(&lits)
                             );
                             } else {
-                                let _ = writeln!(out, "eval-def-ite ({},{},{}) -> UNSAT (immediate) | MemCost={tk:11} Wall={wall:.1}ms", lit_to_dimacs(lits[0]), lit_to_dimacs(lits[1]), lit_to_dimacs(lits[2]));
+                                let _ = writeln!(out, "eval-def-ite ({},{},{}) -> UNSAT (immediate) | SolverCost={tk:11} Wall={wall:.1}ms", lit_to_dimacs(lits[0]), lit_to_dimacs(lits[1]), lit_to_dimacs(lits[2]));
                             }
                         }
                         Some((nf, z, pairs)) => {
@@ -830,13 +819,13 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_def_ite\",\"lits\":{},\"new_var\":{},\"compressed_pairs\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_def_ite\",\"lits\":{},\"new_var\":{},\"compressed_pairs\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"solver_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
                                 json_lits(&lits), z, pairs
                             );
                             } else {
                                 let _ = writeln!(
                                 out,
-                                "eval-def-ite ({},{},{}) z={z} (pairs={pairs}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
+                                "eval-def-ite ({},{},{}) z={z} (pairs={pairs}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} SolverCost={cost:11} Wall={wall:.1}ms",
                                 lit_to_dimacs(lits[0]), lit_to_dimacs(lits[1]), lit_to_dimacs(lits[2])
                             );
                             }
@@ -862,13 +851,13 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_add_clause\",\"clause\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_cost\":{},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_add_clause\",\"clause\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_cost\":{},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"solver_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
                                 json_lits(&lits), rup.status.as_str(), json_escape(&rup.probe_status), rup.cost
                             );
                             } else {
                                 let _ = writeln!(
                                     out,
-                                    "eval-add-clause {} [proof={}] -> UNSAT(imm) | MemCost={tk}",
+                                    "eval-add-clause {} [proof={}] -> UNSAT(imm) | SolverCost={tk}",
                                     format_cube(&lits),
                                     rup.status.as_str()
                                 );
@@ -893,13 +882,13 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_add_clause\",\"clause\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_cost\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_add_clause\",\"clause\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_cost\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"solver_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
                                 json_lits(&lits), rup.status.as_str(), json_escape(&rup.probe_status), rup.cost
                             );
                             } else {
                                 let _ = writeln!(
                                 out,
-                                "eval-add-clause {} [proof={}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
+                                "eval-add-clause {} [proof={}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} SolverCost={cost:11} Wall={wall:.1}ms",
                                 format_cube(&lits), rup.status.as_str()
                             );
                             }
@@ -936,12 +925,12 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_res_pair\",\"cid1\":{c1},\"cid2\":{c2},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}"
+                                "{{\"event\":\"eval_res_pair\",\"cid1\":{c1},\"cid2\":{c2},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"solver_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}"
                             );
                             } else {
                                 let _ = writeln!(
                                     out,
-                                    "eval-res-pair ({c1},{c2}) -> UNSAT(imm) | MemCost={tk}"
+                                    "eval-res-pair ({c1},{c2}) -> UNSAT(imm) | SolverCost={tk}"
                                 );
                             }
                         }
@@ -964,13 +953,13 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_res_pair\",\"cid1\":{c1},\"cid2\":{c2},\"pivot_var\":{pv},\"resolvent\":{},\"already_present\":{already},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_res_pair\",\"cid1\":{c1},\"cid2\":{c2},\"pivot_var\":{pv},\"resolvent\":{},\"already_present\":{already},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"solver_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
                                 json_lits(&res_cl)
                             );
                             } else {
                                 let _ = writeln!(
                                 out,
-                                "eval-res-pair ({c1},{c2}) pivot={pv} -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms"
+                                "eval-res-pair ({c1},{c2}) pivot={pv} -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} SolverCost={cost:11} Wall={wall:.1}ms"
                             );
                             }
                         }
@@ -998,9 +987,9 @@ impl ReplSession {
                             let tk = transform_work(f, None).cost();
                             let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                             if cfg.json_mode {
-                                let _ = writeln!(out, "{{\"event\":\"eval_hbr\",\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}");
+                                let _ = writeln!(out, "{{\"event\":\"eval_hbr\",\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"solver_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}");
                             } else {
-                                let _ = writeln!(out, "eval-hbr -> UNSAT(imm) | MemCost={tk}");
+                                let _ = writeln!(out, "eval-hbr -> UNSAT(imm) | SolverCost={tk}");
                             }
                         }
                         Ok(Some((nf, ab, au))) => {
@@ -1022,12 +1011,12 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_hbr\",\"added_bins\":{ab},\"added_units\":{au},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}"
+                                "{{\"event\":\"eval_hbr\",\"added_bins\":{ab},\"added_units\":{au},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"solver_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}"
                             );
                             } else {
                                 let _ = writeln!(
                                 out,
-                                "eval-hbr (+{ab}b,+{au}u) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms"
+                                "eval-hbr (+{ab}b,+{au}u) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} SolverCost={cost:11} Wall={wall:.1}ms"
                             );
                             }
                         }
@@ -1057,11 +1046,11 @@ impl ReplSession {
                             let tk = transform_work(f, None).cost();
                             let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                             if cfg.json_mode {
-                                let _ = writeln!(out, "{{\"event\":\"eval_bridge\",\"lits\":{},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}", json_lits(&lits));
+                                let _ = writeln!(out, "{{\"event\":\"eval_bridge\",\"lits\":{},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"solver_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}", json_lits(&lits));
                             } else {
                                 let _ = writeln!(
                                     out,
-                                    "eval-bridge {} -> UNSAT(imm) | MemCost={tk}",
+                                    "eval-bridge {} -> UNSAT(imm) | SolverCost={tk}",
                                     format_cube(&lits)
                                 );
                             }
@@ -1097,13 +1086,13 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_bridge\",\"lits\":{},{extra_json},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_bridge\",\"lits\":{},{extra_json},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"solver_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
                                 json_lits(&lits)
                             );
                             } else {
                                 let _ = writeln!(
                                 out,
-                                "eval-bridge {} [{mode_lbl}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
+                                "eval-bridge {} [{mode_lbl}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} SolverCost={cost:11} Wall={wall:.1}ms",
                                 format_cube(&lits)
                             );
                             }
@@ -1143,13 +1132,13 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_del_clause\",\"cid\":{cid},\"removed\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_cost\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_del_clause\",\"cid\":{cid},\"removed\":{},\"proof\":\"{}\",\"probe_status\":\"{}\",\"rup_cost\":{},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"solver_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
                                 json_lits(&removed), rup.status.as_str(), json_escape(&rup.probe_status), rup.cost
                             );
                             } else {
                                 let _ = writeln!(
                                 out,
-                                "eval-del-clause [{cid}] [proof={}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
+                                "eval-del-clause [{cid}] [proof={}] -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} SolverCost={cost:11} Wall={wall:.1}ms",
                                 rup.status.as_str()
                             );
                             }
@@ -1173,13 +1162,13 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_assume\",\"lits\":{},\"autarky\":{autarky},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_assume\",\"lits\":{},\"autarky\":{autarky},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"solver_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
                                 json_lits(&lits)
                             );
                             } else {
                                 let _ = writeln!(
                                     out,
-                                    "eval-assume {} -> UNSAT(imm) | MemCost={tk}",
+                                    "eval-assume {} -> UNSAT(imm) | SolverCost={tk}",
                                     format_cube(&lits)
                                 );
                             }
@@ -1203,13 +1192,13 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_assume\",\"lits\":{},\"autarky\":{autarky},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_assume\",\"lits\":{},\"autarky\":{autarky},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"solver_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}",
                                 json_lits(&lits)
                             );
                             } else {
                                 let _ = writeln!(
                                 out,
-                                "eval-assume {} (autarky={autarky}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
+                                "eval-assume {} (autarky={autarky}) -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} SolverCost={cost:11} Wall={wall:.1}ms",
                                 format_cube(&lits)
                             );
                             }
@@ -1262,11 +1251,11 @@ impl ReplSession {
                             let tk = transform_work(f, None).cost();
                             let wall = cmd_start.elapsed().as_secs_f64() * 1000.0;
                             if cfg.json_mode {
-                                let _ = writeln!(out, "{{\"event\":\"eval_subst\",\"var\":{v},\"lit\":{dlit},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}");
+                                let _ = writeln!(out, "{{\"event\":\"eval_subst\",\"var\":{v},\"lit\":{dlit},\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"solver_cost\":{tk},\"move_cost\":{tk},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}");
                             } else {
                                 let _ = writeln!(
                                     out,
-                                    "eval-subst {v}:={dlit} -> UNSAT(imm) | MemCost={tk}"
+                                    "eval-subst {v}:={dlit} -> UNSAT(imm) | SolverCost={tk}"
                                 );
                             }
                         }
@@ -1289,12 +1278,12 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_subst\",\"var\":{v},\"lit\":{dlit},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}"
+                                "{{\"event\":\"eval_subst\",\"var\":{v},\"lit\":{dlit},\"profile\":\"{bprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"solver_cost\":{cost},{details},\"wall_ms\":{wall:.3}}}"
                             );
                             } else {
                                 let _ = writeln!(
                                 out,
-                                "eval-subst x_{v}:={dlit} -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms"
+                                "eval-subst x_{v}:={dlit} -> {verdict} | prof={bprof} | Nodes={nodes:4} Splits={splits:4} SolverCost={cost:11} Wall={wall:.1}ms"
                             );
                             }
                         }
@@ -1373,19 +1362,19 @@ impl ReplSession {
                     if cfg.json_mode {
                         let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_xor\",\"vars\":{},\"aux_vars\":{aux_count},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3},\"branches\":{}}}",
+                        "{{\"event\":\"eval_xor\",\"vars\":{},\"aux_vars\":{aux_count},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"solver_cost\":{cost},{details},\"wall_ms\":{wall:.3},\"branches\":{}}}",
                         json_usize_slice(&vars),
                         json_branches(&per)
                     );
                     } else {
                         let _ = writeln!(
                         out,
-                        "eval-xor ({vstr}) aux={aux_count} -> {verdict} | prof={bprof} child={cprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms"
+                        "eval-xor ({vstr}) aux={aux_count} -> {verdict} | prof={bprof} child={cprof} | Nodes={nodes:4} Splits={splits:4} SolverCost={cost:11} Wall={wall:.1}ms"
                     );
                         for (bl, bv, bn, bs, bt) in per {
                             let _ = writeln!(
                                 out,
-                                "    {:20} -> {:6} Nodes={:4} Splits={:4} MemCost={:11}",
+                                "    {:20} -> {:6} Nodes={:4} Splits={:4} SolverCost={:11}",
                                 bl, bv, bn, bs, bt
                             );
                         }
@@ -1442,20 +1431,20 @@ impl ReplSession {
                     if cfg.json_mode {
                         let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_card\",\"lits\":{},\"bound\":{bound},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"mem_cost\":{cost},{details},\"wall_ms\":{wall:.3},\"branches\":{}}}",
+                        "{{\"event\":\"eval_card\",\"lits\":{},\"bound\":{bound},\"profile\":\"{bprof}\",\"child_profile\":\"{cprof}\",\"verdict\":\"{verdict}\",\"nodes\":{nodes},\"splits\":{splits},\"solver_cost\":{cost},{details},\"wall_ms\":{wall:.3},\"branches\":{}}}",
                         json_lits(&lits),
                         json_branches(&per)
                     );
                     } else {
                         let _ = writeln!(
                         out,
-                        "eval-card {} <= {bound} -> {verdict} | prof={bprof} child={cprof} | Nodes={nodes:4} Splits={splits:4} MemCost={cost:11} Wall={wall:.1}ms",
+                        "eval-card {} <= {bound} -> {verdict} | prof={bprof} child={cprof} | Nodes={nodes:4} Splits={splits:4} SolverCost={cost:11} Wall={wall:.1}ms",
                         format_cube(&lits)
                     );
                         for (bl, bv, bn, bs, bt) in per {
                             let _ = writeln!(
                                 out,
-                                "    {:20} -> {:6} Nodes={:4} Splits={:4} MemCost={:11}",
+                                "    {:20} -> {:6} Nodes={:4} Splits={:4} SolverCost={:11}",
                                 bl, bv, bn, bs, bt
                             );
                         }
@@ -1509,13 +1498,13 @@ impl ReplSession {
                     if cfg.json_mode {
                         let _ = writeln!(
                         out,
-                        "{{\"event\":\"eval_pass\",\"pass\":\"{}\",\"profile\":\"{bprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"pass_cost\":{},{details},\"mem_cost\":{},\"wall_ms\":{:.3}}}",
+                        "{{\"event\":\"eval_pass\",\"pass\":\"{}\",\"profile\":\"{bprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"pass_cost\":{},{details},\"solver_cost\":{},\"wall_ms\":{:.3}}}",
                         json_escape(rest), verdict, nodes, splits, pass_cost, tot_cost, wall
                     );
                     } else {
                         let _ = writeln!(
                         out,
-                        "eval-pass  {:10} -> {} | prof={bprof} | Nodes={:4} Splits={:4} MemCost={:11} (pass={} + down={}) Wall={:.1}ms",
+                        "eval-pass  {:10} -> {} | prof={bprof} | Nodes={:4} Splits={:4} SolverCost={:11} (pass={} + down={}) Wall={:.1}ms",
                         rest, verdict, nodes, splits, tot_cost, pass_cost, down_cost, wall
                     );
                     }
@@ -1570,14 +1559,14 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"{}\",\"lits\":{},\"new_var\":{},\"rewritten\":{},\"profile\":\"{bprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},{details},\"wall_ms\":{:.3}}}",
+                                "{{\"event\":\"{}\",\"lits\":{},\"new_var\":{},\"rewritten\":{},\"profile\":\"{bprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"solver_cost\":{},{details},\"wall_ms\":{:.3}}}",
                                 if is_and { "eval_def_and" } else { "eval_def_or" },
                                 json_lits(&lits), z, rew, verdict, nodes, splits, cost, wall
                             );
                             } else {
                                 let _ = writeln!(
                                 out,
-                                "{cmd:12} ({},{}) z={z} (rew={rew}) -> {} | prof={bprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms",
+                                "{cmd:12} ({},{}) z={z} (rew={rew}) -> {} | prof={bprof} | Nodes={:4} Splits={:4} SolverCost={:11} Wall={:.1}ms",
                                 lit_to_dimacs(lits[0]), lit_to_dimacs(lits[1]), verdict, nodes, splits, cost, wall
                             );
                             }
@@ -1623,11 +1612,11 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_def_xor\",\"v1\":{},\"v2\":{},\"profile\":\"{bprof}\",\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{cost},\"move_cost\":{cost},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_def_xor\",\"v1\":{},\"v2\":{},\"profile\":\"{bprof}\",\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"solver_cost\":{cost},\"move_cost\":{cost},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
                                 v1, v2
                             );
                             } else {
-                                let _ = writeln!(out, "eval-def-xor ({v1},{v2}) -> UNSAT(imm) | prof={bprof} | MemCost={cost}");
+                                let _ = writeln!(out, "eval-def-xor ({v1},{v2}) -> UNSAT(imm) | prof={bprof} | SolverCost={cost}");
                             }
                         }
                         Some((nf, z, comp)) => {
@@ -1649,13 +1638,13 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_def_xor\",\"v1\":{},\"v2\":{},\"new_var\":{},\"compressed_pairs\":{},\"profile\":\"{bprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},{details},\"wall_ms\":{:.3}}}",
+                                "{{\"event\":\"eval_def_xor\",\"v1\":{},\"v2\":{},\"new_var\":{},\"compressed_pairs\":{},\"profile\":\"{bprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"solver_cost\":{},{details},\"wall_ms\":{:.3}}}",
                                 v1, v2, z, comp, verdict, nodes, splits, cost, wall
                             );
                             } else {
                                 let _ = writeln!(
                                 out,
-                                "eval-def-xor ({v1},{v2}) z={z} (comp={comp}) -> {} | prof={bprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms",
+                                "eval-def-xor ({v1},{v2}) z={z} (comp={comp}) -> {} | prof={bprof} | Nodes={:4} Splits={:4} SolverCost={:11} Wall={:.1}ms",
                                 verdict, nodes, splits, cost, wall
                             );
                             }
@@ -1684,11 +1673,11 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_resolve\",\"var\":{},\"profile\":\"{bprof}\",\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"mem_cost\":{cost},\"move_cost\":{cost},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
+                                "{{\"event\":\"eval_resolve\",\"var\":{},\"profile\":\"{bprof}\",\"verdict\":\"UNSAT\",\"nodes\":0,\"splits\":0,\"solver_cost\":{cost},\"move_cost\":{cost},\"downstream_cost\":0,\"complete\":true,\"logical_verdict\":\"UNSAT\",\"wall_ms\":{wall:.3}}}",
                                 v
                             );
                             } else {
-                                let _ = writeln!(out, "eval-resolve v={v} -> UNSAT(imm) | prof={bprof} | MemCost={cost}");
+                                let _ = writeln!(out, "eval-resolve v={v} -> UNSAT(imm) | prof={bprof} | SolverCost={cost}");
                             }
                         }
                         Ok(Some((nf, rem, add))) => {
@@ -1710,13 +1699,13 @@ impl ReplSession {
                             if cfg.json_mode {
                                 let _ = writeln!(
                                 out,
-                                "{{\"event\":\"eval_resolve\",\"var\":{},\"removed\":{},\"added\":{},\"profile\":\"{bprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"mem_cost\":{},{details},\"wall_ms\":{:.3}}}",
+                                "{{\"event\":\"eval_resolve\",\"var\":{},\"removed\":{},\"added\":{},\"profile\":\"{bprof}\",\"verdict\":\"{}\",\"nodes\":{},\"splits\":{},\"solver_cost\":{},{details},\"wall_ms\":{:.3}}}",
                                 v, rem, add, verdict, nodes, splits, cost, wall
                             );
                             } else {
                                 let _ = writeln!(
                                 out,
-                                "eval-resolve v={:<4} (-{rem}/+{add}) -> {} | prof={bprof} | Nodes={:4} Splits={:4} MemCost={:11} Wall={:.1}ms",
+                                "eval-resolve v={:<4} (-{rem}/+{add}) -> {} | prof={bprof} | Nodes={:4} Splits={:4} SolverCost={:11} Wall={:.1}ms",
                                 v, verdict, nodes, splits, cost, wall
                             );
                             }

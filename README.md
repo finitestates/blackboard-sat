@@ -1,6 +1,6 @@
 # `blackboard_sat`
 
-Zero-dependency Rust SAT solver, stateless multi-core engine, standalone algebraic logical compiler, and programmable **Pilot** tactic workbench—combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)**, a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict $O(T \cdot (n + m + L))$ linear space (`TrackingAlloc`), deterministic fuel budgeting (`fuel-v1`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
+Zero-dependency Rust SAT solver, stateless multi-core engine, standalone algebraic logical compiler, and programmable **Pilot** tactic workbench—combining a **Restart-to-Top Fixpoint Reduction Ladder (`src/reduce.rs`)**, a zero-backjumping **Stateless Reduce–Factor–Split + 3-Tier SWAR Leaf Engine (`src/rfs.rs`)**, strict $O(T \cdot (n + m + L))$ linear space (`TrackingAlloc`), deterministic fuel budgeting (`fuel-v2`), and machine-verified Rocq/Coq soundness (`spec/BlackboardSpec.v`).
 
 ## Quick Start & CLI Usage
 
@@ -16,6 +16,11 @@ cargo build --release --bin blackboard_sat
 # Default stateless RFS solver (sp-cube4 splitter, single-core or multi-core)
 ./target/release/blackboard_sat problem.cnf --leaf-limit 14 --verify --stats
 ./target/release/blackboard_sat problem.cnf --threads 4 --leaf-limit 14 --verify --stats
+
+# Experimental reversible DFS for small CNFs. Always verifies SAT models.
+# Search allocates no heap memory after board and model setup.
+./target/release/blackboard_sat --reversible problem.cnf --model
+cargo test --test reversible -- --nocapture
 
 # Opt-in SAT-seeking lightning-rod sniper (bounded pre-pass on 1T, integrated ParOrPool worker on >=2T)
 ./target/release/blackboard_sat problem.cnf --sat-rod 16 --verify --stats
@@ -51,6 +56,10 @@ python3 scripts/analyze_observatory.py --compare trace_sp.jsonl trace_ms.jsonl
 ./target/release/blackboard_sat --pilot-solo problem.cnf --leaf-limit 14 --json
 ./target/release/blackboard_sat --pilot --replay problem.cnf trace.jsonl --at-node 0.b0 --leaf-limit 14
 ./target/release/blackboard_sat --pilot-solo --replay problem.cnf trace.jsonl --at-node 0.b0 --leaf-limit 14
+
+# Run a Pilot one-liner or .pilot script directly from the CLI (exit codes: 10=SAT, 20=UNSAT, 0=open/cutoff, 2=error)
+./target/release/blackboard_sat problem.cnf -e 't0 ; n<=14 ? leaf : solve-2sat || choicesplit @tightest-eo || split >/([bdeg(_), pos(_)*neg(_), pos(_)+neg(_)])'
+./target/release/blackboard_sat problem.cnf --pilot-file scripts/recursive.pilot --leaf-limit 14
 
 # Run Pilot policy collection sweeps across CNFs or replayed nodes
 python3 scripts/eval_collection.py --policy 'def-or1 @top-er ; pass t0' benchmarks/ > report.json
@@ -94,11 +103,11 @@ Solve_{L, S}(F):
 - **Tier 0 (`T0`) guarantees:** `run_tier0_to_fixpoint` + `unit_and_equiv_reduce` is an idempotent normalizer that runs physical unit/equivalence compaction (ELS), materializes `GlobalBlackboard` binaries with 1-step binary resolution, runs level-0 2WL+BIG unit propagation, and collapses 2-SAT Tarjan SCCs. On `Continue`, `F` is **unit-free, equivalence-collapsed, tautology-free, binary-deduplicated, and 2-SAT-SCC-closed**.
 - **Parallel execution** shares immutable formulas and schedules sibling branches and disconnected components across workers. A SAT hit cancels sibling work via `AtomicBool`.
 
-## Deterministic Fuel & Real Performance Measurement (`fuel-v1`)
+## Deterministic Fuel & Real Performance Measurement (`fuel-v2`)
 
-Resource limits in Blackboard-SAT are split cleanly into two separate concerns:
+Pilot v48 uses `fuel-v2` exclusively. A stopped expression contributes its performed work once. Use [exp/v47](https://github.com/finitestates/blackboard-sat/tree/exp/v47) to finish `fuel-v1` checkpoints. Start fresh in v48 for comparable results. See [migration and replay](PILOT_MANUAL.md#interruptions-and-replay).
 
-- **Deterministic Fuel (`src/work.rs`, `fuel-v1`):** A single monotone `u64` tick counter (`Work { pub ticks: u64 }`) accumulated locally with zero hot-path atomics. Passes and Pilot steps charge coarse logical ticks at loop boundaries so `--cutoff`, `cutoff-cost N`, `try/else`, and checkpoint/replay are deterministic and reproducible. `Profile` in `src/pilot/flight.rs` attributes ticks by caller (pass, selector, or `macro:<name>`) for Observatory and JSON diagnostics.
+- **Deterministic Fuel (`src/work.rs`, `fuel-v2`):** A single monotone `u64` tick counter (`Work { pub ticks: u64 }`) accumulated locally with zero hot-path atomics. Passes and Pilot steps charge coarse logical ticks at loop boundaries so `--cutoff`, `cutoff-cost N`, `try/else`, and checkpoint/replay are deterministic and reproducible. `Profile` in `src/pilot/flight.rs` attributes ticks by caller (pass, selector, or `macro:<name>`) for Observatory and JSON diagnostics.
 - **Real Performance Measurement:** `ticks` is a deterministic safety fuse, **not** a CPU, cache, or allocator simulator. To compare real speed across solver configurations or Pilot strategies, measure **wall-clock time (`wall_ms`)**, **hardware retired instructions** (`perf stat -e instructions,cycles,cache-misses` on Linux), **peak memory (`TrackingAlloc::peak_bytes()`)**, and **search tree size (`nodes`, `splits`, `leaf_calls`)**.
 
 ## Architecture & Module Map
@@ -124,10 +133,14 @@ Resource limits in Blackboard-SAT are split cleanly into two separate concerns:
 - **Regime III — Standalone Logical Compiler (`--compile`, `--compile-fast`, `--witness`, `--reconstruct`)**
   - Compiles any DIMACS CNF to a fixpoint and emits a densely compacted `1..=k` CNF paired with a self-contained `.undo` witness file (`WitnessFile`). `--reconstruct` lifts external solver models (SAT-Competition, MiniSat, or raw) back to verified original variables.
 - **Regime IV — Fuel & Observatory (`src/work.rs`, `src/observatory.rs`, `scripts/analyze_observatory.py`)**
-  - Single-counter deterministic `Work { ticks: u64 }` (`fuel-v1`) collected locally per worker with zero hot-path atomics.
+  - Single-counter deterministic `Work { ticks: u64 }` (`fuel-v2`) collected locally per worker with zero hot-path atomics.
   - Zero-dependency JSONL Observatory (`obs-v1`) keyed by pure-Rust SHA-256 `formula_fingerprint` and deterministic structural `node_path` IDs (`"0"`, `"0.b1"`, `"0.b1.c0"`), plus `--replay` / `--strict-replay` / `--counterfactual`.
 - **Interactive Pilot (`src/pilot.rs`, `src/pilot/program.rs`, `src/pilot/search.rs`, `src/pilot/selectors.rs`, `src/pilot/steps.rs`, `src/pilot/repl.rs`, `src/pilot_ops.rs`)**
-  - Human and AI-driven mid-search tactic workbench with compiled top-level statement AST, AND-component factoring (`factor recurse`), multi-literal cube partitions (`cubesplit @split:<rule>` & RUP-verified explicit covers), read-only `probe { ... }` sandboxes, candidate-model verification (`try-model`), search-wide `restart` & `portfolio --keep-tables`, cached occurrence lists & degree introspection, direct polynomial exits (`solve-2sat`, `solve-horn`), ER/BVA/ITE/bridge/resolution/HBR/RUP/symmetry operators, macros (`macro`, `repeat`, `if`, `while`, `for`, `let`, `try`, `set`/`get`, `scratch[]`/`table.NAME[]`, `after` hooks, `@top-*`, bitwise ops & `hash`), and `ready`-framed NDJSON (`--json`).
+  - Run tactics interactively, send `ready`-framed NDJSON with `--json`, or run a policy in batch with `-e` / `--pilot-eval` or `--pilot-file`. Define multiline `{ ... }` macros and inspect persistent state with `tables` and `table`.
+  - The same interpreter runs nodes, read-only probes and hooks (`ExecMode` variants `Node`, `Probe` and `Hook`). It caches hook ASTs and compiles expressions to `ExprAst`. See [expressions](src/pilot/program/control/expr.rs), [reductions](src/pilot/program/control/reductions.rs) and [definitions](src/pilot/program/definitions.rs).
+  - Compose one-liners with `||`, `? :`, `|>`, `_`, `->`, implicit self-recursion, `t0` and `leaf`. Use pure value-returning `fn` definitions and brace-free `split <expr>`. Iverson comparisons yield `0` or `1`, and integer ternaries evaluate only the selected branch.
+  - Reduce over virtual domains `[active]`, `[clauses]`, `[occ(l)]`, `[clause(c)]` and `[lo..hi]`. Filter with `=>`, rank by lazy lexicographic tuples such as `>/([e1, e2, ...])`, or bound ranked selection with `#K`. Value folds use `>>/` and `<</`. Boolean folds use `&/` (`all`) and `|/` (`any`).
+  - Factor independent components (`factor recurse`), partition cubes (`cubesplit @split:<rule>` or RUP-verified covers), verify candidates (`try-model`), and control search with `restart` and `portfolio --keep-tables`. Tactics include cached occurrence and degree queries, `solve-2sat`, `solve-horn`, ER, BVA, ITE, bridge, resolution, HBR, RUP and symmetry operations.
   - **Solo mode** (`--pilot-solo` or `solo on`) disables native scoring and fallback search so Pilot strategies execute explicitly with `eval-var`, `eval-seq`, and `solve-leaf`. See `PILOT_MANUAL.md` for full syntax and examples.
 
 ## Formal Verification (`spec/BlackboardSpec.v`)
@@ -141,22 +154,72 @@ Resource limits in Blackboard-SAT are split cleanly into two separate concerns:
 
 ## Benchmarks & Experiments
 
+The [v51 comparison](benchmarks/reversible-v51.md) measures production RFS, indexed DFS, BVE followed by DFS and Reversible Pilot on the [v50 inputs](benchmarks/reversible-v50.md). To replay the separate [Coq correspondence tests](spec/reversible/README.md#compare-rust-with-extracted-coq), run `make -C spec/reversible correspondence`.
+
 Detailed historical benchmark tables (v30–v36) and ongoing experimental results live in [EXPERIMENTS_LOG.md](EXPERIMENTS_LOG.md). Highlights from the native solver baselines:
 
 - **Stateless multi-core RFS (`--split sp-cube4`, v30–v31):** `3.44×–3.83×` 4-thread speedup (`~3–4 MB` peak RAM) on random 3-SAT UNSAT `n = 200..250`, with `183/212` solved on SATLIB (1T, 6s) and `23/23` on the synthetic structured suite.
 - **Standalone logical compiler (`--compile-fast`, v30):** `1.43×–1.46×` overall wall-time speedup (`+9` to `+10` solved out of 173) in front of MiniSat, CaDiCaL, and CryptoMiniSat5, including `668×–705×` on PHP 6–13 and `205×–233×` on algebraic-structured families.
 - **FSS constant-reach gate & SAT sniper (v34–v36):** `--fl-reach 75` cuts random 3-SAT wall time to `0.66×–0.82×`; opt-in `--sat-rod 16` cuts 1T SAT wall time to `0.328×` (`0.615×` overall).
 
+## Reversible Pilot (experimental)
+
+The opt-in engine runs a Pilot sequence on one reversible board. RFS remains the default.
+
+```sh
+cargo build --release
+target/release/blackboard_sat --reversible-pilot problem.cnf \
+  'try fl-local cands hops=1 limit=4 @top-var else noop ; try choicesplit @tightest-eo else split @top-jw' --model
+```
+
+See the [policy subset](PILOT_MANUAL.md#reversible-pilot) for scope rules, limits and the Rust API.
+
+## Experimental reversible elimination
+
+The Rust API [UBoard::with_capacity](src/reversible/board.rs) accepts separate limits for derived clauses, literal occurrences and undo frames. An elimination that exceeds a limit or increases the active clause count leaves the board unchanged. Hidden derived clauses retain their storage until rollback.
+
+Call `bve_step_fwd` with one-based variable IDs, run `solve_into` on the same board, then call `lift_model` on a SAT result before undoing the steps. DFS restores the elimination prefix on either verdict. The [BoardView](src/reversible/view.rs) trait gives Pilot metrics read-only access to the active original and derived slices. The `--reversible` CLI continues to run DFS alone.
+
+Run `cargo test --lib reversible::bve` for budget, model and rollback properties and `cargo test --test reversible` for differential and allocation checks.
+
 ## Testing
 
 ```bash
 cargo test --release
-python3 scripts/audit_v36.py --trials 100
+python3 scripts/audit_cli.py --trials 100
 python3 scripts/test_eval_collection.py --binary target/release/blackboard_sat
 python3 scripts/work_guard.py target/release/blackboard_sat
 ```
 
 ## Changelog
+
+### v48 · Breaking change to Pilot billing
+
+Interrupted statements keep their own work. Guards account for completed operands as well as the interrupted operand. Solver operations and function calls retain their previous costs. Cutoffs still admit a result at exactly the limit. All new checkpoints use `Pilot-v48-fuel-v2`. The [verification notes](PILOT_V48.md) list the changed totals and replay tests.
+
+### v47 · Pilot recursion and streaming reductions
+
+[Run the same recursive computation in a node, probe and return hook](scripts/pilot-recursion.pilot) with the included four-clause fixture.
+
+```sh
+cargo build --release --bin blackboard_sat
+target/release/blackboard_sat --pilot-solo --json tests/v46/u.cnf < scripts/pilot-recursion.pilot
+```
+
+See the [manual](PILOT_MANUAL.md#resource-limits) for `set-hook-fuel`, `set-live-slots` and resets. The [resource report](PILOT_V47.md) records compatibility tests and limitations.
+
+### v46 · Unified Pilot Interpreter, Compiled `ExprAst` & APL One-Liner Layer
+
+- Merged hook execution into `Program` with `ExecMode { Node, Probe, Hook }`, reducing `hook.rs` from 483 to 57 lines. Pilot shares `CondExpr` evaluation with `normal.rs`, compiles expressions to `ExprAst` and caches hook ASTs.
+- Added batch execution via `-e` / `--pilot-eval` and `--pilot-file`. One-liners support `||`, `? :`, `|>`, `_`, `->`, implicit self-recursion, `t0` and `leaf`. Expressions support pure `fn` definitions, brace-free `split <expr>`, Iverson `0`/`1` comparisons and short-circuit integer ternaries.
+- Extended reductions with virtual domains (`[clauses]`, `[occ(l)]`, `[clause(c)]`, `[lo..hi]`), `=>` guards, lazy lexicographic tuples, value folds (`>>/`, `<</`), boolean folds (`&/` or `all`, `|/` or `any`) and bounded ranked selection (`#K`).
+- Removed retired `baselines/work-v10/`, `mem_cost`, `cutoff-total`, `cutoff-selector` and `remaining_*_cost` entries. Trimmed `PILOT_CHANGELOG.md`.
+- Removed file-wide `#![allow(dead_code)]` attributes and unused private code, renamed integration suites by subsystem and updated `SOLVER_VERSION` and the documentation to v46.
+
+### v44–v45 · Multi-Line Macros, Table Inspection & Unified Control Flow
+
+- Added multiline `{ ... }` macros, trailing `\` continuations, `#` comment lines, `tables` and `table` inspection, and richer error stacks for macros and hooks.
+- Unified `int`, `break`, `continue`, `return`, `loop`, `while` and `for` across nodes, probes and hooks with `FlowRunner`.
 
 ### v43 · Kernel + Tactic Layer Reframing & `fuel-v1` Simplification
 

@@ -1,4 +1,4 @@
-"""Deterministic fuel-v1 cutoff-boundary and replay-conservation gates. Wall time never gates CI."""
+"""Deterministic fuel-v2 cutoff-boundary and replay-conservation gates. Wall time never gates CI."""
 import argparse
 import itertools
 import json
@@ -24,7 +24,7 @@ def run(binary, clauses, commands):
     assert not any(e["event"] == "error" for e in events), str(events)[-600:]
     audit = next(e for e in events if e["event"] == "audit_work")
     assert audit["consistent"], audit
-    assert audit["accounting_version"] == "fuel-v1", audit
+    assert audit["accounting_version"] == "fuel-v2", audit
     return next(e for e in events if e["event"] in ("eval_seq", "resume"))
 
 
@@ -46,7 +46,7 @@ def run_all(binary, clauses, commands):
     assert not any(e["event"] == "error" for e in events), str(events)[-600:]
     audit = next(e for e in events if e["event"] == "audit_work")
     assert audit["consistent"], audit
-    assert audit["accounting_version"] == "fuel-v1", audit
+    assert audit["accounting_version"] == "fuel-v2", audit
     return events
 
 
@@ -67,6 +67,21 @@ def cases():
     yield "decay", pairs, "eval-seq set table.t[1023] = 10 ; decay table.t 1/2 ; solve-leaf"
 
 
+def check_interrupted_work(binary):
+    definitions = "fn f(x) = x+1\nset-fuel 200 5\n"
+    for owner, command, ticks in [
+        ("integer", "int x = +/[1..10](f(_))", 6),
+        ("set", "set search.x = +/[1..10](f(_))", 6),
+        ("arithmetic", "if f(1) == +/[1..10](f(_)) then noop", 8),
+    ]:
+        for cap in (ticks - 1, ticks, ticks + 1):
+            row = run(binary, [[1, 2]], definitions + f"cutoff-cost {cap}\neval-seq {command}")
+            assert row["stop_reason"] == ("total_cutoff" if ticks > cap else "compute_fuel"), row
+            assert row["total_work"]["ticks"] == row["logical_cost"] == ticks, row
+            assert row["policy_profile"]["costs"][owner]["cost"] == ticks, row
+        print(json.dumps(dict(case="interrupted_" + owner, ticks=ticks)))
+
+
 def check_replay_conservation(binary):
     pairs = [[1, 2], [3, 4]]
     cmd = "eval-seq int a = sum(t,0,1023) ; solve-leaf"
@@ -78,6 +93,10 @@ def check_replay_conservation(binary):
     evals = [e for e in events if e["event"] == "eval_seq"]
     full, cut = evals[0], evals[1]
     resumed = next(e for e in events if e["event"] == "resume")
+    # The 26th table read + addition crosses 50. Preserve that atomic
+    # overshoot without charging the interrupted prefix a second time.
+    assert cut["total_cost"] == 52 and cut["stop_reason"] == "total_cutoff", cut
+    assert full["total_cost"] == 2079 and resumed["physical_total_cost"] == 2131
     assert full["complete"] and not cut["complete"] and resumed["complete"]
     assert resumed["total_work"] == full["total_work"] == {"ticks": full["total_cost"]}
     assert resumed["logical_cost"] == full["total_cost"]
@@ -131,7 +150,7 @@ def main():
         full = run(args.binary, cs, cmd)
         c = full["total_cost"]
         assert full["complete"], (name, full)
-        assert full["accounting_version"] == "fuel-v1", (name, full)
+        assert full["accounting_version"] == "fuel-v2", (name, full)
         assert full["total_work"] == {"ticks": c}, (name, full)
         print(json.dumps(dict(case=name, verdict=full["verdict"], ticks=c)))
         for limit in (1, 5, 10, 50, c - 1, c, c + 1):
@@ -148,6 +167,7 @@ def main():
             )
             assert not row["complete"] or row["total_cost"] <= limit
 
+    check_interrupted_work(args.binary)
     check_replay_conservation(args.binary)
 
 

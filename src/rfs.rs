@@ -38,7 +38,7 @@ pub use leaf_stats::{measured_leaf, LeafStats};
 /// disjoint cube partition (`SplitPlan`) covering all models of `Formula`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SplitRule {
-    /// v31 default: Pure-`&Formula` 1-RSB Survey Propagation (6-iter pure-product, zero inner `exp/ln`)
+    /// Default: Pure-`&Formula` 1-RSB Survey Propagation (6-iter pure-product, zero inner `exp/ln`)
     /// + SP dynamic clause tightness & contradiction pressure inside read-only UP + 8-word bitset BIG
     /// dilemma + `8x8` shallow 2-ply beam (`m_2 * 4 < active_vars`) scored by exact 4-leaf Newton
     /// Kullmann-tau (`kullmann_eff_red4`) + native 4-way / asymmetric 3-branch disjoint cube-jumping.
@@ -142,8 +142,8 @@ pub struct RfsConfig {
     /// the given `SubtreeFlags` instead of running root-only passes (`ReduceConfig::full()`).
     /// Used by `--replay --counterfactual` and `--pilot` at mid-search nodes.
     pub start_in_tree: Option<SubtreeFlags>,
-    /// Optional cooperative `MemCost` cutoff budget (returns `SolveOutcome::Interrupted` once reached).
-    pub max_mem_cost: Option<u64>,
+    /// Optional cooperative `SolverCost` cutoff budget (returns `SolveOutcome::Interrupted` once reached).
+    pub max_solver_cost: Option<u64>,
 }
 
 impl Default for RfsConfig {
@@ -157,7 +157,7 @@ impl Default for RfsConfig {
             fl_fss_reach: Some(DEFAULT_FL_FSS_REACH),
             fl_fss_metric: FlFssMetric::Raw,
             start_in_tree: None,
-            max_mem_cost: None,
+            max_solver_cost: None,
         }
     }
 }
@@ -206,7 +206,7 @@ pub struct RfsStats {
     pub peak_queue_len: usize,
     /// Aggregated pass counters across all descendant (`depth > 0`) reductions.
     pub tree_reduce: ReduceStats,
-    /// Total deterministic work counter (`fuel-v1`).
+    /// Total deterministic work counter.
     pub work: Work,
 }
 
@@ -640,7 +640,6 @@ fn partition_leaf_vars_greedy(
 ///   `inner` 7 vars in `u128`), iterating only over surviving set bits (`trailing_zeros`).
 ///
 /// Returns `Some(model)` (length `formula.num_vars + 1`) if SAT, or `None` if UNSAT.
-#[allow(dead_code)] // Public library entry point. The CLI also collects counters.
 pub fn bit_leaf_solve(formula: &Formula) -> Option<Vec<u8>> {
     measured_leaf(formula).0
 }
@@ -4022,7 +4021,6 @@ fn collect_plan_cubes_for_obs(plan: &SplitPlan) -> Vec<Vec<i32>> {
 }
 
 /// Explicit Reduce-Factor-Split + Bit-Parallel Leaf Engine (strictly zero lookahead, zero backjumping).
-#[allow(dead_code)]
 pub fn solve_rfs(formula: &Formula, cfg: RfsConfig) -> (SolveOutcome, RfsStats, ReduceStats) {
     solve_rfs_obs(formula, cfg, None)
 }
@@ -4101,7 +4099,7 @@ fn solve_rfs_node(
     obs: Option<&Arc<Observatory>>,
     node_path: &str,
 ) -> (SolveOutcome, Option<ReduceStats>) {
-    if cfg.max_mem_cost.is_some_and(|lim| stats.work.cost() >= lim) {
+    if cfg.max_solver_cost.is_some_and(|lim| stats.work.cost() >= lim) {
         return (SolveOutcome::Interrupted, None);
     }
     stats.nodes += 1;
@@ -4274,7 +4272,7 @@ fn solve_rfs_node(
             if depth > 0 {
                 stats.tree_reduce.merge_counts(&rs);
             }
-            if cfg.max_mem_cost.is_some_and(|lim| stats.work.cost() >= lim) {
+            if cfg.max_solver_cost.is_some_and(|lim| stats.work.cost() >= lim) {
                 if let Some(o) = obs {
                     o.emit_node_exit(
                         node_path,
@@ -4402,7 +4400,7 @@ fn solve_rfs_node(
         let mut combined = vec![0u8; work_num_vars + 1];
         let mut prod_open = 1.0_f64;
         for (ci, (sub_f, local_to_global)) in components.into_iter().enumerate() {
-            if cfg.max_mem_cost.is_some_and(|lim| stats.work.cost() >= lim) {
+            if cfg.max_solver_cost.is_some_and(|lim| stats.work.cost() >= lim) {
                 stats.space_closed += weight * (1.0 - prod_open);
                 if let Some(o) = obs {
                     o.emit_node_exit(
@@ -4418,8 +4416,8 @@ fn solve_rfs_node(
             }
             let mut comp_stats = RfsStats::default();
             let mut comp_cfg = cfg;
-            if let Some(lim) = cfg.max_mem_cost {
-                comp_cfg.max_mem_cost = Some(lim.saturating_sub(stats.work.cost()));
+            if let Some(lim) = cfg.max_solver_cost {
+                comp_cfg.max_solver_cost = Some(lim.saturating_sub(stats.work.cost()));
             }
             let child_path = if obs.is_some() {
                 format!("{node_path}.c{ci}")
@@ -5038,7 +5036,6 @@ impl ParOrPool {
 }
 
 /// Stateless Multi-Core Reduce-Factor-Split solver (`--threads N`).
-#[allow(dead_code)]
 pub fn solve_rfs_parallel(
     formula: &Formula,
     cfg: RfsConfig,
@@ -5076,7 +5073,7 @@ pub fn solve_rfs_parallel_obs_at_depth(
     } else {
         0
     };
-    if threads <= 1 || cfg.max_mem_cost.is_some() {
+    if threads <= 1 || cfg.max_solver_cost.is_some() {
         return solve_serial_at_depth(formula, cfg, obs, depth);
     }
     let budget = ThreadBudget::new(threads);
@@ -6987,7 +6984,6 @@ pub fn replay_to_node(
 }
 
 /// Preview the disjoint cubes that `rule` proposes on `formula` (read-only, for `--pilot`).
-#[allow(dead_code)]
 pub fn preview_split_cubes(formula: &Formula, rule: SplitRule) -> Vec<Vec<Lit>> {
     split_cubes(formula, rule).collect()
 }
@@ -7511,7 +7507,6 @@ pub fn define_xor2(formula: &Formula, v1: usize, v2: usize) -> Option<(Formula, 
     ))
 }
 
-#[allow(unused_imports)]
 pub use crate::pilot_ops::{define_bva, define_ite, define_or_onesided};
 
 /// Manual single-variable Davis-Putnam / BVE resolution elimination of variable `v`
@@ -7793,7 +7788,6 @@ fn pick_sat_rod_lits(formula: &Formula, occ: &mut Vec<u32>) -> Vec<Lit> {
 /// chases low-density SAT basins with gentle (`max satisfied 3-clauses`) decisions + `T0`
 /// in flat water, firing `pass fl` once `0.85 * n_active - m_2 <= R` to trigger surviving-wave
 /// 2-SAT / Renamable-Horn SAT captures. Supports cooperative cancellation via `ext_stop`.
-#[allow(dead_code)]
 pub fn sat_rod_sniper_stoppable(
     formula: &Formula,
     mode: SatRodMode,
@@ -8124,9 +8118,9 @@ pub fn solve_rfs_parallel_obs_with_rod(
         return (out, stats, rstats, None);
     }
 
-    if threads <= 1 || cfg.max_mem_cost.is_some() {
+    if threads <= 1 || cfg.max_solver_cost.is_some() {
         let (rod_model, rod_work, rod_fl, visits) =
-            run_rod(formula, rod_mode, cfg.fl_fss_reach, None, cfg.max_mem_cost);
+            run_rod(formula, rod_mode, cfg.fl_fss_reach, None, cfg.max_solver_cost);
         if let Some(o) = obs {
             o.emit_rod(
                 &rod_mode.label(),
@@ -8158,7 +8152,7 @@ pub fn solve_rfs_parallel_obs_with_rod(
             );
         }
         let mut rest = cfg;
-        rest.max_mem_cost = cfg.max_mem_cost.map(|limit| limit.saturating_sub(rod_cost));
+        rest.max_solver_cost = cfg.max_solver_cost.map(|limit| limit.saturating_sub(rod_cost));
         let (out, mut rs, rstats) = solve_rfs_obs(formula, rest, obs);
         rs.work += rod_work;
         let report = SatRodReport {

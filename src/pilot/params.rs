@@ -82,8 +82,7 @@ pub(super) fn hook_formals<'a>(macros: &'a Macros, name: &str) -> Result<Vec<&'a
 }
 
 pub fn validate(fields: &[&str]) -> Result<(), String> {
-    if fields.len() > 16
-        || fields.iter().collect::<BTreeSet<_>>().len() != fields.len()
+    if fields.iter().collect::<BTreeSet<_>>().len() != fields.len()
         || fields.iter().any(|s| {
             matches!(
                 *s,
@@ -109,7 +108,7 @@ pub fn validate(fields: &[&str]) -> Result<(), String> {
                 || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
     {
-        return Err("Use up to 16 distinct parameter names".into());
+        return Err("Use distinct parameter names".into());
     }
     Ok(())
 }
@@ -158,15 +157,22 @@ pub fn bind(macros: &Macros, call: &str) -> Result<String, String> {
     let mut out = String::new();
     for token in body.split_inclusive(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
         let word = token.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-        if let Some(i) = params.iter().position(|x| *x == word) {
-            out.push_str(args[i]);
-            out.push_str(&token[word.len()..]);
-        } else {
-            out.push_str(token);
+        let replacement = params
+            .iter()
+            .position(|x| *x == word)
+            .map_or(word, |i| args[i]);
+        let suffix = &token[word.len()..];
+        let need = replacement.len() + suffix.len();
+        if need > 1_048_576 - out.len() {
+            return Err(format!(
+                "Macro expansion too large: requested {} bytes, available 1048576",
+                out.len() + need
+            ));
         }
-        if out.len() > 1_048_576 {
-            return Err("Macro expansion too large".into());
-        }
+        out.try_reserve(need)
+            .map_err(|_| "Macro allocation failed")?;
+        out.push_str(replacement);
+        out.push_str(suffix);
     }
     Ok(out)
 }
@@ -202,7 +208,7 @@ pub(super) fn values(spec: &str) -> Result<Vec<String>, String> {
     }
 }
 pub fn sweep<W: Write>(
-    out: &mut W,
+    out: &mut PilotOutput<W>,
     frame: &PilotFrame,
     cfg: &PilotConfig,
     macros: &Macros,
@@ -247,7 +253,7 @@ pub fn sweep<W: Write>(
         if local.json_mode {
             let _ = writeln!(
                 out,
-                r#"{{"event":"sweep_param","call":"{call}","verdict":"{}","mem_cost":{cost},"solver_cost":{cost},"selector_cost":{},"total_cost":{total},"native_calls":{},"policy_nodes":{},"selector_ns":{},"wall_ms":{:.3},"policy_profile":{},"by_depth":{},{}}}"#,
+                r#"{{"event":"sweep_param","call":"{call}","verdict":"{}","solver_cost":{cost},"selector_cost":{},"total_cost":{total},"native_calls":{},"policy_nodes":{},"selector_ns":{},"wall_ms":{:.3},"policy_profile":{},"by_depth":{},{}}}"#,
                 s.verdict(),
                 run.selector_cost,
                 run.native_calls,
@@ -293,12 +299,19 @@ pub(super) fn grid<'a>(
         }
     }
     let mut calls = vec![vec![]];
+    let width = params.len();
     for p in params {
         let vals = grid
             .get(p)
             .ok_or_else(|| format!("Missing parameter {p}"))?;
         if calls.len().saturating_mul(vals.len()) > 1024 {
             return Err("Sweep exceeds 1024 trials".into());
+        }
+        let slots = calls.len() * vals.len() * width;
+        if slots > 524_288 {
+            return Err(format!(
+                "Sweep storage requested {slots} slots, available 524288"
+            ));
         }
         let mut next = vec![];
         for prefix in calls {
@@ -312,7 +325,15 @@ pub(super) fn grid<'a>(
         calls = next;
     }
     let mut names = Vec::with_capacity(calls.len());
+    let mut bytes = 0usize;
     for args in calls {
+        bytes =
+            bytes.saturating_add(name.len() + 2 + args.iter().map(|s| s.len() + 1).sum::<usize>());
+        if bytes > 8_388_608 {
+            return Err(format!(
+                "Sweep storage requested {bytes} bytes, available 8388608"
+            ));
+        }
         let call = format!("{}({})", name, args.join(","));
         names.push(call);
     }

@@ -1,0 +1,5 @@
+try pass t0 else noop ;
+probe budget=4096 { ext-def @top-pair ; fl-local cands hops=0 limit=1 last_ext ; compact } ;
+if probe.outcome == 0 and probe.dlits > 0 then { try ext-def @top-pair else noop } ;
+scc solve ;
+solve-leaf

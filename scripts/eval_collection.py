@@ -8,6 +8,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+ACCOUNTING_VERSION = "fuel-v2"
 DEFAULT_BINARY = Path(__file__).resolve().parents[1] / "target/release/blackboard_sat"
 
 
@@ -74,6 +75,8 @@ def score(args, case):
                 or replay["node_path"] != case["node"]):
             raise ValueError("Replay evidence differs from the requested node")
     base, move = by_name["autopilot"], by_name["eval_seq"]
+    if any(row.get("accounting_version") != ACCOUNTING_VERSION for row in (base, move)):
+        raise ValueError("Evaluation requires matching fuel-v2 baseline and policy results")
     reason = "compared"
     if not move["complete"] or move["verdict"] == "CUTOFF":
         reason = "cutoff"
@@ -83,15 +86,18 @@ def score(args, case):
         reason = "verdict_mismatch"
     elif base["profile"] != move["profile"]:
         reason = "profile_mismatch"
-    elif min(base["mem_cost"], move["total_cost"]) <= 0:
+    elif min(base["solver_cost"], move["total_cost"]) <= 0:
         reason = "zero_cost"
-    ratio = move["total_cost"] / base["mem_cost"] if reason == "compared" else None
+    ratio = move["total_cost"] / base["solver_cost"] if reason == "compared" else None
     return dict(case, status=reason, ratio=ratio, hash=by_name["status"]["hash"],
                 baseline=base, policy=move, budget=by_name["cutoff"]["effective_cost"])
 
 
 def summarize(rows):
     valid = [row for row in rows if row["status"] == "compared"]
+    if any(row[side].get("accounting_version") != ACCOUNTING_VERSION
+           for row in valid for side in ("baseline", "policy")):
+        raise ValueError("Cannot aggregate results with missing or incompatible accounting versions")
     ratios = [row["ratio"] for row in valid]
     wins = sum(r < 1 for r in ratios)
     losses = [row for row in valid if row["ratio"] > 1]
@@ -147,7 +153,7 @@ def main():
         except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
             rows.append(dict(case, status="error", error=str(exc), ratio=None))
     summary = summarize(rows)
-    json.dump({"macros": args.macro, "policy": args.policy, "cutoff": args.cutoff, "profile": args.profile,
+    json.dump({"accounting_version": ACCOUNTING_VERSION, "macros": args.macro, "policy": args.policy, "cutoff": args.cutoff, "profile": args.profile,
                "fl_metric": args.fl_metric, "summary": summary, "rows": rows},
               sys.stdout, indent=2, allow_nan=False)
     print()

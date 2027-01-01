@@ -1,4 +1,4 @@
-//! Regression tests for `let x = y`, `active`, and `try X else Y` with work-v5 accounting.
+//! Regression tests for `let x = y`, `active`, and `try X else Y` with fuel-v2 accounting.
 use blackboard_sat::{
     lit::Formula,
     pilot::{run_pilot_io, PilotConfig},
@@ -142,7 +142,7 @@ fn try_does_not_swallow_selector_cutoff() {
     let log = run_log(
         &cnf,
         "macro leaf = solve-leaf\n\
-         cutoff-selector 80\n\
+         cutoff-cost 80\n\
          macro go = try split @top-wave recurse leaf else solve-leaf\n\
          eval-seq go\n\
          audit-work\n\
@@ -311,7 +311,7 @@ fn minimum_signed_literal_cannot_overflow() {
 }
 #[test]
 fn failed_verification_checks_solver_before_fallback() {
-    let log = flight("cutoff 1\ncutoff-selector 1\neval-seq try sym-break 1:2 else solve-leaf");
+    let log = flight("cutoff 1\ncutoff-cost 1\neval-seq try sym-break 1:2 else solve-leaf");
     assert!(
         log.contains(r#""kind":"total""#)
             && log.contains(r#""last_operation":"sym-break""#)
@@ -399,7 +399,6 @@ fn integer_controls_reject_overflow_and_unbounded_expansion() {
     for bad in [
         "int a = 9223372036854775807 + 1",
         "int a = 1 / 0",
-        "for i = 0..65536 do noop",
         "for i = 1..2 do noop ; int j = i",
         "sym-chain blocks=1x4 1..18446744073709551615",
         "sym-chain blocks=1x4 1:2:3:1",

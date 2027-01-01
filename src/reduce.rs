@@ -540,7 +540,7 @@ pub struct ReduceStats {
     pub t4_horn_runs: usize,
     pub final_has_xor: bool,
     pub final_has_amo: bool,
-    /// Deterministic fuel counter (`fuel-v1`).
+    /// Deterministic fuel counter.
     pub work: Work,
 }
 
@@ -1184,7 +1184,6 @@ pub fn fl_passes_fss_gate_with_metric(
     fl_passes_fss_gate_metered(f, reach, metric, &mut Work::default())
 }
 
-#[allow(dead_code)]
 #[inline]
 pub fn fl_passes_fss_gate(f: &Formula, reach: Option<f64>) -> bool {
     fl_passes_fss_gate_with_metric(f, reach, FlFssMetric::Raw)

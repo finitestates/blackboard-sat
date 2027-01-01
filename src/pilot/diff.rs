@@ -393,7 +393,7 @@ pub(super) fn write_help<W: Write>(out: &mut W) {
          path                         Show full ancestry stack from root to current frame\n  \
          siblings                     Show explored and remaining sibling branches on current frame\n  \
          diff [bookmark]              Structural diff vs bookmark (or previous step): bins, vars, equivs, shortened, XOR3\n  \
-         eval-pass <name>             Counterfactual: pass <name> + autopilot (reports pass + downstream MemCost)\n  \
+         eval-pass <name>             Counterfactual: pass <name> + autopilot (reports pass + downstream SolverCost)\n  \
          eval-add-clause [--rup] ...  Counterfactual: single clause/lemma + autopilot\n  \
          eval-del-clause [--rup] cid  Counterfactual: clause deletion + autopilot\n  \
          eval-res-pair <c1> <c2>      Counterfactual: single-pair resolution + autopilot\n  \
@@ -429,13 +429,13 @@ pub(super) fn write_help<W: Write>(out: &mut W) {
          portfolio NAME P=1..5 budget=1000,5000   Restart a grid for each budget\n  \
          choicesplit @smallest-eo [order=natural|reverse|degree|least-constraining] recurse NAME (in eval-seq)\n  \
          sweep-param NAME P=1..10:1   Evaluate numeric macro arguments\n  \
-         cutoff-cost COST|off, set-max-depth N, set-fuel CONTROL COMPUTE\n  \
+         cutoff-cost COST|off, set-max-depth N, set-fuel CONTROL COMPUTE, set-hook-fuel [N|default], set-live-slots [N|default]\n  \
          checkpoints / checkpoint-info NAME / drop-checkpoint NAME\n  \
          save-checkpoint / load-checkpoint NAME FILE, resume-latest COST\n  \
          checkpoint NAME / resume NAME COST      Save or continue a Solo cutoff\n  \
          eval-seq <c1> ; <c2> [; ..]  Counterfactual: multi-step macro (supports @top-* selectors) + autopilot\n  \
          eval-resolve <v> [max_res]   Counterfactual: manual BVE resolve <v> + autopilot\n  \
-         eval-split <rule>            Counterfactual: autopilot branches of <rule> and report total MemCost\n  \
+         eval-split <rule>            Counterfactual: autopilot branches of <rule> and report total SolverCost\n  \
          eval-var <v>                 Counterfactual: autopilot 2-way split (+v | -v)\n  \
          eval-eq <v1> <v2>            Counterfactual: autopilot 2-var parity cut (v2 := +v1 | v2 := -v1)\n  \
          eval-xor3 <v1> <v2> <v3>     Counterfactual: autopilot 3-var XOR parity cut (even | odd)\n  \
@@ -451,12 +451,12 @@ pub(super) fn write_help<W: Write>(out: &mut W) {
          set-ladder [spec|default]    Show/set active reduction ladder\n  \
          set-root-leaf [on|off]       Try the configured leaf limit before root reduction\n  \
          set-leaf-limit [N]           Show/set active bit_leaf_solve limit (0..={MAX_LEAF_LIMIT})\n  \
-         cutoff [off|<cost>|<R>x]    Show/set MemCost cutoff for eval-*/sweep counterfactuals\n  \
+         cutoff [off|<cost>|<R>x]    Show/set SolverCost cutoff for eval-*/sweep counterfactuals\n  \
          sweep [K]                    Batch counterfactual: rank autopilot, built-in splitters & top-K vars\n  \
          sweep-ops [K]                Broad operator discovery sweep: vars + eq/clause/xor3/def-or/def-xor\n  \
          explain [auto|<rank>|<op>]   Pass-cost & decisive-pass breakdown (compare sweep rank #<N> vs autopilot)\n  \
          apply <rank> [branch_idx]    Commit ranked move #<N> from last sweep/sweep-ops directly\n  \
-         autopilot                    Finish current formula with configured v40 solver and report MemCost\n  \
+         autopilot                    Finish current formula with configured native solver and report SolverCost\n  \
          undo [N|all]                 Pop N frames (default 1, or all back to step 0)\n  \
          mark <name> | goto <name>    Save or restore a named formula snapshot (list with marks)\n  \
          save <path.cnf>              Write current formula to DIMACS file\n  \

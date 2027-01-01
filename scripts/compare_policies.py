@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 import subprocess
 
-from eval_collection import DEFAULT_BINARY
+from eval_collection import ACCOUNTING_VERSION, DEFAULT_BINARY
 
 
 def geomean(values):
@@ -13,6 +13,9 @@ def geomean(values):
 
 
 def summarize(cases, names, penalty_cost):
+    if any(row.get("audit", {}).get("accounting_version") != ACCOUNTING_VERSION
+           for case in cases for row in case["rows"]):
+        raise ValueError("Policy comparisons require fuel-v2 results")
     summary = {}
     for i, name in enumerate(names):
         stats = dict(sat=0, unsat=0, cutoff=0, incomplete=0, wins=0, ties=0, losses=0)
@@ -58,15 +61,15 @@ def main():
     parser.add_argument("--binary", default=DEFAULT_BINARY)
     parser.add_argument("--macro", action="append", default=[])
     parser.add_argument("--policies", required=True)
-    parser.add_argument("--cutoff-cost", "--cutoff-total", dest="cutoff_total", type=int)
+    parser.add_argument("--cutoff-cost", dest="cutoff_cost", type=int)
     parser.add_argument("--penalty", type=int, metavar="K",
-                        help="score undecided cases at K times --cutoff-total")
+                        help="score undecided cases at K times --cutoff-cost")
     args = parser.parse_args()
     penalty_cost = None
     if args.penalty is not None:
-        if args.penalty < 1 or args.cutoff_total is None:
-            parser.error("--penalty needs a positive multiplier and --cutoff-total")
-        penalty_cost = args.penalty * args.cutoff_total
+        if args.penalty < 1 or args.cutoff_cost is None:
+            parser.error("--penalty needs a positive multiplier and --cutoff-cost")
+        penalty_cost = args.penalty * args.cutoff_cost
     names = args.policies.split()
     if len(names) < 2 or len(set(names)) != len(names):
         parser.error("supply two or more distinct policies")
@@ -74,10 +77,10 @@ def main():
            for x in args.macro + [args.policies]):
         parser.error("use one line per definition")
     commands = ["macro " + x for x in args.macro]
-    if args.cutoff_total is not None:
-        if args.cutoff_total <= 0:
+    if args.cutoff_cost is not None:
+        if args.cutoff_cost <= 0:
             parser.error("expected a positive cutoff")
-        commands.append(f"cutoff-cost {args.cutoff_total}")
+        commands.append(f"cutoff-cost {args.cutoff_cost}")
     commands.extend(["compare-policy " + args.policies, "quit", ""])
     files = sorted({f for p in args.inputs for f in
                     (p.rglob("*.cnf") if p.is_dir() else [p]) if not f.is_dir()})
@@ -101,8 +104,11 @@ def main():
             parser.error(f"{path} unexpected policy order")
         for row in rows:
             failed |= row["verified"] is False or not row["audit"]["consistent"]
-    summary = summarize(results, names, penalty_cost)
-    print(json.dumps(dict(summary=summary, cases=results, penalty_cost=penalty_cost,
+    try:
+        summary = summarize(results, names, penalty_cost)
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(json.dumps(dict(accounting_version=ACCOUNTING_VERSION, summary=summary, cases=results, penalty_cost=penalty_cost,
                           complete_agreement=all(c["complete_agreement"] for c in results))))
     return int(failed)
 

@@ -1,9 +1,9 @@
-//! Deterministic fuel counter (`fuel-v1`) for cutoffs, replay, and coarse pass budgeting.
+//! Deterministic fuel counter (`fuel-v2`) for cutoffs, replay, and coarse pass budgeting.
 //! Not a CPU/cache simulator — use wall_ms and `perf stat -e instructions` for real speed.
 
 use std::ops::AddAssign;
 
-pub const ACCOUNTING_VERSION: &str = "fuel-v1";
+pub const ACCOUNTING_VERSION: &str = "fuel-v2";
 
 /// Monotone deterministic work counter (coarse logical steps).
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -12,7 +12,6 @@ pub struct Work {
 }
 
 impl Work {
-    #[allow(dead_code)]
     pub const ZERO: Self = Self { ticks: 0 };
 
     #[inline]

@@ -1,4 +1,4 @@
-//! Cross-layer `fuel-v1` accounting invariants. Run with `cargo test --test accounting`.
+//! Cross-layer `fuel-v2` accounting invariants. Run with `cargo test --test accounting`.
 use blackboard_sat::{
     lit::Formula,
     pilot::{run_pilot_io, PilotConfig},
@@ -72,8 +72,8 @@ fn complete_unsat_cnf(vars: usize) -> Formula {
 
 /// Invariant 1: Determinism — repeated 1T and multi-thread runs produce identical `ticks` on UNSAT.
 #[test]
-fn fuel_v1_determinism_serial_and_parallel_unsat() {
-    assert_eq!(ACCOUNTING_VERSION, "fuel-v1");
+fn fuel_v2_determinism_serial_and_parallel_unsat() {
+    assert_eq!(ACCOUNTING_VERSION, "fuel-v2");
     let f = complete_unsat_cnf(7);
     for rule in [SplitRule::VanillaMs, SplitRule::SpCube4] {
         let cfg = RfsConfig {
@@ -98,7 +98,7 @@ fn fuel_v1_determinism_serial_and_parallel_unsat() {
 
 /// Invariant 2: Exact cutoff boundaries (`ticks < limit`, `ticks == limit`, `ticks > limit`).
 #[test]
-fn fuel_v1_exact_cutoff_boundaries() {
+fn fuel_v2_exact_cutoff_boundaries() {
     let f = complete_unsat_cnf(5);
     let cmd = "eval-seq solve-leaf\n";
     let full_log = pilot_solo(f.clone(), cmd);
@@ -106,7 +106,7 @@ fn fuel_v1_exact_cutoff_boundaries() {
         .lines()
         .find(|l| l.contains(r#""event":"eval_seq""#))
         .unwrap();
-    assert!(full.contains(r#""accounting_version":"fuel-v1""#), "{full}");
+    assert!(full.contains(r#""accounting_version":"fuel-v2""#), "{full}");
     assert!(full.contains(r#""complete":true"#), "{full}");
     let total = extract_u64(full, "total_cost");
     assert!(total > 1);
@@ -143,7 +143,7 @@ fn fuel_v1_exact_cutoff_boundaries() {
 
 /// Invariant 3: Checkpoint & replay conservation (`prefix + suffix == unsplit`).
 #[test]
-fn fuel_v1_checkpoint_and_replay_conservation() {
+fn fuel_v2_checkpoint_and_replay_conservation() {
     let f = complete_unsat_cnf(5);
     let policy = "macro leaf = solve-leaf\nmacro go = split 1 recurse leaf\n";
     let unsplit_log = pilot_solo(f.clone(), &format!("{policy}eval-seq go\naudit-work\n"));
@@ -159,7 +159,7 @@ fn fuel_v1_checkpoint_and_replay_conservation() {
     let unsplit_cost = extract_u64(unsplit, "total_cost");
     assert!(unsplit_cost > 10);
 
-    let cp = std::env::temp_dir().join(format!("fuel-v1-acc-{}.pilotcp", std::process::id()));
+    let cp = std::env::temp_dir().join(format!("fuel-v2-acc-{}.pilotcp", std::process::id()));
     let cut_limit = unsplit_cost / 2;
     let prefix_log = pilot_solo(
         f.clone(),
@@ -178,7 +178,7 @@ fn fuel_v1_checkpoint_and_replay_conservation() {
 
     let bytes = std::fs::read(&cp).unwrap();
     assert!(
-        bytes.starts_with(b"Pilot-v45-typed-misses-v2\n"),
+        bytes.starts_with(b"Pilot-v48-fuel-v2\n"),
         "unexpected checkpoint header"
     );
 
@@ -210,4 +210,13 @@ fn fuel_v1_checkpoint_and_replay_conservation() {
         extract_u64(resumed, "physical_total_cost"),
         unsplit_cost + replay
     );
+}
+
+#[test]
+fn fuel_v2_interruption_ownership_and_checkpoint_migration() {
+    let status = std::process::Command::new("python3")
+        .args(["tests/v48/verify.py", env!("CARGO_BIN_EXE_blackboard_sat")])
+        .status()
+        .unwrap();
+    assert!(status.success());
 }

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use std::collections::{HashMap, HashSet};
 
 use crate::lit::{lit_neg, Formula, Lit};

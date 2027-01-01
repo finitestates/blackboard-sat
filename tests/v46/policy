@@ -1,0 +1,14 @@
+fn plus(x) = x+1
+macro child = solve-leaf
+macro h(x) = { set search.total = get(search.total)+x ; set table.log[0] = get(search.total) }
+macro go = { int k = plus(2) ; split 1 recurse child after h(k) }
+eval-seq go
+registers
+table log
+audit-work
+eval-seq try solve-horn else solve-leaf
+fallbacks
+cutoff-cost 1
+eval-seq go
+checkpoint c
+save-checkpoint c v46.cp

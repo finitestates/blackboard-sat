@@ -108,14 +108,38 @@ pub(super) struct Cache {
     pub ceiling: Option<u64>,
     pub scratch: adaptive::Scratch,
     pub values: BTreeMap<(String, usize), Option<SelectorValue>>,
+    pub slots: usize,
+    pub held: usize,
     pub profile: Profile,
     pub owner: String,
+}
+
+impl Cache {
+    pub fn remember(
+        &mut self,
+        sel: &str,
+        rank: usize,
+        value: &Option<SelectorValue>,
+        cfg: &PilotConfig,
+    ) -> Result<(), String> {
+        let slots = 1
+            + sel.len().div_ceil(128)
+            + match value {
+                Some(SelectorValue::Lits(lits)) => lits.len().div_ceil(32),
+                _ => 0,
+            };
+        reserve_slots(self.held + slots, cfg.live_slots)?;
+        self.values.insert((sel.into(), rank), value.clone());
+        self.held += slots;
+        self.slots += slots;
+        Ok(())
+    }
 }
 
 // A binary (!a OR !b) is evidence of mutual exclusion, even for signed choices.
 // Only a matching at-least-one clause and ALL pair edges permit a multiway split.
 pub(super) fn group(
-    f: &Formula,
+    f: &impl crate::reversible::BoardView,
     sel: &str,
     index: usize,
     work: &mut Work,
@@ -128,12 +152,12 @@ pub(super) fn group(
             return g.pick(sel, index, work);
         }
     }
-    work.tick((f.num_vars + 1) as u64);
+    work.tick((f.num_vars() + 1) as u64);
     let mut edges = BTreeSet::new();
-    let mut degree = vec![0usize; f.num_vars + 1];
+    let mut degree = vec![0usize; f.num_vars() + 1];
 
     let pair = |a: Lit, b: Lit| (a.min(b), a.max(b));
-    for id in 0..f.num_clauses() {
+    for id in 0..f.indexed_count() {
         if cap.reached(*work) {
             return None;
         }
@@ -173,7 +197,7 @@ pub(super) fn group(
     if sel == "@top-amo-var" {
         // Orient the exclusion graph by literal ID to visit each triangle once.
         let mut forward = BTreeMap::<Lit, Vec<Lit>>::new();
-        let mut amo = vec![0usize; f.num_vars + 1];
+        let mut amo = vec![0usize; f.num_vars() + 1];
         for &(a, b) in &edges {
             if cap.reached(*work) {
                 return None;
@@ -181,7 +205,7 @@ pub(super) fn group(
             work.tick(1);
             forward.entry(a).or_default().push(b);
         }
-        work.tick((f.num_vars + 1) as u64);
+        work.tick((f.num_vars() + 1) as u64);
         for (&a, next) in &forward {
             for (i, &b) in next.iter().enumerate() {
                 if cap.reached(*work) {
@@ -204,7 +228,7 @@ pub(super) fn group(
     }
     let mut groups = BTreeSet::new();
     let mut buf = Vec::new();
-    for id in 0..f.num_clauses() {
+    for id in 0..f.indexed_count() {
         if cap.reached(*work) {
             return None;
         }
@@ -352,7 +376,6 @@ pub(super) fn portfolio<W: Write>(
         }
         let mut local = cfg.clone();
         let lim = limit.map(|n| n.saturating_sub(solver));
-        local.flight.selector = cfg.flight.selector.map(|n| n.saturating_sub(selectors));
         local.flight.total = Some(
             budget.min(
                 cfg.flight
@@ -434,7 +457,7 @@ pub(super) fn portfolio<W: Write>(
                 ));
             }
         }
-        attempts.push(format!(r#"{{"call":"{}","budget":{},"verdict":"{}","logical_verdict":"{}","mem_cost":{},"solver_cost":{},"selector_cost":{},"total_cost":{},"policy_nodes":{}{extra},"profile":{}}}"#,json_escape(&name),local.flight.total.unwrap(),verdict,verdict,cost,cost,run.selector_cost,total,run.policy_nodes,run.profile_json(&local,lim)));
+        attempts.push(format!(r#"{{"call":"{}","budget":{},"verdict":"{}","logical_verdict":"{}","solver_cost":{},"selector_cost":{},"total_cost":{},"policy_nodes":{}{extra},"profile":{}}}"#,json_escape(&name),local.flight.total.unwrap(),verdict,verdict,cost,run.selector_cost,total,run.policy_nodes,run.profile_json(&local,lim)));
         model = run.witness;
         if model.is_some() {
             verdict = "SAT";
@@ -469,7 +492,7 @@ pub(super) fn portfolio<W: Write>(
     if cfg.json_mode {
         let _ = writeln!(
             out,
-            r#"{{"event":"portfolio","verdict":"{verdict}","logical_verdict":"{verdict}","mem_cost":{solver},"solver_cost":{solver},"selector_cost":{selectors},"total_cost":{total},"native_calls":{native},"model_available":{},"planning_work":{plan},"attempts":[{attempts}]}}"#,
+            r#"{{"event":"portfolio","verdict":"{verdict}","logical_verdict":"{verdict}","solver_cost":{solver},"selector_cost":{selectors},"total_cost":{total},"native_calls":{native},"model_available":{},"planning_work":{plan},"attempts":[{attempts}]}}"#,
             model.is_some()
         );
     } else {

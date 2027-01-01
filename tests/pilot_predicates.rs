@@ -107,7 +107,7 @@ expand-seq if n > 0 and has @top-cut-var then split @top-cut-var recurse fin els
     let exps = events(&log, "expand_seq");
     let cut_cost = count(exps[0], "selector_cost");
     assert!(cut_cost > 0);
-    // work-v5: `n < 0` / `n > 0` pay uniform scan+compare cost, while short-circuited RHS (`@top-cut-var`) is skipped!
+    // `n < 0` / `n > 0` pay uniform scan+compare cost, while short-circuited RHS (`@top-cut-var`) is skipped!
     let and_sc = count(exps[1], "selector_cost");
     let or_sc = count(exps[2], "selector_cost");
     assert!(
@@ -130,7 +130,7 @@ expand-seq if n > 0 and has @top-cut-var then split @top-cut-var recurse fin els
 }
 
 #[test]
-fn per_atom_selector_cutoff_aborts_before_expensive_rhs_probe() {
+fn per_atom_total_cutoff_aborts_before_expensive_rhs_probe() {
     let cnf = "\
 p cnf 6 10
 1 2 3 0
@@ -148,7 +148,7 @@ p cnf 6 10
 macro fin = solve-leaf
 expand-seq split @top-var recurse fin
 expand-seq split @split:sp-tau4 recurse fin
-cutoff-selector 1
+cutoff-cost 1
 eval-seq if has @top-var and has @split:sp-tau4 then split @split:sp-tau4 recurse fin else pass t0
 ";
     let log = run_solo(cnf, cmds);
@@ -160,7 +160,7 @@ eval-seq if has @top-var and has @split:sp-tau4 then split @split:sp-tau4 recurs
 
     let ev = events(&log, "eval_seq")[0];
     assert!(ev.contains(r#""verdict":"CUTOFF""#), "{ev}");
-    assert!(ev.contains(r#""stop_reason":"selector_cutoff""#), "{ev}");
+    assert!(ev.contains(r#""stop_reason":"total_cutoff""#), "{ev}");
     // Must stop right after @top-var without ever probing @split:sp-tau4!
     assert_eq!(
         count(ev, "selector_cost"),
@@ -168,7 +168,7 @@ eval-seq if has @top-var and has @split:sp-tau4 then split @split:sp-tau4 recurs
         "cutoff did not short-circuit before rhs selector: {ev}"
     );
     assert_eq!(
-        count(ev, "mem_cost"),
+        count(ev, "solver_cost"),
         0,
         "arm should not have run after cutoff: {ev}"
     );
