@@ -25,7 +25,11 @@ fn allocation_counts_and_limits_match_across_worker_counts() {
                 assert!(accepted || line.contains("limit allocs"), "{line}");
                 // An early limit failure can stop before metrics are published.
                 let count = line.split_once(r#""allocs":"#).map(|(_, tail)| {
-                    tail.split([',', '}']).next().unwrap().parse::<u64>().unwrap()
+                    tail.split([',', '}'])
+                        .next()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap()
                 });
                 (count, accepted)
             })
@@ -43,5 +47,53 @@ fn allocation_counts_and_limits_match_across_worker_counts() {
     }
     assert!(bounded.iter().any(|&(_, ok)| !ok));
     assert_eq!(bounded, trials(2, limit));
+    fs::remove_dir_all(out).unwrap();
+}
+
+#[test]
+fn evolution_is_independent_of_worker_count() {
+    let out = std::env::temp_dir().join(format!("pilot-evolve-{}", std::process::id()));
+    fs::create_dir(&out).unwrap();
+    let trials = |threads| {
+        let spec = Spec::parse(&format!(
+            "train=php:2..3;xor3:8:9:1\nheld_out=tseitin:2x2:0..1\nseed=55\ntrials=24\n\
+             search=evolve\nmode=pareto\nobjectives=fuel,allocs\nthreads={threads}"
+        ))
+        .unwrap();
+        run(&spec, &out).unwrap();
+        let log = fs::read_to_string(out.join("trials.jsonl")).unwrap();
+        let mut policies = std::collections::BTreeSet::new();
+        let mut mutations = 0;
+        let rows = log
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                assert!(line.starts_with(&format!(r#"{{"trial":{i},"#)));
+                if !line.contains(r#""parent":null"#) {
+                    assert!(i >= 6);
+                    mutations += 1;
+                }
+                let policy = line
+                    .split_once(r#""policy":""#)
+                    .unwrap()
+                    .1
+                    .split('"')
+                    .next()
+                    .unwrap();
+                assert!(policies.insert(policy));
+                // Wall time is deliberately excluded from reproducibility.
+                if let Some((a, b)) = line.split_once(r#""us":"#) {
+                    format!("{a}{}", b.trim_start_matches(|c: char| c.is_ascii_digit()))
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 24);
+        assert!(mutations > 0);
+        assert!(rows.iter().any(|row| row.contains(r#""allocs":"#)));
+        (rows, fs::read_to_string(out.join("pareto.csv")).unwrap())
+    };
+    assert_eq!(trials(1), trials(2));
     fs::remove_dir_all(out).unwrap();
 }

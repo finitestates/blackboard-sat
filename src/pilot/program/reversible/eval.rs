@@ -384,6 +384,7 @@ impl Session<'_> {
                         )?
                     }
                 };
+                harness::record_branch(std::ptr::from_ref(stmt) as usize, take);
                 if let Some(i) = if take { Some(*yes) } else { *no } {
                     return self.block(code, i, l, level);
                 }

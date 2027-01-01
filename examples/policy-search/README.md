@@ -18,11 +18,37 @@ Use one `key = value` per line. A hash starts a comment. Any key can be overridd
 - `trials` defaults to 16. `seed` and `threads` default to 1. Optional `policies` lists comma-separated Pilot files to evaluate first, one per trial. Remaining trials sample selectors, depth, probe budgets, thresholds, elimination and failed-literal tactics. Use one line per macro definition followed by the entry sequence.
 - Production RFS solves each distinct DIMACS input once before search. Candidate SAT models must satisfy the original CNF. Every decisive answer must agree with the cache. Held-out data only affects reporting.
 
+## Parity suites
+
+Both generators accept the optional `generator:` prefix and the same inclusive seed ranges or comma-separated seeds as `random3`.
+
+- `xor3:16:20:1..3` draws 20 equations per seed on 16 variables. Each equation has three distinct variables and a random right-hand side. Four ternary clauses exclude assignments of the wrong parity. Use at least three variables and one equation.
+- `tseitin:3x4:11..12` uses a torus with three rows and four columns. Both dimensions must be at least two. Each vertex has four incident edges and eight clauses. A dimension of two uses distinct parallel edges. Odd seeds give odd total charge (UNSAT) and even seeds give even total charge (SAT).
+
+## Search and branch activity
+
+Run the mixed random, pigeonhole and parity experiment with
+
+```sh
+cargo run --release --example policy-search -- --spec examples/policy-search/alien.spec --out target/v55-alien
+```
+
+Reversible search defaults to `search = random` through 16 trials and `search = evolve` above 16. Small random runs preserve the v54 templates and seed sequence. Larger random runs draw independent programs with one to three actions and a depth and size cutoff. Regular Pilot keeps its random generator and does not support evolution.
+
+Evolution starts with up to `min(trials / 4, 16)` random programs. Each subsequent batch of eight trials draws parents uniformly from the preceding Pareto archive or scalar top-K pool. One or two edits change cutoffs, actions, selectors or guards, or copy an action from another parent. A probe travels with its guard. Generated programs are deduplicated by printed source. Supplied files can win but only generated programs can be mutation parents. Without an eligible parent the search samples fresh programs. The log records the primary parent trial ID or `null`. Workers commit results in trial order. Use deterministic objectives for repeatable evolution because `us` depends on wall time.
+
+Each evaluated `if` contributes to its own true and false counts across the entire training split. Two trial metrics are available as objectives directly, independent of `aggregate`.
+
+- `active_branches` counts sites taking both arms. Set `require_active_branch = true` to require at least one. A depth cutoff can satisfy this even if a telemetry guard never changes.
+- `branch_balance_ppm` is the largest minority fraction at any site, rounded down in parts per million. It is zero if no site flips. Set `min_branch_balance` from 0 to 500000 to require a minimum fraction. Use a negative objective weight to reward higher activity or balance.
+
+Both boolean filters default to false and both numerical thresholds default to zero. With `require_ablation_gain = true`, a telemetry user must solve every training instance along with both controls that force direct telemetry guards true or false. Its weighted sum must strictly improve on each control by at least `min_ablation_margin` times the absolute control score, even in Pareto mode. For example, `0.02` requires a 2% gain. Policies without telemetry remain eligible. The held-out ablation report is separate.
+
 ## Scoring
 
 - `objectives = fuel, decisions:2, solved:-1000` minimizes the weighted sum in `mode = scalar`. Negative weights favor larger values. The best `top_k` (default 3) survive. In `mode = pareto`, each weighted coordinate is minimized independently. Equal vectors stay in the archive.
 - Metrics are `fuel`, `decisions`, `us`, `peak_slots`, `ext_vars_used`, `used_live_slots`, `allocs`, `solved`, `timeout_count` and `fires.OP`. The operation name `bve` means Pilot's `resolve`. A caught target miss does not count as a fire. Operations completed within a probe do count. Times include the solve and witness checking and can vary across runs. The CLI counts successful allocations and reallocations on each worker separately. Concurrent trials do not contribute to one another’s `allocs` or `max_allocs` checks. Library callers should install `harness::CountingAllocator` when measuring allocations.
-- Reversible peak slots count retained derived headers. Regular peak slots count interpreter reservations. Used live slots report the high-water mark of deterministic held slots at statement boundaries. The three space metrics in trial totals are maxima. Other totals are sums. Aggregation for objectives operates on individual instance measurements.
+- Reversible peak slots count retained derived headers. Regular peak slots count interpreter reservations. Used live slots report the high-water mark of deterministic held slots at statement boundaries. The three space metrics in trial totals are maxima. Other per-instance metrics are summed in trial totals. Aggregation for objectives operates on individual instance measurements.
 - `aggregate` accepts `sum` (default), `median`, `per_family_mean` (equal weight per family) or `geomean_ratio:rfs`, `geomean_ratio:dfs`, or `geomean_ratio:path.pilot`. Ratios use (candidate + 1) / (baseline + 1) to handle zeros.
 - `forbid_ops` and `require_ops` are comma-separated lists checked across compiled statement nodes, including untaken arms. `max_ast_nodes` bounds the number of those nodes. `allow_introspect` accepts true, false, or a list such as `probe.*,free_ext`.
 - `max_fuel`, `max_peak_slots`, `max_ext_vars` and `max_allocs` are per-instance upper bounds. `require_solved_all` defaults to true. `min_op_fires = bve:1,probe:2` checks totals over training instances. A failed constraint excludes the trial.

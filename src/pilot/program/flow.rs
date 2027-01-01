@@ -34,7 +34,9 @@ pub(super) fn dispatch<R: FlowRunner>(runner: &mut R, stmt: &ast::Stmt) -> Resul
         ast::Stmt::Try { primary, fallback } => runner.attempt(*primary, *fallback)?,
         ast::Stmt::Block(body) => runner.scope(*body)?,
         ast::Stmt::If { cond, yes, no } => {
-            if runner.test(cond)? {
+            let taken = runner.test(cond)?;
+            harness::record_branch(std::ptr::from_ref(stmt) as usize, taken);
+            if taken {
                 runner.scope(*yes)?;
             } else if let Some(no) = no {
                 runner.scope(*no)?;

@@ -7,6 +7,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+mod ir;
 mod search;
 mod suite;
 pub use search::run;
@@ -32,7 +33,7 @@ fn op(name: &str) -> &str {
     }
 }
 fn metric(name: &str) -> Result<String> {
-    if METRICS.contains(&name) {
+    if METRICS.contains(&name) || matches!(name, "active_branches" | "branch_balance_ppm") {
         return Ok(name.into());
     }
     for prefix in ["fires.", "op."] {
@@ -67,6 +68,11 @@ pub struct Spec {
     min: Metrics,
     all: bool,
     nodes: usize,
+    evolve: bool,
+    require_active: bool,
+    min_balance: u64,
+    require_gain: bool,
+    margin: f64,
 }
 impl Spec {
     /// Later definitions override earlier ones, including appended CLI options.
@@ -108,6 +114,11 @@ impl Spec {
                     | "require_solved_all"
                     | "top_k"
                     | "policies"
+                    | "search"
+                    | "require_active_branch"
+                    | "min_branch_balance"
+                    | "require_ablation_gain"
+                    | "min_ablation_margin"
             ) {
                 return Err(format!("unknown key {key}"));
             }
@@ -127,6 +138,10 @@ impl Spec {
             ("max_ast_nodes", "10000"),
             ("require_solved_all", "true"),
             ("allow_introspect", "true"),
+            ("require_active_branch", "false"),
+            ("min_branch_balance", "0"),
+            ("require_ablation_gain", "false"),
+            ("min_ablation_margin", "0.0"),
         ] {
             raw.entry(key.into()).or_insert_with(|| default.into());
         }
@@ -180,7 +195,29 @@ impl Spec {
                 min.insert(format!("fires.{}", op(k.trim())), parse(n.trim())?);
             }
         }
+        let trials = parse(&raw["trials"])?;
+        let default_search = if !regular && trials > 16 {
+            "evolve"
+        } else {
+            "random"
+        };
+        let evolve = match raw
+            .entry("search".into())
+            .or_insert_with(|| default_search.into())
+            .as_str()
+        {
+            "random" => false,
+            "evolve" if !regular => true,
+            "evolve" => return Err("search=evolve requires engine=reversible".into()),
+            _ => return Err("expected search=random or evolve".into()),
+        };
         let s = Self {
+            evolve,
+            require_active: parse(&raw["require_active_branch"])?,
+            min_balance: parse(&raw["min_branch_balance"])?,
+            require_gain: parse(&raw["require_ablation_gain"])?,
+            margin: parse(&raw["min_ablation_margin"])?,
+
             regular,
             pareto,
             aggregate,
@@ -191,7 +228,7 @@ impl Spec {
             der: raw.get("der_cap").map(|s| parse(s)).transpose()?,
             ext: raw.get("ext_cap").map(|s| parse(s)).transpose()?,
             live: parse(&raw["live_slots"])?,
-            trials: parse(&raw["trials"])?,
+            trials,
             seed: parse(&raw["seed"])?,
             threads: parse(&raw["threads"])?,
             top: parse(&raw["top_k"])?,
@@ -199,6 +236,12 @@ impl Spec {
             nodes: parse(&raw["max_ast_nodes"])?,
             raw,
         };
+        if s.min_balance > 500_000 {
+            return Err("min_branch_balance must be in 0..=500000".into());
+        }
+        if !s.margin.is_finite() || s.margin < 0.0 {
+            return Err("min_ablation_margin must be finite and nonnegative".into());
+        }
         if s.trials == 0 || s.top == 0 || !(1..=256).contains(&s.threads) || s.objectives.is_empty()
         {
             return Err("expected positive trials, top_k, 1..256 threads and objectives".into());
@@ -277,7 +320,42 @@ unsafe impl GlobalAlloc for CountingAllocator {
         p
     }
 }
+// Statement identity is local to one compiled policy. Never serialize or
+// order by address. Reserve the counters before timing the solve.
+#[derive(Default)]
+struct Branches(Vec<(usize, [u64; 2])>);
+impl Branches {
+    fn metrics(&self) -> (u64, u64) {
+        let mut active = 0;
+        let mut balance = 0;
+        for &(_, [f, t]) in &self.0 {
+            if f > 0 && t > 0 {
+                active += 1;
+                balance =
+                    balance.max((f.min(t) as u128 * 1_000_000 / (f as u128 + t as u128)) as u64);
+            }
+        }
+        (active, balance)
+    }
+}
+pub(super) fn record_branch(site: usize, taken: bool) {
+    MONITOR.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(m) = slot.as_mut() {
+            let counters = &mut m.branches.0;
+            let i = counters
+                .iter()
+                .position(|x| x.0 == site)
+                .unwrap_or_else(|| {
+                    counters.push((site, [0, 0]));
+                    counters.len() - 1
+                });
+            counters[i].1[taken as usize] += 1;
+        }
+    });
+}
 struct Monitor {
+    branches: Branches,
     fires: Metrics,
     live: usize,
     vars: usize,
@@ -347,6 +425,7 @@ impl Policy {
         s: &Spec,
         cap: u64,
         train: bool,
+        branches: &mut Branches,
     ) -> Result<(&'static str, Metrics)> {
         let ops = match self {
             Self::Reversible(p) => p.operations(),
@@ -361,7 +440,13 @@ impl Policy {
                 u64::MAX
             }
         };
+        if branches.0.is_empty() {
+            branches
+                .0
+                .reserve(ops.iter().filter(|x| *x == "if").count());
+        }
         MONITOR.set(Some(Monitor {
+            branches: std::mem::take(branches),
             fires,
             live: 0,
             vars: f.num_vars,
@@ -377,6 +462,7 @@ impl Policy {
         let allocs = ALLOCS.get() - before;
         let us = start.elapsed().as_micros() as u64;
         let m = MONITOR.take().unwrap();
+        *branches = m.branches;
         let (status, fuel, decisions, peak, ext) = result?;
         let mut row = Metrics::from_iter(METRICS.into_iter().map(str::to_owned).zip([
             fuel,

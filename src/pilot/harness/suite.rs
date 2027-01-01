@@ -37,6 +37,77 @@ fn three(n: usize, m: usize, mut seed: u64, planted: bool) -> Result<String> {
     }
     Ok(out)
 }
+// Exclude each assignment of the wrong parity with one clause.
+fn parity(out: &mut String, vars: &[usize], rhs: u32) {
+    for mask in 0..(1u32 << vars.len()) {
+        if mask.count_ones() % 2 == rhs {
+            continue;
+        }
+        for (i, v) in vars.iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                out.push('-');
+            }
+            write!(out, "{v} ").unwrap();
+        }
+        out.push_str("0\n");
+    }
+}
+
+fn xor3(n: usize, m: usize, mut seed: u64) -> Result<String> {
+    if !(3..=i32::MAX as usize).contains(&n) || !(1..=u32::MAX as usize / 12).contains(&m) {
+        return Err("xor3 needs n >= 3, m >= 1 and 32-bit DIMACS indices".into());
+    }
+    let mut text = format!("p cnf {n} {}\n", 4 * m);
+    for _ in 0..m {
+        let mut vars = [0; 3];
+        for i in 0..3 {
+            loop {
+                let v = 1 + (draw(&mut seed) % n as u64) as usize;
+                if !vars[..i].contains(&v) {
+                    vars[i] = v;
+                    break;
+                }
+            }
+        }
+        parity(&mut text, &vars, (draw(&mut seed) & 1) as u32);
+    }
+    Ok(text)
+}
+
+fn tseitin(rows: usize, cols: usize, mut seed: u64) -> Result<String> {
+    let vertices = rows
+        .checked_mul(cols)
+        .filter(|&n| rows >= 2 && cols >= 2 && n <= u32::MAX as usize / 32)
+        .ok_or("tseitin needs rows and cols >= 2 and 32-bit DIMACS indices")?;
+    let mut text = format!("p cnf {} {}\n", 2 * vertices, 8 * vertices);
+    // Each vertex owns its east and south edge. A two-wide dimension has
+    // two distinct parallel edges, so each vertex still sees four variables.
+    let mut remaining = (seed & 1) as u32;
+    for v in 0..vertices {
+        let (r, c) = (v / cols, v % cols);
+        let west = r * cols + (c + cols - 1) % cols;
+        let north = ((r + rows - 1) % rows) * cols + c;
+        let charge = if v + 1 == vertices {
+            remaining
+        } else {
+            (draw(&mut seed) & 1) as u32
+        };
+        remaining ^= charge;
+        parity(
+            &mut text,
+            &[2 * v + 1, 2 * v + 2, 2 * west + 1, 2 * north + 2],
+            charge,
+        );
+    }
+    Ok(text)
+}
+
+fn seeds(s: &str) -> Result<impl Iterator<Item = u64>> {
+    s.split(',')
+        .map(|part| range(part.trim()))
+        .collect::<Result<Vec<_>>>()
+        .map(|ranges| ranges.into_iter().flatten())
+}
 pub(super) fn php(k: usize) -> Result<String> {
     if !(1..=46340).contains(&k) {
         return Err("invalid hole count".into());
@@ -98,11 +169,13 @@ pub(super) fn load(
     let mut add = |name: String, family: &str, text: String| -> Result<()> {
         let f = Formula::parse_dimacs(&text).map_err(|e| format!("{name}: {e}"))?;
         if !cache.contains_key(&text) {
-            let (truth, oracle) = Policy::Oracle.measure(&f, s, u64::MAX, false)?;
+            let (truth, oracle) =
+                Policy::Oracle.measure(&f, s, u64::MAX, false, &mut Branches::default())?;
             let row = if matches!(baseline, Policy::Oracle) {
                 oracle
             } else {
-                let (status, row) = baseline.measure(&f, s, u64::MAX, false)?;
+                let (status, row) =
+                    baseline.measure(&f, s, u64::MAX, false, &mut Branches::default())?;
                 if status != truth {
                     return Err(format!("baseline failed on {name}"));
                 }
@@ -123,6 +196,28 @@ pub(super) fn load(
     for item in s.raw[split].split(';').map(str::trim) {
         let item = item.strip_prefix("generator:").unwrap_or(item);
         match item.split(':').collect::<Vec<_>>().as_slice() {
+            ["xor3", n, m, values] => {
+                for seed in seeds(values)? {
+                    add(
+                        format!("xor3-{n}-{m}-{seed}"),
+                        "xor3",
+                        xor3(parse(n)?, parse(m)?, seed)?,
+                    )?;
+                }
+            }
+            ["tseitin", dims, values] => {
+                let (rows, cols) = dims
+                    .split_once('x')
+                    .ok_or("expected tseitin:ROWSxCOLS:SEEDS")?;
+                for seed in seeds(values)? {
+                    add(
+                        format!("tseitin-{dims}-{seed}"),
+                        "tseitin",
+                        tseitin(parse(rows)?, parse(cols)?, seed)?,
+                    )?;
+                }
+            }
+            ["xor3" | "tseitin", ..] => return Err(format!("invalid parity generator: {item}")),
             ["php", bounds] => {
                 for k in range(bounds)? {
                     add(format!("php-{k}"), "php", php(k as usize)?)?
@@ -157,4 +252,47 @@ pub(super) fn load(
         return Err(format!("empty {split} suite"));
     }
     Ok(cases)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parity_generators_are_seeded_and_checked_by_rfs() {
+        let spec=Spec::parse("train=generator:xor3:3:1:0,1;tseitin:2x3:0..3\nheld_out=xor3:3:1:0,1;generator:tseitin:2x3:0..3").unwrap();
+        let mut cache = BTreeMap::new();
+        let cases = load(&spec, "train", &Policy::Oracle, &mut cache).unwrap();
+        let count = cache.len();
+        let held = load(&spec, "held_out", &Policy::Oracle, &mut cache).unwrap();
+        assert_eq!(cache.len(), count);
+        assert_eq!(cases.len(), 6);
+        for (i, (case, other)) in cases.iter().zip(held).enumerate() {
+            assert_eq!(case.f.lit_slab, other.f.lit_slab);
+            assert_eq!(case.f.num_clauses(), if i < 2 { 4 } else { 48 });
+            assert_eq!(
+                case.truth,
+                if i < 2 || i % 2 == 0 { "SAT" } else { "UNSAT" }
+            );
+            if i < 2 {
+                let models = (0..8)
+                    .filter(|bits| {
+                        case.f
+                            .verify_model(&[0, bits & 1, (bits >> 1) & 1, (bits >> 2) & 1])
+                    })
+                    .count();
+                assert_eq!(models, 4);
+            }
+        }
+        for seed in 0..=1 {
+            let f = Formula::parse_dimacs(&tseitin(2, 2, seed).unwrap()).unwrap();
+            assert_eq!(
+                Policy::Oracle.solve(&f, &spec, u64::MAX).unwrap().0,
+                if seed == 0 { "SAT" } else { "UNSAT" }
+            );
+        }
+        assert!(xor3(2, 5, 0).is_err() && xor3(4, 0, 1).is_err());
+        assert!(tseitin(1, 3, 0).is_err() && tseitin(3, 1, 0).is_err());
+        assert!(tseitin(usize::MAX, 3, 0).is_err());
+    }
 }

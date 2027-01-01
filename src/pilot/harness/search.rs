@@ -84,6 +84,8 @@ fn aggregate(s: &Spec, key: &str, rows: &[Metrics], cases: &[Case]) -> f64 {
 }
 #[derive(Default)]
 struct Trial {
+    program: Option<ir::Program>,
+    parent: Option<usize>,
     id: usize,
     src: String,
     rejection: Option<String>,
@@ -106,6 +108,10 @@ fn evaluate(s: &Spec, cases: &[Case], id: usize, src: String, train: bool) -> Re
     let mut t = Trial {
         id,
         src,
+        totals: Metrics::from([
+            ("active_branches".into(), 0),
+            ("branch_balance_ppm".into(), 0),
+        ]),
         ..Default::default()
     };
     let p = match Policy::compile(&t.src, s, train) {
@@ -116,6 +122,7 @@ fn evaluate(s: &Spec, cases: &[Case], id: usize, src: String, train: bool) -> Re
         }
     };
     let mut rows = vec![];
+    let mut branches = Branches::default();
     for c in cases {
         let cap = if train {
             s.limits
@@ -124,7 +131,7 @@ fn evaluate(s: &Spec, cases: &[Case], id: usize, src: String, train: bool) -> Re
         } else {
             s.cap
         };
-        let (status, row) = match p.measure(&c.f, s, cap, train) {
+        let (status, row) = match p.measure(&c.f, s, cap, train, &mut branches) {
             Ok(pair) => pair,
             Err(e) if e.contains("witness") => return Err(format!("{}: {e}", c.name)),
             Err(e) => {
@@ -135,6 +142,9 @@ fn evaluate(s: &Spec, cases: &[Case], id: usize, src: String, train: bool) -> Re
         if row["solved"] != 0 && status != c.truth {
             return Err(format!("verdict mismatch on {} for trial {id}", c.name));
         }
+        let (active, balance) = branches.metrics();
+        t.totals.insert("active_branches".into(), active);
+        t.totals.insert("branch_balance_ppm".into(), balance);
         t.tested += 1;
         for (key, v) in &row {
             let total = t.totals.entry(key.clone()).or_default();
@@ -160,6 +170,15 @@ fn evaluate(s: &Spec, cases: &[Case], id: usize, src: String, train: bool) -> Re
         rows.push(row);
     }
     if train {
+        let (active, balance) = branches.metrics();
+        if s.require_active && active == 0 {
+            t.rejection = Some("require_active_branch".into());
+            return Ok(t);
+        }
+        if balance < s.min_balance {
+            t.rejection = Some("min_branch_balance".into());
+            return Ok(t);
+        }
         for (k, min) in &s.min {
             if t.totals.get(k).copied().unwrap_or(0) < *min {
                 t.rejection = Some(format!("min_op_fires {k}"));
@@ -170,10 +189,33 @@ fn evaluate(s: &Spec, cases: &[Case], id: usize, src: String, train: bool) -> Re
     t.scores = s
         .objectives
         .iter()
-        .map(|(k, w)| aggregate(s, k, &rows, cases) * w)
+        .map(|(k, w)| {
+            let v = match k.as_str() {
+                "active_branches" | "branch_balance_ppm" => t.totals[k] as f64,
+                _ => aggregate(s, k, &rows, cases),
+            };
+            v * w
+        })
         .collect();
     if !t.score().is_finite() {
         return Err("objective overflow".into());
+    }
+    if train && s.require_gain && words(&t.src).any(telemetry) {
+        let full = |x: &Trial| {
+            x.rejection.is_none() && x.totals.get("solved") == Some(&(cases.len() as u64))
+        };
+        for (name, src) in forced(&t.src) {
+            let control = evaluate(s, cases, id, src, false)?;
+            let gain = control.score() - t.score();
+            if !full(&t)
+                || !full(&control)
+                || gain <= 0.0
+                || gain < s.margin * control.score().abs()
+            {
+                t.rejection
+                    .get_or_insert_with(|| format!("require_ablation_gain {name}"));
+            }
+        }
     }
     Ok(t)
 }
@@ -193,7 +235,11 @@ fn controls(src: &str) -> Vec<(&'static str, String)> {
         }
         out.push((name, code))
     }
-    for (name, cond) in [("force_true", "1 == 1"), ("force_false", "1 == 0")] {
+    out.extend(forced(src));
+    out
+}
+fn forced(src: &str) -> [(&'static str, String); 2] {
+    [("force_true", "1 == 1"), ("force_false", "1 == 0")].map(|(name, cond)| {
         let mut code = String::new();
         let mut tail = src;
         while let Some((head, rest)) = tail.split_once("if ") {
@@ -212,9 +258,8 @@ fn controls(src: &str) -> Vec<(&'static str, String)> {
             tail = after;
         }
         code.push_str(tail);
-        out.push((name, code))
-    }
-    out
+        (name, code)
+    })
 }
 fn json(s: &str) -> String {
     let mut out = String::from("\"");
@@ -285,6 +330,85 @@ fn ablate(s: &Spec, held: &[Case], t: &Trial, md: &mut String) -> Result<(bool, 
 fn save(out: &Path, name: &str, contents: &str) -> Result<()> {
     fs::write(out.join(name), contents).map_err(|e| e.to_string())
 }
+struct Candidate {
+    id: usize,
+    src: String,
+    program: Option<ir::Program>,
+    parent: Option<usize>,
+}
+
+// Draw a complete generation from a frozen archive. The worker pool only
+// controls how many of these independent evaluations run concurrently.
+const GENERATION: usize = 8;
+fn propose(
+    s: &Spec,
+    id: usize,
+    parents: &[(usize, &ir::Program)],
+    rng: &mut u64,
+    seen: &mut BTreeSet<String>,
+) -> Result<Candidate> {
+    // Bound retries if the static requirements contradict one another.
+    // In that case let normal validation report the constraint violation.
+    let mut rejected = None;
+    for attempt in 0..128 {
+        let (program, parent) = if parents.is_empty() || attempt >= 96 {
+            (ir::Program::random(rng), None)
+        } else {
+            let i = (draw(rng) % parents.len() as u64) as usize;
+            let j = if parents.len() > 1 {
+                (i + 1 + (draw(rng) % (parents.len() - 1) as u64) as usize) % parents.len()
+            } else {
+                i
+            };
+            (parents[i].1.mutate(parents[j].1, rng), Some(parents[i].0))
+        };
+        let src = program.to_string();
+        if seen.contains(&src) {
+            continue;
+        }
+        let candidate = Candidate {
+            id,
+            src,
+            program: Some(program),
+            parent,
+        };
+        if Policy::compile(&candidate.src, s, true).is_ok() {
+            seen.insert(candidate.src.clone());
+            return Ok(candidate);
+        }
+        rejected = Some(candidate);
+    }
+    let candidate = rejected.ok_or("could not draw a distinct policy")?;
+    seen.insert(candidate.src.clone());
+    Ok(candidate)
+}
+
+fn batch(s: &Spec, cases: &[Case], jobs: Vec<Candidate>) -> Result<Vec<Trial>> {
+    let mut results = Vec::with_capacity(jobs.len());
+    let mut jobs = jobs.into_iter();
+    while jobs.len() != 0 {
+        std::thread::scope(|scope| -> Result<()> {
+            let handles = jobs
+                .by_ref()
+                .take(s.threads)
+                .map(|job| {
+                    scope.spawn(move || -> Result<Trial> {
+                        let mut t = evaluate(s, cases, job.id, job.src, true)?;
+                        t.program = job.program;
+                        t.parent = job.parent;
+                        Ok(t)
+                    })
+                })
+                .collect::<Vec<_>>();
+            for handle in handles {
+                results.push(handle.join().map_err(|_| "trial worker panicked")??);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(results)
+}
+
 /// Compile candidates independently on each worker. Commit results in trial
 /// order, so thread scheduling never decides ties in the archive.
 pub fn run(s: &Spec, out: &Path) -> Result<()> {
@@ -328,24 +452,52 @@ pub fn run(s: &Spec, out: &Path) -> Result<()> {
         .map(|v| list(v).map(read).collect::<Result<Vec<_>>>())
         .transpose()?
         .unwrap_or_default();
-    for start in (0..s.trials).step_by(s.threads) {
-        let batch = std::thread::scope(|scope| {
-            let mut handles = vec![];
-            let cases = &train;
-            for i in start..s.trials.min(start.saturating_add(s.threads)) {
-                let src = files
-                    .get(i)
+    let mut seen = BTreeSet::new();
+    let warmup = (s.trials / 4).min(16);
+    let legacy = s.regular || (!s.evolve && s.trials <= 16);
+    let mut start = 0;
+    while start < s.trials {
+        let end = if s.evolve && start < warmup {
+            warmup
+        } else {
+            start.saturating_add(GENERATION).min(s.trials)
+        };
+        let parents = archive
+            .iter()
+            .filter_map(|t| t.program.as_ref().map(|p| (t.id, p)))
+            .collect::<Vec<_>>();
+        let mut jobs = Vec::new();
+        for id in start..end {
+            let supplied = files
+                .get(id)
+                .filter(|src| legacy || seen.insert((*src).clone()));
+            let job = if supplied.is_some() || legacy {
+                let src = supplied
                     .cloned()
-                    .unwrap_or_else(|| generate(s, i, &mut rng));
-                handles.push(scope.spawn(move || evaluate(s, cases, i, src, true)));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().map_err(|_| "trial worker panicked")?)
-                .collect::<Result<Vec<_>>>()
-        })?;
-        for t in batch {
-            writeln!(log,r#"{{"trial":{},"policy":{},"tested":{},"accepted":{},"reason":{},"metrics":{},"objectives":{:?}}}"#,t.id,json(&t.src),t.tested,t.rejection.is_none(),reason(&t),metrics(&t.totals),t.scores).map_err(|e|e.to_string())?;
+                    .unwrap_or_else(|| generate(s, id, &mut rng));
+                Candidate {
+                    id,
+                    src,
+                    program: None,
+                    parent: None,
+                }
+            } else {
+                let pool = if s.evolve && id >= warmup {
+                    &parents[..]
+                } else {
+                    &[]
+                };
+                propose(s, id, pool, &mut rng, &mut seen)?
+            };
+            jobs.push(job);
+        }
+        start = end;
+        for t in batch(s, &train, jobs)? {
+            let parent = t.parent.map_or_else(|| "null".into(), |i| i.to_string());
+            writeln!(log,
+                r#"{{"trial":{},"parent":{parent},"policy":{},"tested":{},"accepted":{},"reason":{},"metrics":{},"objectives":{:?}}}"#,
+                t.id,json(&t.src),t.tested,t.rejection.is_none(),reason(&t),metrics(&t.totals),t.scores
+            ).map_err(|e|e.to_string())?;
             if t.rejection.is_some() {
                 continue;
             }
@@ -486,5 +638,56 @@ mod tests {
         assert_eq!(delta, 0.0);
         assert_eq!(reports.matches("\"error\":null").count(), 4);
         assert!(controls("solve-leaf").is_empty());
+    }
+    #[test]
+    fn branch_activity_combines_instances_without_merging_sites() {
+        for engine in ["regular", "reversible"] {
+            let s=spec(&format!("engine={engine}\nrequire_active_branch=true\nobjectives=active_branches:-1,branch_balance_ppm:-1"));
+            let mut cases = load(&s, "train", &Policy::Oracle, &mut BTreeMap::new()).unwrap();
+            let policy =
+                "if n <= 6 then noop else noop ; if n <= 6 then noop else noop ; solve-leaf";
+            let t = evaluate(&s, &cases, 0, policy.into(), true).unwrap();
+            assert!(t.rejection.is_none(), "{:?}", t.rejection);
+            assert_eq!(t.scores, [-2., -500000.]);
+            let t = evaluate(
+                &s,
+                &cases,
+                0,
+                "if n >= 1 then noop ; if n <= 0 then noop ; solve-leaf".into(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(t.rejection.as_deref(), Some("require_active_branch"));
+            assert_eq!(t.totals["branch_balance_ppm"], 0);
+            cases.extend(
+                load(&s, "train", &Policy::Oracle, &mut BTreeMap::new())
+                    .unwrap()
+                    .into_iter()
+                    .take(1),
+            );
+            let mut strict = s.clone();
+            strict.min_balance = 333334;
+            let t = evaluate(&strict, &cases, 0, policy.into(), true).unwrap();
+            assert_eq!(t.totals["branch_balance_ppm"], 333333);
+            assert_eq!(t.rejection.as_deref(), Some("min_branch_balance"));
+        }
+        assert!(Spec::parse("train=php:3\nheld_out=php:4\nmin_branch_balance=500001").is_err());
+    }
+
+    #[test]
+    fn training_controls_reject_a_tautological_space_guard() {
+        let s = spec("der_cap=512\nrequire_ablation_gain=true\nmin_ablation_margin=0.02");
+        let cases = load(&s, "train", &Policy::Oracle, &mut BTreeMap::new()).unwrap();
+        let src = "if free_der_slots >= 8 then noop else { noop ; noop } ; solve-leaf";
+        let t = evaluate(&s, &cases, 0, src.into(), true).unwrap();
+        assert_eq!(t.totals["active_branches"], 0);
+        assert_eq!(
+            t.rejection.as_deref(),
+            Some("require_ablation_gain force_true")
+        );
+        assert!(evaluate(&s, &cases, 0, "solve-leaf".into(), true)
+            .unwrap()
+            .rejection
+            .is_none());
     }
 }
