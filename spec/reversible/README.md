@@ -91,7 +91,31 @@ made the input unsatisfiable. This checks the implication used by probing.
 The theorem assumes a valid propagation trace, and the tests do not prove
 the Rust interpreter correct.
 
+## Signed substitution and extensions
+
+The v52 build checks all eleven results in `ReversibleSubstExt.v` with
+`Print Assumptions`. The extension proof numbers variables from zero.
+Rust exposes signed DIMACS literals starting at one, so the first fresh
+variable is `orig_vars + 1`. The proof uses the local `len_append` lemma
+to avoid the Coq 8.20 deprecation of `app_length`.
+
+The extracted oracle enumerates all models after each signed substitution,
+AND gate and XOR gate on 2,048 seeded inputs. Rust compares the entire
+mapping from residual assignments to lifted assignments. This accounts
+for duplicate removal, tautology deletion and propagated values. Each
+inverse is checked against a complete Rust board snapshot. The same inputs
+also exercise six policies against the extracted DFS verdict. Tarjan,
+compact and the interpreter are Rust implementations. The oracle checks
+their results, not an instruction trace of those implementations.
+
+The probe theorem assumes that rollback restores the starting state.
+Rust separately checks this premise on mixed frames and a BVA macro.
+See the [v52 report](../../benchmarks/reversible-v52.md) for the policy
+syntax, budget units and benchmark procedure.
+
 ## Proof modules
+
+- `ReversibleSubstExt.v` — Substitution, binary implications, equality branching, conservative gates, watermark restoration and probe telemetry.
 
 - `ReversiblePilot.v` — Indexed derived arena, transaction isolation, failed literals, RUP, symmetry and OR partitions.
 - `UnifiedReversibleBoard.v` — Sparse original IDs, occurrence index invariance, derived storage, five conservation laws, trail bound and exact rollback.

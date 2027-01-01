@@ -144,6 +144,24 @@ fn benchmark(family: &str, id: usize, f: Formula) {
 }
 
 fn main() {
+    if let Some(dir) = std::env::args().nth(1) {
+        let root = std::path::Path::new(&dir);
+        for (split, name, n, planted) in [
+            ("train", "planted3", 80, true),
+            ("held", "planted3", 96, true),
+            ("held", "random3", 64, false),
+        ] {
+            let folder = root.join(split);
+            std::fs::create_dir_all(&folder).unwrap();
+            for seed in 101..=106 {
+                let m = if planted { 5 * n } else { 17 * n / 4 };
+                let path = folder.join(format!("{name}-{n}-{seed}.cnf"));
+                std::fs::write(path, inputs::random_three(n, m, seed, planted)).unwrap();
+            }
+        }
+        return;
+    }
+
     println!("family,vars,id,engine,round,sat,ns,peak_bytes,allocations,rfs_ticks,decisions,propagations,backtracks,clause_visits,lit_inspections");
     inputs::suite(benchmark);
 }

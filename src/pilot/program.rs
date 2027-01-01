@@ -1793,7 +1793,7 @@ impl Program {
                 ast::Stmt::Solve { leaf: false } => Some("solve"),
                 ast::Stmt::Solve2Sat => Some("solve-2sat"),
                 ast::Stmt::SolveHorn => Some("solve-horn"),
-                ast::Stmt::Probe(_) => Some("probe"),
+                ast::Stmt::Probe(..) => Some("probe"),
                 ast::Stmt::TryModel { .. } => Some("try-model"),
                 ast::Stmt::Restart => Some("restart"),
                 ast::Stmt::Let { .. } => Some("let"),
@@ -2021,7 +2021,7 @@ impl Program {
                 }
                 self.check_budget(ctx, &after);
             }
-            ast::Stmt::Probe(body) => {
+            ast::Stmt::Probe(body, _) => {
                 if self.in_probe() {
                     return Err("Nested probe { ... } blocks are not supported".into());
                 }

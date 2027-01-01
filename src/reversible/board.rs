@@ -1,4 +1,4 @@
-use super::{bve::Frame, BoardView};
+use super::{bve::LiftFrame, BoardView};
 use crate::lit::{lit_var, Formula, Lit};
 use std::ops::Range;
 
@@ -69,6 +69,9 @@ impl OccIndex {
     }
     pub fn range(&self, l: Lit) -> Range<usize> {
         let i = l as usize - 2;
+        if i + 1 >= self.offsets.len() {
+            return 0..0;
+        }
         self.offsets[i]..self.offsets[i + 1]
     }
 }
@@ -81,11 +84,14 @@ pub(super) enum UndoOp {
     DerHide(u32, u32),
     DerAdd,
     Assign(u32),
-    Mark(Option<Lit>),
+    Mark(Option<Lit>, u32, u32),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct UBoard {
+    pub(crate) orig_vars: u32,
+    pub(crate) max_vars: u32,
+    pub(super) var_top: u32,
     pub(super) clauses: Vec<ClauseSlice>,
     pub(super) sparse: SparseSet,
     pub(super) occ: OccIndex,
@@ -96,12 +102,13 @@ pub struct UBoard {
     pub(super) nodes: Vec<(u32, u32)>,
     pub(super) free_cl: usize,
     pub(super) free_lits: usize,
-    pub(super) bve_trail: Vec<Frame>,
+    pub(super) lift_trail: Vec<LiftFrame>,
     pub(super) free_frames: usize,
     pub(super) assign: Vec<Option<bool>>,
     pub(super) free_marks: usize,
     pub(super) trail: Vec<UndoOp>,
     pub(super) pending: Vec<Lit>,
+    pub(super) witness: Vec<u8>,
     bound: usize,
     #[cfg(any(test, debug_assertions))]
     initial_mass: [usize; 5],
@@ -117,6 +124,9 @@ impl Clone for UBoard {
             dst
         }
         Self {
+            orig_vars: self.orig_vars,
+            max_vars: self.max_vars,
+            var_top: self.var_top,
             clauses: self.clauses.clone(),
             sparse: self.sparse.clone(),
             occ: self.occ.clone(),
@@ -131,12 +141,13 @@ impl Clone for UBoard {
             nodes: reserved(&self.nodes),
             free_cl: self.free_cl,
             free_lits: self.free_lits,
-            bve_trail: reserved(&self.bve_trail),
+            lift_trail: reserved(&self.lift_trail),
             free_frames: self.free_frames,
             assign: self.assign.clone(),
             free_marks: self.free_marks,
             trail: reserved(&self.trail),
             pending: reserved(&self.pending),
+            witness: self.witness.clone(),
             bound: self.bound,
             #[cfg(any(test, debug_assertions))]
             initial_mass: self.initial_mass,
@@ -153,25 +164,35 @@ fn arena<T>(size: usize) -> Result<Vec<T>, String> {
 
 impl UBoard {
     pub fn new(f: &Formula) -> Result<Self, String> {
-        Self::with_capacity(f, 0, 0, 0)
+        if f.num_vars > i32::MAX as usize {
+            return Err("Invalid variable count".into());
+        }
+        let e = Self::default_ext(f);
+        Self::with_capacity(f, 4 * e, 12 * e, f.num_vars)
     }
 
     /// Reserve derived headers, derived literal slots and elimination frames.
     pub fn with_capacity(f: &Formula, c: usize, l: usize, frames: usize) -> Result<Self, String> {
-        Self::with_marks(f, c, l, frames, f.num_vars.saturating_add(1))
+        let e = Self::default_ext(f);
+        Self::with_limits(f, c, l, frames, f.num_vars.saturating_add(e + 1), e)
     }
 
-    pub(crate) fn with_marks(
+    pub(crate) fn default_ext(f: &Formula) -> usize {
+        64.max(f.num_vars / 2)
+    }
+    pub(crate) fn with_limits(
         f: &Formula,
         c: usize,
         l: usize,
         frames: usize,
         marks: usize,
+        ext: usize,
     ) -> Result<Self, String> {
         let n = f.num_vars;
         let m = f.active_clause_count();
         let total = f.active_lit_count();
-        if n > i32::MAX as usize
+        let max = n.saturating_add(ext);
+        if max > i32::MAX as usize
             || f.active_cnf()
                 .flatten()
                 .any(|&v| !(1..=n).contains(&lit_var(v)))
@@ -179,10 +200,13 @@ impl UBoard {
             return Err("Invalid variable in reversible board".into());
         }
         // All trail IDs and within-clause positions must fit their fields.
-        if [m, total, c, l].into_iter().any(|x| x > u32::MAX as usize) {
+        if [m, total, c, l, frames]
+            .into_iter()
+            .any(|x| x > u32::MAX as usize)
+        {
             return Err("Reversible board exceeds 32-bit index range".into());
         }
-        let bound = [m, total, c, c, l, n, marks]
+        let bound = [m, total, c, c, l, max, marks]
             .into_iter()
             .try_fold(0usize, usize::checked_add)
             .ok_or("Trail size overflow")?;
@@ -200,6 +224,9 @@ impl UBoard {
         let occ = OccIndex::new(n, &clauses, &lits);
         lits.resize(total + l, 0);
         Ok(Self {
+            orig_vars: n as u32,
+            max_vars: max as u32,
+            var_top: n as u32,
             clauses,
             occ,
             lits,
@@ -214,19 +241,20 @@ impl UBoard {
                 positions: arena(c)?,
                 active: 0,
             },
-            heads: vec![u32::MAX; 2 * n],
+            heads: vec![u32::MAX; 2 * max],
             nodes: arena(l)?,
             free_cl: c,
             free_lits: l,
-            bve_trail: arena(frames)?,
+            lift_trail: arena(frames)?,
             free_frames: frames,
-            assign: vec![None; n],
+            assign: vec![None; max],
             free_marks: marks,
+            witness: vec![0; max + 1],
             trail: arena(bound)?,
             bound,
             pending: arena(m + c)?,
             #[cfg(any(test, debug_assertions))]
-            initial_mass: [total, c, l, l, n + marks],
+            initial_mass: [total, c, l, l, max + marks],
         })
     }
 
@@ -250,7 +278,7 @@ impl UBoard {
             match op {
                 OrigShorten(..) => orig += 1,
                 DerShorten(..) => active += 1,
-                Assign(_) | Mark(_) => slots += 1,
+                Assign(_) | Mark(..) => slots += 1,
                 _ => {}
             }
         }
@@ -388,7 +416,12 @@ impl UBoard {
                 self.free_cl += 1;
             }
             Assign(v) => self.assign[v as usize] = None,
-            Mark(_) => self.free_marks += 1,
+            Mark(_, top, depth) => {
+                self.free_marks += 1;
+                self.free_frames += self.lift_trail.len() - depth as usize;
+                self.lift_trail.truncate(depth as usize);
+                self.restore_top(top);
+            }
         }
         self.check();
         op

@@ -155,6 +155,20 @@ let run n c l k f =
             Printf.printf "%d %b %b\n" (L.hd !world.rp_mem.ms_slots).sl_val
               (!world.rp_board = !search)
               (P.rp_step !world (P.RPA_Board U.UO_Mark) = None)
+        | ["rewrite"; op; a; b] ->
+            let module X = ReversibleSubstExt in
+            let x,y = lit (int a),lit (int b) in
+            let width,rows,lift = match op with
+              | "subst" -> n,X.subst_formula (fst x) y f,X.lift_subst (fst x) y
+              | "and" -> n+1,X.and_def_clauses n x y @ f,Fun.id
+              | "xor" -> n+1,X.xor_def_clauses n x y @ f,Fun.id
+              | _ -> failwith "unknown rewrite" in
+            for bits = 0 to (1 lsl width) - 1 do
+              let rho v = bits land (1 lsl v) <> 0 in
+              if X.eval_formula rho rows then
+                Printf.printf "%d:%d," bits (mask width (lift rho))
+            done;
+            print_newline ()
         | ["elim"; v] ->
             let x = int v - 1 in
             (match E.bve_step_fwd !bve x with

@@ -10,7 +10,7 @@ SRCS := \
 	UnifiedPilotState.v \
 	PilotCESK.v \
 	ReversibleSearch.v \
-	ReversibleBVE.v
+	ReversibleBVE.v ReversibleSubstExt.v
 
 VOS := $(SRCS:.v=.vo)
 
@@ -65,3 +65,14 @@ correspondence: check
 	cd $(ORACLE) && $(COQC) -Q ../../spec/reversible "" Extract.v
 	cd $(ORACLE) && ocamlopt -o oracle $$(ocamldep -sort *.mli *.ml)
 	cd ../.. && cargo test --lib reversible::correspondence:: -- --ignored --nocapture
+
+ReversibleSubstExt.vo: ReversibleSubstExt.v ListLengths.vo
+	$(COQC) $(COQFLAGS) $<
+
+check: assumptions
+.PHONY: assumptions
+assumptions: ReversibleSubstExt.vo
+	mkdir -p $(ORACLE)
+	cp oracle/Assumptions.v $(ORACLE)/
+	cd $(ORACLE) && $(COQC) -Q ../../spec/reversible "" Assumptions.v > assumptions.log
+	test "$$(grep -cx 'Closed under the global context' $(ORACLE)/assumptions.log)" = 11

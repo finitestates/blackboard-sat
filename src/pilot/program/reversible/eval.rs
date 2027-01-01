@@ -25,6 +25,9 @@ impl Session<'_> {
             ..Default::default()
         };
         let mut metric = |key: &str, w: &mut Work| {
+            if let Some(i) = REGISTERS.iter().position(|&r| r == key) {
+                return Ok(self.registers[i]);
+            }
             if hook {
                 return control::unknown(key, w);
             }
@@ -35,12 +38,13 @@ impl Session<'_> {
                 return Ok(n);
             }
             match key {
-                "m" | "n" | "m2" | "big_dual" | "big_acyclic" => {
-                    Ok(
-                        normal::operand(key, &self.board, &BTreeMap::new(), &Default::default(), w)
-                            as i64,
-                    )
-                }
+                "m" | "n" | "m2" | "big_dual" | "big_acyclic" => Ok(super::super::normal::operand(
+                    key,
+                    &self.board,
+                    &BTreeMap::new(),
+                    &Default::default(),
+                    w,
+                ) as i64),
                 _ => control::unknown(key, w),
             }
         };
@@ -69,11 +73,29 @@ impl Session<'_> {
     }
 
     pub(super) fn integer(&mut self, s: &str, l: &mut Locals) -> ResultStep<i64> {
+        if self.mode != ExecMode::Hook && !l.ints.contains_key(s) {
+            match s {
+                "depth" => return Ok(self.parents.len() as i64),
+                "n" => return Ok(self.scratch.metrics(&self.board)[0]),
+                "m" => return Ok(self.board.indexed_count() as i64),
+                _ => {}
+            }
+        }
         let expr = self.policy.macros.expression(s.trim())?;
         self.evaluate(l, &expr, None)
     }
 
     fn number(&mut self, n: &Number, l: &mut Locals) -> ResultStep<f64> {
+        // Scalar operands need neither an evaluation stack nor a values stack.
+        let scalar = match n {
+            Number::Code(code) if code.len() == 1 => &code[0],
+            other => other,
+        };
+        match scalar {
+            Number::Value(v) => return Ok(*v),
+            Number::Metric(key) => return Ok(self.integer(key, l)? as f64),
+            _ => {}
+        }
         eval_number_with(
             n,
             self,
@@ -102,7 +124,11 @@ impl Session<'_> {
                     }
                 }
                 CondExpr::AtMost(k) => self.active().len() <= *k,
-                CondExpr::Has { sel, rank } => self.select(sel, *rank).is_ok(),
+                CondExpr::Has { sel, rank } => match self.select(sel, *rank) {
+                    Ok(_) => true,
+                    Err(StepError::Target(..)) => false,
+                    Err(e) => return Err(e),
+                },
                 CondExpr::Active { target } => {
                     self.operands(target, l)?.iter().all(|&v| self.live(v))
                 }
@@ -162,12 +188,27 @@ impl Session<'_> {
         &mut self,
         code: &Code,
         body: usize,
+        budget: Option<u64>,
         l: &mut Locals,
         level: usize,
     ) -> ResultStep<Flow> {
         let depth = self.enter(ExecMode::Probe)?;
         let handles = l.handles.clone();
+        let before = self.scratch.metrics(&self.board);
+        let prior = self.registers;
+        let parent = self.fuel;
+        let limit = budget.unwrap_or(parent).min(parent);
+        self.fuel = limit;
         let result = self.block(code, body, l, level);
+        let spent = limit - self.fuel;
+        self.fuel = parent - spent;
+        let after = self.scratch.metrics(&self.board);
+        let outcome = match &result {
+            Ok(Flow::Answer(None)) => 1,
+            Err(StepError::Fatal(s)) if s == TIMEOUT => 2,
+            Err(StepError::Target(..)) => 3,
+            _ => 0,
+        };
         let status = match &result {
             Ok(Flow::Answer(None)) => -1,
             Ok(_) if self.board.active_clause_count() == 0 => 1,
@@ -176,8 +217,8 @@ impl Session<'_> {
         l.probe.insert("probe_status".into(), status);
         for (name, value) in [
             ("m", self.board.active_clause_count()),
-            ("n", self.active().len()),
-            ("lits", self.board.active_lit_count()),
+            ("n", after[0] as usize),
+            ("lits", after[2] as usize),
             (
                 "m2",
                 self.board.active_cnf().filter(|c| c.len() == 2).count(),
@@ -190,6 +231,17 @@ impl Session<'_> {
         }
         self.leave(depth, false)?;
         l.handles = handles;
+        self.registers = [
+            outcome,
+            spent as i64,
+            before[0] - after[0],
+            before[1] - after[1],
+            before[2] - after[2],
+            prior[5],
+        ];
+        if outcome >= 2 {
+            return Ok(Flow::Next);
+        }
         match result? {
             Flow::Next | Flow::Answer(_) | Flow::Return => Ok(Flow::Next),
             _ => Err("Invalid probe exit".into()),
@@ -197,6 +249,7 @@ impl Session<'_> {
     }
 
     fn tick(&mut self) -> ResultStep<()> {
+        self.charge(1)?;
         self.remaining = self
             .remaining
             .checked_sub(1)
@@ -223,7 +276,9 @@ impl Session<'_> {
                     declared.push((name.clone(), l.ints.insert(name.clone(), v)));
                     continue;
                 }
-                let flow = self.statement(code, stmt, l, level + 1)?;
+                let flow = self.statement(code, stmt, l, level + 1);
+                self.sample();
+                let flow = flow?;
                 if !matches!(flow, Flow::Next) {
                     return Ok(flow);
                 }
@@ -312,7 +367,7 @@ impl Session<'_> {
                 }
             }
             Block(i) => return self.block(code, *i, l, level),
-            Probe(i) if node => return self.probe(code, *i, l, level),
+            Probe(i, k) if node => return self.probe(code, *i, *k, l, level),
             Loop(body) | While { body, .. } | Repeat { body, .. } | For { body, .. } => {
                 let mut values: Box<dyn Iterator<Item = i64>> = match stmt {
                     Repeat { count, .. } => {

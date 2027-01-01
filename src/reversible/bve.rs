@@ -15,14 +15,25 @@ pub enum BveRejection {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LiftFrame {
+    Bve(Frame),
+    Subst {
+        var: usize,
+        rep: Lit,
+        trail_start: usize,
+        top: u32,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Frame {
+    top: u32,
     var: usize,
     originals: Range<usize>,
     hidden: Range<usize>,
     trail_start: usize,
 }
 
-fn hidden_id(op: &UndoOp) -> usize {
+pub(super) fn hidden_id(op: &UndoOp) -> usize {
     let UndoOp::DerHide(id, _) = op else {
         unreachable!("expected derived parent")
     };
@@ -73,10 +84,17 @@ impl UBoard {
 
     /// Lift a satisfying assignment of the current residual, newest frame first.
     pub fn lift_model(&self, model: &mut [u8]) -> Result<(), String> {
-        if model.len() != self.assign.len() + 1 {
+        if model.len() != self.var_top as usize + 1 {
             return Err("Incorrect BVE model buffer length".into());
         }
-        for f in self.bve_trail.iter().rev() {
+        for frame in self.lift_trail.iter().rev() {
+            let f = match *frame {
+                LiftFrame::Bve(ref f) => f,
+                LiftFrame::Subst { var, rep, .. } => {
+                    model[var] = u8::from((model[lit_var(rep)] != 0) != lit_is_neg(rep));
+                    continue;
+                }
+            };
             let orig = self.sparse.ids[f.originals.clone()]
                 .iter()
                 .map(|&id| self.clauses[id].read(&self.lits));
@@ -90,7 +108,7 @@ impl UBoard {
 
     // CSR buckets are ordered by permanent ID. Count a parent once
     // even for a raw input with repeated literals or both pivot signs.
-    fn parents(&self, x: usize) -> impl Iterator<Item = &[Lit]> + Clone {
+    pub(super) fn parents(&self, x: usize) -> impl Iterator<Item = &[Lit]> + Clone {
         let pos = lit_pos(x);
         let originals = [pos, lit_neg(pos)].into_iter().flat_map(move |l| {
             let ids = &self.occ.entries[self.occ.range(l)];
@@ -134,7 +152,7 @@ impl UBoard {
     /// A rejection leaves the board and all four budgets unchanged.
     pub fn bve_step_fwd(&mut self, x: usize) -> Result<(), BveRejection> {
         use BveRejection::*;
-        if x == 0 || x > self.assign.len() {
+        if !self.available(x) || self.assign[x - 1].is_some() {
             return Err(InvalidVariable);
         }
         if self.free_frames == 0 {
@@ -160,21 +178,7 @@ impl UBoard {
         }
 
         let trail_start = self.trail.len();
-        let orig_end = self.sparse.active;
-        let pos = lit_pos(x);
-        for l in [pos, lit_neg(pos)] {
-            for i in self.occ.range(l) {
-                let id = self.occ.entries[i];
-                if self.sparse.contains(id) {
-                    self.hide_orig(id);
-                }
-            }
-        }
-        let originals = self.sparse.active..orig_end;
-        let start = self.trail.len();
-        self.hide_derived_occ(pos);
-        self.hide_derived_occ(lit_neg(pos));
-        let hidden = start..self.trail.len();
+        let (originals, hidden) = self.hide_parents(x);
         // All costs have been admitted. Read only the hidden parents and
         // write into disjoint free space. The idle unit stack holds lengths
         // until we can publish the new headers without borrowing parents.
@@ -204,36 +208,83 @@ impl UBoard {
             self.add_der(self.pending[i]);
         }
         self.pending.clear();
-        self.bve_trail.push(Frame {
+        self.lift_trail.push(LiftFrame::Bve(Frame {
+            top: self.var_top,
             var: x,
             originals,
             hidden,
             trail_start,
-        });
+        }));
         self.free_frames -= 1;
         Ok(())
     }
 
+    pub(super) fn hide_parents(&mut self, x: usize) -> (Range<usize>, Range<usize>) {
+        let orig_end = self.sparse.active;
+        let pos = lit_pos(x);
+        for l in [pos, lit_neg(pos)] {
+            for i in self.occ.range(l) {
+                let id = self.occ.entries[i];
+                if self.sparse.contains(id) {
+                    self.hide_orig(id);
+                }
+            }
+        }
+        let originals = self.sparse.active..orig_end;
+        let start = self.trail.len();
+        self.hide_derived_occ(pos);
+        self.hide_derived_occ(lit_neg(pos));
+        let hidden = start..self.trail.len();
+        (originals, hidden)
+    }
     pub fn bve_step_bwd(&mut self) -> bool {
-        let Some(f) = self.bve_trail.pop() else {
-            return false;
+        self.undo_frame(false)
+    }
+    pub fn subst_step_bwd(&mut self) -> bool {
+        self.undo_frame(true)
+    }
+    fn undo_frame(&mut self, subst: bool) -> bool {
+        let (start, top) = match self.lift_trail.last() {
+            Some(LiftFrame::Bve(f)) if !subst => (f.trail_start, f.top),
+            Some(&LiftFrame::Subst {
+                trail_start, top, ..
+            }) if subst => (trail_start, top),
+            _ => return false,
         };
-        while self.trail.len() > f.trail_start {
+        self.lift_trail.pop();
+        while self.trail.len() > start {
             self.step_bwd();
         }
+        self.restore_top(top);
         self.free_frames += 1;
         true
     }
-
     /// Undo exactly k steps, or do nothing if the requested prefix is too long.
     pub fn bve_steps_bwd(&mut self, k: usize) -> bool {
-        if k > self.bve_trail.len() {
+        if k > self.lift_trail.len()
+            || self
+                .lift_trail
+                .iter()
+                .rev()
+                .take(k)
+                .any(|f| matches!(f, LiftFrame::Subst { .. }))
+        {
             return false;
         }
         for _ in 0..k {
             self.bve_step_bwd();
         }
         true
+    }
+}
+
+impl UBoard {
+    pub(super) fn available(&self, v: usize) -> bool {
+        (1..=self.var_top as usize).contains(&v)
+            && !self.lift_trail.iter().any(|f| match f {
+                LiftFrame::Bve(f) => f.var == v,
+                LiftFrame::Subst { var, .. } => *var == v,
+            })
     }
 }
 

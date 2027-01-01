@@ -7,7 +7,7 @@ fn run(cnf: &str, source: &str) -> bool {
     let initial = s.board.clone();
     let result = s.solve(&f);
     assert_eq!(s.board, initial, "{source}");
-    let answer = result.unwrap_or_else(|e| panic!("{source}: {e}"));
+    let answer = result.unwrap_or_else(|e| panic!("{source}: {e:?}"));
     if let Some(m) = &answer {
         assert!(f.verify_model(m));
     }
@@ -20,10 +20,6 @@ fn unsupported_even_in_dead_arms() {
         "bva",
         "def-or 1 2",
         "bridge",
-        "subst",
-        "eqsplit 1 2",
-        "pass t0",
-        "normalize",
         "factor compact",
         "xorsplit 1 2 3 4 5",
         "card-split",
@@ -205,4 +201,125 @@ fn restart_and_sibling_isolation() {
     assert_eq!(s.memory.search["calls"], 2);
     assert_eq!(s.memory.search["sum"], 6);
     assert_eq!(s.board, before);
+}
+
+#[test]
+fn bva_macro_commits_and_probe_restores_the_complete_board() {
+    let f = Formula::parse_dimacs("p cnf 3 2\n1 3 0\n2 3 0").unwrap();
+    let policy=ReversiblePilot::compile("
+ macro factor_pair = ext-def 1 2 ; add-clause --rup last_ext 3 ; del-clause --rup 0 ; del-clause --rup 0
+ macro trial = probe budget=200 { factor_pair }
+ trial ;
+ set search.status = probe.outcome ;
+ set search.dv = last_probe_dvars ;
+ set search.dc = probe.dclauses ;
+ set search.dl = last_probe_dlits ;
+ if probe.outcome == 0 then factor_pair
+ ").unwrap();
+    let mut s = Session::new(&policy, &f).unwrap();
+    let before = s.board.clone();
+    let code = &policy.routines["rec"].code;
+    let mut locals = Locals::default();
+    assert!(matches!(
+        s.block(&policy.routines["trial"].code, 0, &mut locals, 1),
+        Ok(Flow::Next)
+    ));
+    assert_eq!(s.board, before);
+    assert_eq!(s.registers, [0, 5, -1, -2, -5, 0]);
+    let root = s.enter(ExecMode::Node).unwrap();
+    assert!(matches!(s.block(code, 0, &mut locals, 0), Ok(Flow::Next)));
+    assert_eq!(s.memory.search["status"], 0);
+    assert_eq!(
+        (
+            s.memory.search["dv"],
+            s.memory.search["dc"],
+            s.memory.search["dl"]
+        ),
+        (-1, -2, -5)
+    );
+    assert_eq!(s.board.num_vars(), 4);
+    assert_eq!(s.board.active_clause_count(), 4);
+    assert_eq!(s.registers[5], 4);
+    let Flow::Answer(Some(m)) = s.dfs().unwrap() else {
+        panic!("expected model")
+    };
+    assert_eq!(m.len(), 4);
+    assert!(f.verify_model(&m));
+    s.leave(root, false).unwrap();
+    assert_eq!(s.board, before);
+}
+
+#[test]
+fn probe_exits_and_caps() {
+    let f = Formula::parse_dimacs(CNF).unwrap();
+    for (body, status) in [
+        ("noop", 0),
+        ("assume 1 -1", 1),
+        ("loop { noop }", 2),
+        ("subst 1 1", 3),
+    ] {
+        let p=ReversiblePilot::compile(&format!("probe budget=7 {{ {body} }} ; set search.result = last_probe_outcome ; set search.spent = probe.fuel")).unwrap();
+        let mut s = Session::new(&p, &f).unwrap();
+        let snapshot = s.board.clone();
+        assert!(s.solve(&f).unwrap().is_some());
+        assert_eq!(s.memory.search["result"], status);
+        assert_eq!(s.memory.search["spent"], if status == 2 { 7 } else { 1 });
+        assert_eq!(s.board, snapshot);
+    }
+    for (src, cap, ext, status) in [
+        ("solve-leaf", 1, 0, "TIMEOUT"),
+        ("ext-def 1 2", 200, 0, "REJECTED"),
+        ("try ext-xor @top-pair else noop", 200, 0, "SAT"),
+        ("ext-xor @top-pair", 200, 1, "SAT"),
+    ] {
+        let result = ReversiblePilot::compile(src)
+            .unwrap()
+            .evaluate(&f, cap, Some(ext))
+            .unwrap();
+        assert_eq!(result.status, status);
+        assert!(result.fuel <= cap);
+        assert_eq!(result.ext_vars_used, ext);
+    }
+}
+
+#[test]
+fn signed_equivalence_and_binary_contradiction() {
+    for policy in [
+        "scc",
+        "scc solve",
+        "normalize scc equiv",
+        "pass t0",
+        "compact plain ; scc solve",
+        "subst 1 2",
+        "macro leaf = solve-leaf\neqsplit 1 2 recurse leaf",
+    ] {
+        assert!(run("p cnf 2 2\n1 2 0\n-1 -2 0", policy));
+        assert!(!run("p cnf 2 4\n1 2 0\n-1 -2 0\n-1 2 0\n1 -2 0", policy));
+    }
+}
+
+#[test]
+fn timeout_preserves_work_and_restores_dfs_suffix() {
+    let f = Formula::parse_dimacs(CNF).unwrap();
+    let p = ReversiblePilot::compile("solve-leaf").unwrap();
+    let mut s = Session::configured(&p, &f, 0, 2).unwrap();
+    let root = s.board.clone();
+    assert!(matches!(s.solve(&f), Err(StepError::Fatal(e)) if e == TIMEOUT));
+    assert_eq!(s.stats.decisions, 1);
+    assert_eq!(s.board, root);
+}
+
+#[test]
+fn compact_hides_cross_arena_duplicates_and_forces_units() {
+    let f = Formula::parse_dimacs("p cnf 4 3\n1 2 0\n1 -2 0\n3 4 0").unwrap();
+    let p = ReversiblePilot::compile("add-clause --rup 3 4 ; compact").unwrap();
+    let mut s = Session::new(&p, &f).unwrap();
+    let root = s.board.clone();
+    let mark = s.enter(ExecMode::Node).unwrap();
+    s.block(&p.routines["rec"].code, 0, &mut Locals::default(), 0)
+        .unwrap();
+    assert_eq!(s.board.assigned(lit_pos(1)), Some(true));
+    assert_eq!(s.board.active_clause_count(), 1);
+    s.leave(mark, false).unwrap();
+    assert_eq!(s.board, root);
 }

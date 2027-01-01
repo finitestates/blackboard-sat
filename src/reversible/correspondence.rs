@@ -122,7 +122,7 @@ impl Oracle {
                 DerHide(i, p) => write!(out, "H{i},{p}"),
                 DerAdd => write!(out, "+"),
                 Assign(v) => write!(out, "a{v}"),
-                Mark(_) => write!(out, "m"),
+                Mark(..) => write!(out, "m"),
             }
             .unwrap();
         }
@@ -167,7 +167,7 @@ impl Oracle {
             b.assume(lit_from_dimacs(signed), &mut super::SearchStats::default());
             for &op in &b.trail[start..] {
                 match op {
-                    Mark(_) => {
+                    Mark(..) => {
                         shadow.mark(None);
                         writeln!(self.input, "mark")
                     }
@@ -222,7 +222,7 @@ impl Oracle {
         (c, l, k): (usize, usize, usize),
     ) -> (bool, usize) {
         let n = f.num_vars;
-        let mut b = Board::with_capacity(f, 2, 4, 0).unwrap();
+        let mut b = Board::with_limits(f, 2, 4, 0, n + 1, 0).unwrap();
         let original = b.clone();
         write!(self.input, "{n} {c} {l} {k}").unwrap();
         for clause in b.active_cnf() {
@@ -435,4 +435,134 @@ fn mixed_policies_match_truth_tables() {
             }
         }
     }
+}
+
+// Coq substitutes syntactically. Rust also removes tautologies, merges
+// duplicates and propagates units. Compare their complete model graphs.
+fn rewrite_models(b: &UBoard) -> String {
+    let n = b.num_vars();
+    let mut out = String::new();
+    for bits in 0..1 << n {
+        let mut m = model(n, bits);
+        let value = |l| (m[lit_var(l)] != 0) != lit_is_neg(l);
+        if b.assign[..n]
+            .iter()
+            .enumerate()
+            .any(|(i, x)| x.is_some_and(|t| t != (m[i + 1] != 0)))
+            || !b.active_cnf().all(|row| row.iter().copied().any(value))
+        {
+            continue;
+        }
+        b.lift_model(&mut m).unwrap();
+        let lifted = m[1..].iter().rev().fold(0, |x, &v| 2 * x + v as usize);
+        write!(out, "{bits}:{lifted},").unwrap();
+    }
+    out
+}
+
+#[test]
+#[ignore = "requires extracted Coq oracle"]
+fn extracted_rewrites() {
+    use crate::pilot::ReversiblePilot;
+    let mut child = Command::new("target/reversible-oracle/oracle")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut oracle = Oracle {
+        input: BufWriter::new(child.stdin.take().unwrap()),
+        output: BufReader::new(child.stdout.take().unwrap()),
+    };
+    let policies = [
+        "macro leaf = solve-leaf\neqsplit 1 2 recurse leaf",
+        "compact",
+        "scc equiv",
+        "scc solve",
+        "pass t0",
+        "probe budget=3 { ext-def 1 -2 ; subst 1 2 ; loop { noop } } ; solve-leaf",
+    ]
+    .map(|s| ReversiblePilot::compile(s).unwrap());
+    let mut seed = 0xb72321u64;
+    let mut draw = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut steps = 0;
+    for case in 0..2048 {
+        let n = 3 + case % 4;
+        let count = 2 + draw() as usize % (4 * n);
+        let mut text = format!("p cnf {n} {count}\n1 2 0\n");
+        for _ in 1..count {
+            let width = if case % 2 == 0 {
+                2
+            } else {
+                2 + draw() as usize % 2
+            };
+            let mut used = 0u32;
+            while used.count_ones() < width as u32 {
+                let v = 1 + draw() as usize % n;
+                if used & (1 << v) != 0 {
+                    continue;
+                }
+                used |= 1 << v;
+                let sign = if draw() & 1 == 0 { "" } else { "-" };
+                write!(text, "{sign}{v} ").unwrap();
+            }
+            text.push_str("0\n");
+        }
+        let f = Formula::parse_dimacs(&text).unwrap();
+        let mut b = UBoard::with_capacity(&f, count + 8, 4 * count + 32, n).unwrap();
+        let original = b.clone();
+        write!(oracle.input, "{n} 0 0 0").unwrap();
+        for c in b.active_cnf() {
+            for &l in c {
+                write!(oracle.input, " {}", lit_to_dimacs(l)).unwrap();
+            }
+            write!(oracle.input, " 0").unwrap();
+        }
+        writeln!(oracle.input).unwrap();
+        let sat = oracle.reply() != "UNSAT";
+        for op in ["subst", "and", "xor"] {
+            let rep = if draw() & 1 == 0 { 2 } else { -2 };
+            writeln!(oracle.input, "rewrite {op} 1 {rep}").unwrap();
+            let expected = oracle.reply();
+            let depth = b.enter_scope().unwrap();
+            match op {
+                "subst" => {
+                    let r = b.subst_step_fwd(1, rep).unwrap();
+                    assert!(!r.conflict || expected.is_empty());
+                }
+                "and" => assert_eq!(b.ext_def_and(1, rep).unwrap() as usize, n + 1),
+                _ => assert_eq!(b.ext_def_xor(1, rep).unwrap() as usize, n + 1),
+            }
+            assert_eq!(rewrite_models(&b), expected, "{case} {op}");
+            if op == "subst" {
+                assert!(b.subst_step_bwd());
+            }
+            b.leave_scope(depth);
+            assert_eq!(b, original);
+            steps += 2;
+        }
+        for p in &policies {
+            let mut m = vec![0; n + 1];
+            assert_eq!(
+                p.solve_into(&f, &mut m, &mut Default::default()),
+                Ok(sat),
+                "case {case}"
+            );
+            if sat {
+                assert!(f.verify_model(&m));
+            }
+        }
+        writeln!(oracle.input, "end").unwrap();
+        assert_eq!(oracle.reply(), "restored");
+    }
+    drop(oracle);
+    assert!(child.wait().unwrap().success());
+    println!(
+        "{steps} rewrite and rollback transitions, {} policy comparisons",
+        2048 * policies.len()
+    );
 }

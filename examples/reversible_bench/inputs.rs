@@ -2,7 +2,7 @@
 use blackboard_sat::lit::Formula;
 use std::fmt::Write;
 
-fn random_three(n: usize, m: usize, seed: u64, planted: bool) -> String {
+pub fn random_three(n: usize, m: usize, seed: u64, planted: bool) -> String {
     let mut state = seed;
     let mut draw = || {
         state ^= state << 13;

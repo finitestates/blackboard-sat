@@ -67,7 +67,7 @@ pub(super) enum Stmt {
     },
     Solve2Sat,
     SolveHorn,
-    Probe(usize),
+    Probe(usize, Option<u64>),
     TryModel {
         source: ModelSource,
         range: String,
@@ -314,6 +314,13 @@ pub(super) fn parse_seq_with_locals<'a>(
     text: &'a str,
     initial: &BTreeSet<String>,
 ) -> Result<Vec<Vec<Stmt>>, String> {
+    parse_sequence(text, initial, false)
+}
+pub(super) fn parse_sequence(
+    text: &str,
+    initial: &BTreeSet<String>,
+    reversible: bool,
+) -> Result<Vec<Vec<Stmt>>, String> {
     if text.len() > 1_048_576 {
         return Err(format!(
             "Statement source requested {} bytes, available 1048576",
@@ -355,7 +362,13 @@ pub(super) fn parse_seq_with_locals<'a>(
         for step in split_seq_top_level(input)? {
             out.try_reserve(1)
                 .map_err(|_| "Statement allocation failed")?;
-            out.push(parse_step(step, &mut pending, &mut locals, &mut copies)?)
+            out.push(parse_step(
+                step,
+                &mut pending,
+                &mut locals,
+                &mut copies,
+                reversible,
+            )?)
         }
         if out.is_empty() {
             return Err("Expected at least one sequence step".into());
@@ -477,6 +490,7 @@ fn parse_step<'a>(
     pending: &mut Vec<Pending<'a>>,
     locals: &mut Arc<BTreeSet<String>>,
     copies: &mut usize,
+    reversible: bool,
 ) -> Result<Stmt, String> {
     let step = step.trim();
     if step.is_empty() {
@@ -670,13 +684,24 @@ fn parse_step<'a>(
             if args.is_empty() {
                 return Err("Expected probe { STEPS }".into());
             }
-            let body_src = strip_outer_braces(args)?.unwrap_or(args);
+            let (budget, body_src) = match args.strip_prefix("budget=") {
+                Some(rest) if reversible => {
+                    let (k, _) = rest
+                        .split_once('{')
+                        .ok_or("Expected probe budget=K { STEPS }")?;
+                    (
+                        Some(k.trim().parse().map_err(|_| "Invalid probe budget")?),
+                        strip_outer_braces(&rest[k.len()..])?.ok_or("Expected probe block")?,
+                    )
+                }
+                _ => (None, strip_outer_braces(args)?.unwrap_or(args)),
+            };
             if body_src.is_empty() {
                 return Err("Expected at least one step inside probe { ... }".into());
             }
             let mut probe_locals = locals.clone();
             let body = parse_seq_depth(body_src, pending, &mut probe_locals)?;
-            Ok(Stmt::Probe(body))
+            Ok(Stmt::Probe(body, budget))
         }
         "try-model" => {
             let (kind, rest) = args

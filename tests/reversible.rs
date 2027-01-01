@@ -13,6 +13,19 @@ static TRACK: alloc::TrackingAlloc = alloc::TrackingAlloc;
 
 #[test]
 fn random_three_sat_matches_production_without_search_allocations() {
+    let gates = Formula::parse_dimacs("p cnf 4 3\n1 2 0\n-1 3 0\n-3 4 0").unwrap();
+    let mut board = UBoard::new(&gates).unwrap();
+    let mut projected = [0; 5];
+    let start = alloc::alloc_count();
+    board.ext_def_and(2, 4).unwrap();
+    board.ext_def_xor(3, 5).unwrap();
+    board.bve_step_fwd(1).unwrap();
+    board.subst_step_fwd(3, 5).unwrap();
+    assert!(board.solve_into(&mut projected).unwrap());
+    assert!(board.subst_step_bwd());
+    assert!(board.bve_step_bwd());
+    assert_eq!(alloc::alloc_count(), start);
+    assert!(gates.verify_model(&projected));
     let mut seed = 0x6a09_e667_f3bc_c909_u64;
     let mut random = || {
         seed ^= seed << 13;

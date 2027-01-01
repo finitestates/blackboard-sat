@@ -1,8 +1,10 @@
 From Coq Require Import Extraction ExtrOcamlBasic ExtrOcamlNatInt.
-Require ReversiblePilot UnifiedReversibleBoard ReversibleSearch ReversibleBVE.
+Require ReversiblePilot UnifiedReversibleBoard ReversibleSearch ReversibleBVE ReversibleSubstExt.
 
 Set Extraction Output Directory ".".
 Separate Extraction
+  ReversibleSubstExt.eval_formula ReversibleSubstExt.subst_formula
+  ReversibleSubstExt.lift_subst ReversibleSubstExt.and_def_clauses ReversibleSubstExt.xor_def_clauses
   ReversibleSearch.init_search ReversibleSearch.search_step_fwd
   ReversibleSearch.search_step_bwd ReversibleSearch.dfs_solve
   ReversibleSearch.eval_cnf_bool

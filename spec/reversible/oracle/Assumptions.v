@@ -1,0 +1,12 @@
+Require Import ReversibleSubstExt.
+Print Assumptions subst_lift_sound.
+Print Assumptions eqsplit_sound.
+Print Assumptions comp_binary_unit_sound.
+Print Assumptions binary_equiv_sound.
+Print Assumptions scc_subst_equisat.
+Print Assumptions ext_and_conservative.
+Print Assumptions ext_xor_conservative.
+Print Assumptions ext_and_roundtrip.
+Print Assumptions ext_xor_roundtrip.
+Print Assumptions ext_and_bound_preserved.
+Print Assumptions probe_telemetry_non_interfering.

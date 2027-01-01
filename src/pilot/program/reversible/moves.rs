@@ -17,12 +17,25 @@ impl Session<'_> {
         let i = rank.checked_sub(1).ok_or("Selector rank starts at one")?;
         let b = &self.board;
         let value = match key {
-            "@top-var" => top_degree_vars(b, rank)
-                .0
-                .get(i)
-                .copied()
-                .map(SelectorValue::Var),
-            "@top-jw" => discover_jw_lits(b).get(i).copied().map(SelectorValue::Lit),
+            "@top-var" | "@top-jw" => {
+                return self
+                    .scratch
+                    .ranked(b, key == "@top-jw", i)
+                    .map(|l| vec![l])
+                    .ok_or_else(|| miss("no_target"))
+            }
+            "@tightest-eo" if i == 0 => {
+                return self.scratch.tightest(b).ok_or_else(|| miss("no_target"))
+            }
+            "@top-pair" if i == 0 => {
+                let limit = b.indexed_count().min(4096);
+                self.charge(limit as u64)?;
+                return self
+                    .scratch
+                    .top_pair(&self.board, limit)
+                    .map(|(a, b)| vec![a, b])
+                    .ok_or_else(|| miss("no_target"));
+            }
             "@top-bal-var" => discover_bal_vars(b).get(i).copied().map(SelectorValue::Var),
             "@top-big-var" => discover_big_vars(b).get(i).copied().map(SelectorValue::Var),
             "@top-bve-shrink" => discover_bve_vars(b, true)
@@ -71,7 +84,11 @@ impl Session<'_> {
                     *x = lit_neg(*x);
                 }
             }
-            out.extend(values);
+            if out.is_empty() {
+                out = values;
+            } else {
+                out.extend(values);
+            }
         }
         Ok(out)
     }
@@ -91,7 +108,14 @@ impl Session<'_> {
         if seeds.is_empty() {
             return Err("Missing failed-literal seed".into());
         }
-        for v in self.board.neighborhood(&seeds, hops, limit) {
+        self.board.neighborhood(
+            &seeds,
+            hops,
+            limit,
+            &mut self.scratch.seen,
+            &mut self.scratch.queue,
+        );
+        for &v in &self.scratch.queue {
             let p = lit_pos(v);
             if !self.live(p) {
                 continue;
@@ -109,6 +133,9 @@ impl Session<'_> {
     }
 
     fn symmetry(&mut self, args: &str) -> ResultStep<()> {
+        if args == "mode=compact auto" && !self.board.active_cnf().any(|c| c.len() == 2) {
+            return Err(miss("missing_exclusion"));
+        }
         let symmetry::VerifiedSymmetry {
             pairs,
             original,
@@ -134,7 +161,9 @@ impl Session<'_> {
                     .collect()
             })
             .collect::<Vec<_>>();
-        self.board.append_clauses(&rows)?;
+        self.board
+            .append_clauses(&rows)
+            .map_err(|_| miss("arena_full"))?;
         Ok(())
     }
 
@@ -164,7 +193,9 @@ impl Session<'_> {
             .collect::<Vec<_>>();
         row.sort_unstable();
         row.dedup();
-        self.board.append_clauses(&[row])?;
+        self.board
+            .append_clauses(&[row])
+            .map_err(|_| miss("arena_full"))?;
         Ok(())
     }
 
@@ -178,6 +209,35 @@ impl Session<'_> {
     pub(super) fn primitive(&mut self, op: &str, args: &str, l: &mut Locals) -> ResultStep<Flow> {
         self.primitive_guard()?;
         match op {
+            "compact" | "normalize" | "scc" | "pass" => return self.normalize(op, args),
+            "subst" | "ext-def" | "ext-xor" => {
+                let xs = self.operands(args, l)?;
+                let &[a, b] = xs.as_slice() else {
+                    return Err(miss("expected_pair"));
+                };
+                let (a, b) = (lit_to_dimacs(a), lit_to_dimacs(b));
+                if op == "subst" {
+                    let result = self
+                        .board
+                        .subst_step_fwd(a.unsigned_abs(), if a < 0 { -b } else { b })
+                        .map_err(|_| miss("subst_rejected"))?;
+                    if self.mode == ExecMode::Node {
+                        self.restricted = true;
+                    }
+                    return Ok(if result.conflict {
+                        Flow::Answer(None)
+                    } else {
+                        Flow::Next
+                    });
+                }
+                let fresh = if op == "ext-def" {
+                    self.board.ext_def_and(a, b)
+                } else {
+                    self.board.ext_def_xor(a, b)
+                };
+                self.registers[5] = fresh.map_err(|_| miss("extension_rejected"))? as i64;
+                return Ok(Flow::Next);
+            }
             "assume" => {
                 let values = self.operands(args, l)?;
                 if values.is_empty() {
@@ -252,11 +312,18 @@ impl Session<'_> {
                 if !self.board.probe_conflict(&cube, &mut self.stats)? {
                     return Err(miss("not_rup"));
                 }
-                self.board.append_clauses(&[row])?;
+                self.board
+                    .append_clauses(&[row])
+                    .map_err(|_| miss("arena_full"))?;
             }
             "del-clause" => {
                 let cid = self.integer(args.strip_prefix("--rup").ok_or("Expected --rup")?, l)?;
-                if cid < 0 || !self.board.delete_rup(cid as usize, &mut self.stats)? {
+                if cid < 0
+                    || !self
+                        .board
+                        .delete_rup(cid as usize, &mut self.scratch.row, &mut self.stats)
+                        .map_err(|_| miss("missing_clause"))?
+                {
                     return Err(miss("not_rup"));
                 }
             }
@@ -330,7 +397,12 @@ impl Session<'_> {
             }
             match s.op.as_str() {
                 "split" if ls.len() == 1 => {
-                    vec![Choice::Cube(ls.clone()), Choice::Cube(vec![lit_neg(ls[0])])]
+                    vec![Choice::Single(ls[0]), Choice::Single(lit_neg(ls[0]))]
+                }
+                "eqsplit" if ls.len() == 2 && lit_var(ls[0]) != lit_var(ls[1]) => {
+                    let v = lit_var(ls[0]) as u32;
+                    let r = lit_to_dimacs(ls[1]);
+                    vec![Choice::Subst(v, r), Choice::Subst(v, -r)]
                 }
                 "clausesplit" => {
                     if ls.iter().any(|&x| ls.contains(&lit_neg(x))) {
@@ -368,7 +440,7 @@ impl Session<'_> {
                         }
                         _ => return Err("Invalid choicesplit order".into()),
                     }
-                    ls.into_iter().map(|x| Choice::Cube(vec![x])).collect()
+                    ls.into_iter().map(Choice::Single).collect()
                 }
                 _ => return Err("Expected one split literal".into()),
             }

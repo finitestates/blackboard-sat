@@ -17,13 +17,17 @@ impl UBoard {
     pub(super) fn mark(&mut self, retry: Option<Lit>) {
         assert!(self.free_marks > 0);
         self.free_marks -= 1;
-        self.record(UndoOp::Mark(retry));
+        self.record(UndoOp::Mark(
+            retry,
+            self.var_top,
+            self.lift_trail.len() as u32,
+        ));
     }
 
     pub(super) fn unwind_to_mark(&mut self) -> Option<Lit> {
         self.pending.clear();
         loop {
-            if let UndoOp::Mark(retry) = self.step_bwd() {
+            if let UndoOp::Mark(retry, ..) = self.step_bwd() {
                 return retry;
             }
         }
@@ -118,10 +122,41 @@ impl UBoard {
         model: &mut [u8],
         stats: &mut SearchStats,
     ) -> Result<bool, String> {
-        if model.len() != self.assign.len() + 1 {
+        let mut fuel = u64::MAX;
+        // A caller with the original DIMACS buffer needs a projected
+        // witness. Lift before dropping fresh variables used as representatives.
+        if self.var_top > self.orig_vars && model.len() == self.orig_vars as usize + 1 {
+            let mut storage = std::mem::take(&mut self.witness);
+            let full = &mut storage[..=self.num_vars()];
+            let result = self.solve_metered(full, stats, &mut fuel).and_then(|sat| {
+                if sat {
+                    self.lift_model(full)?;
+                    model.copy_from_slice(&full[..model.len()]);
+                }
+                Ok(sat)
+            });
+            full.fill(0);
+            self.witness = storage;
+            return result;
+        }
+        self.solve_metered(model, stats, &mut fuel)
+    }
+
+    pub(crate) fn solve_metered(
+        &mut self,
+        model: &mut [u8],
+        stats: &mut SearchStats,
+        fuel: &mut u64,
+    ) -> Result<bool, String> {
+        if model.len() != self.num_vars() + 1 {
             return Err("Incorrect reversible model buffer length".into());
         }
-        if self.free_marks <= self.assign.iter().filter(|v| v.is_none()).count() {
+        if self.free_marks
+            <= self.assign[..self.num_vars()]
+                .iter()
+                .filter(|v| v.is_none())
+                .count()
+        {
             return Err("Insufficient marks for reversible DFS".into());
         }
         *stats = SearchStats::default();
@@ -129,6 +164,14 @@ impl UBoard {
         self.mark(None);
         let mut consistent = self.seed_units(stats);
         loop {
+            if *fuel == 0 {
+                self.pending.clear();
+                while self.trail.len() > base {
+                    self.step_bwd();
+                }
+                return Err("Fuel exhausted".into());
+            }
+            *fuel -= 1;
             if !consistent {
                 while self.trail.len() > base {
                     if let Some(other) = self.unwind_to_mark() {

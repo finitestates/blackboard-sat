@@ -919,7 +919,7 @@ mod params;
 mod program;
 #[cfg(test)]
 pub(crate) use program::reversible::transaction_trace;
-pub use program::reversible::{PolicyError, ReversiblePilot};
+pub use program::reversible::{Evaluation, PolicyError, ReversiblePilot};
 mod repl;
 mod search;
 mod selectors;

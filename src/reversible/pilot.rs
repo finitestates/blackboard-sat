@@ -10,16 +10,14 @@ impl UBoard {
         if self.free_marks == 0 {
             return Err("Pilot mark budget exhausted".into());
         }
-        let depth = self.bve_trail.len();
+        let depth = self.lift_trail.len();
         self.mark(None);
         Ok(depth)
     }
 
     pub(crate) fn leave_scope(&mut self, depth: usize) {
-        while self.bve_trail.len() > depth {
-            self.bve_step_bwd();
-        }
         self.unwind_to_mark();
+        debug_assert_eq!(self.lift_trail.len(), depth);
     }
 
     pub(crate) fn assigned(&self, l: Lit) -> Option<bool> {
@@ -83,26 +81,26 @@ impl UBoard {
         Ok(())
     }
 
-    pub(crate) fn delete_rup(
-        &mut self,
-        id: usize,
-        stats: &mut SearchStats,
-    ) -> Result<bool, String> {
-        if id >= self.indexed_count() {
-            return Err("Clause index out of range".into());
-        }
-        let cube: Vec<_> = self
-            .indexed_clause(id)
-            .iter()
-            .copied()
-            .map(lit_neg)
-            .collect();
+    pub(crate) fn hide_indexed(&mut self, id: usize) {
         if id < self.sparse.active {
             self.hide_orig(self.sparse.ids[id]);
         } else {
             self.hide_der(self.der_sparse.ids[id - self.sparse.active]);
         }
-        let result = self.probe_conflict(&cube, stats);
+    }
+    pub(crate) fn delete_rup(
+        &mut self,
+        id: usize,
+        cube: &mut Vec<Lit>,
+        stats: &mut SearchStats,
+    ) -> Result<bool, String> {
+        if id >= self.indexed_count() {
+            return Err("Clause index out of range".into());
+        }
+        cube.clear();
+        cube.extend(self.indexed_clause(id).iter().copied().map(lit_neg));
+        self.hide_indexed(id);
+        let result = self.probe_conflict(cube, stats);
         if result != Ok(true) {
             self.step_bwd();
         }
@@ -110,9 +108,16 @@ impl UBoard {
     }
 
     /// Breadth-first traversal of the variable/clause incidence graph.
-    pub(crate) fn neighborhood(&self, seeds: &[Lit], hops: usize, limit: usize) -> Vec<usize> {
-        let mut seen = vec![false; self.num_vars() + 1];
-        let mut queue = Vec::new();
+    pub(crate) fn neighborhood(
+        &self,
+        seeds: &[Lit],
+        hops: usize,
+        limit: usize,
+        seen: &mut [bool],
+        queue: &mut Vec<usize>,
+    ) {
+        seen.fill(false);
+        queue.clear();
         for &l in seeds {
             let v = lit_var(l);
             if !seen[v] && queue.len() < limit {
@@ -144,7 +149,7 @@ impl UBoard {
                                 seen[v] = true;
                                 queue.push(v);
                                 if queue.len() == limit {
-                                    return queue;
+                                    return;
                                 }
                             }
                         }
@@ -153,7 +158,6 @@ impl UBoard {
             }
             begin = end;
         }
-        queue
     }
 }
 

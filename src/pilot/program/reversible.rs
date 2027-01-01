@@ -6,6 +6,17 @@ use crate::reversible::{BoardView, SearchStats, UBoard};
 use ast::{Code, Stmt};
 mod eval;
 mod moves;
+mod normal;
+use normal::PilotScratch;
+const REGISTERS: [&str; 6] = [
+    "last_probe_outcome",
+    "last_probe_fuel",
+    "last_probe_dvars",
+    "last_probe_dclauses",
+    "last_probe_dlits",
+    "last_ext",
+];
+const TIMEOUT: &str = "Fuel exhausted";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PolicyError {
@@ -46,7 +57,9 @@ impl ReversiblePilot {
                 let (name, params) = call(head.trim()).map_err(PolicyError::Invalid)?;
                 if name == "rec"
                     || routines.contains_key(name)
-                    || params.iter().any(|p| !control::identifier(p))
+                    || params
+                        .iter()
+                        .any(|p| !control::identifier(p) || REGISTERS.contains(&p.as_str()))
                 {
                     return Err(PolicyError::Invalid(format!("Invalid macro {head}")));
                 }
@@ -59,21 +72,52 @@ impl ReversiblePilot {
         routines.insert("rec".into(), (vec![], &entry));
         let mut compiled = BTreeMap::new();
         for (name, (params, body)) in &routines {
-            let code = ast::parse_seq_with_locals(body, &params.iter().cloned().collect())
-                .map_err(PolicyError::Invalid)?;
+            // The shared arithmetic parser accepts scalar identifiers. Lower
+            // only complete register tokens, leaving dotted memory keys alone.
+            let mut text = String::new();
+            for part in
+                body.split_inclusive(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
+            {
+                let word = part
+                    .trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.');
+                let alias = word.strip_prefix("probe.").and_then(|s| {
+                    REGISTERS
+                        .iter()
+                        .find(|r| r.strip_prefix("last_probe_") == Some(s))
+                });
+                text.push_str(alias.copied().unwrap_or(word));
+                text.push_str(&part[word.len()..]);
+            }
+            let initial = params
+                .iter()
+                .cloned()
+                .chain(REGISTERS.map(String::from))
+                .collect();
+            let code = ast::parse_sequence(&text, &initial, true).map_err(PolicyError::Invalid)?;
             for stmt in code.iter().flatten() {
+                let binding = match stmt {
+                    Stmt::Int { name, .. } | Stmt::For { name, .. } | Stmt::Let { name, .. } => {
+                        Some(name.as_str())
+                    }
+                    Stmt::Set { args, .. } => args.split_once('=').map(|(s, _)| s.trim()),
+                    _ => None,
+                };
+                if binding.is_some_and(|s| REGISTERS.contains(&s)) {
+                    return Err(PolicyError::Invalid("Read-only status register".into()));
+                }
                 let unsupported = match stmt {
                     Stmt::Split(s)
                         if !matches!(
                             s.op.as_str(),
-                            "split" | "choicesplit" | "cubesplit" | "clausesplit"
+                            "split" | "eqsplit" | "choicesplit" | "cubesplit" | "clausesplit"
                         ) =>
                     {
                         Some(s.op.as_str())
                     }
                     Stmt::CallOrPrimitive { op, args, .. } if !routines.contains_key(op) => {
                         match op.as_str() {
-                            "assume" | "resolve" | "res-pair" => None,
+                            "ext-def" | "ext-xor" | "subst" | "normalize" | "compact" | "scc"
+                            | "pass" | "assume" | "resolve" | "res-pair" => None,
                             "add-clause" | "del-clause"
                                 if args.split_whitespace().next() == Some("--rup") =>
                             {
@@ -100,7 +144,8 @@ impl ReversiblePilot {
                 if token.starts_with('@')
                     && !matches!(
                         token,
-                        "@top-var"
+                        "@top-pair"
+                            | "@top-var"
                             | "@top-jw"
                             | "@top-bal-var"
                             | "@top-big-var"
@@ -139,7 +184,9 @@ impl ReversiblePilot {
             return Err(PolicyError::Invalid("Incorrect model buffer length".into()));
         }
         let mut session = Session::new(self, f).map_err(PolicyError::Execution)?;
-        let result = session.solve(f).map_err(PolicyError::Execution)?;
+        let result = session
+            .solve(f)
+            .map_err(|e| PolicyError::Execution(e.into()))?;
         *stats = session.stats;
         if let Some(answer) = result {
             model.copy_from_slice(&answer);
@@ -186,6 +233,8 @@ enum Flow {
     Split(Branch),
 }
 enum Choice {
+    Subst(u32, i32),
+    Single(Lit),
     Cube(Vec<Lit>),
     Clause(Vec<Lit>),
 }
@@ -199,6 +248,7 @@ struct Parent {
     depth: usize,
     path: memory::Bank,
     lit: i64,
+    registers: [i64; 6],
 }
 
 struct Session<'a> {
@@ -211,25 +261,45 @@ struct Session<'a> {
     work: Work,
     parents: Vec<Parent>,
     remaining: usize,
+    fuel: u64,
+    registers: [i64; 6],
+    scratch: PilotScratch,
+    peak_ext: u32,
+    peak_slots: usize,
     bulk: control::Bulk,
     restricted: bool,
 }
 
 impl<'a> Session<'a> {
     fn new(policy: &'a ReversiblePilot, f: &Formula) -> Result<Self, String> {
+        Self::configured(policy, f, UBoard::default_ext(f), u64::MAX)
+    }
+    fn configured(
+        policy: &'a ReversiblePilot,
+        f: &Formula,
+        ext: usize,
+        fuel: u64,
+    ) -> Result<Self, String> {
         let n = f.num_vars;
-        // Keep room for one compact eight-coordinate lex leader (36
-        // literals), a root scope, child scopes, probes and the DFS suffix.
-        let board = UBoard::with_marks(
+        let max = n + ext;
+        let c = f.active_clause_count() + n + 8 + 4 * ext;
+        let board = UBoard::with_limits(
             f,
-            f.active_clause_count() + n + 8,
-            f.input_lits() + 4 * n + 36,
-            n,
-            2 * n + 8,
+            c,
+            f.input_lits() + 4 * n + 36 + 12 * ext,
+            max,
+            2 * max + 8,
+            ext,
         )?;
+        let scratch = PilotScratch::new(max, c + f.active_clause_count());
         Ok(Self {
             policy,
             board,
+            scratch,
+            fuel,
+            registers: [0; 6],
+            peak_ext: 0,
+            peak_slots: 0,
             memory: Default::default(),
             undo: Default::default(),
             mode: ExecMode::Node,
@@ -277,10 +347,11 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    fn solve(&mut self, f: &Formula) -> Result<Option<Vec<u8>>, String> {
+    fn solve(&mut self, f: &Formula) -> ResultStep<Option<Vec<u8>>> {
         loop {
             let root = self.enter(ExecMode::Node)?;
             self.restricted = false;
+            self.registers = [0; 6];
             let result = self.search(f);
             // Errors and restarts discard unfinished children without hooks.
             while let Some(parent) = self.parents.pop() {
@@ -292,7 +363,7 @@ impl<'a> Session<'a> {
                 Ok(Flow::Answer(None)) if self.restricted => {
                     // An explicit assumption only decides a restriction. Check a
                     // negative result on the restored, unrestricted board.
-                    let Flow::Answer(answer) = self.dfs().map_err(String::from)? else {
+                    let Flow::Answer(answer) = self.dfs()? else {
                         unreachable!()
                     };
                     if answer.as_ref().is_some_and(|m| !f.verify_model(m)) {
@@ -302,7 +373,7 @@ impl<'a> Session<'a> {
                 }
                 Ok(Flow::Answer(answer)) => return Ok(answer),
                 Ok(_) => return Err("Unresolved Pilot node".into()),
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e),
             }
         }
     }
@@ -310,6 +381,7 @@ impl<'a> Session<'a> {
     fn restore(&mut self, parent: Parent) -> Branch {
         self.board.leave_scope(parent.depth);
         self.memory.path = parent.path;
+        self.registers = parent.registers;
         Arc::make_mut(&mut self.memory.trail).pop();
         parent.branch
     }
@@ -318,6 +390,8 @@ impl<'a> Session<'a> {
         let choice = branch.choices.next().ok_or("Empty partition")?;
         let lit = match &choice {
             Choice::Cube(ls) => ls.first().map_or(0, |&l| lit_to_dimacs(l) as i64),
+            Choice::Subst(_, r) => *r as i64,
+            Choice::Single(l) => lit_to_dimacs(*l) as i64,
             Choice::Clause(_) => 0,
         };
         let depth = self.enter(ExecMode::Node)?;
@@ -327,8 +401,17 @@ impl<'a> Session<'a> {
             depth,
             path: self.memory.path.clone(),
             lit,
+            registers: self.registers,
         });
         let ok = match choice {
+            Choice::Single(l) => self.board.propagate(Some(l), &mut self.stats),
+            Choice::Subst(v, r) => {
+                !self
+                    .board
+                    .subst_step_fwd(v, r)
+                    .map_err(|_| miss("subst_rejected"))?
+                    .conflict
+            }
             Choice::Cube(ls) => ls
                 .into_iter()
                 .all(|l| self.board.propagate(Some(l), &mut self.stats)),
@@ -337,6 +420,7 @@ impl<'a> Session<'a> {
                 self.board.propagate(None, &mut self.stats)
             }
         };
+        self.sample();
         Ok(if ok { Flow::Next } else { Flow::Answer(None) })
     }
 
@@ -350,7 +434,7 @@ impl<'a> Session<'a> {
             flow = match flow {
                 Flow::Next => {
                     if self.board.active_clause_count() == 0 {
-                        self.finish(vec![0; f.num_vars + 1])?
+                        self.finish(vec![0; self.board.num_vars() + 1])?
                     } else {
                         let name = self
                             .parents
@@ -404,19 +488,36 @@ impl<'a> Session<'a> {
 
     fn finish(&self, mut answer: Vec<u8>) -> ResultStep<Flow> {
         self.board.complete_assignment(&mut answer)?;
+        answer.truncate(self.board.orig_vars as usize + 1);
         Ok(Flow::Answer(Some(answer)))
     }
 
+    fn sample(&mut self) {
+        self.peak_ext = self
+            .peak_ext
+            .max(self.board.num_vars() as u32 - self.board.orig_vars);
+        self.peak_slots = self.peak_slots.max(self.board.derived_count());
+    }
+    fn charge(&mut self, cost: u64) -> ResultStep<()> {
+        if cost > self.fuel {
+            self.fuel = 0;
+            return Err(TIMEOUT.into());
+        }
+        self.fuel -= cost;
+        Ok(())
+    }
     fn dfs(&mut self) -> ResultStep<Flow> {
         let mut answer = vec![0; self.board.num_vars() + 1];
         let mut s = SearchStats::default();
-        let sat = self.board.solve_with_stats(&mut answer, &mut s)?;
+        let sat = self
+            .board
+            .solve_metered(&mut answer, &mut s, &mut self.fuel);
         self.stats.decisions += s.decisions;
         self.stats.propagations += s.propagations;
         self.stats.backtracks += s.backtracks;
         self.stats.clause_visits += s.clause_visits;
         self.stats.lit_inspections += s.lit_inspections;
-        if sat {
+        if sat? {
             self.finish(answer)
         } else {
             Ok(Flow::Answer(None))
@@ -467,4 +568,59 @@ pub(crate) fn transaction_trace(f: &Formula, x: i32) -> Vec<String> {
         ));
     }
     out
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Evaluation {
+    pub status: &'static str,
+    pub fuel: u64,
+    pub decisions: u64,
+    pub ext_vars_used: u32,
+    pub peak_slots: usize,
+}
+impl ReversiblePilot {
+    /// Run a fresh session. Session::search checks lifted witnesses before
+    /// allowing SAT to escape. Only resource and target errors are sweep data.
+    pub fn evaluate(
+        &self,
+        f: &Formula,
+        cap: u64,
+        ext: Option<u32>,
+    ) -> Result<Evaluation, PolicyError> {
+        let ext = ext.map_or_else(|| UBoard::default_ext(f), |e| e as usize);
+        if ext > 1_000_000 {
+            return Err(PolicyError::Invalid(
+                "Extension capacity exceeds sweep limit".into(),
+            ));
+        }
+        let mut session = Session::configured(self, f, ext, cap).map_err(PolicyError::Execution)?;
+        let status = match session.solve(f) {
+            Ok(Some(_)) => "SAT",
+            Ok(None) => "UNSAT",
+            Err(StepError::Fatal(e))
+                if e == TIMEOUT || e == "Reversible Pilot statement budget exhausted" =>
+            {
+                "TIMEOUT"
+            }
+            Err(StepError::Target(..)) => "REJECTED",
+            Err(StepError::Fatal(e))
+                if matches!(
+                    e.as_str(),
+                    "Pilot mark budget exhausted"
+                        | "Insufficient marks for reversible DFS"
+                        | "Pilot derived arena exhausted"
+                ) =>
+            {
+                "REJECTED"
+            }
+            Err(StepError::Fatal(e)) => return Err(PolicyError::Execution(e)),
+        };
+        Ok(Evaluation {
+            status,
+            fuel: cap - session.fuel,
+            decisions: session.stats.decisions,
+            ext_vars_used: session.peak_ext,
+            peak_slots: session.peak_slots,
+        })
+    }
 }

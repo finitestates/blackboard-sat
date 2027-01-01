@@ -76,7 +76,7 @@ impl UBoard {
 
 impl BoardView for UBoard {
     fn num_vars(&self) -> usize {
-        self.assign.len()
+        self.var_top as usize
     }
     fn indexed_count(&self) -> usize {
         self.active_clause_count()
