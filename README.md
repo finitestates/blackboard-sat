@@ -17,6 +17,11 @@ cargo build --release --bin blackboard_sat
 ./target/release/blackboard_sat problem.cnf --leaf-limit 14 --verify --stats
 ./target/release/blackboard_sat problem.cnf --threads 4 --leaf-limit 14 --verify --stats
 
+# Experimental reversible DFS for small CNFs. Always verifies SAT models.
+# Search allocates no heap memory after board and model setup.
+./target/release/blackboard_sat --reversible problem.cnf --model
+cargo test --test reversible -- --nocapture
+
 # Opt-in SAT-seeking lightning-rod sniper (bounded pre-pass on 1T, integrated ParOrPool worker on >=2T)
 ./target/release/blackboard_sat problem.cnf --sat-rod 16 --verify --stats
 ./target/release/blackboard_sat problem.cnf --threads 4 --sat-rod 16 --verify --stats

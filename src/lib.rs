@@ -13,6 +13,7 @@ pub mod pilot;
 pub mod pilot_ops;
 pub mod prop;
 pub mod reduce;
+pub mod reversible;
 pub mod rfs;
 pub mod scheduler;
 pub mod subsumption;
