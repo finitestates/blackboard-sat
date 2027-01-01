@@ -41,27 +41,28 @@ impl Board {
         {
             return Err("Invalid variable in reversible board".into());
         }
-        let m =
-            formula.num_clauses() + formula.unit_lits.len() + usize::from(formula.unsat_on_load);
-        let mut clauses = Vec::with_capacity(m);
-        let mut add = |lits: &[Lit]| {
-            clauses.push(ClauseSlice {
+        let empty = formula.unsat_on_load.then_some(&[][..]);
+        let units = formula.unit_lits.iter().map(std::slice::from_ref);
+        let rest = (0..formula.num_clauses()).map(|cid| formula.clause(cid));
+        Self::from_validated(n, empty.into_iter().chain(units).chain(rest))
+    }
+
+    // Both the DIMACS input and BVE residual use the same fixed search layout.
+    pub(super) fn from_validated<'a>(
+        n: usize,
+        input: impl Iterator<Item = &'a [Lit]>,
+    ) -> Result<Self, String> {
+        let clauses: Vec<_> = input
+            .map(|lits| ClauseSlice {
                 lits: lits.to_vec(),
                 active: lits.len(),
             })
-        };
-        if formula.unsat_on_load {
-            add(&[]);
-        }
-        for unit in &formula.unit_lits {
-            add(std::slice::from_ref(unit));
-        }
-        for cid in 0..formula.num_clauses() {
-            add(formula.clause(cid));
-        }
+            .collect();
+        let m = clauses.len();
+        let literals: usize = clauses.iter().map(|c| c.active).sum();
         // Each clause and literal crosses its boundary at most once per
         // live path. At most n assignments and n + 1 marks coexist.
-        let bound = m + formula.input_lits() + 2 * n + 1;
+        let bound = m + literals + 2 * n + 1;
         let mut trail = Vec::new();
         trail
             .try_reserve_exact(bound)

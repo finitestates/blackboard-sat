@@ -160,6 +160,14 @@ Detailed historical benchmark tables (v30–v36) and ongoing experimental result
 - **Standalone logical compiler (`--compile-fast`, v30):** `1.43×–1.46×` overall wall-time speedup (`+9` to `+10` solved out of 173) in front of MiniSat, CaDiCaL, and CryptoMiniSat5, including `668×–705×` on PHP 6–13 and `205×–233×` on algebraic-structured families.
 - **FSS constant-reach gate & SAT sniper (v34–v36):** `--fl-reach 75` cuts random 3-SAT wall time to `0.66×–0.82×`; opt-in `--sat-rod 16` cuts 1T SAT wall time to `0.328×` (`0.615×` overall).
 
+## Experimental reversible elimination
+
+The Rust API [BveBoard](src/reversible/bve.rs) accepts separate limits for derived clauses, literal occurrences and undo frames. An elimination that exceeds a limit or increases the active clause count leaves the board unchanged. Hidden derived clauses retain their storage until rollback.
+
+Call `bve_step_fwd` with one-based variable IDs, build a separate DFS board with `residual_board`, then call `lift_model` on a SAT result before undoing the steps. Building the residual board allocates a copy of the active formula. The `--reversible` CLI continues to run DFS alone.
+
+Run `cargo test --lib reversible::bve` for budget, model and rollback properties and `cargo test --test reversible` for differential and allocation checks.
+
 ## Testing
 
 ```bash
