@@ -15,20 +15,25 @@ impl Session<'_> {
 
     pub(super) fn select(&mut self, key: &str, rank: usize) -> ResultStep<Vec<Lit>> {
         let i = rank.checked_sub(1).ok_or("Selector rank starts at one")?;
-        let b = &self.board;
+        let active_clauses = self.board.active_clause_count() as u64;
         let value = match key {
             "@top-var" | "@top-jw" => {
+                self.charge(active_clauses)?;
                 return self
                     .scratch
-                    .ranked(b, key == "@top-jw", i)
+                    .ranked(&self.board, key == "@top-jw", i)
                     .map(|l| vec![l])
-                    .ok_or_else(|| miss("no_target"))
+                    .ok_or_else(|| miss("no_target"));
             }
             "@tightest-eo" if i == 0 => {
-                return self.scratch.tightest(b).ok_or_else(|| miss("no_target"))
+                self.charge(active_clauses.saturating_mul(2))?;
+                return self
+                    .scratch
+                    .tightest(&self.board)
+                    .ok_or_else(|| miss("no_target"));
             }
             "@top-pair" if i == 0 => {
-                let limit = b.indexed_count().min(4096);
+                let limit = self.board.indexed_count().min(4096);
                 self.charge(limit as u64)?;
                 return self
                     .scratch
@@ -36,23 +41,49 @@ impl Session<'_> {
                     .map(|(a, b)| vec![a, b])
                     .ok_or_else(|| miss("no_target"));
             }
-            "@top-bal-var" => discover_bal_vars(b).get(i).copied().map(SelectorValue::Var),
-            "@top-big-var" => discover_big_vars(b).get(i).copied().map(SelectorValue::Var),
-            "@top-bve-shrink" => discover_bve_vars(b, true)
-                .get(i)
-                .copied()
-                .map(SelectorValue::Var),
-            "@top-amo-var" | "@top-eo-var" | "@smallest-eo" | "@tightest-eo" => flight::group(
-                b,
-                key,
-                i,
-                &mut self.work,
-                &mut Default::default(),
-                selectors::DiscoveryLimit { remaining: None },
-            ),
+            "@top-bal-var" => {
+                self.charge(active_clauses)?;
+                discover_bal_vars(&self.board)
+                    .get(i)
+                    .copied()
+                    .map(SelectorValue::Var)
+            }
+            "@top-big-var" => {
+                self.charge(active_clauses)?;
+                discover_big_vars(&self.board)
+                    .get(i)
+                    .copied()
+                    .map(SelectorValue::Var)
+            }
+            "@top-bve-shrink" => {
+                self.charge(active_clauses)?;
+                discover_bve_vars(&self.board, true)
+                    .get(i)
+                    .copied()
+                    .map(SelectorValue::Var)
+            }
+            "@top-amo-var" | "@top-eo-var" | "@smallest-eo" | "@tightest-eo" => {
+                let out = flight::group(
+                    &self.board,
+                    key,
+                    i,
+                    &mut self.work,
+                    &mut Default::default(),
+                    selectors::DiscoveryLimit { remaining: None },
+                );
+                self.flush_work()?;
+                out
+            }
             "@top-sym" if i == 0 => {
-                symmetry::discover_pair_in(b, 32, &mut self.work, &mut self.scratch.sym)
-                    .map(|(a, b)| SelectorValue::Lits(vec![a as i64, b as i64]))
+                let out = symmetry::discover_pair_in(
+                    &self.board,
+                    32,
+                    &mut self.work,
+                    &mut self.scratch.sym,
+                )
+                .map(|(a, b)| SelectorValue::Lits(vec![a as i64, b as i64]));
+                self.flush_work()?;
+                out
             }
             _ => return Err(format!("Unsupported selector {key}").into()),
         };
@@ -117,13 +148,19 @@ impl Session<'_> {
             &mut self.scratch.seen,
             &mut self.scratch.queue,
         );
-        for &v in &self.scratch.queue {
+        let cand_count = self.scratch.queue.len();
+        self.charge(cand_count as u64)?;
+        for idx in 0..cand_count {
+            let v = self.scratch.queue[idx];
             let p = lit_pos(v);
             if !self.live(p) {
                 continue;
             }
             for test in [p, lit_neg(p)] {
-                if self.board.probe_conflict(&[test], &mut self.stats)? {
+                let visits = self.stats.clause_visits;
+                let conflict = self.board.probe_conflict(&[test], &mut self.stats)?;
+                self.charge(1 + self.stats.clause_visits.saturating_sub(visits))?;
+                if conflict {
                     if !self.board.propagate(Some(lit_neg(test)), &mut self.stats) {
                         return Ok(false);
                     }
@@ -136,33 +173,46 @@ impl Session<'_> {
 
     fn symmetry(&mut self, args: &str) -> ResultStep<()> {
         if args == "mode=compact auto" && !self.board.active_cnf().any(|c| c.len() == 2) {
+            self.charge(self.board.active_clause_count() as u64)?;
             return Err(miss("missing_exclusion"));
         }
-        let symmetry::VerifiedSymmetry {
-            pairs,
-            original,
-            compact,
-        } = symmetry::verified_pairs(&self.board, args, &mut self.work, &mut self.scratch.sym)?;
-        if !compact
-            || pairs.is_empty()
-            || pairs.len() > 8
-            || !pairs
-                .iter()
-                .all(|&(x, y)| symmetry::has_binary_exclusion(original, x, y, &mut self.work))
-        {
-            return Err(miss("missing_exclusion"));
-        }
-        // A compact prefix has at most eight rows of length at most eight.
+        let verified =
+            symmetry::verified_pairs(&self.board, args, &mut self.work, &mut self.scratch.sym);
         let mut storage = [[0; 8]; 8];
-        for (i, &(_, y)) in pairs.iter().enumerate() {
-            for j in 0..i {
-                storage[i][j] = pairs[j].0;
+        let count = match verified {
+            Ok(symmetry::VerifiedSymmetry {
+                pairs,
+                original,
+                compact,
+            }) => {
+                if !compact
+                    || pairs.is_empty()
+                    || pairs.len() > 8
+                    || !pairs.iter().all(|&(x, y)| {
+                        symmetry::has_binary_exclusion(original, x, y, &mut self.work)
+                    })
+                {
+                    self.flush_work()?;
+                    return Err(miss("missing_exclusion"));
+                }
+                // A compact prefix has at most eight rows of length at most eight.
+                for (i, &(_, y)) in pairs.iter().enumerate() {
+                    for j in 0..i {
+                        storage[i][j] = pairs[j].0;
+                    }
+                    storage[i][i] = lit_neg(y);
+                }
+                pairs.len()
             }
-            storage[i][i] = lit_neg(y);
-        }
+            Err(err) => {
+                self.flush_work()?;
+                return Err(err);
+            }
+        };
+        self.flush_work()?;
         let rows: [&[Lit]; 8] = std::array::from_fn(|i| &storage[i][..=i]);
         self.board
-            .append_clauses(&rows[..pairs.len()])
+            .append_clauses(&rows[..count])
             .map_err(|_| miss("arena_full"))?;
         Ok(())
     }
@@ -217,9 +267,16 @@ impl Session<'_> {
                 };
                 let (a, b) = (lit_to_dimacs(a), lit_to_dimacs(b));
                 if op == "subst" {
+                    let v = a.unsigned_abs();
+                    if v != b.unsigned_abs() {
+                        let p = lit_pos(v as usize);
+                        let occ =
+                            self.board.lit_occ_count(p) + self.board.lit_occ_count(lit_neg(p));
+                        self.charge(occ as u64)?;
+                    }
                     let result = self
                         .board
-                        .subst_step_fwd(a.unsigned_abs(), if a < 0 { -b } else { b })
+                        .subst_step_fwd(v, if a < 0 { -b } else { b })
                         .map_err(|_| miss("subst_rejected"))?;
                     if self.mode == ExecMode::Node {
                         self.restricted = true;
@@ -230,6 +287,7 @@ impl Session<'_> {
                         Flow::Next
                     });
                 }
+                self.charge(if op == "ext-xor" { 4 } else { 3 })?;
                 let fresh = if op == "ext-def" {
                     self.board.ext_def_and(a, b)
                 } else {
@@ -247,7 +305,13 @@ impl Session<'_> {
                     self.restricted = true;
                 }
                 for x in values {
-                    if !self.board.propagate(Some(x), &mut self.stats) {
+                    let props = self.stats.propagations;
+                    let ok = self.board.propagate(Some(x), &mut self.stats);
+                    let delta = self.stats.propagations.saturating_sub(props);
+                    if delta > 0 {
+                        self.charge(delta)?;
+                    }
+                    if !ok {
                         return Ok(Flow::Answer(None));
                     }
                 }
@@ -264,9 +328,17 @@ impl Session<'_> {
                     .unwrap_or("2048")
                     .parse::<usize>()
                     .map_err(|_| "Invalid resolvent limit")?;
+                let v = lit_var(xs[0]);
+                let p = lit_pos(v);
+                let pos = self.board.lit_occ_count(p) as u64;
+                let neg = self.board.lit_occ_count(lit_neg(p)) as u64;
+                self.charge(
+                    pos.saturating_add(neg)
+                        .saturating_add(pos.saturating_mul(neg)),
+                )?;
                 let used = self.board.derived_count();
                 self.board
-                    .bve_step_fwd(lit_var(xs[0]))
+                    .bve_step_fwd(v)
                     .map_err(|_| miss("bve_rejected"))?;
                 if self.board.derived_count() - used > cap {
                     self.sample();
@@ -310,7 +382,10 @@ impl Session<'_> {
                     return Err(miss("inactive"));
                 }
                 let cube = row.iter().copied().map(lit_neg).collect::<Vec<_>>();
-                if !self.board.probe_conflict(&cube, &mut self.stats)? {
+                let visits = self.stats.clause_visits;
+                let conflict = self.board.probe_conflict(&cube, &mut self.stats)?;
+                self.charge(self.stats.clause_visits.saturating_sub(visits))?;
+                if !conflict {
                     return Err(miss("not_rup"));
                 }
                 self.board
@@ -319,12 +394,14 @@ impl Session<'_> {
             }
             "del-clause" => {
                 let cid = self.integer(args.strip_prefix("--rup").ok_or("Expected --rup")?, l)?;
-                if cid < 0
-                    || !self
+                let visits = self.stats.clause_visits;
+                let deleted = cid >= 0
+                    && self
                         .board
                         .delete_rup(cid as usize, &mut self.scratch.row, &mut self.stats)
-                        .map_err(|_| miss("missing_clause"))?
-                {
+                        .map_err(|_| miss("missing_clause"))?;
+                self.charge(self.stats.clause_visits.saturating_sub(visits))?;
+                if !deleted {
                     return Err(miss("not_rup"));
                 }
             }
@@ -358,9 +435,13 @@ impl Session<'_> {
             if !cubes
                 .iter()
                 .any(|c| c.iter().all(|x| assignment.contains(x)))
-                && !self.board.probe_conflict(&assignment, &mut self.stats)?
             {
-                return Err(miss("incomplete_cover"));
+                let visits = self.stats.clause_visits;
+                let conflict = self.board.probe_conflict(&assignment, &mut self.stats)?;
+                self.charge(1 + self.stats.clause_visits.saturating_sub(visits))?;
+                if !conflict {
+                    return Err(miss("incomplete_cover"));
+                }
             }
         }
         Ok(())
@@ -378,6 +459,7 @@ impl Session<'_> {
             && matches!(s.raw_args_pre.as_str(), "@top-var" | "@top-jw")
             && !l.handles.contains_key(&s.raw_args_pre)
         {
+            self.charge(self.board.active_clause_count() as u64)?;
             let x = self
                 .scratch
                 .ranked(&self.board, s.raw_args_pre == "@top-jw", 0)
@@ -432,6 +514,7 @@ impl Session<'_> {
                     vec![Choice::Clause(ls), Choice::Cube(neg)]
                 }
                 "choicesplit" => {
+                    self.charge(self.board.active_clause_count() as u64)?;
                     // Revalidate a saved handle against the current residual.
                     let present = self
                         .board

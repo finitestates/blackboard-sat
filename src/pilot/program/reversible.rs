@@ -149,6 +149,7 @@ impl ReversiblePilot {
             }
             for token in body.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '@' | '-'))
             {
+                let token = token.trim_start_matches('-');
                 if token.starts_with('@')
                     && !matches!(
                         token,
@@ -442,6 +443,7 @@ impl<'a> Session<'a> {
             lit,
             registers: self.registers,
         });
+        let before_props = self.stats.propagations;
         let ok = match choice {
             Choice::Single(l) => self.board.propagate(Some(l), &mut self.stats),
             Choice::Subst(v, r) => {
@@ -459,6 +461,10 @@ impl<'a> Session<'a> {
                 self.board.propagate(None, &mut self.stats)
             }
         };
+        let props = self.stats.propagations.saturating_sub(before_props);
+        if props > 0 {
+            self.charge(props)?;
+        }
         self.sample();
         Ok(if ok { Flow::Next } else { Flow::Answer(None) })
     }
@@ -542,12 +548,19 @@ impl<'a> Session<'a> {
             self.probe_peak = self.probe_peak.max(used);
         }
     }
-    fn charge(&mut self, cost: u64) -> ResultStep<()> {
+    pub(super) fn charge(&mut self, cost: u64) -> ResultStep<()> {
         if cost > self.fuel {
             self.fuel = 0;
             return Err(TIMEOUT.into());
         }
         self.fuel -= cost;
+        Ok(())
+    }
+    pub(super) fn flush_work(&mut self) -> ResultStep<()> {
+        let delta = std::mem::take(&mut self.work).cost();
+        if delta > 0 {
+            self.charge(delta)?;
+        }
         Ok(())
     }
     fn dfs(&mut self) -> ResultStep<Flow> {

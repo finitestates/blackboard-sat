@@ -108,16 +108,32 @@ fn seeds(s: &str) -> Result<impl Iterator<Item = u64>> {
         .collect::<Result<Vec<_>>>()
         .map(|ranges| ranges.into_iter().flatten())
 }
-pub(super) fn php(k: usize) -> Result<String> {
+pub(super) fn php(k: usize, functional: bool) -> Result<String> {
     if !(1..=46340).contains(&k) {
         return Err("invalid hole count".into());
     }
-    let mut text = format!("p cnf {} {}\n", k * (k + 1), k + 1 + k * k * (k + 1) / 2);
+    let extra = if functional {
+        (k + 1) * k * (k - 1) / 2
+    } else {
+        0
+    };
+    let mut text = format!(
+        "p cnf {} {}\n",
+        k * (k + 1),
+        k + 1 + k * k * (k + 1) / 2 + extra
+    );
     for p in 0..=k {
         for h in 1..=k {
             write!(text, "{} ", p * k + h).unwrap()
         }
         text.push_str("0\n");
+        if functional {
+            for h1 in 1..=k {
+                for h2 in 1..h1 {
+                    writeln!(text, "-{} -{} 0", p * k + h1, p * k + h2).unwrap();
+                }
+            }
+        }
         for q in 0..p {
             for h in 1..=k {
                 writeln!(text, "-{} -{} 0", p * k + h, q * k + h).unwrap()
@@ -193,7 +209,11 @@ pub(super) fn load(
         });
         Ok(())
     };
-    for item in s.raw[split].split(';').map(str::trim) {
+    for item in s.raw[split]
+        .split(';')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+    {
         let item = item.strip_prefix("generator:").unwrap_or(item);
         match item.split(':').collect::<Vec<_>>().as_slice() {
             ["xor3", n, m, values] => {
@@ -218,9 +238,14 @@ pub(super) fn load(
                 }
             }
             ["xor3" | "tseitin", ..] => return Err(format!("invalid parity generator: {item}")),
-            ["php", bounds] => {
-                for k in range(bounds)? {
-                    add(format!("php-{k}"), "php", php(k as usize)?)?
+            [family @ ("php" | "fphp"), bounds] => {
+                let functional = *family == "fphp";
+                for k in seeds(bounds)? {
+                    add(
+                        format!("{family}-{k}"),
+                        family,
+                        php(k as usize, functional)?,
+                    )?
                 }
             }
             [family @ ("random3" | "planted3"), n, m, seeds] => {
@@ -294,5 +319,22 @@ mod tests {
         assert!(xor3(2, 5, 0).is_err() && xor3(4, 0, 1).is_err());
         assert!(tseitin(1, 3, 0).is_err() && tseitin(3, 1, 0).is_err());
         assert!(tseitin(usize::MAX, 3, 0).is_err());
+    }
+
+    #[test]
+    fn fphp_generator_emits_eo_rows_and_supports_comma_lists() {
+        let spec = Spec::parse("train=fphp:2,3;\nheld_out=php:2,3;").unwrap();
+        let mut cache = BTreeMap::new();
+        let cases = load(&spec, "train", &Policy::Oracle, &mut cache).unwrap();
+        assert_eq!(cases.len(), 2);
+        assert_eq!(cases[0].name, "fphp-2");
+        assert_eq!(cases[1].name, "fphp-3");
+        assert_eq!(cases[0].truth, "UNSAT");
+        assert_eq!(cases[1].truth, "UNSAT");
+        // Every pigeon row has explicit pairwise exclusions, so choicesplit @tightest-eo fires.
+        let p = ReversiblePilot::compile("choicesplit @tightest-eo").unwrap();
+        let eval = p.evaluate(&cases[1].f, 100_000, None).unwrap();
+        assert_eq!(eval.status, "UNSAT");
+        assert!(eval.decisions > 0);
     }
 }

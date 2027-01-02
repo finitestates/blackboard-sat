@@ -225,7 +225,12 @@ fn bva_macro_commits_and_probe_restores_the_complete_board() {
         Ok(Flow::Next)
     ));
     assert_eq!(s.board, before);
-    assert_eq!(s.registers[..6], [0, 5, -1, -2, -5, 0]);
+    assert_eq!(s.registers[0], 0);
+    assert!(
+        s.registers[1] > 5,
+        "expected RUP and gate work to be billed"
+    );
+    assert_eq!(s.registers[2..6], [-1, -2, -5, 0]);
     let root = s.enter(ExecMode::Node).unwrap();
     assert!(matches!(s.block(code, 0, &mut locals, 0), Ok(Flow::Next)));
     assert_eq!(s.memory.search["status"], 0);
@@ -252,18 +257,18 @@ fn bva_macro_commits_and_probe_restores_the_complete_board() {
 #[test]
 fn probe_exits_and_caps() {
     let f = Formula::parse_dimacs(CNF).unwrap();
-    for (body, status) in [
-        ("noop", 0),
-        ("assume 1 -1", 1),
-        ("loop { noop }", 2),
-        ("subst 1 1", 3),
+    for (body, status, expected_spent) in [
+        ("noop", 0, 1),
+        ("assume 1 -1", 1, 4),
+        ("loop { noop }", 2, 7),
+        ("subst 1 1", 3, 1),
     ] {
         let p=ReversiblePilot::compile(&format!("probe budget=7 {{ {body} }} ; set search.result = last_probe_outcome ; set search.spent = probe.fuel")).unwrap();
         let mut s = Session::new(&p, &f).unwrap();
         let snapshot = s.board.clone();
         assert!(s.solve(&f).unwrap().is_some());
         assert_eq!(s.memory.search["result"], status);
-        assert_eq!(s.memory.search["spent"], if status == 2 { 7 } else { 1 });
+        assert_eq!(s.memory.search["spent"], expected_spent, "{body}");
         assert_eq!(s.board, snapshot);
     }
     for (src, cap, ext, status) in [
@@ -280,6 +285,49 @@ fn probe_exits_and_caps() {
         assert!(result.fuel <= cap);
         assert_eq!(result.ext_vars_used, ext);
     }
+}
+
+#[test]
+fn proportional_fuel_billing_covers_selectors_and_primitives() {
+    let f = Formula::parse_dimacs(
+        "p cnf 6 8\n1 2 0\n-1 3 0\n-2 4 0\n-3 5 0\n-4 6 0\n-5 -6 0\n1 4 5 0\n2 3 6 0",
+    )
+    .unwrap();
+    let probe_fuel = |body: &str| {
+        let p = ReversiblePilot::compile(&format!(
+            "probe budget=10000 {{ {body} }} ; set search.spent = probe.fuel ; solve-leaf"
+        ))
+        .unwrap();
+        let mut s = Session::new(&p, &f).unwrap();
+        s.solve(&f).unwrap();
+        s.memory.search["spent"]
+    };
+    for body in [
+        "try fl-local cands hops=1 limit=4 @top-var else noop",
+        "try sym-break mode=compact auto else noop",
+        "try resolve @top-bve-shrink else noop",
+        "let v = @top-jw",
+        "let v = @top-bal-var",
+    ] {
+        assert!(
+            probe_fuel(body) > 5,
+            "expected proportional fuel for `{body}`, got {}",
+            probe_fuel(body)
+        );
+    }
+    let two_sat = ReversiblePilot::compile("try solve-2sat else noop ; solve-leaf")
+        .unwrap()
+        .evaluate(&f, 10_000, None)
+        .unwrap();
+    let plain = ReversiblePilot::compile("solve-leaf")
+        .unwrap()
+        .evaluate(&f, 10_000, None)
+        .unwrap();
+    assert!(two_sat.fuel > plain.fuel + 5);
+    assert!(matches!(
+        ReversiblePilot::compile("split -@top-bva"),
+        Err(PolicyError::Unsupported(_))
+    ));
 }
 
 #[test]

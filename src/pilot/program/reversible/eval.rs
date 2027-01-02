@@ -62,7 +62,7 @@ impl Session<'_> {
                 _ => control::unknown(key, w),
             }
         };
-        if let Some(lhs) = target {
+        let result = if let Some(lhs) = target {
             self.memory.assign(
                 &self.policy.macros,
                 lhs,
@@ -73,29 +73,35 @@ impl Session<'_> {
                 &mut env,
                 &mut metric,
             )?;
-            Ok(0)
+            0
         } else {
-            Ok(control::eval_expr(
+            control::eval_expr(
                 expr,
                 &locals.ints,
                 &self.memory,
                 &mut env,
                 &mut self.work,
                 &mut metric,
-            )?)
-        }
+            )?
+        };
+        self.flush_work()?;
+        Ok(result)
     }
 
     pub(super) fn integer(&mut self, s: &str, l: &mut Locals) -> ResultStep<i64> {
-        if self.mode != ExecMode::Hook && !l.ints.contains_key(s) {
-            match s {
+        let trimmed = s.trim();
+        if let Ok(v) = trimmed.parse::<i64>() {
+            return Ok(v);
+        }
+        if self.mode != ExecMode::Hook && !l.ints.contains_key(trimmed) {
+            match trimmed {
                 "depth" => return Ok(self.parents.len() as i64),
                 "n" => return Ok(self.scratch.metrics(&self.board)[0]),
                 "m" => return Ok(self.board.indexed_count() as i64),
                 _ => {}
             }
         }
-        let expr = self.policy.macros.expression(s.trim())?;
+        let expr = self.policy.macros.expression(trimmed)?;
         self.evaluate(l, &expr, None)
     }
 
@@ -110,13 +116,15 @@ impl Session<'_> {
             Number::Metric(key) => return Ok(self.integer(key, l)? as f64),
             _ => {}
         }
-        eval_number_with(
+        let value = eval_number_with(
             n,
             self,
             &mut |s, key| Ok(s.integer(key, l)? as f64),
             &mut |s| s.work.tick(1),
             StepError::Fatal,
-        )
+        )?;
+        self.flush_work()?;
+        Ok(value)
     }
 
     fn condition(&mut self, cond: &CondExpr, l: &mut Locals) -> ResultStep<bool> {
@@ -137,7 +145,7 @@ impl Session<'_> {
                         CmpOp::Ne => a != b,
                     }
                 }
-                CondExpr::AtMost(k) => self.active().len() <= *k,
+                CondExpr::AtMost(k) => self.active()?.len() <= *k,
                 CondExpr::Has { sel, rank } => match self.select(sel, *rank) {
                     Ok(_) => true,
                     Err(StepError::Target(..)) => false,
@@ -151,8 +159,10 @@ impl Session<'_> {
         })
     }
 
-    fn active(&mut self) -> Arc<Vec<i64>> {
-        extra::Extra::default().active(&self.board, &mut self.work)
+    fn active(&mut self) -> ResultStep<Arc<Vec<i64>>> {
+        let vars = extra::Extra::default().active(&self.board, &mut self.work);
+        self.flush_work()?;
+        Ok(vars)
     }
 
     pub(super) fn arguments(
@@ -360,14 +370,17 @@ impl Session<'_> {
                 let (a, b) = ratio.split_once('/').ok_or("Expected ratio")?;
                 let ratio = (self.integer(a, l)?, self.integer(b, l)?);
                 let len = self.memory.table_len(name, &mut self.work)?;
+                self.bulk.held =
+                    self.memory.slots() + self.undo.len() + memory::array_slots(l.scratch.len());
                 self.memory.decay(
                     name,
                     ratio,
                     0..len,
                     &mut self.work,
                     &mut self.undo,
-                    (0, usize::MAX),
+                    (self.bulk.held, self.bulk.slots),
                 )?;
+                self.flush_work()?;
             }
             Let { name, expr } if !hook => {
                 let values = self.operands(expr, l)?;
@@ -411,7 +424,7 @@ impl Session<'_> {
                     }
                     For { bounds, .. } => match bounds {
                         ForBounds::Active if !hook => {
-                            Box::new(self.active().as_ref().clone().into_iter())
+                            Box::new(self.active()?.as_ref().clone().into_iter())
                         }
                         ForBounds::Range(a, b) => {
                             Box::new(self.evaluate(l, a, None)?..=self.evaluate(l, b, None)?)
@@ -468,6 +481,7 @@ impl Session<'_> {
                 } else {
                     poly::solve_horn_formula(&self.board, &mut self.work)
                 };
+                self.flush_work()?;
                 return match solver.map_err(miss)? {
                     Some(m) => self.finish(m),
                     None => Ok(Flow::Answer(None)),
@@ -485,7 +499,9 @@ impl Session<'_> {
                         ModelSource::Table(name) => self.memory.table_get(name, i, &mut self.work),
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                if let Some(m) = poly::check_candidate_model(&self.board, &vals, &mut self.work).2 {
+                let candidate = poly::check_candidate_model(&self.board, &vals, &mut self.work).2;
+                self.flush_work()?;
+                if let Some(m) = candidate {
                     return self.finish(m);
                 }
                 return Err(miss("invalid_model"));

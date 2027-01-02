@@ -206,24 +206,142 @@ fn evaluate(s: &Spec, cases: &[Case], id: usize, src: String, train: bool) -> Re
             x.rejection.is_none() && x.totals.get("solved") == Some(&(cases.len() as u64))
         };
         let mut complete = full(&t);
-        let mut best = f64::INFINITY;
-        for (name, src) in forced(&t.src) {
+        let mut worst_gain = f64::INFINITY;
+        for (name, src) in training_controls(&t.src) {
             let control = evaluate(s, cases, id, src, false)?;
-            let gain = control.score() - t.score();
-            best = best.min(control.score());
             complete &= full(&control);
-            if !complete || gain <= 0.0 || gain < s.margin * control.score().abs() {
+            let (passed, gain) = compare_control(s, &t, &control, s.margin);
+            worst_gain = worst_gain.min(gain);
+            if !complete || !passed {
                 t.rejection
                     .get_or_insert_with(|| format!("require_ablation_gain {name}"));
             }
         }
-        let gain = best - t.score();
-        if complete && gain.is_finite() {
-            t.train_ablation_gain = Some(gain);
+        if complete && worst_gain.is_finite() {
+            t.train_ablation_gain = Some(worst_gain);
         }
     }
     Ok(t)
 }
+
+fn perf_indices(s: &Spec) -> Vec<usize> {
+    let idx: Vec<usize> = s
+        .objectives
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (k, _))| {
+            (!matches!(k.as_str(), "active_branches" | "branch_balance_ppm")).then_some(i)
+        })
+        .collect();
+    if idx.is_empty() {
+        (0..s.objectives.len()).collect()
+    } else {
+        idx
+    }
+}
+
+fn perf_sum(scores: &[f64], idx: &[usize]) -> f64 {
+    idx.iter().map(|&i| scores[i]).sum()
+}
+
+/// Compare candidate against a forced/bare ablation control on performance
+/// objectives only (excluding active_branches / branch_balance_ppm so forcing
+/// a guard cannot grant a spurious gain).
+fn compare_control(s: &Spec, orig: &Trial, ctrl: &Trial, margin: f64) -> (bool, f64) {
+    let idx = perf_indices(s);
+    if !s.pareto || idx.len() <= 1 {
+        let orig_sum = perf_sum(&orig.scores, &idx);
+        let ctrl_sum = perf_sum(&ctrl.scores, &idx);
+        let gain = ctrl_sum - orig_sum;
+        return (gain > 0.0 && gain >= margin * ctrl_sum.abs(), gain);
+    }
+    let o: Vec<f64> = idx.iter().map(|&i| orig.scores[i]).collect();
+    let c: Vec<f64> = idx.iter().map(|&i| ctrl.scores[i]).collect();
+    let ctrl_dominates = dominates(&c, &o);
+    let mut best_rel = f64::NEG_INFINITY;
+    let mut improved_margin = false;
+    for (&ov, &cv) in o.iter().zip(&c) {
+        let diff = cv - ov;
+        let denom = cv.abs().max(1.0);
+        best_rel = best_rel.max(diff / denom);
+        if diff > 0.0 && diff >= margin * cv.abs() {
+            improved_margin = true;
+        }
+    }
+    let passed = !ctrl_dominates && improved_margin;
+    let gain = if ctrl_dominates {
+        best_rel.min(-1e-9)
+    } else {
+        best_rel
+    };
+    (passed, gain)
+}
+
+fn strip_probes(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let boundary = i == 0
+            || (!bytes[i - 1].is_ascii_alphanumeric()
+                && bytes[i - 1] != b'_'
+                && bytes[i - 1] != b'.');
+        if boundary
+            && src[i..].starts_with("probe")
+            && bytes
+                .get(i + 5)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
+        {
+            let mut j = i + 5;
+            while j < bytes.len() && bytes[j] != b'{' && bytes[j] != b';' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'{' {
+                let mut depth = 0usize;
+                while j < bytes.len() {
+                    if bytes[j] == b'{' {
+                        depth += 1;
+                    } else if bytes[j] == b'}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            j += 1;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if depth == 0 {
+                    out.push_str("noop");
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn training_controls(src: &str) -> Vec<(&'static str, String)> {
+    let mut out = Vec::with_capacity(4);
+    for (name, code) in forced(src) {
+        let bare = strip_probes(&code);
+        let has_probe = bare != code;
+        out.push((name, code));
+        if has_probe {
+            let bare_name = if name == "force_true" {
+                "bare_true"
+            } else {
+                "bare_false"
+            };
+            out.push((bare_name, bare));
+        }
+    }
+    out
+}
+
 fn controls(src: &str) -> Vec<(&'static str, String)> {
     if !words(src).any(telemetry) {
         return vec![];
@@ -240,7 +358,7 @@ fn controls(src: &str) -> Vec<(&'static str, String)> {
         }
         out.push((name, code))
     }
-    out.extend(forced(src));
+    out.extend(training_controls(src));
     out
 }
 fn forced(src: &str) -> [(&'static str, String); 2] {
@@ -297,20 +415,31 @@ fn reason(t: &Trial) -> String {
     t.rejection.as_deref().map_or_else(|| "null".into(), json)
 }
 fn ablate(s: &Spec, held: &[Case], t: &Trial, md: &mut String) -> Result<(bool, f64, String)> {
+    let idx = perf_indices(s);
+    let orig_perf = perf_sum(&t.scores, &idx);
+    let orig_complete =
+        t.rejection.is_none() && t.totals.get("solved") == Some(&(held.len() as u64));
     let mut reports = vec![];
-    let mut best = f64::INFINITY;
-    let mut verified = true;
+    let mut best_perf = f64::INFINITY;
+    let mut all_complete = orig_complete;
+    let mut beats_all = true;
     for (name, src) in controls(&t.src) {
         let control = evaluate(s, held, t.id, src, false)?;
-        verified &= control.rejection.is_none()
+        let ctrl_complete = control.rejection.is_none()
             && control.totals.get("solved") == Some(&(held.len() as u64));
+        all_complete &= ctrl_complete;
+        let ctrl_perf = perf_sum(&control.scores, &idx);
+        let (passed, _) = compare_control(s, t, &control, 0.0);
+        beats_all &= passed;
         md.push_str(&format!(
             "| {} | {name} | {} | {} | | |\n",
             t.id,
             control.score(),
             control.totals.get("solved").copied().unwrap_or(0)
         ));
-        best = best.min(control.score());
+        if ctrl_complete {
+            best_perf = best_perf.min(ctrl_perf);
+        }
         reports.push(format!(
             r#"{{"control":"{name}","score":{},"metrics":{},"error":{}}}"#,
             control.score(),
@@ -318,16 +447,13 @@ fn ablate(s: &Spec, held: &[Case], t: &Trial, md: &mut String) -> Result<(bool, 
             reason(&control)
         ));
     }
-    let delta = if reports.is_empty() {
+    let delta = if reports.is_empty() || !orig_complete || !best_perf.is_finite() {
         0.0
     } else {
-        best - t.score()
+        best_perf - orig_perf
     };
     Ok((
-        verified
-            && delta > 0.0
-            && t.rejection.is_none()
-            && t.totals.get("solved") == Some(&(held.len() as u64)),
+        !reports.is_empty() && all_complete && beats_all,
         delta,
         reports.join(","),
     ))
@@ -342,11 +468,27 @@ struct Candidate {
     parent: Option<usize>,
 }
 
+fn suite_bounds(s: &Spec, train: &[Case]) -> ir::Bounds {
+    let max_n = train.iter().map(|c| c.f.num_vars).max().unwrap_or(24) as u32;
+    let max_m = train
+        .iter()
+        .map(|c| c.f.num_clauses() + c.f.unit_lits.len())
+        .max()
+        .unwrap_or(96) as u32;
+    ir::Bounds {
+        der_cap: s.der.unwrap_or(64).min(u32::MAX as usize) as u32,
+        ext_cap: s.ext.unwrap_or(8),
+        max_n,
+        max_m,
+    }
+}
+
 // Draw a complete generation from a frozen archive. The worker pool only
 // controls how many of these independent evaluations run concurrently.
 const GENERATION: usize = 8;
 fn propose(
     s: &Spec,
+    bounds: ir::Bounds,
     id: usize,
     parents: &[(usize, &ir::Program)],
     rng: &mut u64,
@@ -357,7 +499,7 @@ fn propose(
     let mut rejected = None;
     for attempt in 0..128 {
         let (program, parent) = if parents.is_empty() || attempt >= 96 {
-            (ir::Program::random(rng), None)
+            (ir::Program::random(rng, bounds), None)
         } else {
             let i = (draw(rng) % parents.len() as u64) as usize;
             let j = if parents.len() > 1 {
@@ -365,7 +507,10 @@ fn propose(
             } else {
                 i
             };
-            (parents[i].1.mutate(parents[j].1, rng), Some(parents[i].0))
+            (
+                parents[i].1.mutate(parents[j].1, rng, bounds),
+                Some(parents[i].0),
+            )
         };
         let src = program.to_string();
         if seen.contains(&src) {
@@ -388,30 +533,63 @@ fn propose(
     Ok(candidate)
 }
 
+fn warm_worker_tls() {
+    let _ = std::collections::hash_map::RandomState::new();
+    let _ = reserve_slots(0, 1);
+    reset_slot_peak();
+}
+
 fn batch(s: &Spec, cases: &[Case], jobs: Vec<Candidate>) -> Result<Vec<Trial>> {
-    let mut results = Vec::with_capacity(jobs.len());
-    let mut jobs = jobs.into_iter();
-    while jobs.len() != 0 {
-        std::thread::scope(|scope| -> Result<()> {
-            let handles = jobs
-                .by_ref()
-                .take(s.threads)
-                .map(|job| {
-                    scope.spawn(move || -> Result<Trial> {
-                        let mut t = evaluate(s, cases, job.id, job.src, true)?;
-                        t.program = job.program;
-                        t.parent = job.parent;
-                        Ok(t)
-                    })
-                })
-                .collect::<Vec<_>>();
-            for handle in handles {
-                results.push(handle.join().map_err(|_| "trial worker panicked")??);
-            }
-            Ok(())
-        })?;
+    let total = jobs.len();
+    if total == 0 {
+        return Ok(vec![]);
     }
-    Ok(results)
+    if s.threads <= 1 || total == 1 {
+        warm_worker_tls();
+        return jobs
+            .into_iter()
+            .map(|job| {
+                let mut t = evaluate(s, cases, job.id, job.src, true)?;
+                t.program = job.program;
+                t.parent = job.parent;
+                Ok(t)
+            })
+            .collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = s.threads.min(total);
+    let shards: Vec<Result<Vec<(usize, Trial)>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| -> Result<Vec<(usize, Trial)>> {
+                    warm_worker_tls();
+                    let mut done = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= total {
+                            break;
+                        }
+                        let job = &jobs[idx];
+                        let mut t = evaluate(s, cases, job.id, job.src.clone(), true)?;
+                        t.program = job.program.clone();
+                        t.parent = job.parent;
+                        done.push((idx, t));
+                    }
+                    Ok(done)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().map_err(|_| "trial worker panicked".to_string())?)
+            .collect()
+    });
+    let mut indexed = Vec::with_capacity(total);
+    for shard in shards {
+        indexed.extend(shard?);
+    }
+    indexed.sort_unstable_by_key(|(idx, _)| *idx);
+    Ok(indexed.into_iter().map(|(_, t)| t).collect())
 }
 
 /// Compile candidates independently on each worker. Commit results in trial
@@ -435,6 +613,7 @@ pub fn run(s: &Spec, out: &Path) -> Result<()> {
     let train = load(s, "train", &base, &mut cache)?;
     let held = load(s, "held_out", &base, &mut cache)?;
     drop(cache);
+    let bounds = suite_bounds(s, &train);
     let mut baseline = format!("split,instance,family,truth,{}\n", METRICS.join(","));
     for (split, cases) in [("train", &train), ("held_out", &held)] {
         for c in cases {
@@ -496,7 +675,7 @@ pub fn run(s: &Spec, out: &Path) -> Result<()> {
                 } else {
                     &[]
                 };
-                propose(s, id, pool, &mut rng, &mut seen)?
+                propose(s, bounds, id, pool, &mut rng, &mut seen)?
             };
             jobs.push(job);
         }
@@ -531,6 +710,12 @@ pub fn run(s: &Spec, out: &Path) -> Result<()> {
             }
             if s.pareto {
                 if archive.iter().any(|a| a.dominates(&t)) {
+                    continue;
+                }
+                if let Some(pos) = archive.iter().position(|a| a.scores == t.scores) {
+                    if t.src.len() < archive[pos].src.len() {
+                        archive[pos] = t;
+                    }
                     continue;
                 }
                 archive.retain(|a| !t.dominates(a));
@@ -663,9 +848,51 @@ mod tests {
         assert!(t.rejection.is_none());
         let (verified, delta, reports) = ablate(&s, &held, &t, &mut String::new()).unwrap();
         assert!(!verified);
-        assert_eq!(delta, 0.0);
-        assert_eq!(reports.matches("\"error\":null").count(), 4);
+        // Bare controls strip the useless probe and strictly save fuel over original.
+        assert!(
+            delta < 0.0,
+            "expected bare control to beat useless probe, delta={delta}"
+        );
+        assert_eq!(reports.matches("\"error\":null").count(), 6);
+        assert!(reports.contains("\"control\":\"bare_true\""));
+        assert!(reports.contains("\"control\":\"bare_false\""));
         assert!(controls("solve-leaf").is_empty());
+    }
+    #[test]
+    fn strip_probes_preserves_nested_braces_and_probe_reads() {
+        let src = "probe budget=32 { if n <= 10 then { compact } else { noop } } ; if probe.fuel <= 8 then { noop } else { compact } ; solve-leaf";
+        assert_eq!(
+            strip_probes(src),
+            "noop ; if probe.fuel <= 8 then { noop } else { compact } ; solve-leaf"
+        );
+    }
+    #[test]
+    fn activity_objectives_cannot_forge_ablation_gain() {
+        let s =
+            spec("der_cap=512\nrequire_ablation_gain=true\nobjectives=fuel,active_branches:-1000");
+        let cases = load(&s, "train", &Policy::Oracle, &mut BTreeMap::new()).unwrap();
+        // Guard flips between php:2 (m=9) and php:3 (m=22) via probe.fuel, but both arms are noops.
+        let src = "probe budget=64 { try pass t0 else noop } ; if probe.fuel <= 12 then { noop } else { noop ; noop } ; solve-leaf";
+        let t = evaluate(&s, &cases, 0, src.into(), true).unwrap();
+        assert_eq!(t.totals["active_branches"], 1);
+        assert!(t
+            .rejection
+            .as_deref()
+            .is_some_and(|r| r.starts_with("require_ablation_gain")));
+    }
+    #[test]
+    fn pareto_ablation_recognizes_space_tradeoff() {
+        let s = spec("mode=pareto\nobjectives=fuel,peak_slots\nmin_ablation_margin=0.05");
+        let mk = |scores: Vec<f64>| Trial {
+            scores,
+            ..Default::default()
+        };
+        // Same fuel, 50% fewer peak slots -> accepted in Pareto mode.
+        assert!(compare_control(&s, &mk(vec![1000., 2.]), &mk(vec![1000., 4.]), 0.05).0);
+        // Identical vector -> rejected.
+        assert!(!compare_control(&s, &mk(vec![1000., 2.]), &mk(vec![1000., 2.]), 0.05).0);
+        // Dominated by control -> rejected.
+        assert!(!compare_control(&s, &mk(vec![1050., 4.]), &mk(vec![1000., 2.]), 0.05).0);
     }
     #[test]
     fn branch_activity_combines_instances_without_merging_sites() {
