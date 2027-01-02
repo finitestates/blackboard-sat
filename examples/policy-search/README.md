@@ -35,14 +35,22 @@ cargo run --release --example policy-search -- --spec examples/policy-search/ali
 
 Reversible search defaults to `search = random` through 16 trials and `search = evolve` above 16. Small random runs preserve the v54 templates and seed sequence. Larger random runs draw independent programs with one to three actions and a depth and size cutoff. Regular Pilot keeps its random generator and does not support evolution.
 
-Evolution starts with up to `min(trials / 4, 16)` random programs. Each subsequent batch of eight trials draws parents uniformly from the preceding Pareto archive or scalar top-K pool. One or two edits change cutoffs, actions, selectors or guards, or copy an action from another parent. A probe travels with its guard. Generated programs are deduplicated by printed source. Supplied files can win but only generated programs can be mutation parents. Without an eligible parent the search samples fresh programs. The log records the primary parent trial ID or `null`. Workers commit results in trial order. Use deterministic objectives for repeatable evolution because `us` depends on wall time.
+Evolution starts with up to `min(trials / 4, 16)` random programs. Each subsequent batch of eight trials draws parents uniformly from the preceding Pareto archive or scalar top-K pool. One or two edits change cutoffs, actions, selectors or guards, or copy an action from another parent. A probe travels with its guard. Generated probes always contain an operation other than `noop`. The mutator reserves equality tests for `depth` and `probe.outcome`. Generated programs are deduplicated by printed source. Supplied files can win but only generated programs can be mutation parents. Without an eligible parent the search samples fresh programs. The log records the primary parent trial ID or `null`. Workers commit results in trial order. Use deterministic objectives for repeatable evolution because `us` depends on wall time.
 
-Each evaluated `if` contributes to its own true and false counts across the entire training split. Two trial metrics are available as objectives directly, independent of `aggregate`.
+Each action guard contributes to its own true and false counts across the entire training split. Both engines exclude any `if` whose then arm contains only `solve-leaf`, including braced arms. These cutoffs still contribute to `fires.if`. Two trial metrics are available as objectives directly, independent of `aggregate`.
 
-- `active_branches` counts sites taking both arms. Set `require_active_branch = true` to require at least one. A depth cutoff can satisfy this even if a telemetry guard never changes.
+- `active_branches` counts sites taking both arms. Set `require_active_branch = true` to require at least one. An active structural guard also qualifies.
 - `branch_balance_ppm` is the largest minority fraction at any site, rounded down in parts per million. It is zero if no site flips. Set `min_branch_balance` from 0 to 500000 to require a minimum fraction. Use a negative objective weight to reward higher activity or balance.
 
 Both boolean filters default to false and both numerical thresholds default to zero. With `require_ablation_gain = true`, a telemetry user must solve every training instance along with both controls that force direct telemetry guards true or false. Its weighted sum must strictly improve on each control by at least `min_ablation_margin` times the absolute control score, even in Pareto mode. For example, `0.02` requires a 2% gain. Policies without telemetry remain eligible. The held-out ablation report is separate.
+
+When the strict archive is empty, evolution can mutate the best `top_k` generated policies that passed the other constraints and solved the training suite along with both forced controls. The bootstrap pool ranks them by descending `train_ablation_gain` (the lower forced score minus the original score), breaking ties by earlier trial ID. A negative or zero gain can seed mutations. Only strict acceptances can enter `pareto.csv`. The next batch uses the strict archive as soon as it has a winner.
+
+In `trials.jsonl`, `bootstrap_parent = true` identifies a mutation drawn from this fallback pool. A null `train_ablation_gain` means there was no complete comparison. To exercise the fallback with required probes, run
+
+```sh
+cargo run --release --example policy-search -- --spec examples/policy-search/alien.spec --require-ops probe --trials 128 --out target/v55-alien-probe
+```
 
 ## Scoring
 

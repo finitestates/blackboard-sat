@@ -97,3 +97,41 @@ fn evolution_is_independent_of_worker_count() {
     assert_eq!(trials(1), trials(2));
     fs::remove_dir_all(out).unwrap();
 }
+
+#[test]
+fn bootstrap_mutates_tied_controls_without_admitting_them() {
+    let out = std::env::temp_dir().join(format!("pilot-bootstrap-{}", std::process::id()));
+    let trials = |threads| {
+        // Complete solves tie on this objective. No trial can strictly improve.
+        let spec = Spec::parse(&format!(
+            "train=php:2..3\nheld_out=php:2\nseed=55\ntrials=24\nthreads={threads}\n\
+             search=evolve\nrequire_ops=probe\nrequire_ablation_gain=true\nobjectives=solved:-1\ntop_k=1"
+        )).unwrap();
+        run(&spec, &out).unwrap();
+        let log = fs::read_to_string(out.join("trials.jsonl")).unwrap();
+        assert_eq!(
+            fs::read_to_string(out.join("pareto.csv"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        let first = log
+            .lines()
+            .position(|line| line.contains(r#""train_ablation_gain":0,"#))
+            .unwrap();
+        assert!(first < 6);
+        let mut parents = Vec::new();
+        for line in log.lines() {
+            assert!(line.contains(r#""accepted":false"#));
+            if line.contains(r#""bootstrap_parent":true"#) {
+                assert!(line.contains(&format!(r#""parent":{first},"#)));
+                parents.push(line.split_once(r#""tested":"#).unwrap().0.to_owned());
+            }
+        }
+        assert!(!parents.is_empty());
+        parents
+    };
+    assert_eq!(trials(1), trials(2));
+    fs::remove_dir_all(out).unwrap();
+}

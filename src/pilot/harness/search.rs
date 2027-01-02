@@ -84,6 +84,7 @@ fn aggregate(s: &Spec, key: &str, rows: &[Metrics], cases: &[Case]) -> f64 {
 }
 #[derive(Default)]
 struct Trial {
+    train_ablation_gain: Option<f64>,
     program: Option<ir::Program>,
     parent: Option<usize>,
     id: usize,
@@ -204,17 +205,21 @@ fn evaluate(s: &Spec, cases: &[Case], id: usize, src: String, train: bool) -> Re
         let full = |x: &Trial| {
             x.rejection.is_none() && x.totals.get("solved") == Some(&(cases.len() as u64))
         };
+        let mut complete = full(&t);
+        let mut best = f64::INFINITY;
         for (name, src) in forced(&t.src) {
             let control = evaluate(s, cases, id, src, false)?;
             let gain = control.score() - t.score();
-            if !full(&t)
-                || !full(&control)
-                || gain <= 0.0
-                || gain < s.margin * control.score().abs()
-            {
+            best = best.min(control.score());
+            complete &= full(&control);
+            if !complete || gain <= 0.0 || gain < s.margin * control.score().abs() {
                 t.rejection
                     .get_or_insert_with(|| format!("require_ablation_gain {name}"));
             }
+        }
+        let gain = best - t.score();
+        if complete && gain.is_finite() {
+            t.train_ablation_gain = Some(gain);
         }
     }
     Ok(t)
@@ -445,6 +450,8 @@ pub fn run(s: &Spec, out: &Path) -> Result<()> {
     save(out, "baseline.csv", &baseline)?;
     let mut log = fs::File::create(out.join("trials.jsonl")).map_err(|e| e.to_string())?;
     let mut archive: Vec<Trial> = vec![];
+    // Only fully scored near misses may seed a generation without finalists.
+    let mut bootstrap: Vec<Trial> = vec![];
     let mut rng = s.seed;
     let files = s
         .raw
@@ -462,7 +469,9 @@ pub fn run(s: &Spec, out: &Path) -> Result<()> {
         } else {
             start.saturating_add(GENERATION).min(s.trials)
         };
-        let parents = archive
+        let bootstrapping = archive.is_empty();
+        let pool = if bootstrapping { &bootstrap } else { &archive };
+        let parents = pool
             .iter()
             .filter_map(|t| t.program.as_ref().map(|p| (t.id, p)))
             .collect::<Vec<_>>();
@@ -494,11 +503,30 @@ pub fn run(s: &Spec, out: &Path) -> Result<()> {
         start = end;
         for t in batch(s, &train, jobs)? {
             let parent = t.parent.map_or_else(|| "null".into(), |i| i.to_string());
+            let bootstrap_parent = bootstrapping && t.parent.is_some();
+            let gain = t
+                .train_ablation_gain
+                .map_or_else(|| "null".into(), |g| g.to_string());
             writeln!(log,
-                r#"{{"trial":{},"parent":{parent},"policy":{},"tested":{},"accepted":{},"reason":{},"metrics":{},"objectives":{:?}}}"#,
+                r#"{{"trial":{},"parent":{parent},"bootstrap_parent":{bootstrap_parent},"train_ablation_gain":{gain},"policy":{},"tested":{},"accepted":{},"reason":{},"metrics":{},"objectives":{:?}}}"#,
                 t.id,json(&t.src),t.tested,t.rejection.is_none(),reason(&t),metrics(&t.totals),t.scores
             ).map_err(|e|e.to_string())?;
             if t.rejection.is_some() {
+                // Training gain is only populated after every other gate passes.
+                if s.evolve
+                    && archive.is_empty()
+                    && t.program.is_some()
+                    && t.train_ablation_gain.is_some()
+                {
+                    bootstrap.push(t);
+                    bootstrap.sort_by(|a, b| {
+                        b.train_ablation_gain
+                            .unwrap()
+                            .total_cmp(&a.train_ablation_gain.unwrap())
+                            .then(a.id.cmp(&b.id))
+                    });
+                    bootstrap.truncate(s.top);
+                }
                 continue;
             }
             if s.pareto {
@@ -675,12 +703,28 @@ mod tests {
     }
 
     #[test]
+    fn leaf_cutoff_cannot_rescue_a_dead_guard() {
+        let s = Spec::parse("train=php:3..4\nheld_out=php:2\nrequire_active_branch=true").unwrap();
+        let cases = load(&s, "train", &Policy::Oracle, &mut BTreeMap::new()).unwrap();
+        for leaf in ["solve-leaf", "{ solve-leaf }"] {
+            let src = format!("if remaining_live_slots == 18 then {{ pass t0 }} else noop ; if depth >= 2 or n <= 12 then {leaf} else split @top-jw");
+            let t = evaluate(&s, &cases, 0, src, true).unwrap();
+            assert_eq!(t.rejection.as_deref(), Some("require_active_branch"));
+            assert_eq!(t.totals["active_branches"], 0);
+            assert_eq!(t.totals["branch_balance_ppm"], 0);
+            assert!(t.totals["fires.split"] > 0 && t.totals["fires.solve-leaf"] > 0);
+            assert!(t.train_ablation_gain.is_none());
+        }
+    }
+
+    #[test]
     fn training_controls_reject_a_tautological_space_guard() {
         let s = spec("der_cap=512\nrequire_ablation_gain=true\nmin_ablation_margin=0.02");
         let cases = load(&s, "train", &Policy::Oracle, &mut BTreeMap::new()).unwrap();
         let src = "if free_der_slots >= 8 then noop else { noop ; noop } ; solve-leaf";
         let t = evaluate(&s, &cases, 0, src.into(), true).unwrap();
         assert_eq!(t.totals["active_branches"], 0);
+        assert!(t.train_ablation_gain.unwrap() <= 0.0);
         assert_eq!(
             t.rejection.as_deref(),
             Some("require_ablation_gain force_true")

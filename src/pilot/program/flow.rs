@@ -26,7 +26,23 @@ pub(super) trait FlowRunner {
     fn exit(&mut self, flow: ControlExit) -> Result<(), Self::Error>;
 }
 
-pub(super) fn dispatch<R: FlowRunner>(runner: &mut R, stmt: &ast::Stmt) -> Result<bool, R::Error> {
+// A braced arm can contain additional single-statement block wrappers.
+pub(super) fn record_guard(code: &ast::Code, stmt: &ast::Stmt, mut yes: usize, taken: bool) {
+    loop {
+        match code[yes].as_slice() {
+            [ast::Stmt::Block(inner)] => yes = *inner,
+            [ast::Stmt::Solve { leaf: true }] => return,
+            _ => break,
+        }
+    }
+    harness::record_branch(std::ptr::from_ref(stmt) as usize, taken);
+}
+
+pub(super) fn dispatch<R: FlowRunner>(
+    runner: &mut R,
+    stmt: &ast::Stmt,
+    code: &ast::Code,
+) -> Result<bool, R::Error> {
     match stmt {
         ast::Stmt::Int { name, expr } => runner.declare(name, expr)?,
         ast::Stmt::Set { args, rhs } => runner.assign(args, rhs)?,
@@ -35,7 +51,7 @@ pub(super) fn dispatch<R: FlowRunner>(runner: &mut R, stmt: &ast::Stmt) -> Resul
         ast::Stmt::Block(body) => runner.scope(*body)?,
         ast::Stmt::If { cond, yes, no } => {
             let taken = runner.test(cond)?;
-            harness::record_branch(std::ptr::from_ref(stmt) as usize, taken);
+            record_guard(code, stmt, *yes, taken);
             if taken {
                 runner.scope(*yes)?;
             } else if let Some(no) = no {

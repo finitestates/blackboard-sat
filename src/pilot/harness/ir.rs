@@ -91,6 +91,14 @@ impl Rng<'_> {
             _ => Noop,
         }
     }
+    fn probe_body(&mut self) -> Prim {
+        loop {
+            let body = self.prim();
+            if body != Prim::Noop {
+                return body;
+            }
+        }
+    }
     fn arms(&mut self) -> (Prim, Prim) {
         let a = self.prim();
         let mut b = self.prim();
@@ -174,7 +182,11 @@ impl Rng<'_> {
                 ("used_live_slots", 8),
             ])
         };
-        let op = self.pick(&[">=", "<=", "=="]);
+        let op = if matches!(key, "depth" | "probe.outcome") {
+            self.pick(&[">=", "<=", "=="])
+        } else {
+            self.pick(&[">=", "<="])
+        };
         let k = i32::from(self.num(0, hi));
         if key == "probe.dslots" && op == ">=" {
             Atom::Growth(k as u8)
@@ -226,7 +238,7 @@ impl Rng<'_> {
             0 | 1 => Action::One(self.prim()),
             2 => Action::Repeat(self.num(2, 4), self.prim()),
             i => {
-                let probe = (i == 4).then(|| (self.pick(&BUDGETS), self.prim()));
+                let probe = (i == 4).then(|| (self.pick(&BUDGETS), self.probe_body()));
                 let (yes, no) = self.arms();
                 Action::Guard {
                     probe,
@@ -251,7 +263,14 @@ impl Rng<'_> {
             Action::One(p) | Action::Repeat(_, p) if self.index(2) == 0 => {
                 let (yes, no) = self.arms();
                 *action = Action::Guard {
-                    probe: Some((self.pick(&BUDGETS), *p)),
+                    probe: Some((
+                        self.pick(&BUDGETS),
+                        if *p == Prim::Noop {
+                            self.probe_body()
+                        } else {
+                            *p
+                        },
+                    )),
                     pred: self.pred(true),
                     yes,
                     no,
@@ -367,6 +386,16 @@ mod tests {
             for program in [&donor, &p] {
                 let text = program.to_string();
                 assert!(!text.contains("-0"), "{text}");
+                for step in &program.steps {
+                    if let Action::Guard { probe, pred, .. } = step {
+                        assert!(!matches!(probe, Some((_, Prim::Noop))), "{text}");
+                        for atom in [Some(pred.0), pred.1.map(|(_, a)| a)].into_iter().flatten() {
+                            if let Atom::Compare(key, "==", _) = atom {
+                                assert!(matches!(key, "depth" | "probe.outcome"), "{text}");
+                            }
+                        }
+                    }
+                }
                 zero |= text.contains("probe.dslots >= 0");
                 ReversiblePilot::compile(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
             }

@@ -1940,6 +1940,7 @@ impl Program {
                 stack,
             },
             stmt,
+            code,
         )? {
             return Ok(());
         }
